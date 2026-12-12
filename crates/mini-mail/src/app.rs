@@ -8,24 +8,26 @@
 //! - `--demo` 参数或欢迎页“体验演示邮箱”使用内存 SQLite 与内存凭据，不碰磁盘上的真实数据。
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cpui::accesskit::Role;
 use cpui::{
-    App, AppControl, Color, Frame, IconName, Keymap, Options, Rect, Sizing, Ui, Waker, Window,
+    App, AppControl, Color, FileDialog, FileDialogOutcome, Frame, IconName, Keymap, Options, Rect,
+    Sizing, Ui, Waker, Window,
 };
 use cpui_desktop::{SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
 use cpui_notify::{Notification, Notifications};
 use mail_core::model::{
     Account, AccountId, Folder, FolderId, FolderRole, MessageId, MessageSummary,
 };
+use mail_core::remote_fetch::RemoteImageLoader;
 use mail_core::store::{Store, default_data_dir};
 use mail_core::sync::{AccountSyncState, SyncEngine, SyncEvent};
 use mail_core::vault::Vault;
 
-use crate::body::{BODY_TAG, BodyView};
+use crate::body::{BODY_TAG, BodyView, render_fallback_body};
 use crate::wizard::{AccountWizard, WizardSubmission};
 use crate::{demo, format, icon, motion, platform};
 
@@ -33,6 +35,8 @@ use crate::{demo, format, icon, motion, platform};
 pub const APP_ID: &str = "io.github.dreamlonglll.minimail";
 
 const DELETE_ACCOUNT_DIALOG: &str = "delete-account";
+const SAVE_ATTACHMENT_DIALOG: &str = "save-attachment";
+const SAVE_ALL_ATTACHMENTS_DIALOG: &str = "save-all-attachments";
 
 cpui::actions! {
     /// 主窗口的命令。
@@ -83,6 +87,8 @@ enum ReaderAction {
     Reply,
     ReplyAll,
     Forward,
+    TogglePlainText,
+    CopyBody,
     MoveTo(FolderId),
     ToggleFlag,
     Delete,
@@ -128,6 +134,16 @@ pub struct MailApp {
     list_width: f32,
 
     body: Option<BodyView>,
+    /// 后台远程图片下载器（用户放行远程图片或信任发件人后按需初始化）。
+    remote_loader: Option<Arc<RemoteImageLoader>>,
+    /// 当前会话中单次允许加载远程图片的邮件集合。
+    allowed_remote_messages: HashSet<MessageId>,
+    /// 阅读区是否优先以 CPUI 原生纯文本/富文本后备视图显示。
+    prefer_plain_text: bool,
+    /// 等待系统保存对话框确认的单个附件 `(message_id, attachment_index, filename)`。
+    pending_save_attachment: Option<(MessageId, usize, String)>,
+    /// 等待系统目录选择对话框确认的“保存全部附件”邮件 id。
+    pending_save_all: Option<MessageId>,
     /// 上一帧阅读区滚动视口与正文区域在窗口里的位置，用来算该渲染哪几块。
     reader_viewport: Option<Rect>,
     body_rect: Option<Rect>,
@@ -181,6 +197,11 @@ impl MailApp {
             sidebar_width: 228.0,
             list_width: 380.0,
             body: None,
+            remote_loader: None,
+            allowed_remote_messages: HashSet::new(),
+            prefer_plain_text: false,
+            pending_save_attachment: None,
+            pending_save_all: None,
             reader_viewport: None,
             body_rect: None,
             wizard: AccountWizard::default(),
@@ -382,6 +403,7 @@ impl MailApp {
                 self.account_states.clear();
                 self.loading_bodies.clear();
                 self.body_errors.clear();
+                self.allowed_remote_messages.clear();
                 self.store = store;
                 self.vault = Vault::in_memory();
                 self.demo_mode = true;
@@ -406,6 +428,7 @@ impl MailApp {
         self.account_states.clear();
         self.loading_bodies.clear();
         self.body_errors.clear();
+        self.allowed_remote_messages.clear();
         self.folder = None;
         self.selected = None;
         self.body = None;
@@ -810,6 +833,100 @@ impl MailApp {
             }
         }
         self.delete_account_dialog(ui);
+        self.poll_attachment_dialogs(ui);
+    }
+
+    fn ensure_remote_loader(&mut self) -> Option<Arc<RemoteImageLoader>> {
+        if self.remote_loader.is_none() {
+            match RemoteImageLoader::new() {
+                Ok(loader) => self.remote_loader = Some(loader),
+                Err(err) => log::error!("初始化远程图片下载器失败：{err}"),
+            }
+        }
+        self.remote_loader.clone()
+    }
+
+    fn poll_attachment_dialogs(&mut self, ui: &mut Ui<'_>) {
+        match ui.file_dialog_outcome(SAVE_ATTACHMENT_DIALOG) {
+            Some(FileDialogOutcome::Chosen([path])) => {
+                if let Some((msg_id, idx, fallback_name)) = self.pending_save_attachment.take() {
+                    match self.store.attachment_data(msg_id, idx) {
+                        Ok(Some(data)) => match std::fs::write(path, &data.data) {
+                            Ok(()) => {
+                                ui.toast(format!("已保存附件：{}", data.filename)).success();
+                            }
+                            Err(err) => {
+                                ui.toast(format!("保存附件失败：{err}")).danger();
+                            }
+                        },
+                        Ok(None) => {
+                            ui.toast(format!("本地未找到附件「{fallback_name}」的数据"))
+                                .danger();
+                        }
+                        Err(err) => {
+                            ui.toast(format!("读取附件失败：{err}")).danger();
+                        }
+                    }
+                }
+            }
+            Some(FileDialogOutcome::Cancelled) => {
+                self.pending_save_attachment = None;
+            }
+            Some(FileDialogOutcome::Unavailable) => {
+                self.pending_save_attachment = None;
+                ui.toast("当前环境无法打开系统文件保存对话框").warning();
+            }
+            _ => {}
+        }
+
+        match ui.file_dialog_outcome(SAVE_ALL_ATTACHMENTS_DIALOG) {
+            Some(FileDialogOutcome::Chosen([dir])) => {
+                if let Some(msg_id) = self.pending_save_all.take() {
+                    let attachments = self
+                        .store
+                        .body(msg_id)
+                        .ok()
+                        .flatten()
+                        .map(|b| b.attachments)
+                        .unwrap_or_default();
+                    let mut saved = 0usize;
+                    let mut failed = 0usize;
+                    for a in attachments
+                        .into_iter()
+                        .filter(|a| !a.inline || a.content_id.is_none())
+                    {
+                        match self.store.attachment_data(msg_id, a.index) {
+                            Ok(Some(data)) => {
+                                let target = unique_path_in_dir(dir, &data.filename);
+                                if std::fs::write(&target, &data.data).is_ok() {
+                                    saved += 1;
+                                } else {
+                                    failed += 1;
+                                }
+                            }
+                            _ => failed += 1,
+                        }
+                    }
+                    if failed == 0 && saved > 0 {
+                        ui.toast(format!("已保存 {saved} 个附件到 {}", dir.display()))
+                            .success();
+                    } else if saved > 0 {
+                        ui.toast(format!("已保存 {saved} 个附件，{failed} 个失败"))
+                            .warning();
+                    } else {
+                        ui.toast("保存附件失败").danger();
+                    }
+                }
+            }
+            Some(FileDialogOutcome::Cancelled) => {
+                self.pending_save_all = None;
+            }
+            Some(FileDialogOutcome::Unavailable) => {
+                self.pending_save_all = None;
+                ui.toast("当前环境无法打开系统目录选择对话框").warning();
+            }
+            _ => {}
+        }
     }
 
     fn toolbar(&mut self, ui: &mut Ui<'_>) {
@@ -1274,6 +1391,37 @@ impl MailApp {
                     action = Some(ReaderAction::Forward);
                 }
                 ui.spacer();
+                let view_label = if self.prefer_plain_text {
+                    "网页视图"
+                } else {
+                    "纯文本视图"
+                };
+                if ui
+                    .button(view_label)
+                    .icon(IconName::FileText)
+                    .small()
+                    .ghost()
+                    .icon_only()
+                    .tooltip(if self.prefer_plain_text {
+                        "切换回 HTML 富文本视图"
+                    } else {
+                        "切换为纯文本后备视图"
+                    })
+                    .clicked()
+                {
+                    action = Some(ReaderAction::TogglePlainText);
+                }
+                if ui
+                    .button("复制全文")
+                    .icon(IconName::Copy)
+                    .small()
+                    .ghost()
+                    .icon_only()
+                    .tooltip("复制正文纯文本")
+                    .clicked()
+                {
+                    action = Some(ReaderAction::CopyBody);
+                }
                 if !move_targets.is_empty() {
                     let trigger = ui
                         .button("移动")
@@ -1368,6 +1516,23 @@ impl MailApp {
                     .unwrap_or_default();
                 self.open_compose(ui, forward_draft(&message, &text));
             }
+            Some(ReaderAction::TogglePlainText) => {
+                self.prefer_plain_text = !self.prefer_plain_text;
+                self.body_rect = None;
+            }
+            Some(ReaderAction::CopyBody) => {
+                let text = self
+                    .body
+                    .as_ref()
+                    .map(BodyView::plain_text)
+                    .unwrap_or_else(|| message.preview.clone());
+                if text.trim().is_empty() {
+                    ui.toast("当前邮件没有可复制的正文内容");
+                } else {
+                    ui.copy_text(&text);
+                    ui.toast("已复制正文到剪贴板").success();
+                }
+            }
             Some(ReaderAction::MoveTo(dest_id)) => {
                 let dest_name = self
                     .folder_by_id(dest_id)
@@ -1414,13 +1579,18 @@ impl MailApp {
     }
 
     fn reader_header(&mut self, ui: &mut Ui<'_>, message: &MessageSummary) {
-        let attachments = self
+        let attachments: Vec<_> = self
             .store
             .body(message.id)
             .ok()
             .flatten()
             .map(|b| b.attachments)
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|a| !a.inline || a.content_id.is_none())
+            .collect();
+        let mut save_one: Option<(usize, String)> = None;
+        let mut save_all = false;
         ui.column()
             .w_fill()
             .px(20)
@@ -1471,15 +1641,36 @@ impl MailApp {
                                     .icon(IconName::Paperclip)
                                     .small()
                                     .outline()
+                                    .tooltip("点击另存为附件")
                                     .clicked()
                                 {
-                                    ui.toast("保存附件将在 M3 实现");
+                                    save_one = Some((a.index, a.filename.clone()));
                                 }
                             });
+                        }
+                        if attachments.len() > 1
+                            && ui
+                                .button("全部保存")
+                                .icon(IconName::Download)
+                                .small()
+                                .ghost()
+                                .clicked()
+                        {
+                            save_all = true;
                         }
                     });
                 }
             });
+        if let Some((idx, filename)) = save_one {
+            let safe = sanitize_filename(&filename);
+            self.pending_save_attachment = Some((message.id, idx, safe.clone()));
+            let dialog = FileDialog::save_file().title("保存附件").file_name(safe);
+            ui.show_file_dialog(SAVE_ATTACHMENT_DIALOG, dialog);
+        } else if save_all {
+            self.pending_save_all = Some(message.id);
+            let dialog = FileDialog::open_folder().title("选择附件保存目录");
+            ui.show_file_dialog(SAVE_ALL_ATTACHMENTS_DIALOG, dialog);
+        }
     }
 
     /// 正文。返回本帧被点击的链接。
@@ -1536,32 +1727,65 @@ impl MailApp {
 
         let width = ui.available_width().max(200.0);
         let scale = ui.scale_factor();
+        let sender_email = message
+            .from
+            .as_ref()
+            .map(|a| a.email.trim().to_owned())
+            .unwrap_or_default();
+        let sender_trusted = !sender_email.is_empty()
+            && self.store.is_sender_trusted(&sender_email).unwrap_or(false);
+        let allow_remote = sender_trusted || self.allowed_remote_messages.contains(&message.id);
 
-        if self.body.as_ref().is_none_or(|b| b.message != message.id) {
+        if self
+            .body
+            .as_ref()
+            .is_none_or(|b| b.message != message.id || b.allow_remote() != allow_remote)
+        {
             let body = self
                 .store
                 .body(message.id)
                 .ok()
                 .flatten()
                 .unwrap_or_default();
-            self.body = Some(BodyView::new(message.id, &body, width, scale));
+            let inline = self.store.inline_resources(message.id).unwrap_or_default();
+            let remote_loader = if allow_remote {
+                self.ensure_remote_loader()
+            } else {
+                None
+            };
+            let waker = self.waker.clone().or_else(|| Some(ui.waker()));
+            self.body = Some(BodyView::new(
+                message.id,
+                &body,
+                &inline,
+                remote_loader,
+                waker,
+                width,
+                scale,
+            ));
             self.body_rect = None;
         }
         let body = self.body.as_mut().expect("刚建好");
+        body.poll_remote();
         body.layout(width, scale);
 
-        // 上一帧的位置算出可见范围；第一帧还没有位置，先渲染一屏。
-        let (top, bottom) = match (self.reader_viewport, self.body_rect) {
-            (Some(viewport), Some(area)) => (viewport.y - area.y, viewport.y + viewport.h - area.y),
-            _ => (0.0, ui.window_size().1),
-        };
-        body.ensure_visible(top, bottom);
+        let use_fallback = self.prefer_plain_text || body.is_blitz_failed();
+        if !use_fallback {
+            // 上一帧的位置算出可见范围；第一帧还没有位置，先渲染一屏。
+            let (top, bottom) = match (self.reader_viewport, self.body_rect) {
+                (Some(viewport), Some(area)) => {
+                    (viewport.y - area.y, viewport.y + viewport.h - area.y)
+                }
+                _ => (0.0, ui.window_size().1),
+            };
+            body.ensure_visible(top, bottom);
+        }
 
-        // 按需正文刚加载完时柔和淡入落位（已缓存时与 reader-message 同帧完成，无二次延迟）。
+        // 正文加载完成或 HTML/纯文本模式切换时平滑淡入落位（200ms，可随时打断）。
         let reveal = motion::enter_on_change(
             ui,
             "reader-body-ready",
-            (message.id, true),
+            (message.id, use_fallback, allow_remote),
             0.2,
             motion::standard(),
             self.reduced_motion,
@@ -1569,35 +1793,166 @@ impl MailApp {
         let dy = motion::settle_offset(4.0, reveal, self.reduced_motion);
 
         let blocked = body.blocked_remote();
+        let has_remote_images = body.has_remote_images();
+        let blitz_failed = body.is_blitz_failed();
+        let shrunk = !use_fallback && body.is_shrunk();
+        let fit_pct = (body.fit_scale() * 100.0).round() as u32;
         let height = body.height();
         let revision = body.revision();
+
+        let mut allow_once = false;
+        let mut trust_sender = false;
+        let mut untrust_sender = false;
+        let mut fallback_link: Option<String> = None;
+
         let area = ui
             .column()
             .w_fill()
             .opacity(reveal)
             .offset(0.0, dy)
             .children(|ui| {
-                if blocked > 0 {
+                let theme = ui.theme();
+                if !use_fallback && !allow_remote && blocked > 0 {
                     ui.row().w_fill().px(20).pb(8).children(|ui| {
-                        ui.alert(format_args!(
-                            "已拦截 {blocked} 张远程图片，保护你的隐私（加载远程图片将在 M3 实现）"
-                        ));
+                        ui.row()
+                            .w_fill()
+                            .px(12)
+                            .py(8)
+                            .gap(8)
+                            .items_center()
+                            .bg(theme.warning.alpha(0.10))
+                            .border(1, theme.warning.alpha(0.32))
+                            .rounded_md()
+                            .children(|ui| {
+                                ui.icon(IconName::Shield).text_color(theme.warning);
+                                ui.text(format_args!("已拦截 {blocked} 张远程图片，保护你的隐私"))
+                                    .text_sm();
+                                ui.spacer();
+                                if ui
+                                    .button("显示远程图片")
+                                    .icon(IconName::Image)
+                                    .small()
+                                    .outline()
+                                    .clicked()
+                                {
+                                    allow_once = true;
+                                }
+                                if !sender_email.is_empty()
+                                    && ui
+                                        .button("始终信任此发件人")
+                                        .icon(IconName::ShieldCheck)
+                                        .small()
+                                        .ghost()
+                                        .clicked()
+                                {
+                                    trust_sender = true;
+                                }
+                            });
+                    });
+                } else if !use_fallback && sender_trusted && has_remote_images {
+                    ui.row().w_fill().px(20).pb(6).children(|ui| {
+                        ui.row()
+                            .w_fill()
+                            .px(10)
+                            .py(5)
+                            .gap(6)
+                            .items_center()
+                            .bg(theme.muted)
+                            .rounded_sm()
+                            .children(|ui| {
+                                ui.icon(IconName::ShieldCheck).text_color(theme.success);
+                                ui.text(format_args!(
+                                    "已按信任列表自动显示来自 {sender_email} 的远程图片"
+                                ))
+                                .text_sm()
+                                .muted()
+                                .truncate();
+                                ui.spacer();
+                                if ui.button("取消信任").small().link().clicked() {
+                                    untrust_sender = true;
+                                }
+                            });
                     });
                 }
 
-                // 宽度用 FILL 跟随容器，而不是把量到的宽度写死：写死的宽度会反过来撑住滚动内容，
-                // 量出来的永远是首帧的窗口宽度（阅读区比它窄时右侧内容被裁掉，也再缩不回去）。
-                ui.custom_area(BODY_TAG, Sizing::FILL, height)
-                    .revision(revision)
-                    .response()
-            });
-        self.body_rect = Some(area.rect());
+                if shrunk {
+                    ui.row()
+                        .w_fill()
+                        .px(20)
+                        .pb(6)
+                        .gap(6)
+                        .items_center()
+                        .children(|ui| {
+                            ui.icon(IconName::ZoomOut)
+                                .text_color(theme.muted_foreground);
+                            ui.text(format_args!("已按 {fit_pct}% 自动缩放以适应当前阅读区宽度"))
+                                .text_sm()
+                                .muted();
+                        });
+                }
 
-        if area.clicked()
-            && let Some((x, y)) = ui.input().pointer
-        {
-            let rect = area.rect();
-            return body.link_at(x - rect.x, y - rect.y);
+                if use_fallback {
+                    if blitz_failed {
+                        ui.row().w_fill().px(20).pb(6).children(|ui| {
+                            ui.alert("HTML 引擎未能渲染此邮件，已自动切换为安全纯文本视图")
+                                .warning();
+                        });
+                    }
+                    let doc = self.body.as_ref().expect("刚建好").fallback_doc();
+                    fallback_link = render_fallback_body(ui, doc);
+                    None
+                } else {
+                    // 宽度用 FILL 跟随容器，而不是把量到的宽度写死：写死的宽度会反过来撑住滚动内容，
+                    // 量出来的永远是首帧的窗口宽度（阅读区比它窄时右侧内容被裁掉，也再缩不回去）。
+                    Some(
+                        ui.custom_area(BODY_TAG, Sizing::FILL, height)
+                            .revision(revision)
+                            .response(),
+                    )
+                }
+            });
+
+        if allow_once {
+            self.allowed_remote_messages.insert(message.id);
+            self.body = None;
+            self.body_rect = None;
+            ui.toast("正在加载远程图片…");
+        } else if trust_sender && !sender_email.is_empty() {
+            if let Err(err) = self.store.set_sender_trusted(&sender_email, true) {
+                ui.toast(format!("保存信任发件人失败：{err}")).danger();
+            } else {
+                self.body = None;
+                self.body_rect = None;
+                ui.toast(format!("已信任 {sender_email}，今后将自动显示其远程图片"))
+                    .success();
+            }
+        } else if untrust_sender && !sender_email.is_empty() {
+            if let Err(err) = self.store.set_sender_trusted(&sender_email, false) {
+                ui.toast(format!("取消信任失败：{err}")).danger();
+            } else {
+                self.allowed_remote_messages.remove(&message.id);
+                self.body = None;
+                self.body_rect = None;
+                ui.toast(format!("已取消信任 {sender_email}"));
+            }
+        }
+
+        if let Some(href) = fallback_link {
+            return Some(href);
+        }
+
+        if let Some(area) = area {
+            self.body_rect = Some(area.rect());
+            if area.clicked()
+                && let Some((x, y)) = ui.input().pointer
+            {
+                let rect = area.rect();
+                if let Some(body) = &self.body {
+                    return body.link_at(x - rect.x, y - rect.y);
+                }
+            }
+        } else {
+            self.body_rect = None;
         }
         None
     }
@@ -2021,5 +2376,81 @@ fn forward_draft(message: &MessageSummary, text: &str) -> Draft {
             format::full_date(message.date),
             message.subject
         ),
+    }
+}
+
+/// 清理附件文件名里的路径穿越与 Windows 非法字符，确保写入安全。
+fn sanitize_filename(name: &str) -> String {
+    let base = name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(name)
+        .trim()
+        .trim_start_matches('.');
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim().to_owned();
+    if cleaned.is_empty() {
+        "attachment".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+/// 在目标目录下为附件分配不覆盖已有文件的路径（重名时依次加 ` (1)`、` (2)`）。
+fn unique_path_in_dir(dir: &Path, filename: &str) -> PathBuf {
+    let safe = sanitize_filename(filename);
+    let candidate = dir.join(&safe);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let stem = Path::new(&safe)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&safe);
+    let ext = Path::new(&safe).extension().and_then(|s| s.to_str());
+    for i in 1..10_000 {
+        let name = match ext {
+            Some(e) if !e.is_empty() => format!("{stem} ({i}).{e}"),
+            _ => format!("{stem} ({i})"),
+        };
+        let path = dir.join(name);
+        if !path.exists() {
+            return path;
+        }
+    }
+    dir.join(safe)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_filename_strips_traversal_and_invalid_chars() {
+        assert_eq!(sanitize_filename("../../evil:file?.pdf"), "evil_file_.pdf");
+        assert_eq!(sanitize_filename(".."), "attachment");
+        assert_eq!(sanitize_filename("电子发票-2026.pdf"), "电子发票-2026.pdf");
+    }
+
+    #[test]
+    fn unique_path_avoids_overwriting_existing_files() {
+        let dir = std::env::temp_dir().join(format!("mini-mail-save-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = unique_path_in_dir(&dir, "report.pdf");
+        assert_eq!(first, dir.join("report.pdf"));
+        std::fs::write(&first, b"1").unwrap();
+        let second = unique_path_in_dir(&dir, "report.pdf");
+        assert_eq!(second, dir.join("report (1).pdf"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

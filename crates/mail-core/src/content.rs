@@ -6,6 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::model::MessageBody;
+
 /// 转换后的整封正文。
 #[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Document {
@@ -107,6 +109,31 @@ impl Document {
         }
     }
 
+    /// 从整封邮件正文构建后备块文档：有 HTML 转 HTML，否则转纯文本。
+    pub fn from_body(body: &MessageBody) -> Document {
+        match (&body.html, &body.text) {
+            (Some(html), _) if !html.trim().is_empty() => Document::from_html(html),
+            (_, Some(text)) if !text.trim().is_empty() => Document::from_plain_text(text),
+            _ => Document {
+                blocks: vec![Block {
+                    kind: BlockKind::Paragraph(vec![Span::plain("（没有正文）")]),
+                    quote: 0,
+                }],
+                remote_images: 0,
+            },
+        }
+    }
+
+    /// 轻量 HTML → 结构化块序列，用于 Blitz 异常回落、纯文本模式、搜索与“复制全文”。
+    ///
+    /// 丢弃 `<style>` / `<script>` / `<head>`，保留段落、标题、列表、引用、代码块、分隔线、
+    /// 简单数据表、图片与内联粗斜体/代码/链接；排版型表格（`role="presentation"` 或嵌套表）自动拍平。
+    pub fn from_html(html: &str) -> Document {
+        let mut parser = HtmlToBlocks::default();
+        parser.parse(html);
+        parser.finish()
+    }
+
     /// 全部文字连起来的纯文本，用于复制和搜索。
     pub fn plain_text(&self) -> String {
         let mut out = String::new();
@@ -202,6 +229,656 @@ fn find_url(text: &str) -> Option<usize> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 轻量 HTML → Block 解析器
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default)]
+struct InlineStyle {
+    bold: u8,
+    italic: u8,
+    underline: u8,
+    strike: u8,
+    code: u8,
+    links: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+enum ListKind {
+    Unordered,
+    Ordered(usize),
+}
+
+#[derive(Default)]
+struct HtmlToBlocks {
+    blocks: Vec<Block>,
+    remote_images: usize,
+    spans: Vec<Span>,
+    style: InlineStyle,
+    quote: u8,
+    heading: Option<u8>,
+    lists: Vec<ListKind>,
+    pending_list_marker: Option<(String, u8)>,
+    pre_depth: u8,
+    pre_buf: String,
+    skip_tag: Option<String>,
+    /// 仅当最外层是非排版表时收集单元格；遇到嵌套表时拍平。
+    table_depth: usize,
+    collecting_table: Option<Vec<Vec<Vec<Span>>>>,
+    current_row: Option<Vec<Vec<Span>>>,
+    in_cell: bool,
+}
+
+impl HtmlToBlocks {
+    fn parse(&mut self, input: &str) {
+        let bytes = input.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'<' {
+                if input[i..].starts_with("<!--") {
+                    if let Some(end) = input[i + 4..].find("-->") {
+                        i += 4 + end + 3;
+                    } else {
+                        break;
+                    }
+                    continue;
+                }
+                if let Some(tag_end) = find_tag_end(input, i) {
+                    let raw_tag = &input[i + 1..tag_end];
+                    self.handle_tag(raw_tag);
+                    i = tag_end + 1;
+                    continue;
+                }
+            }
+            let next_lt = input[i..].find('<').map_or(bytes.len(), |rel| i + rel);
+            let text_slice = &input[i..next_lt];
+            self.handle_text(text_slice);
+            i = next_lt;
+        }
+    }
+
+    fn finish(mut self) -> Document {
+        self.flush_pre();
+        self.flush_table();
+        self.flush_inline();
+        Document {
+            blocks: self.blocks,
+            remote_images: self.remote_images,
+        }
+    }
+
+    fn handle_tag(&mut self, raw: &str) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('!') || trimmed.starts_with('?') {
+            return;
+        }
+        let closing = trimmed.starts_with('/');
+        let inner = trimmed.trim_start_matches('/').trim_end_matches('/').trim();
+        let name_end = inner
+            .find(|c: char| c.is_ascii_whitespace() || c == '/')
+            .unwrap_or(inner.len());
+        let name = inner[..name_end].to_ascii_lowercase();
+        let attrs = &inner[name_end..];
+
+        if let Some(skip) = &self.skip_tag {
+            if closing && skip == &name {
+                self.skip_tag = None;
+            }
+            return;
+        }
+        if !closing
+            && matches!(
+                name.as_str(),
+                "head" | "style" | "script" | "noscript" | "title"
+            )
+        {
+            self.skip_tag = Some(name);
+            return;
+        }
+
+        match name.as_str() {
+            "br" => {
+                if self.pre_depth > 0 {
+                    self.pre_buf.push('\n');
+                } else {
+                    self.push_span_text("\n");
+                }
+            }
+            "hr" => {
+                self.flush_inline();
+                self.blocks.push(Block {
+                    kind: BlockKind::Rule,
+                    quote: self.quote,
+                });
+            }
+            "img" if !closing => {
+                let src = extract_attr(attrs, "src").unwrap_or_default();
+                let alt = extract_attr(attrs, "alt").unwrap_or_default();
+                let lower = src.to_ascii_lowercase();
+                if lower.starts_with("http://") || lower.starts_with("https://") {
+                    self.remote_images += 1;
+                }
+                // 跳过 1×1 跟踪像素和无 alt 的空图，减少纯文本模式噪音。
+                let is_tracker = extract_attr(attrs, "width").as_deref() == Some("1")
+                    && extract_attr(attrs, "height").as_deref() == Some("1");
+                if !is_tracker && (!alt.is_empty() || !src.is_empty()) {
+                    if self.in_cell {
+                        if !alt.is_empty() {
+                            self.push_span_text(&format!("[图片：{alt}]"));
+                        }
+                    } else {
+                        self.flush_inline();
+                        self.blocks.push(Block {
+                            kind: BlockKind::Image { src, alt },
+                            quote: self.quote,
+                        });
+                    }
+                }
+            }
+            "b" | "strong" => {
+                if closing {
+                    self.style.bold = self.style.bold.saturating_sub(1);
+                } else {
+                    self.style.bold = self.style.bold.saturating_add(1);
+                }
+            }
+            "i" | "em" => {
+                if closing {
+                    self.style.italic = self.style.italic.saturating_sub(1);
+                } else {
+                    self.style.italic = self.style.italic.saturating_add(1);
+                }
+            }
+            "u" => {
+                if closing {
+                    self.style.underline = self.style.underline.saturating_sub(1);
+                } else {
+                    self.style.underline = self.style.underline.saturating_add(1);
+                }
+            }
+            "s" | "strike" | "del" => {
+                if closing {
+                    self.style.strike = self.style.strike.saturating_sub(1);
+                } else {
+                    self.style.strike = self.style.strike.saturating_add(1);
+                }
+            }
+            "code" => {
+                if self.pre_depth == 0 {
+                    if closing {
+                        self.style.code = self.style.code.saturating_sub(1);
+                    } else {
+                        self.style.code = self.style.code.saturating_add(1);
+                    }
+                }
+            }
+            "a" => {
+                if closing {
+                    self.style.links.pop();
+                } else if let Some(href) = extract_attr(attrs, "href") {
+                    let href = href.trim().to_owned();
+                    if !href.is_empty() {
+                        self.style.links.push(href);
+                    }
+                }
+            }
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                let level = name.as_bytes()[1].saturating_sub(b'0').clamp(1, 6);
+                if closing {
+                    self.flush_inline();
+                    self.heading = None;
+                } else {
+                    self.flush_inline();
+                    self.heading = Some(level);
+                }
+            }
+            "blockquote" => {
+                self.flush_inline();
+                if closing {
+                    self.quote = self.quote.saturating_sub(1);
+                } else {
+                    self.quote = self.quote.saturating_add(1);
+                }
+            }
+            "pre" => {
+                if closing {
+                    self.pre_depth = self.pre_depth.saturating_sub(1);
+                    if self.pre_depth == 0 {
+                        self.flush_pre();
+                    }
+                } else {
+                    self.flush_inline();
+                    self.pre_depth = self.pre_depth.saturating_add(1);
+                }
+            }
+            "ul" => {
+                self.flush_inline();
+                if closing {
+                    self.lists.pop();
+                } else {
+                    self.lists.push(ListKind::Unordered);
+                }
+            }
+            "ol" => {
+                self.flush_inline();
+                if closing {
+                    self.lists.pop();
+                } else {
+                    self.lists.push(ListKind::Ordered(0));
+                }
+            }
+            "li" => {
+                self.flush_inline();
+                if !closing {
+                    let depth = self.lists.len().saturating_sub(1) as u8;
+                    let marker = match self.lists.last_mut() {
+                        Some(ListKind::Ordered(n)) => {
+                            *n += 1;
+                            format!("{n}.")
+                        }
+                        _ => "•".to_owned(),
+                    };
+                    self.pending_list_marker = Some((marker, depth));
+                }
+            }
+            "table" => {
+                if !closing {
+                    self.table_depth += 1;
+                    let is_layout = extract_attr(attrs, "role")
+                        .is_some_and(|r| r.eq_ignore_ascii_case("presentation"));
+                    if self.table_depth == 1 && !is_layout && self.collecting_table.is_none() {
+                        self.flush_inline();
+                        self.collecting_table = Some(Vec::new());
+                    } else if self.table_depth > 1 && self.collecting_table.is_some() {
+                        // 遇到嵌套表说明这是排版布局表，拍平为普通段落。
+                        self.flatten_collecting_table();
+                    }
+                } else {
+                    if self.table_depth == 1 {
+                        self.flush_table();
+                    }
+                    self.table_depth = self.table_depth.saturating_sub(1);
+                }
+            }
+            "tr" => {
+                if self.collecting_table.is_some() {
+                    if closing {
+                        self.finish_cell();
+                        if let Some(row) = self.current_row.take()
+                            && !row.is_empty()
+                            && let Some(tbl) = &mut self.collecting_table
+                        {
+                            tbl.push(row);
+                        }
+                    } else {
+                        self.current_row = Some(Vec::new());
+                    }
+                } else {
+                    self.flush_inline();
+                }
+            }
+            "td" | "th" => {
+                if self.collecting_table.is_some() {
+                    if closing {
+                        self.finish_cell();
+                    } else {
+                        self.finish_cell();
+                        self.in_cell = true;
+                        if name == "th" {
+                            self.style.bold = self.style.bold.saturating_add(1);
+                        }
+                    }
+                    if closing && name == "th" {
+                        self.style.bold = self.style.bold.saturating_sub(1);
+                    }
+                } else {
+                    self.flush_inline();
+                }
+            }
+            "p" | "div" | "section" | "article" | "header" | "footer" | "main" => {
+                if !self.in_cell {
+                    self.flush_inline();
+                } else if !self.spans.is_empty() {
+                    self.push_span_text(" ");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_text(&mut self, raw: &str) {
+        if self.skip_tag.is_some() || raw.is_empty() {
+            return;
+        }
+        let decoded = decode_html_entities(raw);
+        if self.pre_depth > 0 {
+            self.pre_buf.push_str(&decoded);
+            return;
+        }
+        let collapsed = collapse_html_whitespace(&decoded);
+        if collapsed.is_empty() {
+            return;
+        }
+        // 避免块首出现孤立空格。
+        let text = if self.spans.is_empty() {
+            collapsed.trim_start()
+        } else {
+            collapsed.as_str()
+        };
+        if text.is_empty() {
+            return;
+        }
+        self.push_span_text(text);
+    }
+
+    fn push_span_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let span = Span {
+            text: text.to_owned(),
+            bold: self.style.bold > 0,
+            italic: self.style.italic > 0,
+            underline: self.style.underline > 0,
+            strike: self.style.strike > 0,
+            code: self.style.code > 0,
+            link: self.style.links.last().cloned(),
+        };
+        if let Some(last) = self.spans.last_mut()
+            && last.bold == span.bold
+            && last.italic == span.italic
+            && last.underline == span.underline
+            && last.strike == span.strike
+            && last.code == span.code
+            && last.link == span.link
+        {
+            if last.text.ends_with(' ') && span.text.starts_with(' ') {
+                last.text.push_str(span.text.trim_start_matches(' '));
+            } else {
+                last.text.push_str(&span.text);
+            }
+        } else {
+            self.spans.push(span);
+        }
+    }
+
+    fn finish_cell(&mut self) {
+        if !self.in_cell {
+            return;
+        }
+        self.in_cell = false;
+        let spans = trim_spans(std::mem::take(&mut self.spans));
+        if let Some(row) = &mut self.current_row {
+            row.push(spans);
+        }
+    }
+
+    fn flatten_collecting_table(&mut self) {
+        self.finish_cell();
+        if let Some(row) = self.current_row.take()
+            && let Some(tbl) = &mut self.collecting_table
+        {
+            tbl.push(row);
+        }
+        if let Some(rows) = self.collecting_table.take() {
+            for row in rows {
+                for cell in row {
+                    if !cell.is_empty() {
+                        self.blocks.push(Block {
+                            kind: BlockKind::Paragraph(cell),
+                            quote: self.quote,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn flush_table(&mut self) {
+        self.finish_cell();
+        if let Some(row) = self.current_row.take()
+            && !row.is_empty()
+            && let Some(tbl) = &mut self.collecting_table
+        {
+            tbl.push(row);
+        }
+        let Some(rows) = self.collecting_table.take() else {
+            return;
+        };
+        if rows.is_empty() {
+            return;
+        }
+        // 单列或空表拍平为段落，多列且非空才保留为数据表。
+        let max_cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+        if max_cols <= 1 {
+            for row in rows {
+                for cell in row {
+                    if !cell.is_empty() {
+                        self.blocks.push(Block {
+                            kind: BlockKind::Paragraph(cell),
+                            quote: self.quote,
+                        });
+                    }
+                }
+            }
+        } else {
+            self.blocks.push(Block {
+                kind: BlockKind::Table(rows),
+                quote: self.quote,
+            });
+        }
+    }
+
+    fn flush_pre(&mut self) {
+        if self.pre_buf.is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut self.pre_buf);
+        let trimmed = text.trim_matches('\n').to_owned();
+        if !trimmed.is_empty() {
+            self.blocks.push(Block {
+                kind: BlockKind::Preformatted(trimmed),
+                quote: self.quote,
+            });
+        }
+    }
+
+    fn flush_inline(&mut self) {
+        let spans = trim_spans(std::mem::take(&mut self.spans));
+        if spans.is_empty() {
+            self.pending_list_marker = None;
+            return;
+        }
+        let kind = if let Some(level) = self.heading {
+            BlockKind::Heading { level, spans }
+        } else if let Some((marker, depth)) = self.pending_list_marker.take() {
+            BlockKind::ListItem {
+                marker,
+                depth,
+                spans,
+            }
+        } else {
+            BlockKind::Paragraph(spans)
+        };
+        self.blocks.push(Block {
+            kind,
+            quote: self.quote,
+        });
+    }
+}
+
+fn trim_spans(mut spans: Vec<Span>) -> Vec<Span> {
+    while let Some(first) = spans.first_mut() {
+        let t = first.text.trim_start_matches([' ', '\n']);
+        if t.is_empty() {
+            spans.remove(0);
+        } else {
+            first.text = t.to_owned();
+            break;
+        }
+    }
+    while let Some(last) = spans.last_mut() {
+        let t = last.text.trim_end_matches([' ', '\n']);
+        if t.is_empty() {
+            spans.pop();
+        } else {
+            last.text = t.to_owned();
+            break;
+        }
+    }
+    spans
+}
+
+fn find_tag_end(input: &str, start: usize) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    let bytes = input.as_bytes();
+    let mut i = start + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(i),
+            None => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_attr(attrs: &str, name: &str) -> Option<String> {
+    let bytes = attrs.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let key_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        if key_start == i {
+            i += 1;
+            continue;
+        }
+        let key = &attrs[key_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let val = if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let q = bytes[i];
+                i += 1;
+                let vstart = i;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                let slice = &attrs[vstart..i];
+                if i < bytes.len() {
+                    i += 1;
+                }
+                slice
+            } else {
+                let vstart = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                &attrs[vstart..i]
+            }
+        } else {
+            ""
+        };
+        if key.eq_ignore_ascii_case(name) {
+            return Some(decode_html_entities(val));
+        }
+    }
+    None
+}
+
+fn collapse_html_whitespace(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_space = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out
+}
+
+fn decode_html_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';').filter(|&s| s <= 12) {
+            let entity = &after[..semi];
+            if let Some(decoded) = decode_single_entity(entity) {
+                out.push_str(&decoded);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn decode_single_entity(entity: &str) -> Option<String> {
+    if let Some(hex) = entity
+        .strip_prefix("#x")
+        .or_else(|| entity.strip_prefix("#X"))
+    {
+        let code = u32::from_str_radix(hex, 16).ok()?;
+        return char::from_u32(code).map(|c| c.to_string());
+    }
+    if let Some(dec) = entity.strip_prefix('#') {
+        let code: u32 = dec.parse().ok()?;
+        return char::from_u32(code).map(|c| c.to_string());
+    }
+    let s = match entity {
+        "amp" => "&",
+        "lt" => "<",
+        "gt" => ">",
+        "quot" => "\"",
+        "apos" | "#39" => "'",
+        "nbsp" => " ",
+        "copy" => "©",
+        "reg" => "®",
+        "middot" => "·",
+        "ndash" => "–",
+        "mdash" => "—",
+        "hellip" => "…",
+        "laquo" => "«",
+        "raquo" => "»",
+        "rarr" => "→",
+        "larr" => "←",
+        _ => return None,
+    };
+    Some(s.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,5 +897,41 @@ mod tests {
         assert_eq!(spans.len(), 3);
         assert_eq!(spans[1].link.as_deref(), Some("https://cpui.io/guides"));
         assert_eq!(spans[2].text, ". 谢谢");
+    }
+
+    #[test]
+    fn from_html_extracts_blocks_links_quotes_tables_and_remote_image_count() {
+        let html = r#"
+        <html><head><style>body{color:red}</style><title>忽略</title></head>
+        <body>
+          <h2>每周精选 &middot; 第 128 期</h2>
+          <p>请阅读 <strong>重点</strong> 与 <a href="https://cpui.io">CPUI 官网</a>。</p>
+          <blockquote><p>引用正文 &amp; <code>cargo test</code></p></blockquote>
+          <ul><li>第一项</li><li>第二项</li></ul>
+          <img src="https://example.com/banner.png" alt="横幅">
+          <img src="https://track.example.com/px.gif" width="1" height="1" alt="">
+          <table>
+            <tr><th>商品</th><th>价格</th></tr>
+            <tr><td>机械键盘</td><td>¥399</td></tr>
+          </table>
+        </body></html>"#;
+
+        let doc = Document::from_html(html);
+        assert_eq!(doc.remote_images, 2);
+        let text = doc.plain_text();
+        assert!(text.contains("每周精选 · 第 128 期"));
+        assert!(text.contains("请阅读 重点 与 CPUI 官网。"));
+        assert!(!text.contains("color:red"));
+        assert!(doc.blocks.iter().any(|b| b.quote == 1));
+        assert!(
+            doc.blocks
+                .iter()
+                .any(|b| matches!(b.kind, BlockKind::Table(_)))
+        );
+        assert!(
+            doc.blocks
+                .iter()
+                .any(|b| matches!(b.kind, BlockKind::ListItem { .. }))
+        );
     }
 }

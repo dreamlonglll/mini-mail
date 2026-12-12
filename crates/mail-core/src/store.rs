@@ -10,11 +10,11 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::imap::RemoteFolder;
 use crate::model::{
-    Account, AccountId, Address, Attachment, AuthMethod, Flags, Folder, FolderId, FolderRole,
-    MessageBody, MessageId, MessageSummary, OAuthProvider, Security, ServerConfig,
+    Account, AccountId, Address, Attachment, AttachmentData, AuthMethod, Flags, Folder, FolderId,
+    FolderRole, MessageBody, MessageId, MessageSummary, OAuthProvider, Security, ServerConfig,
 };
 
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 
 /// 文件夹的 IMAP 同步水位。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -156,6 +156,26 @@ impl Store {
                     ON messages(folder_id, date DESC, id DESC);",
             )
             .context("初始化数据库表失败")?;
+        }
+        if version < 2 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS message_attachments (
+                    message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                    idx        INTEGER NOT NULL,
+                    filename   TEXT    NOT NULL,
+                    mime_type  TEXT    NOT NULL,
+                    content_id TEXT,
+                    inline     INTEGER NOT NULL DEFAULT 0,
+                    data       BLOB    NOT NULL,
+                    PRIMARY KEY (message_id, idx)
+                );
+
+                CREATE TABLE IF NOT EXISTS trusted_senders (
+                    email      TEXT    PRIMARY KEY NOT NULL,
+                    created_at INTEGER NOT NULL
+                );",
+            )
+            .context("迁移数据库至 v2 失败")?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)
             .context("更新数据库版本号失败")?;
@@ -723,9 +743,13 @@ impl Store {
                 attachments_json
             ],
         )?;
+        let has_downloadable = body
+            .attachments
+            .iter()
+            .any(|a| !a.inline || a.content_id.is_none());
         tx.execute(
             "UPDATE messages SET has_attachments = ?1 WHERE id = ?2",
-            params![i64::from(!body.attachments.is_empty()), id],
+            params![i64::from(has_downloadable), id],
         )?;
         tx.commit()?;
         Ok(())
@@ -961,6 +985,138 @@ impl Store {
         )?;
         Ok(next)
     }
+
+    // -----------------------------------------------------------------------
+    // 附件二进制内容与内嵌 cid: 资源
+    // -----------------------------------------------------------------------
+
+    /// 保存某封邮件的全部附件与内嵌资源字节（覆盖旧记录）。
+    pub fn save_attachments(
+        &mut self,
+        message_id: MessageId,
+        items: &[AttachmentData],
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM message_attachments WHERE message_id = ?1",
+            [message_id],
+        )?;
+        for item in items {
+            tx.execute(
+                "INSERT INTO message_attachments
+                    (message_id, idx, filename, mime_type, content_id, inline, data)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    message_id,
+                    item.index as i64,
+                    item.filename,
+                    item.mime_type,
+                    item.content_id,
+                    i64::from(item.inline),
+                    item.data,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 读取单个附件的完整字节内容（另存为用）。
+    pub fn attachment_data(
+        &self,
+        message_id: MessageId,
+        index: usize,
+    ) -> Result<Option<AttachmentData>> {
+        self.conn
+            .query_row(
+                "SELECT idx, filename, mime_type, content_id, inline, data
+                   FROM message_attachments
+                  WHERE message_id = ?1 AND idx = ?2",
+                params![message_id, index as i64],
+                |r| {
+                    Ok(AttachmentData {
+                        index: r.get::<_, i64>(0)? as usize,
+                        filename: r.get(1)?,
+                        mime_type: r.get(2)?,
+                        content_id: r.get(3)?,
+                        inline: r.get::<_, i64>(4)? != 0,
+                        data: r.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// 读取某封邮件所有带 `Content-ID` 的内嵌资源，交给 Blitz 解析 `cid:` URL。
+    pub fn inline_resources(&self, message_id: MessageId) -> Result<Vec<(String, Vec<u8>)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT content_id, data
+               FROM message_attachments
+              WHERE message_id = ?1 AND content_id IS NOT NULL",
+        )?;
+        let rows = stmt
+            .query_map([message_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    // -----------------------------------------------------------------------
+    // 远程图片信任发件人列表
+    // -----------------------------------------------------------------------
+
+    /// 发件人是否已被用户允许自动加载远程图片（不区分大小写）。
+    pub fn is_sender_trusted(&self, email: &str) -> Result<bool> {
+        let normalized = normalize_email(email);
+        if normalized.is_empty() {
+            return Ok(false);
+        }
+        let exists: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM trusted_senders WHERE email = ?1",
+                [normalized],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(exists.is_some())
+    }
+
+    /// 将发件人加入或移出远程图片信任列表。
+    pub fn set_sender_trusted(&mut self, email: &str, trusted: bool) -> Result<()> {
+        let normalized = normalize_email(email);
+        if normalized.is_empty() {
+            return Ok(());
+        }
+        if trusted {
+            let now = chrono::Utc::now().timestamp();
+            self.conn.execute(
+                "INSERT OR REPLACE INTO trusted_senders (email, created_at) VALUES (?1, ?2)",
+                params![normalized, now],
+            )?;
+        } else {
+            self.conn
+                .execute("DELETE FROM trusted_senders WHERE email = ?1", [normalized])?;
+        }
+        Ok(())
+    }
+
+    /// 列出所有已信任远程图片的发件人地址。
+    pub fn trusted_senders(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT email FROM trusted_senders ORDER BY created_at DESC, email ASC")?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+}
+
+fn normalize_email(email: &str) -> String {
+    email.trim().to_ascii_lowercase()
 }
 
 fn recount_folder_tx(tx: &Transaction<'_>, folder_id: FolderId) -> rusqlite::Result<()> {
@@ -1301,5 +1457,61 @@ mod tests {
         }
         let store = Store::open(&db).unwrap();
         assert_eq!(store.list_accounts().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn attachments_inline_resources_and_trusted_senders_roundtrip() {
+        let mut store = Store::open_in_memory().unwrap();
+        let acc = store.add_account(&sample_account("m3@qq.com")).unwrap();
+        let inbox = store
+            .folders_of(acc.id)
+            .unwrap()
+            .into_iter()
+            .find(|f| f.role == FolderRole::Inbox)
+            .unwrap()
+            .id;
+        let msg_id = store
+            .upsert_message(&sample_message(acc.id, inbox, 1), Some(1))
+            .unwrap();
+
+        store
+            .save_attachments(
+                msg_id,
+                &[
+                    AttachmentData {
+                        index: 0,
+                        filename: "invoice.pdf".into(),
+                        mime_type: "application/pdf".into(),
+                        content_id: None,
+                        inline: false,
+                        data: b"%PDF-1.4 demo".to_vec(),
+                    },
+                    AttachmentData {
+                        index: 1,
+                        filename: "logo.png".into(),
+                        mime_type: "image/png".into(),
+                        content_id: Some("logo@mini-mail".into()),
+                        inline: true,
+                        data: vec![0x89, 0x50, 0x4E, 0x47],
+                    },
+                ],
+            )
+            .unwrap();
+
+        let pdf = store.attachment_data(msg_id, 0).unwrap().unwrap();
+        assert_eq!(pdf.filename, "invoice.pdf");
+        assert_eq!(pdf.data, b"%PDF-1.4 demo");
+
+        let inlines = store.inline_resources(msg_id).unwrap();
+        assert_eq!(inlines.len(), 1);
+        assert_eq!(inlines[0].0, "logo@mini-mail");
+        assert_eq!(inlines[0].1, vec![0x89, 0x50, 0x4E, 0x47]);
+
+        assert!(!store.is_sender_trusted("News@Example.COM").unwrap());
+        store.set_sender_trusted("News@Example.COM", true).unwrap();
+        assert!(store.is_sender_trusted("news@example.com").unwrap());
+        assert_eq!(store.trusted_senders().unwrap(), vec!["news@example.com"]);
+        store.set_sender_trusted("news@example.com", false).unwrap();
+        assert!(!store.is_sender_trusted("news@example.com").unwrap());
     }
 }

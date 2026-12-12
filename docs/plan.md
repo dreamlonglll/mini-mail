@@ -45,15 +45,14 @@ crates/
 | M0 ✅ | 骨架：三栏界面（假数据）、Blitz 阅读区、托盘与后台模式、单实例 |
 | M1 ✅ | 账户：添加账户向导（QQ / 163 / 126 / Gmail / Outlook / 自定义预设）、加密凭据（AES-256-GCM + DPAPI `vault.bin`）、SQLite 缓存、异步连接测试、全界面动效令牌与减弱动效 |
 | M2 ✅ | IMAP 同步：异步 IMAP4rev1 客户端（TLS/STARTTLS、Modified UTF-7、RFC 2971 ID、RFC 6154 SPECIAL-USE）、MIME/RFC 2047/GBK 解析、文件夹同步、增量拉信头（UID + UIDVALIDITY）、按需取正文、标记 / 删除 / 移动回写、IDLE 推送 + 轮询降级、新邮件批量提醒与托盘暂停提醒 |
-| M3 | 阅读：MIME 解析（含 GBK 等中文编码）、Blitz 正文 + 后备、附件保存、远程图片放行 |
+| M3 ✅ | 阅读：MIME 附件与 `cid:` 内嵌资源存储及 `<meta charset>` 嗅探、Blitz 窄阅读区自动缩小适应宽度、`mail_core::content` HTML→块后备视图与纯文本切换/复制全文、原生附件另存为/全部保存、远程图片异步下载与按发件人信任放行 |
 | M4 | 写信：SMTP、回复 / 全部回复 / 转发、附件、草稿、保存到已发送 |
 | M5 | OAuth2：Gmail、Outlook（浏览器授权 + 回环端口 + PKCE） |
 | M6 | 打磨：本地搜索（FTS5）、设置、快捷键、开机自启、打包 |
 
 ## 已知问题
 
-- Blitz：`td { display:block !important }` 的响应式写法（营销邮件常见）在窄宽度下那一栏内容消失。
-- Blitz：600px 固定宽的模板在窄阅读区会超宽，计划“缩小到适应宽度”（按文档最小宽度排版、按比例缩小渲染）。
+- Blitz：`td { display:block !important }` 的响应式写法（营销邮件常见）在窄宽度下那一栏内容消失（M3 的超宽固定模板自动缩小适应宽度已缓解 600px 固定宽表格触发该媒体查询的问题）。
 
 ## 开发环境注意
 

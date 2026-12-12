@@ -3,11 +3,14 @@
 //! 直接灌入内存 SQLite [`Store`]，使演示模式与真实模式共用同一套存储与查询路径。
 
 use anyhow::Result;
+use cpui::ClipboardImage;
 use mail_core::model::{
-    Account, Address, Attachment, AuthMethod, Flags, Folder, FolderId, FolderRole, MessageBody,
-    MessageId, MessageSummary, OAuthProvider, Security, ServerConfig,
+    Account, Address, Attachment, AttachmentData, AuthMethod, Flags, Folder, FolderId, FolderRole,
+    MessageBody, MessageId, MessageSummary, OAuthProvider, Security, ServerConfig,
 };
 use mail_core::store::Store;
+
+use crate::icon;
 
 const NEWSLETTER: &str = include_str!("../../mail-html/fixtures/newsletter.html");
 const REPLY: &str = include_str!("../../mail-html/fixtures/reply.html");
@@ -132,15 +135,16 @@ pub fn seed_store(store: &mut Store) -> Result<()> {
     )?;
 
     let mut receipt = html(RECEIPT);
+    let receipt_pdf = demo_invoice_pdf();
     receipt.attachments.push(Attachment {
         index: 0,
         filename: "电子发票-202612120042.pdf".into(),
         mime_type: "application/pdf".into(),
-        size: 86_213,
+        size: receipt_pdf.len(),
         content_id: None,
         inline: false,
     });
-    push(
+    let receipt_id = push(
         store,
         qq.id,
         qq_inbox,
@@ -152,8 +156,29 @@ pub fn seed_store(store: &mut Store) -> Result<()> {
         Flags::default(),
         receipt,
     )?;
+    store.save_attachments(
+        receipt_id,
+        &[AttachmentData {
+            index: 0,
+            filename: "电子发票-202612120042.pdf".into(),
+            mime_type: "application/pdf".into(),
+            content_id: None,
+            inline: false,
+            data: receipt_pdf,
+        }],
+    )?;
 
-    push(
+    let logo_png = demo_logo_png();
+    let mut newsletter = html(NEWSLETTER);
+    newsletter.attachments.push(Attachment {
+        index: 0,
+        filename: "logo.png".into(),
+        mime_type: "image/png".into(),
+        size: logo_png.len(),
+        content_id: Some("logo@mini-mail".into()),
+        inline: true,
+    });
+    let newsletter_id = push(
         store,
         qq.id,
         qq_inbox,
@@ -163,7 +188,18 @@ pub fn seed_store(store: &mut Store) -> Result<()> {
         "每周一封，精选 Rust、前端与系统编程的好文章。",
         now - 26 * hour,
         read,
-        html(NEWSLETTER),
+        newsletter,
+    )?;
+    store.save_attachments(
+        newsletter_id,
+        &[AttachmentData {
+            index: 0,
+            filename: "logo.png".into(),
+            mime_type: "image/png".into(),
+            content_id: Some("logo@mini-mail".into()),
+            inline: true,
+            data: logo_png,
+        }],
     )?;
 
     push(
@@ -404,11 +440,31 @@ fn push(
             date,
             preview: preview.to_owned(),
             flags,
-            has_attachments: !body.attachments.is_empty(),
+            has_attachments: body.attachments.iter().any(|a| !a.inline),
             size,
         },
         Some(1),
     )?;
     store.save_body(id, &body)?;
     Ok(id)
+}
+
+/// 生成演示用的 40×40 应用徽标 PNG，供 `newsletter.html` 的 `cid:logo@mini-mail` 内嵌显示。
+fn demo_logo_png() -> Vec<u8> {
+    ClipboardImage::from_bitmap(&icon::app_icon(40, false))
+        .map(ClipboardImage::into_png)
+        .unwrap_or_default()
+}
+
+/// 最小合法 PDF 文档（演示附件另存为用，可用任意 PDF 阅读器打开）。
+fn demo_invoice_pdf() -> Vec<u8> {
+    b"%PDF-1.4\n\
+      1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+      2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n\
+      3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 420 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj\n\
+      4 0 obj << /Length 68 >> stream\nBT /F1 14 Tf 36 140 Td (mini-mail Demo Invoice #202612120042 - CNY 627.80) Tj ET\nendstream endobj\n\
+      5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n\
+      xref\n0 6\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \n0000000246 00000 n \n0000000365 00000 n \n\
+      trailer << /Size 6 /Root 1 0 R >>\nstartxref\n435\n%%EOF\n"
+        .to_vec()
 }

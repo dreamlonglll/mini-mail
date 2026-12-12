@@ -35,6 +35,10 @@ blockquote {
 
 /// 布局视口高度（逻辑像素）。只影响 `vh` 之类的单位；渲染区间与它无关。
 const LAYOUT_VIEWPORT_HEIGHT: f32 = 900.0;
+/// 窄阅读区自动缩小的最小比例（低于该比例文字过小难以辨认）。
+const MIN_FIT_SCALE: f32 = 0.35;
+/// 超过阅读区宽度多少逻辑像素以上才触发“缩小到适应宽度”。
+const OVERFLOW_TOLERANCE: f32 = 2.0;
 
 /// 渲染出的一块像素：不预乘的 RGBA8，物理像素尺寸。
 pub struct Pixels {
@@ -47,15 +51,19 @@ pub struct Pixels {
 pub struct HtmlView {
     doc: HtmlDocument,
     resources: Arc<Resources>,
-    /// 排版宽度，逻辑像素。
+    /// 目标展示宽度（阅读区可用宽度，逻辑像素）。
     width: f32,
+    /// 文档实际排版宽度（逻辑像素；超宽模板时会大于 `width` 并按 `fit_scale` 缩小渲染）。
+    doc_width: f32,
+    /// 为适应窄阅读区而应用的缩小比例，范围 `[MIN_FIT_SCALE, 1.0]`。
+    fit_scale: f32,
     /// 每个逻辑像素对应的物理像素数。
     scale: f32,
     renderer: Option<VelloCpuImageRenderer>,
 }
 
 impl HtmlView {
-    /// 解析 `html` 并按 `width`（逻辑像素）排版。
+    /// 解析 `html` 并按 `width`（逻辑像素）排版；超宽固定模板自动缩小以适应宽度。
     pub fn new(html: &str, resources: Arc<Resources>, width: f32, scale: f32) -> HtmlView {
         let width = width.max(1.0);
         let scale = scale.max(0.1);
@@ -76,10 +84,12 @@ impl HtmlView {
             doc,
             resources,
             width,
+            doc_width: width,
+            fit_scale: 1.0,
             scale,
             renderer: None,
         };
-        view.settle();
+        view.settle_and_fit();
         view
     }
 
@@ -94,11 +104,40 @@ impl HtmlView {
         }
     }
 
-    /// 处理异步到达的资源。返回内容高度是否变化。
-    pub fn poll(&mut self) -> bool {
-        let before = self.content_height();
+    /// 排版完成后检测文档自然宽度：若固定宽模板（如 600px 邮件表格）超出当前阅读区宽度，
+    /// 按自然宽度重新排版并等比缩小渲染，既不截断右侧内容，也避免触发窄屏响应式的列折叠缺陷。
+    fn settle_and_fit(&mut self) {
+        self.doc_width = self.width;
+        self.fit_scale = 1.0;
+        self.doc.set_viewport(viewport(self.width, self.scale));
         self.settle();
-        (self.content_height() - before).abs() > 0.5
+
+        let natural_width = self.measure_doc_width();
+        if natural_width > self.width + OVERFLOW_TOLERANCE {
+            let max_doc = self.width / MIN_FIT_SCALE;
+            let target_doc = natural_width.min(max_doc);
+            let fit = (self.width / target_doc).clamp(MIN_FIT_SCALE, 1.0);
+            self.doc_width = target_doc;
+            self.fit_scale = fit;
+            self.doc
+                .set_viewport(viewport(self.doc_width, self.scale * self.fit_scale));
+            self.settle();
+        }
+    }
+
+    fn measure_doc_width(&self) -> f32 {
+        let Some(root) = self.doc.try_root_element() else {
+            return self.width;
+        };
+        root.final_layout().size.width.max(root.scroll_width())
+    }
+
+    /// 处理异步到达的资源。返回内容高度或缩放比例是否变化。
+    pub fn poll(&mut self) -> bool {
+        let before_h = self.content_height();
+        let before_fit = self.fit_scale;
+        self.settle_and_fit();
+        (self.content_height() - before_h).abs() > 0.5 || (self.fit_scale - before_fit).abs() > 0.01
     }
 
     /// 改变排版宽度或缩放比。
@@ -110,8 +149,7 @@ impl HtmlView {
         }
         self.width = width;
         self.scale = scale;
-        self.doc.set_viewport(viewport(width, scale));
-        self.settle();
+        self.settle_and_fit();
     }
 
     pub fn width(&self) -> f32 {
@@ -122,12 +160,23 @@ impl HtmlView {
         self.scale
     }
 
-    /// 内容总高度，逻辑像素。
+    /// 窄阅读区自动缩小的比例（`1.0` 表示未缩小）。
+    pub fn fit_scale(&self) -> f32 {
+        self.fit_scale
+    }
+
+    /// 是否触发了超宽模板自动缩小。
+    pub fn is_shrunk(&self) -> bool {
+        self.fit_scale < 0.995
+    }
+
+    /// 内容总高度（已换算到阅读区展示坐标，逻辑像素）。
     pub fn content_height(&self) -> f32 {
         let Some(root) = self.doc.try_root_element() else {
             return 0.0;
         };
-        root.final_layout().size.height.max(root.scroll_height())
+        let raw = root.final_layout().size.height.max(root.scroll_height());
+        (raw * self.fit_scale).max(1.0)
     }
 
     /// 被拦截的远程资源数。
@@ -135,16 +184,15 @@ impl HtmlView {
         self.resources.blocked_remote()
     }
 
-    /// 渲染内容中 `[top, top + height)`（逻辑像素）这一段，宽度是整个排版宽度。
+    /// 渲染内容中 `[top, top + height)`（展示坐标逻辑像素）这一段，宽度是阅读区展示宽度。
     pub fn render(&mut self, top: f32, height: f32) -> Pixels {
         let width_px = physical(self.width, self.scale);
         let height_px = physical(height.max(1.0), self.scale);
-        let scale = self.scale as f64;
+        let paint_scale = (self.scale * self.fit_scale) as f64;
+        let doc_top = (top.max(0.0) / self.fit_scale) as f64;
 
-        self.doc.set_viewport_scroll(blitz_dom::Point {
-            x: 0.0,
-            y: top.max(0.0) as f64,
-        });
+        self.doc
+            .set_viewport_scroll(blitz_dom::Point { x: 0.0, y: doc_top });
 
         let renderer = self
             .renderer
@@ -164,7 +212,7 @@ impl HtmlView {
                     &Rect::new(0.0, 0.0, width_px as f64, height_px as f64),
                     AntiAliasing::Enabled,
                 );
-                paint_scene(scene, doc, scale, width_px, height_px, 0, 0);
+                paint_scene(scene, doc, paint_scale, width_px, height_px, 0, 0);
             },
             &mut rgba,
         );
@@ -175,10 +223,12 @@ impl HtmlView {
         }
     }
 
-    /// 内容坐标 `(x, y)`（逻辑像素）处的链接地址。
+    /// 内容坐标 `(x, y)`（展示坐标逻辑像素）处的链接地址。
     pub fn link_at(&self, x: f32, y: f32) -> Option<String> {
+        let doc_x = x / self.fit_scale;
+        let doc_y = y / self.fit_scale;
         // `hit` 取的是页面坐标（含滚动），与视口滚到哪里无关。
-        let hit = self.doc.hit(x, y)?;
+        let hit = self.doc.hit(doc_x, doc_y)?;
         let mut node = self.doc.get_node(hit.node_id);
         while let Some(current) = node {
             if current.data.is_element_with_tag_name(&local_name!("a"))
@@ -211,4 +261,36 @@ fn viewport(width: f32, scale: f32) -> Viewport {
         scale,
         ColorScheme::Light,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_template_shrinks_to_fit_narrow_viewport_and_maps_links() {
+        let html = r#"<!DOCTYPE html><html><body style="margin:0;padding:0;">
+            <table width="640" cellpadding="0" cellspacing="0" style="width:640px;">
+                <tr>
+                    <td style="width:640px;height:80px;padding:0;">
+                        <a href="https://example.com/wide" style="display:block;width:640px;height:80px;">打开宽模板链接</a>
+                    </td>
+                </tr>
+            </table>
+        </body></html>"#;
+
+        let mut narrow = HtmlView::new(html, Arc::new(Resources::new()), 400.0, 1.0);
+        assert!(narrow.is_shrunk(), "fit_scale={}", narrow.fit_scale());
+        assert!(narrow.fit_scale() < 0.7 && narrow.fit_scale() > 0.5);
+        let pixels = narrow.render(0.0, 60.0);
+        assert_eq!(pixels.width, 400);
+        assert_eq!(
+            narrow.link_at(350.0, 20.0).as_deref(),
+            Some("https://example.com/wide")
+        );
+
+        // 窗口变宽后自动恢复 100% 原比例。
+        narrow.resize(800.0, 1.0);
+        assert!(!narrow.is_shrunk(), "fit_scale={}", narrow.fit_scale());
+    }
 }

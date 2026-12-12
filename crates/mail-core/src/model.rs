@@ -230,6 +230,17 @@ pub struct Attachment {
     pub inline: bool,
 }
 
+/// 附件的完整二进制内容（含 `cid:` 内嵌资源），用于落盘缓存、内嵌展示与另存为。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachmentData {
+    pub index: usize,
+    pub filename: String,
+    pub mime_type: String,
+    pub content_id: Option<String>,
+    pub inline: bool,
+    pub data: Vec<u8>,
+}
+
 /// 解析后的正文。
 #[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct MessageBody {

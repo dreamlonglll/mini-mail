@@ -4,7 +4,7 @@ use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use encoding_rs::Encoding;
 
-use crate::model::{Address, Attachment, MessageBody};
+use crate::model::{Address, Attachment, AttachmentData, MessageBody};
 
 /// 解析后的常见邮件信头。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -117,17 +117,30 @@ pub fn parse_headers(raw: &[u8]) -> ParsedHeaders {
 
 /// 解析完整的 RFC 5322 / MIME 邮件，返回 `(信头, 正文与附件清单, 列表纯文本预览)`。
 pub fn parse_message(raw: &[u8]) -> (ParsedHeaders, MessageBody, String) {
+    let (headers, body, _attachments, preview) = parse_message_full(raw);
+    (headers, body, preview)
+}
+
+/// 解析完整的 RFC 5322 / MIME 邮件，同时保留所有附件与 `cid:` 内嵌资源的原始字节。
+pub fn parse_message_full(raw: &[u8]) -> (ParsedHeaders, MessageBody, Vec<AttachmentData>, String) {
     let (header_bytes, body_bytes) = split_header_and_body(raw);
     let headers = parse_headers(header_bytes);
     let mut body = MessageBody::default();
-    collect_part(&headers, body_bytes, &mut body, 0);
+    let mut attachments = Vec::new();
+    collect_part(&headers, body_bytes, &mut body, &mut attachments, 0);
     let preview = build_preview(&body);
-    (headers, body, preview)
+    (headers, body, attachments, preview)
 }
 
 const MAX_MIME_DEPTH: usize = 16;
 
-fn collect_part(headers: &ParsedHeaders, body_bytes: &[u8], out: &mut MessageBody, depth: usize) {
+fn collect_part(
+    headers: &ParsedHeaders,
+    body_bytes: &[u8],
+    out: &mut MessageBody,
+    data_out: &mut Vec<AttachmentData>,
+    depth: usize,
+) {
     if depth >= MAX_MIME_DEPTH {
         return;
     }
@@ -137,7 +150,7 @@ fn collect_part(headers: &ParsedHeaders, body_bytes: &[u8], out: &mut MessageBod
             for part in split_multipart(body_bytes, boundary) {
                 let (part_hdr, part_body) = split_header_and_body(part);
                 let sub_headers = parse_headers(part_hdr);
-                collect_part(&sub_headers, part_body, out, depth + 1);
+                collect_part(&sub_headers, part_body, out, data_out, depth + 1);
             }
         }
         return;
@@ -158,13 +171,22 @@ fn collect_part(headers: &ParsedHeaders, body_bytes: &[u8], out: &mut MessageBod
             }
         });
         let index = out.attachments.len();
+        let inline = is_inline_media && headers.disposition.as_deref() != Some("attachment");
         out.attachments.push(Attachment {
             index,
-            filename,
+            filename: filename.clone(),
             mime_type: mime.to_owned(),
             size: decoded.len(),
             content_id: headers.content_id.clone(),
-            inline: is_inline_media && headers.disposition.as_deref() != Some("attachment"),
+            inline,
+        });
+        data_out.push(AttachmentData {
+            index,
+            filename,
+            mime_type: mime.to_owned(),
+            content_id: headers.content_id.clone(),
+            inline,
+            data: decoded,
         });
         return;
     }
@@ -181,7 +203,12 @@ fn collect_part(headers: &ParsedHeaders, body_bytes: &[u8], out: &mut MessageBod
             }
         }
         "text/html" => {
-            let html = decode_charset(&decoded, headers.content_type.charset.as_deref());
+            let sniffed = headers
+                .content_type
+                .charset
+                .clone()
+                .or_else(|| sniff_html_meta_charset(&decoded));
+            let html = decode_charset(&decoded, sniffed.as_deref());
             match &mut out.html {
                 Some(existing) if !existing.is_empty() => {
                     existing.push('\n');
@@ -199,11 +226,19 @@ fn collect_part(headers: &ParsedHeaders, body_bytes: &[u8], out: &mut MessageBod
             let index = out.attachments.len();
             out.attachments.push(Attachment {
                 index,
-                filename,
+                filename: filename.clone(),
                 mime_type: mime.to_owned(),
                 size: decoded.len(),
                 content_id: headers.content_id.clone(),
                 inline: false,
+            });
+            data_out.push(AttachmentData {
+                index,
+                filename,
+                mime_type: mime.to_owned(),
+                content_id: headers.content_id.clone(),
+                inline: false,
+                data: decoded,
             });
         }
     }
@@ -434,6 +469,37 @@ fn decode_bytes_utf8_fallback(bytes: &[u8]) -> String {
     // 中文老旧邮件常不标 charset 直接发 GBK/GB18030。
     let (cow, _, _) = encoding_rs::GB18030.decode(bytes);
     cow.into_owned()
+}
+
+/// 从 HTML 前 2 KB 里嗅探 `<meta charset="…">` 或 `content="text/html; charset=…"`。
+fn sniff_html_meta_charset(bytes: &[u8]) -> Option<String> {
+    let prefix = &bytes[..bytes.len().min(2048)];
+    let ascii: String = prefix
+        .iter()
+        .map(|&b| {
+            if b.is_ascii() {
+                (b as char).to_ascii_lowercase()
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let mut rest = ascii.as_str();
+    while let Some(idx) = rest.find("charset") {
+        let after = rest[idx + "charset".len()..].trim_start();
+        if let Some(after_eq) = after.strip_prefix('=') {
+            let after_eq = after_eq.trim_start().trim_start_matches(['"', '\'']);
+            let end = after_eq
+                .find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '.'))
+                .unwrap_or(after_eq.len());
+            let label = &after_eq[..end];
+            if !label.is_empty() && Encoding::for_label(label.as_bytes()).is_some() {
+                return Some(label.to_owned());
+            }
+        }
+        rest = &rest[idx + "charset".len()..];
+    }
+    None
 }
 
 /// 解析逗号分隔的地址列表（处理带引号与尖括号的显示名）。
@@ -787,5 +853,40 @@ mod tests {
         assert_eq!(body.attachments.len(), 1);
         assert_eq!(body.attachments[0].filename, "发票.pdf");
         assert!(preview.contains("电子发票"));
+    }
+
+    #[test]
+    fn parse_message_full_keeps_attachment_and_inline_cid_bytes_and_sniffs_meta_charset() {
+        let (big5_html, _, _) = encoding_rs::BIG5
+            .encode("<meta charset=\"big5\"><p>繁體中文測試</p><img src=\"cid:logo@test\">");
+        let mut raw = Vec::new();
+        raw.extend_from_slice(
+            b"From: sender@example.com\r\n\
+              Subject: Inline Test\r\n\
+              Content-Type: multipart/related; boundary=\"rel\"\r\n\
+              \r\n\
+              --rel\r\n\
+              Content-Type: text/html\r\n\
+              \r\n",
+        );
+        raw.extend_from_slice(&big5_html);
+        raw.extend_from_slice(
+            b"\r\n--rel\r\n\
+              Content-Type: image/png; name=\"logo.png\"\r\n\
+              Content-ID: <logo@test>\r\n\
+              Content-Disposition: inline; filename=\"logo.png\"\r\n\
+              Content-Transfer-Encoding: base64\r\n\
+              \r\n\
+              iVBORw0KGgo=\r\n\
+              --rel--\r\n",
+        );
+
+        let (_headers, body, parts, _preview) = parse_message_full(&raw);
+        assert!(body.html.as_deref().unwrap().contains("繁體中文測試"));
+        assert_eq!(body.attachments.len(), 1);
+        assert!(body.attachments[0].inline);
+        assert_eq!(body.attachments[0].content_id.as_deref(), Some("logo@test"));
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].data, b"\x89PNG\r\n\x1a\n");
     }
 }

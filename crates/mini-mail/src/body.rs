@@ -1,13 +1,20 @@
-//! 阅读区的正文：Blitz 排版，按需渲染成固定高度的像素块（tile），由 `App::paint` 贴图。
+//! 阅读区的正文：Blitz 排版 + `mail_core::content` 纯文本/富文本后备视图。
 //!
-//! 只渲染可见范围上下各留一块余量的 tile，离开视野的丢掉，长邮件的内存因此有上限。
+//! - HTML 正文由 Blitz 在 CPU 上排版并按 512px 分块按需渲染成像素，离开视野的块自动释放；
+//! - 超宽固定模板（如 600px 营销邮件）在窄阅读区自动等比缩小以适应宽度；
+//! - `cid:` 内嵌图片直接从本地缓存喂入 Blitz；远程图片仅在用户放行或发件人受信任时异步加载；
+//! - Blitz 若对异常 HTML 发生 panic，自动捕获并回落到 CPUI `rich_text` 后备视图。
 
 use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use cpui::{Color, Frame, Rect};
+use cpui::{Color, Frame, IconName, Rect, Ui, Waker};
+use mail_core::content::{Block, BlockKind, Document, Span};
 use mail_core::model::{MessageBody, MessageId};
-use mail_html::{HtmlView, Pixels, Resources, plain_text_to_html};
+use mail_core::remote_fetch::RemoteImageLoader;
+use mail_html::{HtmlView, Pixels, RemoteFetcher, Resources, plain_text_to_html};
 
 /// `custom_area` 的标签。
 pub const BODY_TAG: u32 = 1;
@@ -17,44 +24,161 @@ const TILE: f32 = 512.0;
 /// 可见范围之外，上下各多保留几块。
 const MARGIN_TILES: u32 = 1;
 
+struct WakerRemoteFetcher {
+    loader: Arc<RemoteImageLoader>,
+    dirty: Arc<AtomicBool>,
+    waker: Waker,
+}
+
+impl RemoteFetcher for WakerRemoteFetcher {
+    fn fetch(&self, url: &str, done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>) {
+        let dirty = Arc::clone(&self.dirty);
+        let waker = self.waker.clone();
+        self.loader.fetch(
+            url.to_owned(),
+            Box::new(move |result| {
+                done(result);
+                dirty.store(true, Ordering::Release);
+                waker.wake();
+            }),
+        );
+    }
+}
+
 pub struct BodyView {
     pub message: MessageId,
-    view: HtmlView,
+    /// Blitz 视图；若解析或渲染异常则为 `None`，自动回落到 `fallback`。
+    view: Option<HtmlView>,
     tiles: HashMap<u32, Pixels>,
     /// 内容或像素变化时递增，作为 `custom_area` 的 revision。
     revision: u64,
+    /// 是否放行了远程图片。
+    allow_remote: bool,
+    /// 后台远程图片到达时由工作线程置位，下一帧触发 `poll_remote`。
+    remote_dirty: Arc<AtomicBool>,
+    /// 后备结构化块文档（纯文本模式、Blitz 异常回落与“复制全文”共用）。
+    fallback: Document,
 }
 
 impl BodyView {
-    pub fn new(message: MessageId, body: &MessageBody, width: f32, scale: f32) -> BodyView {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        message: MessageId,
+        body: &MessageBody,
+        inline_resources: &[(String, Vec<u8>)],
+        remote_loader: Option<Arc<RemoteImageLoader>>,
+        waker: Option<Waker>,
+        width: f32,
+        scale: f32,
+    ) -> BodyView {
         let html = match (&body.html, &body.text) {
-            (Some(html), _) => html.clone(),
-            (None, Some(text)) => plain_text_to_html(text),
-            (None, None) => String::from("<p style=\"color:#888\">（没有正文）</p>"),
+            (Some(html), _) if !html.trim().is_empty() => html.clone(),
+            (_, Some(text)) if !text.trim().is_empty() => plain_text_to_html(text),
+            _ => String::from("<p style=\"color:#888\">（没有正文）</p>"),
         };
-        let view = HtmlView::new(&html, Arc::new(Resources::new()), width, scale);
+
+        let remote_dirty = Arc::new(AtomicBool::new(false));
+        let mut resources = Resources::new();
+        for (cid, bytes) in inline_resources {
+            resources = resources.with_inline(cid, bytes.clone());
+        }
+        let allow_remote = if let (Some(loader), Some(waker)) = (remote_loader, waker) {
+            let fetcher = Arc::new(WakerRemoteFetcher {
+                loader,
+                dirty: Arc::clone(&remote_dirty),
+                waker,
+            });
+            resources = resources.allow_remote(fetcher);
+            true
+        } else {
+            false
+        };
+
+        let fallback = Document::from_body(body);
+        let view = match std::panic::catch_unwind(AssertUnwindSafe(|| {
+            HtmlView::new(&html, Arc::new(resources), width, scale)
+        })) {
+            Ok(v) => Some(v),
+            Err(_) => {
+                log::error!("Blitz 解析邮件正文失败（message_id={message}），已切换后备纯文本视图");
+                None
+            }
+        };
+
         BodyView {
             message,
             view,
             tiles: HashMap::new(),
             revision: 1,
+            allow_remote,
+            remote_dirty,
+            fallback,
         }
+    }
+
+    pub fn allow_remote(&self) -> bool {
+        self.allow_remote
+    }
+
+    pub fn is_blitz_failed(&self) -> bool {
+        self.view.is_none()
+    }
+
+    pub fn fallback_doc(&self) -> &Document {
+        &self.fallback
+    }
+
+    pub fn has_remote_images(&self) -> bool {
+        self.blocked_remote() > 0 || self.fallback.remote_images > 0
+    }
+
+    /// 轮询已异步下载完成的远程图片；如有更新则清空旧像素块并递增版本号。
+    pub fn poll_remote(&mut self) -> bool {
+        if !self.remote_dirty.swap(false, Ordering::AcqRel) {
+            return false;
+        }
+        if let Some(view) = &mut self.view {
+            let _ = std::panic::catch_unwind(AssertUnwindSafe(|| view.poll()));
+            self.tiles.clear();
+            self.revision += 1;
+            return true;
+        }
+        false
     }
 
     /// 按新的宽度或缩放比重新排版；没变化时什么也不做。
     pub fn layout(&mut self, width: f32, scale: f32) {
-        if (self.view.width() - width).abs() < 0.5
-            && (self.view.scale() - scale).abs() < f32::EPSILON
-        {
+        let Some(view) = &mut self.view else {
+            return;
+        };
+        if (view.width() - width).abs() < 0.5 && (view.scale() - scale).abs() < f32::EPSILON {
             return;
         }
-        self.view.resize(width, scale);
+        if std::panic::catch_unwind(AssertUnwindSafe(|| view.resize(width, scale))).is_err() {
+            log::error!(
+                "Blitz 重排正文失败（message_id={}），切换后备视图",
+                self.message
+            );
+            self.view = None;
+            self.tiles.clear();
+            return;
+        }
         self.tiles.clear();
         self.revision += 1;
     }
 
     pub fn height(&self) -> f32 {
-        self.view.content_height().ceil().max(1.0)
+        self.view
+            .as_ref()
+            .map_or(1.0, |v| v.content_height().ceil().max(1.0))
+    }
+
+    pub fn fit_scale(&self) -> f32 {
+        self.view.as_ref().map_or(1.0, HtmlView::fit_scale)
+    }
+
+    pub fn is_shrunk(&self) -> bool {
+        self.view.as_ref().is_some_and(HtmlView::is_shrunk)
     }
 
     pub fn revision(&self) -> u64 {
@@ -62,7 +186,7 @@ impl BodyView {
     }
 
     pub fn blocked_remote(&self) -> usize {
-        self.view.blocked_remote()
+        self.view.as_ref().map_or(0, HtmlView::blocked_remote)
     }
 
     /// 确保内容里 `[top, bottom)` 这一段（逻辑像素）的 tile 都已渲染，并丢掉离得远的。
@@ -74,6 +198,9 @@ impl BodyView {
 
     /// 渲染 `[top, bottom)` 缺的 tile、丢掉离得远的；返回是否渲染了新的。
     fn render_range(&mut self, top: f32, bottom: f32) -> bool {
+        if self.view.is_none() {
+            return false;
+        }
         let height = self.height();
         let last = ((height / TILE).ceil() as u32).saturating_sub(1);
         let first_needed = ((top.max(0.0) / TILE) as u32).saturating_sub(MARGIN_TILES);
@@ -83,18 +210,39 @@ impl BodyView {
             .retain(|index, _| *index + 1 >= first_needed && *index <= last_needed + 1);
 
         let mut rendered = false;
-        for index in first_needed..=last_needed {
-            if self.tiles.contains_key(&index) {
-                continue;
+        let mut panicked = false;
+        if let Some(view) = &mut self.view {
+            for index in first_needed..=last_needed {
+                if self.tiles.contains_key(&index) {
+                    continue;
+                }
+                let tile_top = index as f32 * TILE;
+                let tile_height = TILE.min(height - tile_top);
+                if tile_height <= 0.0 {
+                    continue;
+                }
+                match std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    view.render(tile_top, tile_height)
+                })) {
+                    Ok(pixels) => {
+                        self.tiles.insert(index, pixels);
+                        rendered = true;
+                    }
+                    Err(_) => {
+                        panicked = true;
+                        break;
+                    }
+                }
             }
-            let tile_top = index as f32 * TILE;
-            let tile_height = TILE.min(height - tile_top);
-            if tile_height <= 0.0 {
-                continue;
-            }
-            self.tiles
-                .insert(index, self.view.render(tile_top, tile_height));
-            rendered = true;
+        }
+        if panicked {
+            log::error!(
+                "Blitz 光栅化正文失败（message_id={}），切换后备视图",
+                self.message
+            );
+            self.view = None;
+            self.tiles.clear();
+            return false;
         }
         rendered
     }
@@ -116,10 +264,218 @@ impl BodyView {
 
     /// 正文坐标处的链接。
     pub fn link_at(&self, x: f32, y: f32) -> Option<String> {
-        self.view.link_at(x, y)
+        self.view.as_ref()?.link_at(x, y)
     }
 
+    /// 结构化纯文本（“复制全文”与转发引用用）。
     pub fn plain_text(&self) -> String {
-        self.view.plain_text()
+        let text = self.fallback.plain_text();
+        if !text.trim().is_empty() {
+            return text;
+        }
+        self.view
+            .as_ref()
+            .map(HtmlView::plain_text)
+            .unwrap_or_default()
     }
+}
+
+/// 用 CPUI 原生 `rich_text` 渲染结构化后备正文（纯文本模式或 Blitz 异常回落）。
+///
+/// 返回本帧被点击的链接地址。
+pub fn render_fallback_body(ui: &mut Ui<'_>, doc: &Document) -> Option<String> {
+    let mut clicked_link: Option<String> = None;
+    ui.column().w_fill().px(20).py(12).gap(10).children(|ui| {
+        if doc.blocks.is_empty() {
+            ui.text("（没有正文）").muted();
+            return;
+        }
+        for (idx, block) in doc.blocks.iter().enumerate() {
+            ui.key(idx, |ui| {
+                if let Some(href) = render_block(ui, block) {
+                    clicked_link.get_or_insert(href);
+                }
+            });
+        }
+    });
+    clicked_link
+}
+
+fn render_block(ui: &mut Ui<'_>, block: &Block) -> Option<String> {
+    if block.quote == 0 {
+        return render_block_kind(ui, &block.kind);
+    }
+    let theme = ui.theme();
+    let mut clicked = None;
+    let quote_levels = block.quote.min(4);
+    ui.row()
+        .w_fill()
+        .pl((quote_levels as f32 - 1.0) * 10.0)
+        .gap(10)
+        .items_start()
+        .children(|ui| {
+            ui.column()
+                .w(3)
+                .h_fill()
+                .bg(theme.border_strong)
+                .rounded_sm()
+                .children(|_| {});
+            ui.column()
+                .w_fill()
+                .text_color(theme.muted_foreground)
+                .children(|ui| {
+                    clicked = render_block_kind(ui, &block.kind);
+                });
+        });
+    clicked
+}
+
+fn render_block_kind(ui: &mut Ui<'_>, kind: &BlockKind) -> Option<String> {
+    let theme = ui.theme();
+    match kind {
+        BlockKind::Paragraph(spans) => render_spans(ui, spans, false),
+        BlockKind::Heading { level, spans } => {
+            let mut clicked = None;
+            let font_size = match level {
+                1 => theme.font_size_title,
+                2 => theme.font_size_heading,
+                _ => theme.font_size + 1.0,
+            };
+            ui.column()
+                .w_fill()
+                .pt(4)
+                .text_size(font_size)
+                .children(|ui| {
+                    clicked = render_spans(ui, spans, true);
+                });
+            clicked
+        }
+        BlockKind::ListItem {
+            marker,
+            depth,
+            spans,
+        } => {
+            let mut clicked = None;
+            ui.row()
+                .w_fill()
+                .pl(*depth as f32 * 16.0)
+                .gap(8)
+                .items_start()
+                .children(|ui| {
+                    ui.text(marker).muted();
+                    ui.column().w_fill().children(|ui| {
+                        clicked = render_spans(ui, spans, false);
+                    });
+                });
+            clicked
+        }
+        BlockKind::Preformatted(code) => {
+            ui.column()
+                .w_fill()
+                .p(12)
+                .bg(theme.muted)
+                .border(1, theme.border)
+                .rounded_md()
+                .children(|ui| {
+                    ui.text(code).mono().text_sm().selectable();
+                });
+            None
+        }
+        BlockKind::Rule => {
+            ui.separator();
+            None
+        }
+        BlockKind::Image { src, alt } => {
+            let label = if !alt.is_empty() {
+                format!("图片：{alt}")
+            } else {
+                format!("图片：{src}")
+            };
+            ui.row()
+                .w_fill()
+                .px(10)
+                .py(6)
+                .gap(6)
+                .items_center()
+                .bg(theme.muted)
+                .rounded_sm()
+                .children(|ui| {
+                    ui.icon(IconName::Image).text_color(theme.muted_foreground);
+                    ui.text(label).text_sm().muted().truncate();
+                });
+            None
+        }
+        BlockKind::Table(rows) => {
+            let mut clicked = None;
+            ui.column()
+                .w_fill()
+                .border(1, theme.border)
+                .rounded_md()
+                .children(|ui| {
+                    for (r_idx, row) in rows.iter().enumerate() {
+                        ui.key(r_idx, |ui| {
+                            if r_idx > 0 {
+                                ui.separator();
+                            }
+                            let bg = if r_idx == 0 {
+                                theme.muted
+                            } else {
+                                theme.background
+                            };
+                            ui.row()
+                                .w_fill()
+                                .px(10)
+                                .py(6)
+                                .gap(12)
+                                .bg(bg)
+                                .children(|ui| {
+                                    for (c_idx, cell) in row.iter().enumerate() {
+                                        ui.key(c_idx, |ui| {
+                                            ui.column().w_fill().children(|ui| {
+                                                if let Some(href) =
+                                                    render_spans(ui, cell, r_idx == 0)
+                                                {
+                                                    clicked.get_or_insert(href);
+                                                }
+                                            });
+                                        });
+                                    }
+                                });
+                        });
+                    }
+                });
+            clicked
+        }
+    }
+}
+
+fn render_spans(ui: &mut Ui<'_>, spans: &[Span], force_bold: bool) -> Option<String> {
+    if spans.is_empty() {
+        return None;
+    }
+    ui.rich_text::<String>(|t| {
+        for span in spans {
+            let mut run = if let Some(href) = &span.link {
+                t.link(&span.text, href.clone())
+            } else if span.code {
+                t.code(&span.text)
+            } else {
+                t.text(&span.text)
+            };
+            if force_bold || span.bold {
+                run = run.font_bold();
+            }
+            if span.italic {
+                run = run.italic();
+            }
+            if span.underline {
+                run = run.underline();
+            }
+            if span.strike {
+                run = run.line_through();
+            }
+        }
+    })
+    .selectable()
+    .clicked_key()
 }

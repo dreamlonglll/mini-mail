@@ -674,9 +674,10 @@ async fn handle_account_cmd(
             }
             match client.fetch_body(uid).await {
                 Ok(Some((raw, _flags))) => {
-                    let (_, body, preview) = mime::parse_message(&raw);
+                    let (_, body, attachments, preview) = mime::parse_message_full(&raw);
                     let mut store = open_store(&config.data_dir)?;
                     store.save_body(message_id, &body)?;
+                    store.save_attachments(message_id, &attachments)?;
                     store.update_preview(message_id, &preview)?;
                     // 不在此处用 BODY.PEEK 返回的 FLAGS 覆盖本地标记：点击未读邮件时界面会乐观标记已读，
                     // 标记同步统一由 SetSeen/SetFlagged 回写与文件夹增量同步负责，避免覆盖竞态。
