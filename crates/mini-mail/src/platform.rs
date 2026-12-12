@@ -27,6 +27,20 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
     imp::set_autostart(enabled)
 }
 
+/// 系统是否偏好减弱动效（Windows“在 Windows 中显示动画”关闭，或设置 `MINI_MAIL_REDUCED_MOTION=1`）。
+pub fn prefers_reduced_motion() -> bool {
+    if let Some(v) = std::env::var_os("MINI_MAIL_REDUCED_MOTION") {
+        let s = v.to_string_lossy();
+        if s == "1" || s.eq_ignore_ascii_case("true") {
+            return true;
+        }
+        if s == "0" || s.eq_ignore_ascii_case("false") {
+            return false;
+        }
+    }
+    imp::prefers_reduced_motion()
+}
+
 #[cfg(windows)]
 mod imp {
     use std::ffi::OsStr;
@@ -39,7 +53,9 @@ mod imp {
         RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     };
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SW_SHOWNORMAL, SystemParametersInfoW,
+    };
 
     use super::RUN_VALUE;
 
@@ -128,6 +144,19 @@ mod imp {
             Err(format!("无法修改开机自启（错误 {status}）"))
         }
     }
+
+    pub fn prefers_reduced_motion() -> bool {
+        let mut enabled: i32 = 1;
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                (&mut enabled as *mut i32).cast(),
+                0,
+            )
+        };
+        ok != 0 && enabled == 0
+    }
 }
 
 #[cfg(not(windows))]
@@ -142,5 +171,9 @@ mod imp {
 
     pub fn set_autostart(_enabled: bool) -> Result<(), String> {
         Err("当前平台暂不支持开机自启".into())
+    }
+
+    pub fn prefers_reduced_motion() -> bool {
+        false
     }
 }

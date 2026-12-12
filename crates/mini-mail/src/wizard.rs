@@ -1,0 +1,761 @@
+//! 添加账户向导：服务商预设（QQ / 163 / 126 / Gmail / Outlook / 自定义）、凭据配置与异步连接测试。
+//!
+//! 动效遵循 `motion` 令牌：
+//! - 弹窗使用 CPUI 原生 `dialog`（居中柔和淡入 + 8px 上浮，关闭后自动 inert 不吞点击）。
+//! - 步骤切换带方向感知平移（前进右入、后退左入，200ms `EASE_DRAWER`，减弱动效仅 150ms 淡入）。
+//! - 单容器入场：步骤内表单字段不逐个 stagger，不拖慢填写。
+//! - 测试连接在后台线程异步执行，测试中随时可点「上一步」或「取消」中断。
+
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::Duration;
+
+use cpui::accesskit::Role;
+use cpui::{IconName, Rect, Response, Ui, Widget};
+use mail_core::model::{Account, AuthMethod, Security, ServerConfig};
+use mail_core::preset::{
+    PRESETS, ProviderId, ProviderPreset, detect_preset_by_email, preset_by_id,
+};
+use mail_core::probe::{ProbeConfig, ProbeReport, probe_account_blocking};
+use mail_core::vault::Credential;
+use zeroize::Zeroize;
+
+use crate::motion;
+
+/// 向导弹窗的 key。
+pub const DIALOG_KEY: &str = "add-account";
+
+/// 向导提交后交回给主应用的账户与加密凭据。
+pub struct WizardSubmission {
+    pub account: Account,
+    pub credential: Credential,
+}
+
+enum ProbeState {
+    Idle,
+    Running { rx: Receiver<ProbeReport> },
+    Done(ProbeReport),
+}
+
+pub struct AccountWizard {
+    step: usize,
+    /// +1 前进，-1 后退，用于决定步骤内容的水平入场方向。
+    direction: i8,
+    provider: ProviderId,
+    display_name: String,
+    email: String,
+    login: String,
+    login_edited: bool,
+    secret: String,
+    imap_host: String,
+    imap_port: String,
+    imap_security: Security,
+    smtp_host: String,
+    smtp_port: String,
+    smtp_security: Security,
+    advanced_open: bool,
+    error: Option<String>,
+    probe: ProbeState,
+    /// 供连接测试结果面板入场过渡使用。
+    probe_seq: u64,
+}
+
+impl Default for AccountWizard {
+    fn default() -> Self {
+        let mut wizard = AccountWizard {
+            step: 0,
+            direction: 1,
+            provider: ProviderId::Qq,
+            display_name: String::new(),
+            email: String::new(),
+            login: String::new(),
+            login_edited: false,
+            secret: String::new(),
+            imap_host: String::new(),
+            imap_port: String::new(),
+            imap_security: Security::Tls,
+            smtp_host: String::new(),
+            smtp_port: String::new(),
+            smtp_security: Security::Tls,
+            advanced_open: false,
+            error: None,
+            probe: ProbeState::Idle,
+            probe_seq: 0,
+        };
+        wizard.apply_preset(ProviderId::Qq);
+        wizard
+    }
+}
+
+impl AccountWizard {
+    /// 重置向导状态（并清空内存中的明文密码）后打开弹窗。
+    pub fn open(&mut self, ui: &mut Ui<'_>) {
+        self.reset();
+        ui.open_dialog(DIALOG_KEY);
+    }
+
+    pub fn reset(&mut self) {
+        clear_secret(&mut self.secret);
+        *self = AccountWizard::default();
+    }
+
+    /// 渲染弹窗；如果用户提交了账户，返回待写入 SQLite 与 Vault 的数据。
+    pub fn show(&mut self, ui: &mut Ui<'_>, reduced_motion: bool) -> Option<WizardSubmission> {
+        self.poll_probe();
+
+        let mut submission = None;
+        let mut close = false;
+
+        ui.dialog(DIALOG_KEY).title("添加邮箱账户").children(|ui| {
+            ui.column().w_fill().gap(14).children(|ui| {
+                ui.steps(self.step).children(|steps| {
+                    steps.item("选择服务商");
+                    steps.item("账号与凭据");
+                    steps.item("验证并完成");
+                });
+
+                // 屏内进度条滑移（33% ↔ 66% ↔ 100%）：已存在元素在屏内变形，用强 ease-in-out。
+                let target_ratio = (self.step + 1) as f32 / 3.0;
+                let ratio = ui.animate_with("wizard-progress", target_ratio, motion::glide());
+                let theme = ui.theme();
+                ui.canvas(cpui::Sizing::FILL, 3).paint(|p| {
+                    let (w, h) = p.size();
+                    p.rounded(Rect::new(0.0, 0.0, w, h), 1.5, theme.muted);
+                    p.rounded(
+                        Rect::new(0.0, 0.0, (w * ratio).max(0.0), h),
+                        1.5,
+                        theme.accent,
+                    );
+                });
+
+                // 单容器方向感知过渡：只动步骤主体，表单内各字段一起出现。
+                let p = motion::enter_on_change(
+                    ui,
+                    "wizard-step",
+                    self.step,
+                    0.0,
+                    motion::slide(),
+                    reduced_motion,
+                );
+                let shift_x =
+                    motion::settle_offset(16.0 * f32::from(self.direction), p, reduced_motion);
+
+                ui.column()
+                    .w_fill()
+                    .gap(12)
+                    .opacity(p)
+                    .offset(shift_x, 0.0)
+                    .children(|ui| match self.step {
+                        0 => self.step_provider(ui, &mut close, reduced_motion),
+                        1 => self.step_credentials(ui, &mut close),
+                        _ => self.step_verify(ui, &mut submission, &mut close, reduced_motion),
+                    });
+            });
+        });
+
+        if close {
+            ui.close_dialog(DIALOG_KEY);
+            self.reset();
+        } else if ui.dialog_dismissed(DIALOG_KEY) {
+            self.reset();
+        }
+
+        submission
+    }
+
+    fn apply_preset(&mut self, id: ProviderId) {
+        let preset = preset_by_id(id);
+        self.provider = id;
+        self.imap_host = preset.imap_host.to_owned();
+        self.imap_port = preset.imap_port.to_string();
+        self.imap_security = preset.imap_security;
+        self.smtp_host = preset.smtp_host.to_owned();
+        self.smtp_port = preset.smtp_port.to_string();
+        self.smtp_security = preset.smtp_security;
+        self.advanced_open = id == ProviderId::Custom;
+        self.error = None;
+        self.probe = ProbeState::Idle;
+    }
+
+    fn goto(&mut self, next: usize) {
+        self.direction = if next >= self.step { 1 } else { -1 };
+        self.step = next;
+        self.error = None;
+    }
+
+    fn step_provider(&mut self, ui: &mut Ui<'_>, close: &mut bool, reduced_motion: bool) {
+        ui.text("选择你的邮箱服务商，我们将自动填好 IMAP 与 SMTP 服务器地址。")
+            .text_sm()
+            .muted();
+
+        let mut picked = None;
+        // 2 列 × 3 行的服务商预设卡片。
+        for pair in PRESETS.chunks(2) {
+            ui.row().w_fill().gap(8).children(|ui| {
+                for preset in pair {
+                    ui.key(preset.id, |ui| {
+                        let card = ProviderCard {
+                            preset,
+                            selected: self.provider == preset.id,
+                            reduced_motion,
+                        };
+                        let res = ui
+                            .add(card)
+                            .aria_role(Role::Button)
+                            .aria_label(format!("{}，{}", preset.name, preset.subtitle));
+                        if res.clicked() {
+                            picked = Some(preset.id);
+                        }
+                    });
+                }
+            });
+        }
+        if let Some(id) = picked
+            && id != self.provider
+        {
+            self.apply_preset(id);
+        }
+
+        let current = preset_by_id(self.provider);
+        ui.alert(current.secret_hint);
+
+        ui.row().w_fill().gap(8).justify_end().children(|ui| {
+            if ui.button("取消").outline().clicked() {
+                *close = true;
+            }
+            if ui
+                .button("下一步")
+                .icon_end(IconName::ArrowRight)
+                .primary()
+                .clicked()
+            {
+                self.goto(1);
+            }
+        });
+    }
+
+    fn step_credentials(&mut self, ui: &mut Ui<'_>, close: &mut bool) {
+        let preset = preset_by_id(self.provider);
+        ui.alert(preset.secret_hint);
+
+        let mut email_changed = false;
+        let mut login_changed = false;
+
+        ui.form().children(|ui| {
+            ui.field("邮箱地址").children(|ui| {
+                let res = ui
+                    .text_input(&mut self.email)
+                    .placeholder(email_placeholder(self.provider))
+                    .w_fill()
+                    .autofocus()
+                    .response();
+                email_changed = res.changed();
+            });
+            ui.field(preset.secret_label).children(|ui| {
+                ui.text_input(&mut self.secret)
+                    .placeholder(format!("请输入{}", preset.secret_label))
+                    .password()
+                    .w_fill();
+            });
+            ui.field("发件人名称").children(|ui| {
+                ui.text_input(&mut self.display_name)
+                    .placeholder("选填，默认使用邮箱前缀")
+                    .w_fill();
+            });
+        });
+
+        if email_changed {
+            self.error = None;
+            if !self.login_edited {
+                self.login = self.email.trim().to_owned();
+            }
+            // 自定义模式下如果输入了已知域名，自动带入主机但保留用户展开状态。
+            if self.provider == ProviderId::Custom
+                && self.imap_host.trim().is_empty()
+                && let Some(detected) = detect_preset_by_email(&self.email)
+            {
+                self.imap_host = detected.imap_host.to_owned();
+                self.imap_port = detected.imap_port.to_string();
+                self.imap_security = detected.imap_security;
+                self.smtp_host = detected.smtp_host.to_owned();
+                self.smtp_port = detected.smtp_port.to_string();
+                self.smtp_security = detected.smtp_security;
+            }
+        }
+
+        // 高级服务器配置：自定义邮箱默认展开，其他预设可平滑折叠展开。
+        ui.collapsible("服务器高级设置")
+            .open(&mut self.advanced_open)
+            .children(|ui| {
+                ui.form().children(|ui| {
+                    ui.field("登录用户名").children(|ui| {
+                        let res = ui
+                            .text_input(&mut self.login)
+                            .placeholder("通常与邮箱地址相同")
+                            .w_fill()
+                            .response();
+                        login_changed = res.changed();
+                    });
+                    ui.field("IMAP 服务器").children(|ui| {
+                        ui.row().w_fill().gap(8).children(|ui| {
+                            ui.text_input(&mut self.imap_host)
+                                .placeholder("imap.example.com")
+                                .w_fill();
+                            ui.text_input(&mut self.imap_port).placeholder("993").w(76);
+                        });
+                    });
+                    ui.field("IMAP 加密").children(|ui| {
+                        security_picker(ui, &mut self.imap_security, "IMAP 加密方式");
+                    });
+                    ui.field("SMTP 服务器").children(|ui| {
+                        ui.row().w_fill().gap(8).children(|ui| {
+                            ui.text_input(&mut self.smtp_host)
+                                .placeholder("smtp.example.com")
+                                .w_fill();
+                            ui.text_input(&mut self.smtp_port).placeholder("465").w(76);
+                        });
+                    });
+                    ui.field("SMTP 加密").children(|ui| {
+                        security_picker(ui, &mut self.smtp_security, "SMTP 加密方式");
+                    });
+                });
+            });
+
+        if login_changed {
+            self.login_edited = true;
+        }
+
+        if let Some(error) = &self.error {
+            ui.alert(error).danger();
+        }
+
+        ui.row().w_fill().gap(8).children(|ui| {
+            if ui
+                .button("上一步")
+                .icon(IconName::ArrowLeft)
+                .outline()
+                .clicked()
+            {
+                self.goto(0);
+            }
+            ui.spacer();
+            if ui.button("取消").ghost().clicked() {
+                *close = true;
+            }
+            if ui
+                .button("下一步")
+                .icon_end(IconName::ArrowRight)
+                .primary()
+                .clicked()
+            {
+                match self.validate() {
+                    Ok(()) => {
+                        self.probe = ProbeState::Idle;
+                        self.goto(2);
+                    }
+                    Err(msg) => self.error = Some(msg),
+                }
+            }
+        });
+    }
+
+    fn step_verify(
+        &mut self,
+        ui: &mut Ui<'_>,
+        submission: &mut Option<WizardSubmission>,
+        close: &mut bool,
+        reduced_motion: bool,
+    ) {
+        let theme = ui.theme();
+        let account_preview = self.build_account();
+        let testing = matches!(self.probe, ProbeState::Running { .. });
+
+        // 账户配置摘要卡片。
+        ui.column()
+            .w_fill()
+            .p(12)
+            .gap(6)
+            .bg(theme.muted)
+            .rounded_md()
+            .border(1, theme.border)
+            .children(|ui| {
+                ui.row().w_fill().gap(8).children(|ui| {
+                    ui.icon(IconName::Mail).text_color(theme.accent);
+                    ui.text(&account_preview.email).font_bold();
+                    ui.spacer();
+                    ui.badge(preset_by_id(self.provider).name).primary();
+                });
+                ui.text(format_args!(
+                    "收信 IMAP：{}:{}（{}）",
+                    account_preview.imap.host,
+                    account_preview.imap.port,
+                    security_label(account_preview.imap.security)
+                ))
+                .text_sm()
+                .muted();
+                ui.text(format_args!(
+                    "发信 SMTP：{}:{}（{}）",
+                    account_preview.smtp.host,
+                    account_preview.smtp.port,
+                    security_label(account_preview.smtp.security)
+                ))
+                .text_sm()
+                .muted();
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    ui.icon(IconName::Lock).text_color(theme.muted_foreground);
+                    ui.text("凭据将经 AES-256-GCM 加密，并由 Windows DPAPI 保护主密钥后存入本地 vault.bin")
+                        .text_sm()
+                        .muted();
+                });
+            });
+
+        // 测试连接操作行。
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            let label = if testing {
+                "正在测试连接…"
+            } else if matches!(self.probe, ProbeState::Done(_)) {
+                "重新测试连接"
+            } else {
+                "测试连接"
+            };
+            if ui
+                .button(label)
+                .icon(IconName::Wifi)
+                .outline()
+                .loading(testing)
+                .clicked()
+            {
+                self.start_probe(ui);
+            }
+            ui.text("验证 IMAP 登录与 SMTP 握手；离线也可直接保存")
+                .text_sm()
+                .muted();
+        });
+
+        // 测试结果面板（平滑入场，可随时打断重试）。
+        if let ProbeState::Done(report) = &self.probe {
+            let p = motion::enter_on_change(
+                ui,
+                "wizard-probe-result",
+                self.probe_seq,
+                0.0,
+                motion::standard(),
+                reduced_motion,
+            );
+            let dy = motion::settle_offset(6.0, p, reduced_motion);
+            ui.column()
+                .w_fill()
+                .gap(6)
+                .opacity(p)
+                .offset(0.0, dy)
+                .children(|ui| {
+                    probe_result_row(ui, "IMAP", report.imap_ok, &report.imap_detail);
+                    probe_result_row(ui, "SMTP", report.smtp_ok, &report.smtp_detail);
+                    if report.all_ok() {
+                        ui.alert("服务器连通性与凭据均已验证通过，点击「完成添加」保存账户。")
+                            .success();
+                    } else {
+                        ui.alert(
+                            "连接测试未完全通过，你可以返回上一步调整配置，或先离线保存稍后再试。",
+                        )
+                        .warning();
+                    }
+                });
+        }
+
+        if let Some(error) = &self.error {
+            ui.alert(error).danger();
+        }
+
+        let passed = matches!(&self.probe, ProbeState::Done(r) if r.all_ok());
+        ui.row().w_fill().gap(8).children(|ui| {
+            if ui
+                .button("上一步")
+                .icon(IconName::ArrowLeft)
+                .outline()
+                .clicked()
+            {
+                // 随时可中断正在进行的连接测试。
+                self.probe = ProbeState::Idle;
+                self.goto(1);
+            }
+            ui.spacer();
+            if ui.button("取消").ghost().clicked() {
+                *close = true;
+            }
+            let save_label = if passed {
+                "完成添加"
+            } else {
+                "保存账户"
+            };
+            if ui
+                .button(save_label)
+                .icon(IconName::Check)
+                .primary()
+                .clicked()
+            {
+                match self.validate() {
+                    Ok(()) => {
+                        *submission = Some(WizardSubmission {
+                            account: self.build_account(),
+                            credential: Credential::Password {
+                                secret: self.secret.clone(),
+                            },
+                        });
+                        *close = true;
+                    }
+                    Err(msg) => self.error = Some(msg),
+                }
+            }
+        });
+    }
+
+    fn start_probe(&mut self, ui: &Ui<'_>) {
+        let account = self.build_account();
+        let config = ProbeConfig {
+            imap: account.imap,
+            smtp: account.smtp,
+            login: account.login,
+            secret: self.secret.clone(),
+            timeout: Duration::from_secs(10),
+        };
+        let (tx, rx) = mpsc::channel();
+        let waker = ui.waker();
+        std::thread::Builder::new()
+            .name("mini-mail-probe".into())
+            .spawn(move || {
+                let report = probe_account_blocking(&config);
+                let _ = tx.send(report);
+                waker.wake();
+            })
+            .ok();
+        self.probe = ProbeState::Running { rx };
+        self.error = None;
+    }
+
+    fn poll_probe(&mut self) {
+        let ProbeState::Running { rx } = &self.probe else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(report) => {
+                self.probe_seq = self.probe_seq.wrapping_add(1);
+                self.probe = ProbeState::Done(report);
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.probe = ProbeState::Idle;
+                self.error = Some("连接测试线程意外中止".into());
+            }
+        }
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        let email = self.email.trim();
+        let Some((local, domain)) = email.split_once('@') else {
+            return Err("请输入正确的邮箱地址（包含 @）".into());
+        };
+        if local.is_empty() || domain.is_empty() || !domain.contains('.') {
+            return Err("请输入完整的邮箱地址，例如 name@qq.com".into());
+        }
+        if self.secret.is_empty() {
+            return Err(format!(
+                "请输入{}",
+                preset_by_id(self.provider).secret_label
+            ));
+        }
+        if self.imap_host.trim().is_empty() {
+            return Err("请填写 IMAP 服务器主机名".into());
+        }
+        if self.smtp_host.trim().is_empty() {
+            return Err("请填写 SMTP 服务器主机名".into());
+        }
+        if parse_port(&self.imap_port).is_none() {
+            return Err("IMAP 端口需为 1–65535 之间的整数".into());
+        }
+        if parse_port(&self.smtp_port).is_none() {
+            return Err("SMTP 端口需为 1–65535 之间的整数".into());
+        }
+        Ok(())
+    }
+
+    fn build_account(&self) -> Account {
+        let email = self.email.trim().to_owned();
+        let display_name = if self.display_name.trim().is_empty() {
+            email.split('@').next().unwrap_or("新账户").to_owned()
+        } else {
+            self.display_name.trim().to_owned()
+        };
+        let login = if self.login.trim().is_empty() {
+            email.clone()
+        } else {
+            self.login.trim().to_owned()
+        };
+        Account {
+            id: 0,
+            display_name,
+            email,
+            login,
+            imap: ServerConfig {
+                host: self.imap_host.trim().to_owned(),
+                port: parse_port(&self.imap_port).unwrap_or(993),
+                security: self.imap_security,
+            },
+            smtp: ServerConfig {
+                host: self.smtp_host.trim().to_owned(),
+                port: parse_port(&self.smtp_port).unwrap_or(465),
+                security: self.smtp_security,
+            },
+            auth: AuthMethod::Password,
+            signature: String::new(),
+        }
+    }
+}
+
+/// 服务商预设选择卡片：带平滑的悬停/选中边框与选中指示点动画。
+struct ProviderCard {
+    preset: &'static ProviderPreset,
+    selected: bool,
+    reduced_motion: bool,
+}
+
+impl Widget for ProviderCard {
+    fn show(self, ui: &mut Ui<'_>) -> Response {
+        let t = ui.theme();
+        let key = self.preset.id;
+        let sel = ui.animate_with(
+            ("provider-sel", key),
+            if self.selected { 1.0 } else { 0.0 },
+            motion::fast(),
+        );
+        let was_hovered = ui.local(("provider-hov-flag", key), || false);
+        let was_pressed = ui.local(("provider-prs-flag", key), || false);
+        let hov = ui.animate_with(
+            ("provider-hov", key),
+            if was_hovered { 1.0 } else { 0.0 },
+            motion::fast(),
+        );
+        let prs = ui.animate_with(
+            ("provider-prs", key),
+            if was_pressed { 1.0 } else { 0.0 },
+            motion::press(),
+        );
+
+        let selected_bg = t.background.mix(t.accent, 0.08);
+        let base_bg = t.surface.mix(t.muted, hov * 0.85).mix(selected_bg, sel);
+        let bg = base_bg.mix(t.foreground, prs * 0.04);
+        let border = t.border.mix(t.border_strong, hov).mix(t.accent, sel);
+
+        let (_, response) = ui
+            .row()
+            .w_fill()
+            .px(12)
+            .py(10)
+            .gap(10)
+            .items_center()
+            .bg(bg)
+            .border(1, border)
+            .rounded_md()
+            .children_with_response(|ui| {
+                let icon_color = t.muted_foreground.mix(t.accent, sel);
+                let icon = match self.preset.id {
+                    ProviderId::Custom => IconName::Server,
+                    _ => IconName::Mail,
+                };
+                ui.icon(icon).text_color(icon_color);
+                ui.column().w_fill().gap(2).children(|ui| {
+                    ui.text(self.preset.name).font_bold();
+                    ui.text(self.preset.subtitle).text_sm().muted().truncate();
+                });
+                // 选中指示圆点：用 canvas 独立绘制，不触发行高/宽度重排。
+                let reduced = self.reduced_motion;
+                ui.canvas(14, 14).paint(|p| {
+                    let ring = t.border_strong.mix(t.accent, sel);
+                    p.circle((7.0, 7.0), 5.5, 1.5, ring);
+                    if sel > 0.01 {
+                        let r = if reduced { 3.2 } else { 3.2 * sel };
+                        let d = r * 2.0;
+                        let o = 7.0 - r;
+                        p.rounded(Rect::new(o, o, d, d), r, t.accent.alpha(sel));
+                    }
+                });
+            });
+
+        ui.local_mut(
+            ("provider-hov-flag", key),
+            || false,
+            |v| {
+                *v = response.hovered();
+            },
+        );
+        ui.local_mut(
+            ("provider-prs-flag", key),
+            || false,
+            |v| {
+                *v = response.pressed();
+            },
+        );
+        response
+    }
+}
+
+fn security_picker(ui: &mut Ui<'_>, value: &mut Security, label: &str) {
+    ui.segmented(value)
+        .small()
+        .aria_label(label)
+        .children(|group| {
+            group.item(Security::Tls, "TLS");
+            group.item(Security::StartTls, "STARTTLS");
+            group.item(Security::None, "无加密");
+        });
+}
+
+fn probe_result_row(ui: &mut Ui<'_>, proto: &str, ok: bool, detail: &str) {
+    let theme = ui.theme();
+    let (icon, color) = if ok {
+        (IconName::Success, theme.success)
+    } else {
+        (IconName::Error, theme.danger)
+    };
+    ui.row()
+        .w_fill()
+        .px(10)
+        .py(8)
+        .gap(8)
+        .items_center()
+        .bg(theme.surface)
+        .border(1, theme.border)
+        .rounded_md()
+        .children(|ui| {
+            ui.icon(icon).text_color(color);
+            ui.text(proto).font_bold();
+            ui.text(detail).text_sm().muted().truncate();
+        });
+}
+
+fn parse_port(text: &str) -> Option<u16> {
+    let port: u16 = text.trim().parse().ok()?;
+    (port > 0).then_some(port)
+}
+
+fn security_label(s: Security) -> &'static str {
+    match s {
+        Security::Tls => "SSL/TLS",
+        Security::StartTls => "STARTTLS",
+        Security::None => "无加密",
+    }
+}
+
+fn email_placeholder(provider: ProviderId) -> &'static str {
+    match provider {
+        ProviderId::Qq => "example@qq.com",
+        ProviderId::Netease163 => "example@163.com",
+        ProviderId::Netease126 => "example@126.com",
+        ProviderId::Gmail => "example@gmail.com",
+        ProviderId::Outlook => "example@outlook.com",
+        ProviderId::Custom => "name@company.com",
+    }
+}
+
+fn clear_secret(secret: &mut String) {
+    secret.zeroize();
+}
