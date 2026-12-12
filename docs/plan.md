@@ -42,7 +42,7 @@ crates/
 
 | 里程碑 | 内容 |
 |---|---|
-| M0 | 骨架：三栏界面（假数据）、Blitz 阅读区、托盘与后台模式、单实例 |
+| M0 ✅ | 骨架：三栏界面（假数据）、Blitz 阅读区、托盘与后台模式、单实例 |
 | M1 | 账户：添加账户向导（QQ / 163 / 126 / Gmail / Outlook / 自定义预设）、加密凭据、SQLite |
 | M2 | IMAP 同步：文件夹、增量拉信头（UID + UIDVALIDITY）、按需取正文、标记 / 删除 / 移动、IDLE、新邮件提醒 |
 | M3 | 阅读：MIME 解析（含 GBK 等中文编码）、Blitz 正文 + 后备、附件保存、远程图片放行 |
@@ -58,3 +58,12 @@ crates/
 ## 开发环境注意
 
 - 卡巴斯基会把 cargo 新编出的 build script（如 `rustversion` 的 `build-script-build.exe`）误报为 `VHO:Trojan.Win32.Sdum.gen` 并拦截；需把 `D:\Git\mini-mail\target\` 加入排除项。
+
+## E2E 测试（隐藏桌面）
+
+所有界面 E2E 都在 `CreateDesktop` 建的隐藏桌面里跑，不碰用户桌面的焦点与鼠标；E2E 实例设 `MINI_MAIL_NO_NOTIFY=1` 关掉系统通知（通知按用户会话投递，会弹到真桌面）。
+
+- 鼠标点击/滚轮不可用：隐藏桌面上真光标不在窗口里，winit 每次处理 `WM_MOUSEMOVE` 都 `TrackMouseEvent`，系统立即投递 `WM_MOUSELEAVE` 把 CPUI 的指针清空，帧开始时指针为空，点击与滚轮都落空。
+- 点击改走 UI Automation：CPUI 经 AccessKit 暴露无障碍树，按钮、侧栏项（Link）、带角色的控件支持 Invoke，直接落到 `clicked`，与指针无关。自绘的可点击行要用 `ui.add(Widget).aria_role(..).aria_label(..)` 给角色与名称（邮件列表行即如此）。文本框用 ValuePattern.SetValue 输入。
+- 滚动改走键盘：阅读区支持 PageDown / PageUp。投递 `WM_KEYDOWN` 时扩展键（翻页、方向、Home/End 等）必须在 lParam 第 24 位带扩展标志，否则 winit 按扫描码认成小键盘键。
+- CPUI 只给进了命中列表的部件记录矩形：`ui.scroll()` 的 `Response::rect()` 恒为空，要量滚动视口得在外面包一层 `children_with_response` 的容器。

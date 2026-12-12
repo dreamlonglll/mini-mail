@@ -2234,6 +2234,7 @@ dependencies = [
  "log",
  "mail-core",
  "mail-html",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

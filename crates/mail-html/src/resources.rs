@@ -148,6 +148,9 @@ mod tests {
 
     #[test]
     fn data_url_decodes_base64() {
-        assert_eq!(decode_data_url("data:text/plain;base64,5L2g5aW9").unwrap(), "你好".as_bytes());
+        assert_eq!(
+            decode_data_url("data:text/plain;base64,5L2g5aW9").unwrap(),
+            "你好".as_bytes()
+        );
     }
 }

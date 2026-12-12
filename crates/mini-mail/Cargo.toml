@@ -21,3 +21,12 @@ anyhow.workspace = true
 chrono.workspace = true
 log.workspace = true
 env_logger.workspace = true
+
+# 打开链接（ShellExecuteW）与开机自启（HKCU\…\Run）。与 cpui 用同一个版本，不多拉 crate。
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

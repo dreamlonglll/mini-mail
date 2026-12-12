@@ -100,7 +100,11 @@ fn logo_png() -> Vec<u8> {
         for x in 0..size {
             let (dx, dy) = (x as f32 - 19.5, y as f32 - 19.5);
             let inside = dx * dx + dy * dy < 18.0 * 18.0;
-            rgba.extend_from_slice(if inside { &[250, 204, 21, 255] } else { &[255, 255, 255, 0] });
+            rgba.extend_from_slice(if inside {
+                &[250, 204, 21, 255]
+            } else {
+                &[255, 255, 255, 0]
+            });
         }
     }
     let mut out = Vec::new();

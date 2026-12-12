@@ -120,7 +120,12 @@ impl Document {
                 BlockKind::Image { alt, .. } => alt.clone(),
                 BlockKind::Table(rows) => rows
                     .iter()
-                    .map(|row| row.iter().map(|c| spans_text(c)).collect::<Vec<_>>().join("\t"))
+                    .map(|row| {
+                        row.iter()
+                            .map(|c| spans_text(c))
+                            .collect::<Vec<_>>()
+                            .join("\t")
+                    })
                     .collect::<Vec<_>>()
                     .join("\n"),
             };
