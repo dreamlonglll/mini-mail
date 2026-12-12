@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
+use crate::imap::RemoteFolder;
 use crate::model::{
     Account, AccountId, Address, Attachment, AuthMethod, Flags, Folder, FolderId, FolderRole,
     MessageBody, MessageId, MessageSummary, OAuthProvider, Security, ServerConfig,
@@ -179,6 +180,23 @@ impl Store {
         let rows = stmt.query_map([], map_account)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .context("读取账户列表失败")
+    }
+
+    /// 按 id 读取单个账户。
+    pub fn account(&self, id: AccountId) -> Result<Option<Account>> {
+        self.conn
+            .query_row(
+                "SELECT id, display_name, email, login,
+                        imap_host, imap_port, imap_security,
+                        smtp_host, smtp_port, smtp_security,
+                        auth_method, signature
+                   FROM accounts
+                  WHERE id = ?1",
+                [id],
+                map_account,
+            )
+            .optional()
+            .context("读取账户失败")
     }
 
     /// 新增账户，并预建标准初始文件夹（收件箱、草稿箱、已发送、垃圾邮件、已删除）。
@@ -438,6 +456,104 @@ impl Store {
         }))
     }
 
+    /// 更新指定文件夹的 `UIDVALIDITY` / `UIDNEXT`；若 `UIDVALIDITY` 发生变化则清空旧缓存邮件并返回 `true`。
+    pub fn update_folder_sync_state(
+        &mut self,
+        folder_id: FolderId,
+        uidvalidity: Option<u32>,
+        uidnext: Option<u32>,
+    ) -> Result<bool> {
+        let tx = self.conn.transaction()?;
+        let old_uv: Option<u32> = tx
+            .query_row(
+                "SELECT uidvalidity FROM folders WHERE id = ?1",
+                [folder_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let mut invalidated = false;
+        if let (Some(old), Some(new)) = (old_uv, uidvalidity)
+            && old != new
+        {
+            tx.execute("DELETE FROM messages WHERE folder_id = ?1", [folder_id])?;
+            invalidated = true;
+        }
+        tx.execute(
+            "UPDATE folders
+                SET uidvalidity = COALESCE(?1, uidvalidity),
+                    uidnext = COALESCE(?2, uidnext)
+              WHERE id = ?3",
+            params![uidvalidity, uidnext, folder_id],
+        )?;
+        if invalidated {
+            recount_folder_tx(&tx, folder_id)?;
+        }
+        tx.commit()?;
+        Ok(invalidated)
+    }
+
+    /// 用服务器 `LIST` 返回的完整文件夹清单对齐本地文件夹：新增/更新远端存在的，移除已不存在的占位或远端已删文件夹。
+    pub fn reconcile_folders(
+        &mut self,
+        account_id: AccountId,
+        remote: &[RemoteFolder],
+    ) -> Result<Vec<Folder>> {
+        if remote.is_empty() {
+            return self.folders_of(account_id);
+        }
+        let tx = self.conn.transaction()?;
+        let remote_paths: std::collections::HashSet<&str> =
+            remote.iter().map(|f| f.path.as_str()).collect();
+
+        for rf in remote {
+            let delimiter = rf.delimiter.map(|c| c.to_string());
+            let existing: Option<FolderId> = tx
+                .query_row(
+                    "SELECT id FROM folders WHERE account_id = ?1 AND path = ?2",
+                    params![account_id, &rf.path],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match existing {
+                Some(id) => {
+                    tx.execute(
+                        "UPDATE folders SET delimiter = ?1, role = ?2, selectable = ?3 WHERE id = ?4",
+                        params![delimiter, role_to_str(rf.role), i64::from(rf.selectable), id],
+                    )?;
+                }
+                None => {
+                    tx.execute(
+                        "INSERT INTO folders (account_id, path, delimiter, role, selectable)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![
+                            account_id,
+                            &rf.path,
+                            delimiter,
+                            role_to_str(rf.role),
+                            i64::from(rf.selectable),
+                        ],
+                    )?;
+                }
+            }
+        }
+
+        let local_paths: Vec<(FolderId, String)> = {
+            let mut stmt = tx.prepare("SELECT id, path FROM folders WHERE account_id = ?1")?;
+            let result = stmt
+                .query_map([account_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>();
+            result?
+        };
+        for (id, path) in local_paths {
+            if !remote_paths.contains(path.as_str()) {
+                tx.execute("DELETE FROM folders WHERE id = ?1", [id])?;
+            }
+        }
+        tx.commit()?;
+        self.folders_of(account_id)
+    }
+
     /// 全部账户收件箱里的未读邮件总数。
     pub fn inbox_unread(&self) -> Result<u32> {
         let unread: u32 = self.conn.query_row(
@@ -611,6 +727,143 @@ impl Store {
             "UPDATE messages SET has_attachments = ?1 WHERE id = ?2",
             params![i64::from(!body.attachments.is_empty()), id],
         )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 检查本地是否已缓存该邮件正文。
+    pub fn has_body(&self, id: MessageId) -> Result<bool> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM message_bodies WHERE message_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// 更新邮件列表预览文本（正文首次下载后补充）。
+    pub fn update_preview(&mut self, id: MessageId, preview: &str) -> Result<()> {
+        if preview.is_empty() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "UPDATE messages SET preview = ?1 WHERE id = ?2 AND (preview = '' OR preview IS NULL)",
+            params![preview, id],
+        )?;
+        Ok(())
+    }
+
+    /// 按远端同步回来的标记更新 `(folder_id, uid)` 的 flags，返回是否有变更。
+    pub fn sync_flags_batch(
+        &mut self,
+        folder_id: FolderId,
+        updates: &[(u32, Flags)],
+    ) -> Result<bool> {
+        if updates.is_empty() {
+            return Ok(false);
+        }
+        let tx = self.conn.transaction()?;
+        let mut changed = false;
+        for &(uid, flags) in updates {
+            let affected = tx.execute(
+                "UPDATE messages
+                    SET seen = ?1, flagged = ?2, answered = ?3, draft = ?4
+                  WHERE folder_id = ?5 AND uid = ?6
+                    AND (seen != ?1 OR flagged != ?2 OR answered != ?3 OR draft != ?4)",
+                params![
+                    i64::from(flags.seen),
+                    i64::from(flags.flagged),
+                    i64::from(flags.answered),
+                    i64::from(flags.draft),
+                    folder_id,
+                    uid,
+                ],
+            )?;
+            if affected > 0 {
+                changed = true;
+            }
+        }
+        if changed {
+            recount_folder_tx(&tx, folder_id)?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// 清理文件夹中 `uid` 落在 `[min_uid, max_uid]`（`max_uid` 为 `None` 表示不限上限）
+    /// 但远端已不存在（被其他端删除或移走）的本地缓存邮件。
+    pub fn prune_missing_uids(
+        &mut self,
+        folder_id: FolderId,
+        min_uid: u32,
+        max_uid: Option<u32>,
+        live_uids: &[u32],
+    ) -> Result<usize> {
+        let live: std::collections::HashSet<u32> = live_uids.iter().copied().collect();
+        let tx = self.conn.transaction()?;
+        let existing: Vec<(MessageId, u32)> = match max_uid {
+            Some(upper) => {
+                let mut stmt = tx.prepare(
+                    "SELECT id, uid FROM messages WHERE folder_id = ?1 AND uid >= ?2 AND uid <= ?3",
+                )?;
+                let result = stmt
+                    .query_map(params![folder_id, min_uid, upper], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>();
+                result?
+            }
+            None => {
+                let mut stmt =
+                    tx.prepare("SELECT id, uid FROM messages WHERE folder_id = ?1 AND uid >= ?2")?;
+                let result = stmt
+                    .query_map(params![folder_id, min_uid], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>();
+                result?
+            }
+        };
+        let mut removed = 0usize;
+        for (id, uid) in existing {
+            if !live.contains(&uid) {
+                tx.execute("DELETE FROM messages WHERE id = ?1", [id])?;
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            recount_folder_tx(&tx, folder_id)?;
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    /// 将邮件移动到同账户下的另一个文件夹（本地乐观更新，下次同步后按远端 UID 对齐）。
+    pub fn move_message(&mut self, id: MessageId, dest_folder: FolderId) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let current: Option<FolderId> = tx
+            .query_row("SELECT folder_id FROM messages WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let Some(from_folder) = current else {
+            return Ok(());
+        };
+        if from_folder == dest_folder {
+            return Ok(());
+        }
+        let next_uid: u32 = tx.query_row(
+            "SELECT COALESCE(MAX(uid), 0) + 1 FROM messages WHERE folder_id = ?1",
+            [dest_folder],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "UPDATE messages SET folder_id = ?1, uid = ?2 WHERE id = ?3",
+            params![dest_folder, next_uid, id],
+        )?;
+        recount_folder_tx(&tx, from_folder)?;
+        recount_folder_tx(&tx, dest_folder)?;
         tx.commit()?;
         Ok(())
     }

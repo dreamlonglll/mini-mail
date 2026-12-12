@@ -7,16 +7,22 @@
 //! - 普通模式读写 `dirs::data_dir()/mini-mail`（可用 `MINI_MAIL_DATA_DIR` 覆盖）；
 //! - `--demo` 参数或欢迎页“体验演示邮箱”使用内存 SQLite 与内存凭据，不碰磁盘上的真实数据。
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use cpui::accesskit::Role;
-use cpui::{App, AppControl, Color, Frame, IconName, Keymap, Options, Rect, Sizing, Ui, Window};
+use cpui::{
+    App, AppControl, Color, Frame, IconName, Keymap, Options, Rect, Sizing, Ui, Waker, Window,
+};
 use cpui_desktop::{SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
 use cpui_notify::{Notification, Notifications};
 use mail_core::model::{
     Account, AccountId, Folder, FolderId, FolderRole, MessageId, MessageSummary,
 };
 use mail_core::store::{Store, default_data_dir};
+use mail_core::sync::{AccountSyncState, SyncEngine, SyncEvent};
 use mail_core::vault::Vault;
 
 use crate::body::{BODY_TAG, BodyView};
@@ -77,6 +83,7 @@ enum ReaderAction {
     Reply,
     ReplyAll,
     Forward,
+    MoveTo(FolderId),
     ToggleFlag,
     Delete,
     MarkUnread,
@@ -87,10 +94,12 @@ pub struct MailApp {
     /// 以 `--background` 启动（开机自启）：只出托盘图标，不开窗口。
     start_hidden: bool,
     started: bool,
+    waker: Option<Waker>,
     tray: Option<Tray>,
-    /// 托盘上一次显示的（未读数，是否开机自启），变了才重设图标与菜单。
-    tray_state: Option<(u32, bool)>,
+    /// 托盘上一次显示的（未读数，是否开机自启，是否暂停提醒），变了才重设图标与菜单。
+    tray_state: Option<(u32, bool, bool)>,
     notifications: Option<Notifications>,
+    mute_until: Option<Instant>,
     close_hint_shown: bool,
     quit_requested: bool,
     reduced_motion: bool,
@@ -99,6 +108,10 @@ pub struct MailApp {
     demo_mode: bool,
     store: Store,
     vault: Vault,
+    sync_engine: Option<SyncEngine>,
+    account_states: HashMap<AccountId, AccountSyncState>,
+    loading_bodies: HashSet<MessageId>,
+    body_errors: HashMap<MessageId, String>,
 
     /// 内存快照：界面按帧直接读，变更时从 `store` 同步刷新，避免 60fps 动效期间碰磁盘。
     accounts: Vec<Account>,
@@ -141,9 +154,11 @@ impl MailApp {
             instance,
             start_hidden,
             started: false,
+            waker: None,
             tray: None,
             tray_state: None,
             notifications: None,
+            mute_until: None,
             close_hint_shown: false,
             quit_requested: false,
             reduced_motion: platform::prefers_reduced_motion(),
@@ -151,6 +166,10 @@ impl MailApp {
             demo_mode: actual_demo,
             store,
             vault,
+            sync_engine: None,
+            account_states: HashMap::new(),
+            loading_bodies: HashSet::new(),
+            body_errors: HashMap::new(),
             accounts: Vec::new(),
             folders: Vec::new(),
             list: Vec::new(),
@@ -237,6 +256,78 @@ impl MailApp {
             .or_else(|| self.store.message(id).ok().flatten())
     }
 
+    fn ensure_sync_engine(&mut self) {
+        if self.demo_mode || self.sync_engine.is_some() {
+            return;
+        }
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        match SyncEngine::start(&self.data_dir, Arc::new(move || waker.wake())) {
+            Ok(engine) => self.sync_engine = Some(engine),
+            Err(error) => log::error!("启动 IMAP 后台同步引擎失败：{error}"),
+        }
+    }
+
+    fn drain_sync_events(&mut self) {
+        let events = match &self.sync_engine {
+            Some(engine) => engine.drain_events(),
+            None => return,
+        };
+        if events.is_empty() {
+            return;
+        }
+        let mut need_snapshot = false;
+        let mut need_list = false;
+        let mut new_mail_ids = Vec::new();
+
+        for event in events {
+            match event {
+                SyncEvent::AccountState { account_id, state } => {
+                    self.account_states.insert(account_id, state);
+                }
+                SyncEvent::FoldersUpdated { .. } => {
+                    need_snapshot = true;
+                    need_list = true;
+                }
+                SyncEvent::MessagesUpdated { folder_id, .. } => {
+                    need_snapshot = true;
+                    if self.folder == Some(folder_id) {
+                        need_list = true;
+                    }
+                }
+                SyncEvent::BodyReady { message_id } => {
+                    self.loading_bodies.remove(&message_id);
+                    self.body_errors.remove(&message_id);
+                    if self.selected == Some(message_id) {
+                        self.body = None;
+                        self.body_rect = None;
+                    }
+                }
+                SyncEvent::BodyFailed { message_id, error } => {
+                    self.loading_bodies.remove(&message_id);
+                    self.body_errors.insert(message_id, error);
+                }
+                SyncEvent::NewMail { message_ids, .. } => {
+                    need_snapshot = true;
+                    need_list = true;
+                    new_mail_ids.extend(message_ids);
+                }
+            }
+        }
+
+        if need_snapshot {
+            self.refresh_snapshot();
+            self.pick_default_folder();
+        }
+        if need_list {
+            self.reload_list();
+        }
+        if !new_mail_ids.is_empty() {
+            self.notify_batch(&new_mail_ids);
+        }
+    }
+
     fn select_folder(&mut self, folder: FolderId) {
         self.folder = Some(folder);
         self.selected = None;
@@ -244,9 +335,18 @@ impl MailApp {
         self.body_rect = None;
         self.reset_reader_scroll = true;
         self.reload_list();
+        if !self.demo_mode
+            && let Some(f) = self.folder_by_id(folder)
+            && f.selectable
+            && let Some(engine) = &self.sync_engine
+        {
+            engine.sync_folder(f.account_id, f.id);
+        }
     }
 
     fn select_message(&mut self, id: MessageId) {
+        let info = self.message_by_id(id);
+        let was_unseen = info.as_ref().is_some_and(|m| !m.flags.seen);
         if self.selected != Some(id) {
             self.selected = Some(id);
             self.body = None;
@@ -256,6 +356,21 @@ impl MailApp {
         if let Err(e) = self.store.set_seen(id, true) {
             log::warn!("标记已读失败：{e}");
         }
+        if !self.demo_mode
+            && let Some(msg) = info
+            && let Some(engine) = &self.sync_engine
+        {
+            if was_unseen {
+                engine.set_seen(msg.account_id, msg.folder_id, msg.uid, true);
+            }
+            if !self.store.has_body(msg.id).unwrap_or(false)
+                && !self.loading_bodies.contains(&msg.id)
+            {
+                self.body_errors.remove(&msg.id);
+                self.loading_bodies.insert(msg.id);
+                engine.fetch_body(msg.account_id, msg.folder_id, msg.id, msg.uid);
+            }
+        }
         self.refresh_snapshot();
         self.reload_list();
     }
@@ -263,6 +378,10 @@ impl MailApp {
     fn enter_demo_mode(&mut self) {
         match demo::store() {
             Ok(store) => {
+                self.sync_engine = None;
+                self.account_states.clear();
+                self.loading_bodies.clear();
+                self.body_errors.clear();
                 self.store = store;
                 self.vault = Vault::in_memory();
                 self.demo_mode = true;
@@ -284,6 +403,9 @@ impl MailApp {
         self.store = store;
         self.vault = vault;
         self.demo_mode = still_demo;
+        self.account_states.clear();
+        self.loading_bodies.clear();
+        self.body_errors.clear();
         self.folder = None;
         self.selected = None;
         self.body = None;
@@ -292,6 +414,10 @@ impl MailApp {
         self.refresh_snapshot();
         self.pick_default_folder();
         self.reload_list();
+        self.ensure_sync_engine();
+        if let Some(engine) = &self.sync_engine {
+            engine.reload_accounts();
+        }
     }
 
     fn save_wizard_account(&mut self, submission: WizardSubmission) -> anyhow::Result<Account> {
@@ -320,18 +446,26 @@ impl MailApp {
         self.body = None;
         self.body_rect = None;
         self.reload_list();
+        self.ensure_sync_engine();
+        if let Some(engine) = &self.sync_engine {
+            engine.reload_accounts();
+        }
         Ok(saved)
     }
 
     fn remove_account(&mut self, id: AccountId) -> anyhow::Result<()> {
         self.store.delete_account(id)?;
         self.vault.remove(id)?;
+        self.account_states.remove(&id);
         self.selected = None;
         self.body = None;
         self.body_rect = None;
         self.refresh_snapshot();
         self.pick_default_folder();
         self.reload_list();
+        if let Some(engine) = &self.sync_engine {
+            engine.reload_accounts();
+        }
         Ok(())
     }
 
@@ -340,7 +474,19 @@ impl MailApp {
         app.open_window(Window::MAIN, main_options());
     }
 
-    /// 立即收取：演示模式下模拟一封新邮件并提醒；真实模式下为 M2 IMAP 同步预留。
+    fn any_syncing(&self) -> bool {
+        !self.demo_mode
+            && self
+                .account_states
+                .values()
+                .any(|s| matches!(s, AccountSyncState::Syncing(_)))
+    }
+
+    fn notifications_muted(&self) -> bool {
+        self.mute_until.is_some_and(|until| Instant::now() < until)
+    }
+
+    /// 立即收取：演示模式下模拟一封新邮件并提醒；真实模式下触发全部账户 IMAP 增量同步。
     fn fetch_now(&mut self) -> Option<String> {
         if self.demo_mode {
             self.incoming += 1;
@@ -348,7 +494,7 @@ impl MailApp {
                 Ok(Some(id)) => {
                     self.refresh_snapshot();
                     self.reload_list();
-                    self.notify_new_mail(id);
+                    self.notify_batch(&[id]);
                     return Some("已收取（演示：模拟了一封新邮件）".into());
                 }
                 Ok(None) => return None,
@@ -361,12 +507,30 @@ impl MailApp {
         if self.accounts.is_empty() {
             return Some("请先添加邮箱账户".into());
         }
-        Some("账户凭据已就绪，IMAP 增量同步与后台收信将在 M2 接入".into())
+        self.ensure_sync_engine();
+        if let Some(engine) = &self.sync_engine {
+            engine.sync_now(None);
+            return Some("正在同步全部账户…".into());
+        }
+        None
     }
 
-    fn notify_new_mail(&self, id: MessageId) {
-        let (Some(notifications), Some(message)) = (&self.notifications, self.message_by_id(id))
-        else {
+    fn notify_batch(&self, ids: &[MessageId]) {
+        if self.notifications_muted() || ids.is_empty() {
+            return;
+        }
+        let Some(notifications) = &self.notifications else {
+            return;
+        };
+        if ids.len() > 1 {
+            let note = Notification::new("mini-mail").body(format!("收到 {} 封新邮件", ids.len()));
+            if let Err(error) = notifications.send("batch-new-mail", note) {
+                log::warn!("发送批量新邮件提醒失败：{error}");
+            }
+            return;
+        }
+        let id = ids[0];
+        let Some(message) = self.message_by_id(id) else {
             return;
         };
         let from = message.from.as_ref().map_or("（无发件人）", |a| a.short());
@@ -386,22 +550,29 @@ impl MailApp {
         let Some(tray) = &self.tray else {
             return;
         };
-        let state = (self.inbox_unread, platform::autostart_enabled());
+        let muted = self.notifications_muted();
+        let state = (self.inbox_unread, platform::autostart_enabled(), muted);
         if self.tray_state == Some(state) {
             return;
         }
         self.tray_state = Some(state);
-        let (unread, autostart) = state;
+        let (unread, autostart, muted) = state;
         tray.set_icon(&icon::app_icon(32, unread > 0));
         tray.set_tooltip(&if unread > 0 {
             format!("mini-mail · {unread} 封未读")
         } else {
             "mini-mail".to_owned()
         });
+        let mute_item = if muted {
+            TrayItem::new("unmute", "恢复新邮件提醒")
+        } else {
+            TrayItem::new("mute-1h", "暂停提醒（1 小时）")
+        };
         tray.set_menu(
             &TrayMenu::new()
                 .item(TrayItem::new("open", "打开 mini-mail"))
                 .item(TrayItem::new("fetch", "立即收取"))
+                .item(mute_item)
                 .separator()
                 .item(TrayItem::new("autostart", "开机自启").checked(autostart))
                 .separator()
@@ -430,6 +601,7 @@ impl App for MailApp {
     fn update(&mut self, app: &mut AppControl<'_>) {
         if !self.started {
             self.started = true;
+            self.waker = Some(app.waker());
             // Toast 按用户会话投递：在隐藏桌面跑 E2E 时也会弹到用户的桌面上，用这个变量关掉。
             let notify = std::env::var_os("MINI_MAIL_NO_NOTIFY").is_none_or(|v| v.is_empty());
             self.notifications = match notify.then(|| Notifications::new("mini-mail", app.waker()))
@@ -454,11 +626,14 @@ impl App for MailApp {
                     None
                 }
             };
+            self.ensure_sync_engine();
             // 没有托盘就没有别的入口，后台启动也得开窗口。
             if !self.start_hidden || self.tray.is_none() {
                 Self::open_main(app);
             }
         }
+
+        self.drain_sync_events();
 
         if let Some(instance) = &self.instance {
             instance.wake_with(app.waker());
@@ -476,6 +651,12 @@ impl App for MailApp {
                     "open" => Self::open_main(app),
                     "fetch" => {
                         let _ = self.fetch_now();
+                    }
+                    "mute-1h" => {
+                        self.mute_until = Some(Instant::now() + Duration::from_secs(3600));
+                    }
+                    "unmute" => {
+                        self.mute_until = None;
                     }
                     "autostart" => {
                         let enable = !platform::autostart_enabled();
@@ -509,6 +690,7 @@ impl App for MailApp {
 
         self.refresh_tray();
         if self.quit_requested {
+            self.sync_engine = None;
             app.quit();
         }
     }
@@ -632,6 +814,7 @@ impl MailApp {
 
     fn toolbar(&mut self, ui: &mut Ui<'_>) {
         let has_accounts = !self.accounts.is_empty();
+        let syncing = self.any_syncing();
         ui.row()
             .w_fill()
             .px(12)
@@ -644,9 +827,10 @@ impl MailApp {
                     .primary()
                     .action(Command::Compose)
                     .disabled(!has_accounts);
-                ui.button("收取")
+                ui.button(if syncing { "同步中…" } else { "收取" })
                     .icon(IconName::Refresh)
                     .outline()
+                    .loading(syncing)
                     .action(Command::Fetch)
                     .disabled(!has_accounts);
                 if ui
@@ -830,29 +1014,61 @@ impl MailApp {
     fn sidebar(&mut self, ui: &mut Ui<'_>) {
         let mut folder = self.folder.unwrap_or(0);
         let mut ask_delete: Option<(AccountId, String)> = None;
+        let mut retry_account: Option<AccountId> = None;
         let mut open_wizard = false;
 
         ui.column().fill().children(|ui| {
             // 不给侧栏铺底色：选中项的高亮就是 theme.muted，铺了同色底就看不出选中了哪个文件夹。
             ui.scroll().fill().p(8).gap(2).children(|ui| {
                 for account in &self.accounts {
+                    let sync_state = self.account_states.get(&account.id).cloned();
                     ui.key(account.id, |ui| {
-                        ui.row().w_fill().items_center().pr(2).children(|ui| {
-                            ui.column().w_fill().children(|ui| {
-                                ui.sidebar_label(&account.email);
+                        ui.row()
+                            .w_fill()
+                            .items_center()
+                            .pr(2)
+                            .gap(4)
+                            .children(|ui| {
+                                ui.column().w_fill().children(|ui| {
+                                    ui.sidebar_label(&account.email);
+                                });
+                                if !self.demo_mode
+                                    && let Some(state) = &sync_state
+                                {
+                                    account_status_dot(ui, account.id, state);
+                                }
+                                if ui
+                                    .button(format!("移除 {}", account.email))
+                                    .icon(IconName::Trash)
+                                    .small()
+                                    .ghost()
+                                    .icon_only()
+                                    .tooltip("移除此账户")
+                                    .clicked()
+                                {
+                                    ask_delete = Some((account.id, account.email.clone()));
+                                }
                             });
-                            if ui
-                                .button(format!("移除 {}", account.email))
-                                .icon(IconName::Trash)
-                                .small()
-                                .ghost()
-                                .icon_only()
-                                .tooltip("移除此账户")
-                                .clicked()
-                            {
-                                ask_delete = Some((account.id, account.email.clone()));
-                            }
-                        });
+                        if !self.demo_mode
+                            && let Some(AccountSyncState::Error(msg)) = &sync_state
+                        {
+                            let t = ui.theme();
+                            ui.row()
+                                .w_fill()
+                                .px(8)
+                                .py(4)
+                                .gap(6)
+                                .items_center()
+                                .bg(t.danger.alpha(0.10))
+                                .rounded_sm()
+                                .children(|ui| {
+                                    ui.text(msg).text_sm().text_color(t.danger).truncate();
+                                    ui.spacer();
+                                    if ui.button("重试").small().link().clicked() {
+                                        retry_account = Some(account.id);
+                                    }
+                                });
+                        }
                         for f in self.folders_of(account.id) {
                             ui.key(f.id, |ui| {
                                 ui.row()
@@ -884,6 +1100,11 @@ impl MailApp {
 
         if Some(folder) != self.folder && folder != 0 {
             self.select_folder(folder);
+        }
+        if let Some(id) = retry_account
+            && let Some(engine) = &self.sync_engine
+        {
+            engine.sync_now(Some(id));
         }
         if let Some(target) = ask_delete {
             self.pending_delete_account = Some(target);
@@ -950,19 +1171,31 @@ impl MailApp {
                 ui.column()
                     .fill()
                     .center()
+                    .gap(8)
                     .opacity(p)
                     .offset(0.0, dy)
                     .children(|ui| {
-                        let text = if self.query.trim().is_empty() {
-                            if self.demo_mode {
+                        let current_syncing = self
+                            .folder
+                            .and_then(|fid| self.folder_by_id(fid))
+                            .and_then(|f| self.account_states.get(&f.account_id))
+                            .and_then(|s| match s {
+                                AccountSyncState::Syncing(stage) => Some(stage.clone()),
+                                _ => None,
+                            });
+                        if let Some(stage) = current_syncing
+                            && self.query.trim().is_empty()
+                        {
+                            ui.spinner();
+                            ui.text(stage).text_sm().muted();
+                        } else {
+                            let text = if self.query.trim().is_empty() {
                                 "这个文件夹是空的"
                             } else {
-                                "暂无本地缓存邮件（IMAP 同步将在 M2 接入）"
-                            }
-                        } else {
-                            "没有匹配的邮件"
-                        };
-                        ui.empty(text);
+                                "没有匹配的邮件"
+                            };
+                            ui.empty(text);
+                        }
                     });
                 return;
             }
@@ -1019,6 +1252,13 @@ impl MailApp {
 
         let mut action = None;
         let mut link = None;
+        let move_targets: Vec<(FolderId, String, IconName)> = self
+            .folders_of(message.account_id)
+            .into_iter()
+            .filter(|f| f.selectable && f.id != message.folder_id)
+            .map(|f| (f.id, f.display_name().to_owned(), folder_icon(f)))
+            .collect();
+
         ui.column().fill().children(|ui| {
             ui.row().w_fill().px(16).py(8).gap(4).children(|ui| {
                 let button = |ui: &mut Ui<'_>, text: &str, icon: IconName| {
@@ -1034,6 +1274,21 @@ impl MailApp {
                     action = Some(ReaderAction::Forward);
                 }
                 ui.spacer();
+                if !move_targets.is_empty() {
+                    let trigger = ui
+                        .button("移动")
+                        .icon(IconName::Folder)
+                        .small()
+                        .ghost()
+                        .response();
+                    ui.dropdown_menu(&trigger).children(|ui| {
+                        for (fid, name, icon) in &move_targets {
+                            if ui.menu_item(name).icon(*icon).clicked() {
+                                action = Some(ReaderAction::MoveTo(*fid));
+                            }
+                        }
+                    });
+                }
                 if button(ui, "标为未读", IconName::Mail) {
                     action = Some(ReaderAction::MarkUnread);
                 }
@@ -1113,15 +1368,40 @@ impl MailApp {
                     .unwrap_or_default();
                 self.open_compose(ui, forward_draft(&message, &text));
             }
+            Some(ReaderAction::MoveTo(dest_id)) => {
+                let dest_name = self
+                    .folder_by_id(dest_id)
+                    .map(|f| f.display_name().to_owned())
+                    .unwrap_or_else(|| "目标文件夹".into());
+                self.move_message(message.id, dest_id);
+                ui.toast(format!("已移动到 {dest_name}"));
+            }
             Some(ReaderAction::ToggleFlag) => {
-                if let Err(e) = self.store.toggle_flagged(message.id) {
-                    log::warn!("切换星标失败：{e}");
+                match self.store.toggle_flagged(message.id) {
+                    Ok(flagged) => {
+                        if !self.demo_mode
+                            && let Some(engine) = &self.sync_engine
+                        {
+                            engine.set_flagged(
+                                message.account_id,
+                                message.folder_id,
+                                message.uid,
+                                flagged,
+                            );
+                        }
+                    }
+                    Err(e) => log::warn!("切换星标失败：{e}"),
                 }
                 self.reload_list();
             }
             Some(ReaderAction::MarkUnread) => {
                 if let Err(e) = self.store.set_seen(message.id, false) {
                     log::warn!("标为未读失败：{e}");
+                }
+                if !self.demo_mode
+                    && let Some(engine) = &self.sync_engine
+                {
+                    engine.set_seen(message.account_id, message.folder_id, message.uid, false);
                 }
                 self.selected = None;
                 self.body = None;
@@ -1204,6 +1484,56 @@ impl MailApp {
 
     /// 正文。返回本帧被点击的链接。
     fn reader_body(&mut self, ui: &mut Ui<'_>, message: &MessageSummary) -> Option<String> {
+        let has_cached_body = self.demo_mode || self.store.has_body(message.id).unwrap_or(false);
+        if !has_cached_body {
+            let mut retry = false;
+            ui.column()
+                .w_fill()
+                .px(20)
+                .py(28)
+                .gap(10)
+                .items_center()
+                .children(|ui| {
+                    if self.loading_bodies.contains(&message.id) {
+                        ui.row().gap(8).items_center().children(|ui| {
+                            ui.spinner();
+                            ui.text("正在从服务器下载正文…").muted();
+                        });
+                    } else if let Some(err) = self.body_errors.get(&message.id) {
+                        ui.alert(format!("正文下载失败：{err}")).danger();
+                        if ui
+                            .button("重试下载")
+                            .icon(IconName::Refresh)
+                            .outline()
+                            .clicked()
+                        {
+                            retry = true;
+                        }
+                    } else {
+                        ui.text("该邮件正文尚未缓存到本地").muted();
+                        if ui
+                            .button("下载正文")
+                            .icon(IconName::Refresh)
+                            .outline()
+                            .clicked()
+                        {
+                            retry = true;
+                        }
+                    }
+                });
+            if retry && let Some(engine) = &self.sync_engine {
+                self.body_errors.remove(&message.id);
+                self.loading_bodies.insert(message.id);
+                engine.fetch_body(
+                    message.account_id,
+                    message.folder_id,
+                    message.id,
+                    message.uid,
+                );
+            }
+            return None;
+        }
+
         let width = ui.available_width().max(200.0);
         let scale = ui.scale_factor();
 
@@ -1227,22 +1557,40 @@ impl MailApp {
         };
         body.ensure_visible(top, bottom);
 
-        let blocked = body.blocked_remote();
-        if blocked > 0 {
-            ui.row().w_fill().px(20).pb(8).children(|ui| {
-                ui.alert(format_args!(
-                    "已拦截 {blocked} 张远程图片，保护你的隐私（加载远程图片将在 M3 实现）"
-                ));
-            });
-        }
+        // 按需正文刚加载完时柔和淡入落位（已缓存时与 reader-message 同帧完成，无二次延迟）。
+        let reveal = motion::enter_on_change(
+            ui,
+            "reader-body-ready",
+            (message.id, true),
+            0.2,
+            motion::standard(),
+            self.reduced_motion,
+        );
+        let dy = motion::settle_offset(4.0, reveal, self.reduced_motion);
 
-        // 宽度用 FILL 跟随容器，而不是把量到的宽度写死：写死的宽度会反过来撑住滚动内容，
-        // 量出来的永远是首帧的窗口宽度（阅读区比它窄时右侧内容被裁掉，也再缩不回去）。
+        let blocked = body.blocked_remote();
         let height = body.height();
+        let revision = body.revision();
         let area = ui
-            .custom_area(BODY_TAG, Sizing::FILL, height)
-            .revision(body.revision())
-            .response();
+            .column()
+            .w_fill()
+            .opacity(reveal)
+            .offset(0.0, dy)
+            .children(|ui| {
+                if blocked > 0 {
+                    ui.row().w_fill().px(20).pb(8).children(|ui| {
+                        ui.alert(format_args!(
+                            "已拦截 {blocked} 张远程图片，保护你的隐私（加载远程图片将在 M3 实现）"
+                        ));
+                    });
+                }
+
+                // 宽度用 FILL 跟随容器，而不是把量到的宽度写死：写死的宽度会反过来撑住滚动内容，
+                // 量出来的永远是首帧的窗口宽度（阅读区比它窄时右侧内容被裁掉，也再缩不回去）。
+                ui.custom_area(BODY_TAG, Sizing::FILL, height)
+                    .revision(revision)
+                    .response()
+            });
         self.body_rect = Some(area.rect());
 
         if area.clicked()
@@ -1267,17 +1615,47 @@ impl MailApp {
         }
     }
 
+    fn move_message(&mut self, id: MessageId, dest_folder: FolderId) {
+        let info = self.message_by_id(id);
+        let next = self.next_after_removal(id);
+        if let Err(e) = self.store.move_message(id, dest_folder) {
+            log::warn!("移动邮件失败：{e}");
+        }
+        if !self.demo_mode
+            && let Some(msg) = info
+            && let Some(engine) = &self.sync_engine
+        {
+            engine.move_message(msg.account_id, msg.folder_id, dest_folder, msg.uid);
+        }
+        self.finish_removal(next);
+    }
+
     fn delete(&mut self, id: MessageId) {
-        let next = (self.list.iter().position(|m| m.id == id))
+        let info = self.message_by_id(id);
+        let next = self.next_after_removal(id);
+        if let Err(e) = self.store.delete_message(id) {
+            log::warn!("删除邮件失败：{e}");
+        }
+        if !self.demo_mode
+            && let Some(msg) = info
+            && let Some(engine) = &self.sync_engine
+        {
+            engine.delete_message(msg.account_id, msg.folder_id, msg.uid);
+        }
+        self.finish_removal(next);
+    }
+
+    fn next_after_removal(&self, id: MessageId) -> Option<MessageId> {
+        (self.list.iter().position(|m| m.id == id))
             .and_then(|i| {
                 self.list
                     .get(i + 1)
                     .or_else(|| i.checked_sub(1).and_then(|j| self.list.get(j)))
             })
-            .map(|m| m.id);
-        if let Err(e) = self.store.delete_message(id) {
-            log::warn!("删除邮件失败：{e}");
-        }
+            .map(|m| m.id)
+    }
+
+    fn finish_removal(&mut self, next: Option<MessageId>) {
         self.refresh_snapshot();
         self.reload_list();
         self.selected = None;
@@ -1525,6 +1903,41 @@ fn message_row(ui: &mut Ui<'_>, m: &MessageSummary, reduced_motion: bool) {
         ui.text(subject).truncate().when(unread, |t| t.font_bold());
         ui.text(&m.preview).text_sm().muted().truncate();
     });
+}
+
+/// 侧栏账户标题右侧的同步状态指示点（绿 = IDLE 在线，蓝 = 同步中，红 = 同步异常）。
+///
+/// 仅在状态切换时做 160ms 平滑色值过渡，稳态 0% CPU（不做持续呼吸闪烁）。
+fn account_status_dot(ui: &mut Ui<'_>, account_id: AccountId, state: &AccountSyncState) {
+    let (target_ok, target_sync, target_err, tip) = match state {
+        AccountSyncState::Idle => (0.0, 0.0, 0.0, String::new()),
+        AccountSyncState::Listening => (1.0, 0.0, 0.0, "实时推送已连接（IMAP IDLE）".to_owned()),
+        AccountSyncState::Syncing(msg) => (0.0, 1.0, 0.0, msg.clone()),
+        AccountSyncState::Error(msg) => (0.0, 0.0, 1.0, format!("同步异常：{msg}")),
+    };
+    let ok = ui.animate_with(("sync-dot-ok", account_id), target_ok, motion::fast());
+    let sync = ui.animate_with(("sync-dot-sync", account_id), target_sync, motion::fast());
+    let err = ui.animate_with(("sync-dot-err", account_id), target_err, motion::fast());
+    let alpha = (ok + sync + err).clamp(0.0, 1.0);
+    if alpha < 0.01 {
+        return;
+    }
+
+    let t = ui.theme();
+    // 按当前权重在 success / accent / danger 间平滑混色。
+    let color = Color {
+        r: (t.success.r * ok + t.accent.r * sync + t.danger.r * err) / alpha,
+        g: (t.success.g * ok + t.accent.g * sync + t.danger.g * err) / alpha,
+        b: (t.success.b * ok + t.accent.b * sync + t.danger.b * err) / alpha,
+        a: alpha,
+    };
+
+    let dot = ui.canvas(10, 10).aria_label(&tip).paint(|p| {
+        p.rounded(Rect::new(1.5, 1.5, 7.0, 7.0), 3.5, color);
+    });
+    if !tip.is_empty() {
+        ui.tooltip_with(&dot, tip);
+    }
 }
 
 fn folder_icon(folder: &Folder) -> IconName {

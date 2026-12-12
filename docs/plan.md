@@ -44,7 +44,7 @@ crates/
 |---|---|
 | M0 ✅ | 骨架：三栏界面（假数据）、Blitz 阅读区、托盘与后台模式、单实例 |
 | M1 ✅ | 账户：添加账户向导（QQ / 163 / 126 / Gmail / Outlook / 自定义预设）、加密凭据（AES-256-GCM + DPAPI `vault.bin`）、SQLite 缓存、异步连接测试、全界面动效令牌与减弱动效 |
-| M2 | IMAP 同步：文件夹、增量拉信头（UID + UIDVALIDITY）、按需取正文、标记 / 删除 / 移动、IDLE、新邮件提醒 |
+| M2 ✅ | IMAP 同步：异步 IMAP4rev1 客户端（TLS/STARTTLS、Modified UTF-7、RFC 2971 ID、RFC 6154 SPECIAL-USE）、MIME/RFC 2047/GBK 解析、文件夹同步、增量拉信头（UID + UIDVALIDITY）、按需取正文、标记 / 删除 / 移动回写、IDLE 推送 + 轮询降级、新邮件批量提醒与托盘暂停提醒 |
 | M3 | 阅读：MIME 解析（含 GBK 等中文编码）、Blitz 正文 + 后备、附件保存、远程图片放行 |
 | M4 | 写信：SMTP、回复 / 全部回复 / 转发、附件、草稿、保存到已发送 |
 | M5 | OAuth2：Gmail、Outlook（浏览器授权 + 回环端口 + PKCE） |
