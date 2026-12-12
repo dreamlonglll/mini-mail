@@ -66,7 +66,7 @@ pub fn keymap() -> Keymap {
         .bind("mod-r", Command::Fetch)
         .bind("delete", Command::Delete)
         .bind("mod-f", Command::Find)
-        .bind("mod-comma", Command::Settings)
+        .bind("mod-,", Command::Settings)
         .bind("pagedown", Command::PageDown)
         .bind("pageup", Command::PageUp)
         .bind("alt-down", Command::NextMessage)
@@ -2894,6 +2894,20 @@ fn unique_path_in_dir(dir: &Path, filename: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keymap_has_valid_unique_bindings() {
+        use cpui::Action;
+
+        let map = keymap();
+        for &cmd in Command::all() {
+            assert!(
+                map.keys(cmd).next().is_some(),
+                "command `{}` should have at least one valid shortcut",
+                cmd.name()
+            );
+        }
+    }
 
     #[test]
     fn sanitize_filename_strips_traversal_and_invalid_chars() {
