@@ -1,0 +1,23 @@
+[package]
+name = "mini-mail"
+description = "用 Rust + CPUI 编写的轻量邮箱客户端"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.96"
+license.workspace = true
+default-run = "mini-mail"
+
+[[bin]]
+name = "mini-mail"
+path = "src/main.rs"
+
+[dependencies]
+cpui.workspace = true
+cpui-desktop.workspace = true
+cpui-notify.workspace = true
+mail-core.workspace = true
+mail-html.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+log.workspace = true
+env_logger.workspace = true

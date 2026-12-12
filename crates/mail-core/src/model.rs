@@ -1,0 +1,239 @@
+//! 邮件内核与界面共用的数据模型。
+//!
+//! 这些类型是 `mail-core` 对外的契约：界面只读它们，不关心它们来自 SQLite 缓存、
+//! IMAP 还是演示数据。
+
+use serde::{Deserialize, Serialize};
+
+/// 本地数据库里账户的主键。
+pub type AccountId = i64;
+/// 本地数据库里文件夹的主键。
+pub type FolderId = i64;
+/// 本地数据库里邮件的主键（不是 IMAP UID，也不是 RFC 5322 的 Message-ID）。
+pub type MessageId = i64;
+
+/// 连接加密方式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum Security {
+    /// 直接 TLS（IMAPS 993 / SMTPS 465）。
+    #[default]
+    Tls,
+    /// 明文连上后用 STARTTLS 升级（IMAP 143 / SMTP 587）。
+    StartTls,
+    /// 不加密。只用于本机测试服务器。
+    None,
+}
+
+/// 一台收信或发信服务器。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerConfig {
+    pub host: String,
+    pub port: u16,
+    pub security: Security,
+}
+
+/// OAuth2 服务商。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OAuthProvider {
+    Google,
+    Microsoft,
+}
+
+/// 登录方式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum AuthMethod {
+    /// 密码或邮箱服务商发放的授权码（QQ、163 等）。
+    #[default]
+    Password,
+    /// 浏览器授权，凭据是 access/refresh token。
+    OAuth2(OAuthProvider),
+}
+
+/// 一个邮箱账户的配置。秘密（密码、token）不在这里，存在加密凭据文件里。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Account {
+    pub id: AccountId,
+    /// 发信时显示的名字。
+    pub display_name: String,
+    /// 邮箱地址。
+    pub email: String,
+    /// 登录用户名，多数服务商与邮箱地址相同。
+    pub login: String,
+    pub imap: ServerConfig,
+    pub smtp: ServerConfig,
+    pub auth: AuthMethod,
+    /// 签名，纯文本。
+    #[serde(default)]
+    pub signature: String,
+}
+
+/// 文件夹的用途，来自 IMAP SPECIAL-USE（RFC 6154）或按名字猜测。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum FolderRole {
+    Inbox,
+    Sent,
+    Drafts,
+    Trash,
+    Junk,
+    Archive,
+    Flagged,
+    #[default]
+    Other,
+}
+
+impl FolderRole {
+    /// 侧栏排序用：收件箱在最前，其他自定义文件夹在最后。
+    pub fn order(self) -> u8 {
+        match self {
+            FolderRole::Inbox => 0,
+            FolderRole::Flagged => 1,
+            FolderRole::Drafts => 2,
+            FolderRole::Sent => 3,
+            FolderRole::Archive => 4,
+            FolderRole::Junk => 5,
+            FolderRole::Trash => 6,
+            FolderRole::Other => 7,
+        }
+    }
+
+    /// 特殊文件夹的中文名。服务器上的名字五花八门（`Sent Messages`、`已发送`、
+    /// `[Gmail]/Sent Mail`），界面统一显示这个名字。
+    pub fn label(self) -> Option<&'static str> {
+        Some(match self {
+            FolderRole::Inbox => "收件箱",
+            FolderRole::Sent => "已发送",
+            FolderRole::Drafts => "草稿箱",
+            FolderRole::Trash => "已删除",
+            FolderRole::Junk => "垃圾邮件",
+            FolderRole::Archive => "归档",
+            FolderRole::Flagged => "星标邮件",
+            FolderRole::Other => return None,
+        })
+    }
+}
+
+/// 一个 IMAP 文件夹（邮箱）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Folder {
+    pub id: FolderId,
+    pub account_id: AccountId,
+    /// 服务器上的完整路径（已从 modified UTF-7 解码），如 `INBOX`、`工作/项目A`。
+    pub path: String,
+    /// 层级分隔符，常见的是 `/` 或 `.`。
+    pub delimiter: Option<char>,
+    pub role: FolderRole,
+    /// 是否能打开（`\Noselect` 的只是层级容器）。
+    pub selectable: bool,
+    pub unread: u32,
+    pub total: u32,
+}
+
+impl Folder {
+    /// 界面上显示的名字：特殊文件夹用统一中文名，其他取路径的最后一段。
+    pub fn display_name(&self) -> &str {
+        if let Some(label) = self.role.label() {
+            return label;
+        }
+        match self.delimiter {
+            Some(d) => self.path.rsplit(d).next().unwrap_or(&self.path),
+            None => &self.path,
+        }
+    }
+
+    /// 嵌套深度：`INBOX` 为 0，`工作/项目A` 为 1。
+    pub fn depth(&self) -> usize {
+        match self.delimiter {
+            Some(d) if self.role == FolderRole::Other => self.path.matches(d).count(),
+            _ => 0,
+        }
+    }
+}
+
+/// 邮件地址。
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub struct Address {
+    pub name: Option<String>,
+    pub email: String,
+}
+
+impl Address {
+    pub fn new(name: impl Into<String>, email: impl Into<String>) -> Address {
+        let name = name.into();
+        Address {
+            name: (!name.trim().is_empty()).then_some(name),
+            email: email.into(),
+        }
+    }
+
+    /// 列表里显示的短名字：有名字用名字，没有用邮箱 `@` 前的部分。
+    pub fn short(&self) -> &str {
+        match &self.name {
+            Some(name) => name,
+            None => self.email.split('@').next().unwrap_or(&self.email),
+        }
+    }
+}
+
+impl std::fmt::Display for Address {
+    /// `张三 <zhang@example.com>`，没有名字时只有地址。
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.name {
+            Some(name) => write!(f, "{name} <{}>", self.email),
+            None => f.write_str(&self.email),
+        }
+    }
+}
+
+/// 邮件标记（IMAP system flags）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub struct Flags {
+    pub seen: bool,
+    pub flagged: bool,
+    pub answered: bool,
+    pub draft: bool,
+}
+
+/// 列表里的一封邮件：信封 + 标记 + 正文预览，不含正文。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageSummary {
+    pub id: MessageId,
+    pub account_id: AccountId,
+    pub folder_id: FolderId,
+    /// IMAP UID，在 (folder, UIDVALIDITY) 内唯一。
+    pub uid: u32,
+    /// RFC 5322 Message-ID（不含尖括号），回复时用于 In-Reply-To。
+    pub message_id: Option<String>,
+    pub subject: String,
+    pub from: Option<Address>,
+    pub to: Vec<Address>,
+    pub cc: Vec<Address>,
+    /// 发信时间，Unix 秒（UTC）。
+    pub date: i64,
+    /// 正文开头的一小段纯文本，列表预览用；正文没下载时为空。
+    pub preview: String,
+    pub flags: Flags,
+    pub has_attachments: bool,
+    /// RFC822.SIZE，字节。
+    pub size: u32,
+}
+
+/// 附件信息。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attachment {
+    /// 在这封邮件的附件里的序号，下载、保存时用。
+    pub index: usize,
+    pub filename: String,
+    pub mime_type: String,
+    pub size: usize,
+    /// `cid:` 引用的内嵌图片带 Content-ID。
+    pub content_id: Option<String>,
+    pub inline: bool,
+}
+
+/// 解析后的正文。
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MessageBody {
+    pub text: Option<String>,
+    pub html: Option<String>,
+    pub attachments: Vec<Attachment>,
+}

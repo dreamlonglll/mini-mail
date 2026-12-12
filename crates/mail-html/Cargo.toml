@@ -1,0 +1,24 @@
+[package]
+name = "mail-html"
+description = "用 Blitz 在 CPU 上渲染 HTML 邮件正文（不依赖界面库）"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.96"
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+log.workspace = true
+blitz-dom = { version = "=0.3.0-beta.7", features = ["floats"] }
+blitz-html = "=0.3.0-beta.7"
+blitz-paint = "=0.3.0-beta.7"
+blitz-traits = "=0.3.0-beta.7"
+# Blitz 的绘制抽象 + 纯 CPU 光栅化后端（不建 GPU 上下文，和 CPUI 的路线一致）
+anyrender = "0.16"
+anyrender_vello_cpu = "0.20"
+# 以下几个都已在 Blitz 的依赖树里，版本对齐，不多拉 crate
+peniko = "0.6"
+data-url = "0.3"
+
+[dev-dependencies]
+png = "0.18"

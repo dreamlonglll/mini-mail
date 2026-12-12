@@ -1,0 +1,47 @@
+# mini-mail：Rust + CPUI 邮箱客户端
+#
+#   crates/mail-core  无界面的邮件内核：模型、本地缓存、凭据、IMAP/SMTP、MIME、HTML 转富文本
+#   crates/mini-mail  CPUI 桌面界面（二进制）
+#
+# 依赖方向铁律：mail-core 绝不依赖 cpui；界面只通过 mail-core 的公开接口取数据。
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+
+[workspace.dependencies]
+# 界面：CPU 渲染的即时模式 UI 框架（https://cpui.io）
+cpui = { version = "0.3.0", features = ["jpeg", "webp"] }
+# 托盘、单实例；系统通知（Windows Toast）
+cpui-desktop = "0.3.0"
+cpui-notify = "0.3.0"
+
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+dirs = "6"
+log = "0.4"
+env_logger = "0.11"
+
+mail-core = { path = "crates/mail-core" }
+mail-html = { path = "crates/mail-html" }
+
+[profile.dev]
+debug = "line-tables-only"
+
+# 依赖用 opt-level 1：CPU 渲染、字形栅格化在 0 级下明显偏慢
+[profile.dev.package."*"]
+opt-level = 1
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
