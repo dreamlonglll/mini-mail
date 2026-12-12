@@ -179,75 +179,101 @@ impl SettingsDialog {
         let mut next = settings.clone();
         let mut next_autostart = autostart;
 
-        ui.form().children(|ui| {
-            ui.field("外观主题").children(|ui| {
-                ui.segmented(&mut next.theme)
-                    .small()
-                    .aria_label("外观主题")
-                    .children(|g| {
-                        g.item(ThemeMode::System, "跟随系统");
-                        g.item(ThemeMode::Light, "浅色");
-                        g.item(ThemeMode::Dark, "深色");
-                    });
-            });
-            ui.field("动效偏好").children(|ui| {
-                ui.segmented(&mut next.motion)
-                    .small()
-                    .aria_label("动效偏好")
-                    .children(|g| {
-                        g.item(MotionPreference::System, "跟随系统");
-                        g.item(MotionPreference::Standard, "标准动效");
-                        g.item(MotionPreference::Reduced, "减弱动效");
-                    });
-            });
-            ui.field("关闭主窗口").children(|ui| {
-                ui.segmented(&mut next.close_to_tray)
-                    .small()
-                    .aria_label("关闭主窗口行为")
-                    .children(|g| {
-                        g.item(true, "最小化到托盘");
-                        g.item(false, "直接退出");
-                    });
-            });
-            ui.field("新邮件通知").children(|ui| {
-                ui.segmented(&mut next.notifications_enabled)
-                    .small()
-                    .aria_label("新邮件桌面通知")
-                    .children(|g| {
-                        g.item(true, "开启通知");
-                        g.item(false, "关闭通知");
-                    });
-            });
-            ui.field("轮询间隔").children(|ui| {
-                ui.column().w_fill().gap(4).children(|ui| {
+        settings_group(ui, |ui| {
+            setting_row(
+                ui,
+                "外观主题",
+                "浅色、深色，或跟随 Windows 设置",
+                |ui| {
+                    ui.segmented(&mut next.theme)
+                        .small()
+                        .aria_label("外观主题")
+                        .children(|g| {
+                            g.item(ThemeMode::System, "跟随系统");
+                            g.item(ThemeMode::Light, "浅色");
+                            g.item(ThemeMode::Dark, "深色");
+                        });
+                },
+            );
+            ui.separator();
+            setting_row(
+                ui,
+                "动效偏好",
+                "减弱动效时去掉位移，只保留淡入淡出",
+                |ui| {
+                    ui.segmented(&mut next.motion)
+                        .small()
+                        .aria_label("动效偏好")
+                        .children(|g| {
+                            g.item(MotionPreference::System, "跟随系统");
+                            g.item(MotionPreference::Standard, "标准");
+                            g.item(MotionPreference::Reduced, "减弱");
+                        });
+                },
+            );
+        });
+        settings_group(ui, |ui| {
+            setting_row(
+                ui,
+                "关闭主窗口",
+                "留在托盘时仍会在后台收信并提醒",
+                |ui| {
+                    ui.segmented(&mut next.close_to_tray)
+                        .small()
+                        .aria_label("关闭主窗口行为")
+                        .children(|g| {
+                            g.item(true, "最小化到托盘");
+                            g.item(false, "直接退出");
+                        });
+                },
+            );
+            ui.separator();
+            setting_row(
+                ui,
+                "新邮件通知",
+                "新邮件到达时弹出系统通知",
+                |ui| {
+                    ui.segmented(&mut next.notifications_enabled)
+                        .small()
+                        .aria_label("新邮件桌面通知")
+                        .children(|g| {
+                            g.item(true, "开启");
+                            g.item(false, "关闭");
+                        });
+                },
+            );
+            ui.separator();
+            setting_row(
+                ui,
+                "轮询间隔",
+                "服务器支持 IMAP IDLE 时实时推送，不支持时按此间隔轮询",
+                |ui| {
                     ui.segmented(&mut next.poll_interval_mins)
                         .small()
                         .aria_label("轮询间隔")
                         .children(|g| {
-                            g.item(1, "1 分钟");
-                            g.item(5, "5 分钟");
-                            g.item(15, "15 分钟");
-                            g.item(30, "30 分钟");
+                            g.item(1, "1 分");
+                            g.item(5, "5 分");
+                            g.item(15, "15 分");
+                            g.item(30, "30 分");
                         });
-                    ui.text("服务器支持 IMAP IDLE 时实时推送，不支持时按此间隔轮询")
-                        .text_sm()
-                        .muted();
-                });
-            });
-            ui.field("开机自启").children(|ui| {
-                ui.column().w_fill().gap(4).children(|ui| {
+                },
+            );
+            ui.separator();
+            setting_row(
+                ui,
+                "开机自启",
+                "写入当前用户启动项，开机后静默启动到托盘，不弹主窗口",
+                |ui| {
                     ui.segmented(&mut next_autostart)
                         .small()
                         .aria_label("开机自启")
                         .children(|g| {
+                            g.item(true, "开启");
                             g.item(false, "关闭");
-                            g.item(true, "开机静默启动到托盘");
                         });
-                    ui.text("写入当前用户启动项（带 --background 参数，不弹主窗口）")
-                        .text_sm()
-                        .muted();
-                });
-            });
+                },
+            );
         });
 
         if next != *settings {
@@ -265,49 +291,57 @@ impl SettingsDialog {
         action: &mut SettingsAction,
     ) {
         let mut next = settings.clone();
-        ui.form().children(|ui| {
-            ui.field("默认阅读视图").children(|ui| {
-                ui.segmented(&mut next.default_plain_text)
-                    .small()
-                    .aria_label("默认阅读视图")
-                    .children(|g| {
-                        g.item(false, "HTML 富文本");
-                        g.item(true, "纯文本安全视图");
-                    });
-            });
+        settings_group(ui, |ui| {
+            setting_row(
+                ui,
+                "默认阅读视图",
+                "纯文本视图不加载任何 HTML 样式、脚本与图片",
+                |ui| {
+                    ui.segmented(&mut next.default_plain_text)
+                        .small()
+                        .aria_label("默认阅读视图")
+                        .children(|g| {
+                            g.item(false, "HTML 富文本");
+                            g.item(true, "纯文本");
+                        });
+                },
+            );
         });
         if next != *settings {
             *action = SettingsAction::UpdateSettings(next);
         }
 
-        ui.separator();
         let success = ui.theme().success;
-        ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.icon(IconName::ShieldCheck).text_color(success);
-            ui.text("远程图片信任发件人").font_bold();
-            ui.spacer();
-            ui.text(format_args!("{} 位", trusted_senders.len()))
-                .text_sm()
-                .muted();
-        });
+        ui.row()
+            .w_fill()
+            .gap(8)
+            .pt(4)
+            .items_center()
+            .children(|ui| {
+                ui.icon(IconName::ShieldCheck).text_color(success);
+                ui.text("远程图片信任发件人").font_semibold();
+                ui.spacer();
+                ui.text(format_args!("{} 位", trusted_senders.len()))
+                    .text_sm()
+                    .muted();
+            });
         if trusted_senders.is_empty() {
             ui.text("尚未信任任何发件人；阅读带远程图片的邮件时，可点击「始终信任此发件人」加入。")
                 .text_sm()
                 .muted();
         } else {
-            let theme = ui.theme();
             let mut remove_email: Option<String> = None;
-            ui.column().w_fill().gap(6).children(|ui| {
-                for sender in trusted_senders {
+            settings_group(ui, |ui| {
+                for (i, sender) in trusted_senders.iter().enumerate() {
                     ui.key(sender.as_str(), |ui| {
+                        if i > 0 {
+                            ui.separator();
+                        }
                         ui.row()
                             .w_fill()
-                            .px(10)
                             .py(6)
                             .gap(8)
                             .items_center()
-                            .bg(theme.muted)
-                            .rounded_sm()
                             .children(|ui| {
                                 ui.text(sender).text_sm().truncate();
                                 ui.spacer();
@@ -454,24 +488,55 @@ fn tab_shortcuts(ui: &mut Ui<'_>) {
             "删除当前选中的邮件（首次移入已删除，再次彻底删除）",
         ),
     ];
-    let theme = ui.theme();
-    ui.column().w_fill().gap(6).children(|ui| {
-        for (keys, desc) in items {
+    settings_group(ui, |ui| {
+        for (i, (keys, desc)) in items.iter().enumerate() {
+            if i > 0 {
+                ui.separator();
+            }
             ui.row()
                 .w_fill()
-                .px(10)
-                .py(6)
+                .py(7)
                 .gap(12)
                 .items_center()
-                .bg(theme.muted)
-                .rounded_sm()
                 .children(|ui| {
                     ui.text(*desc).text_sm();
                     ui.spacer();
-                    ui.badge(*keys);
+                    ui.kbd(*keys);
                 });
         }
     });
+}
+
+/// 一组设置项：浅底圆角卡片，组内各项用细线分隔（Windows 11 / macOS 设置页的版式）。
+fn settings_group(ui: &mut Ui<'_>, content: impl FnOnce(&mut Ui<'_>)) {
+    let t = ui.theme();
+    let bg = t
+        .background
+        .mix(t.muted, if t.is_dark() { 0.5 } else { 0.55 });
+    ui.column()
+        .w_fill()
+        .px(14)
+        .py(4)
+        .rounded(10)
+        .bg(bg)
+        .border(1, t.border)
+        .children(content);
+}
+
+/// 一条设置项：左侧标题 + 一行说明，右侧控件。
+fn setting_row(ui: &mut Ui<'_>, title: &str, hint: &str, control: impl FnOnce(&mut Ui<'_>)) {
+    ui.row()
+        .w_fill()
+        .py(10)
+        .gap(16)
+        .items_center()
+        .children(|ui| {
+            ui.column().w_fill().gap(2).children(|ui| {
+                ui.text(title);
+                ui.text(hint).text_sm().muted();
+            });
+            control(ui);
+        });
 }
 
 fn auth_badge_label(auth: AuthMethod) -> &'static str {

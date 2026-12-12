@@ -285,7 +285,7 @@ impl BodyView {
 /// 返回本帧被点击的链接地址。
 pub fn render_fallback_body(ui: &mut Ui<'_>, doc: &Document) -> Option<String> {
     let mut clicked_link: Option<String> = None;
-    ui.column().w_fill().px(20).py(12).gap(10).children(|ui| {
+    ui.column().w_fill().px(24).py(12).gap(10).children(|ui| {
         if doc.blocks.is_empty() {
             ui.text("（没有正文）").muted();
             return;

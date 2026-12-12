@@ -38,6 +38,21 @@ use crate::{demo, format, icon, motion, platform};
 /// 单实例、托盘、通知共用的应用标识。
 pub const APP_ID: &str = "io.github.dreamlonglll.minimail";
 
+/// 三栏顶部标题栏的统一高度：侧栏、邮件列表、阅读区的首行底边对齐成一条线。
+const PANE_HEADER_H: f32 = 52.0;
+/// 邮件列表行高（含行与行之间 2px 的留白）。
+const MESSAGE_ROW_H: f32 = 84.0;
+/// 阅读区宽度低于它时，工具栏的回复 / 转发也收成纯图标，避免按钮挤出可视范围。
+const READER_COMPACT_W: f32 = 560.0;
+/// 三栏的最小宽度：窗口变窄时按“列表 → 侧栏”的顺序让出空间，阅读区至少保留 READER_MIN_W。
+const SIDEBAR_MIN_W: f32 = 196.0;
+const LIST_MIN_W: f32 = 300.0;
+const READER_MIN_W: f32 = 360.0;
+/// 阅读区正文（Blitz 区域）左右留白；Blitz 自带 16px 页边距，合起来与标题区的 24px 左缘对齐。
+const BODY_GUTTER: f32 = 8.0;
+/// 白底正文“信纸”的圆角半径。
+const BODY_RADIUS: f32 = 8.0;
+
 const DELETE_ACCOUNT_DIALOG: &str = "delete-account";
 const SAVE_ATTACHMENT_DIALOG: &str = "save-attachment";
 const SAVE_ALL_ATTACHMENTS_DIALOG: &str = "save-all-attachments";
@@ -159,6 +174,8 @@ pub struct MailApp {
     /// 上一帧阅读区滚动视口与正文区域在窗口里的位置，用来算该渲染哪几块。
     reader_viewport: Option<Rect>,
     body_rect: Option<Rect>,
+    /// 阅读区底色：绘制正文时用它修圆白底“信纸”的四角（深色主题下才看得出来）。
+    reader_background: Color,
 
     wizard: AccountWizard,
     /// 等待二次确认删除的账户 `(id, email)`。
@@ -228,6 +245,7 @@ impl MailApp {
             pending_save_all: None,
             reader_viewport: None,
             body_rect: None,
+            reader_background: Color::hex(0xffffff),
             wizard: AccountWizard::default(),
             pending_delete_account: None,
             compose: ComposeState::default(),
@@ -836,6 +854,8 @@ impl App for MailApp {
             && let Some(body) = &mut self.body
         {
             body.paint(frame, rect, self.reader_viewport);
+            // HTML 正文总是白底排版；修圆四角，深色主题下像一张浮在面板上的信纸，而不是生硬的白块。
+            frame.round_corners(rect, BODY_RADIUS, self.reader_background);
         }
     }
 }
@@ -907,33 +927,37 @@ impl MailApp {
             self.open_compose(ui, draft);
         }
 
+        // 不再有横跨整窗的工具栏：三栏各自带一条等高（PANE_HEADER_H）的标题栏，底边对齐成一条线；
+        // 写邮件 / 添加账户 / 设置在侧栏，收取与搜索在邮件列表，邮件操作在阅读区。
         ui.column().fill().children(|ui| {
-            self.toolbar(ui);
-            if self.demo_mode {
-                self.demo_banner(ui);
-            }
-            ui.separator();
-
             if self.accounts.is_empty() {
                 self.welcome_empty_state(ui);
             } else {
-                let mut sidebar = self.sidebar_width;
-                let mut list = self.list_width;
+                // 窗口变窄时先收邮件列表、再收侧栏，保证阅读区至少 READER_MIN_W；
+                // 只有用户真的拖动了分隔条才改写记住的宽度，窗口放大后自动恢复原来的比例。
+                let (fit_sidebar, fit_list) =
+                    fit_panes(ui.window_size().0, self.sidebar_width, self.list_width);
+                let mut sidebar = fit_sidebar;
+                let mut list = fit_list;
                 ui.resizable(&mut sidebar)
-                    .min(180)
-                    .max(360)
-                    .min_rest(600)
+                    .min(SIDEBAR_MIN_W)
+                    .max(340)
+                    .min_rest(LIST_MIN_W + READER_MIN_W)
                     .first(|ui| self.sidebar(ui))
                     .second(|ui| {
                         ui.resizable(&mut list)
-                            .min(280)
-                            .max(640)
-                            .min_rest(320)
+                            .min(LIST_MIN_W)
+                            .max(560)
+                            .min_rest(READER_MIN_W)
                             .first(|ui| self.message_list(ui))
                             .second(|ui| self.reader(ui));
                     });
-                self.sidebar_width = sidebar;
-                self.list_width = list;
+                if (sidebar - fit_sidebar).abs() > 0.5 {
+                    self.sidebar_width = sidebar;
+                }
+                if (list - fit_list).abs() > 0.5 {
+                    self.list_width = list;
+                }
             }
         });
 
@@ -1062,72 +1086,57 @@ impl MailApp {
         }
     }
 
-    fn toolbar(&mut self, ui: &mut Ui<'_>) {
+    /// 邮件列表顶部的搜索条：搜索框（内嵌清除按钮）+ “全库”范围切换图标。
+    fn search_bar(&mut self, ui: &mut Ui<'_>) {
         let has_accounts = !self.accounts.is_empty();
-        let syncing = self.any_syncing();
         ui.row()
             .w_fill()
             .px(12)
-            .py(8)
-            .gap(8)
+            .pt(10)
+            .pb(6)
+            .gap(6)
             .items_center()
             .children(|ui| {
-                ui.button("写邮件")
-                    .icon(IconName::Edit)
-                    .primary()
-                    .action(Command::Compose)
-                    .disabled(!has_accounts);
-                ui.button(if syncing { "同步中…" } else { "收取" })
-                    .icon(IconName::Refresh)
-                    .outline()
-                    .loading(syncing)
-                    .action(Command::Fetch)
-                    .disabled(!has_accounts);
-                if ui
-                    .button("添加账户")
-                    .icon(IconName::Plus)
-                    .outline()
-                    .tooltip("添加邮箱账户（支持 QQ / 163 / 126 / Gmail / Outlook / 自定义）")
-                    .clicked()
-                {
-                    self.wizard.open(ui);
-                }
-                ui.spacer();
+                // 清除按钮叠在搜索框右端：输入关键字时 160ms 原地淡入，绝不引起搜索框横向抖动。
+                ui.stack().w_fill().items_center().children(|ui| {
+                    let search = ui
+                        .text_input(&mut self.query)
+                        .placeholder("搜索主题、发件人、正文")
+                        .icon(IconName::Search)
+                        .w_fill()
+                        .disabled(!has_accounts)
+                        .response();
+                    if search.changed() {
+                        self.selected = None;
+                        self.body = None;
+                        self.reload_list();
+                    }
+                    if ui.action(Command::Find) && has_accounts {
+                        ui.focus(&search);
+                    }
 
-                let search = ui
-                    .text_input(&mut self.query)
-                    .placeholder("全文搜索主题、发件人、正文")
-                    .w(260)
-                    .disabled(!has_accounts)
-                    .response();
-                if search.changed() {
-                    self.selected = None;
-                    self.body = None;
-                    self.reload_list();
-                }
-                if ui.action(Command::Find) && has_accounts {
-                    ui.focus(&search);
-                }
-
-                // 固定宽度槽位放清除按钮：输入关键字时 160ms 原地淡入，绝不引起搜索框横向抖动。
-                let has_query = !self.query.is_empty();
-                let clear_alpha = ui.animate_with(
-                    "search-clear-alpha",
-                    if has_query { 1.0 } else { 0.0 },
-                    motion::fast(),
-                );
-                ui.row().w(24).center().children(|ui| {
+                    let has_query = !self.query.is_empty();
+                    let clear_alpha = ui.animate_with(
+                        "search-clear-alpha",
+                        if has_query { 1.0 } else { 0.0 },
+                        motion::fast(),
+                    );
                     if clear_alpha > 0.02 {
-                        let btn = ui.row().opacity(clear_alpha).children(|ui| {
-                            ui.button("清除搜索")
-                                .icon(IconName::Close)
-                                .small()
-                                .ghost()
-                                .icon_only()
-                                .tooltip("清除搜索")
-                                .disabled(!has_query)
-                                .clicked()
-                        });
+                        let btn = ui
+                            .row()
+                            .justify_self_end()
+                            .pr(4)
+                            .opacity(clear_alpha)
+                            .children(|ui| {
+                                ui.button("清除搜索")
+                                    .icon(IconName::Close)
+                                    .small()
+                                    .ghost()
+                                    .icon_only()
+                                    .tooltip("清除搜索")
+                                    .disabled(!has_query)
+                                    .clicked()
+                            });
                         if btn {
                             self.query.clear();
                             self.search_all_folders = false;
@@ -1138,33 +1147,22 @@ impl MailApp {
                     }
                 });
 
-                let scope_btn = if self.search_all_folders {
-                    ui.button("全库")
-                        .small()
+                let scope = ui.button("全库").icon(IconName::Layers).icon_only();
+                let scope = if self.search_all_folders {
+                    scope
                         .primary()
-                        .tooltip("当前搜索范围：全部文件夹（点击切回当前文件夹）")
-                        .disabled(!has_accounts)
-                        .clicked()
+                        .tooltip("搜索范围：全部文件夹（点击切回当前文件夹）")
                 } else {
-                    ui.button("全库")
-                        .small()
+                    scope
                         .outline()
-                        .tooltip("点击切换到全部文件夹全文搜索（FTS5）")
-                        .disabled(!has_accounts)
-                        .clicked()
+                        .tooltip("搜索范围：当前文件夹（点击切换为全部文件夹全文搜索）")
                 };
-                if scope_btn {
+                if scope.disabled(!has_accounts).clicked() {
                     self.search_all_folders = !self.search_all_folders;
                     self.selected = None;
                     self.body = None;
                     self.reload_list();
                 }
-
-                ui.button("设置")
-                    .icon(IconName::Settings)
-                    .outline()
-                    .action(Command::Settings)
-                    .tooltip("应用设置与快捷键 (Ctrl+,)");
             });
     }
 
@@ -1235,8 +1233,8 @@ impl MailApp {
         }
     }
 
-    /// 演示模式横幅：轻柔淡入，提供一键添加真实账户或退出演示。
-    fn demo_banner(&mut self, ui: &mut Ui<'_>) {
+    /// 演示模式提示卡（侧栏底部）：不再占用整行横幅，轻柔淡入上浮，提供一键添加真实账户或退出演示。
+    fn demo_card(&mut self, ui: &mut Ui<'_>) {
         let p = motion::enter_on_change(
             ui,
             "demo-banner",
@@ -1245,36 +1243,54 @@ impl MailApp {
             motion::standard(),
             self.reduced_motion,
         );
-        let dy = motion::settle_offset(-4.0, p, self.reduced_motion);
+        let dy = motion::settle_offset(6.0, p, self.reduced_motion);
         let t = ui.theme();
-        let bg = t.background.mix(t.accent, 0.08);
-        ui.row()
-            .w_fill()
-            .px(14)
-            .py(6)
-            .gap(10)
-            .items_center()
-            .bg(bg)
-            .opacity(p)
-            .offset(0.0, dy)
-            .children(|ui| {
-                ui.icon(IconName::Info).text_color(t.accent);
-                ui.text("当前为演示模式，所有操作仅在内存中运行，不会影响你的真实账户数据。")
-                    .text_sm();
-                ui.spacer();
-                if ui
-                    .button("添加真实账户")
-                    .icon(IconName::Plus)
-                    .small()
-                    .primary()
-                    .clicked()
-                {
-                    self.wizard.open(ui);
-                }
-                if ui.button("退出演示").small().ghost().clicked() {
-                    self.leave_demo_mode();
-                }
-            });
+        let bg = t
+            .background
+            .mix(t.accent, if t.is_dark() { 0.14 } else { 0.07 });
+        let mut add_real = false;
+        let mut leave = false;
+        ui.row().w_fill().px(10).pb(6).children(|ui| {
+            ui.column()
+                .w_fill()
+                .p(10)
+                .gap(6)
+                .rounded(8)
+                .bg(bg)
+                .border(1, t.accent.alpha(0.22))
+                .opacity(p)
+                .offset(0.0, dy)
+                .children(|ui| {
+                    ui.row().w_fill().gap(6).items_center().children(|ui| {
+                        ui.icon(IconName::Info).text_color(t.accent);
+                        ui.text("演示模式").text_sm().font_semibold();
+                    });
+                    ui.text("所有操作仅在内存中运行，不会影响你的真实账户数据。")
+                        .text_sm()
+                        .muted();
+                    // 侧栏被压到最窄时两个按钮自动折成两行，不把卡片撑出侧栏。
+                    ui.flow()
+                        .w_fill()
+                        .gap(6)
+                        .pt(2)
+                        .items_center()
+                        .children(|ui| {
+                            add_real = ui
+                                .button("添加真实账户")
+                                .icon(IconName::Plus)
+                                .small()
+                                .primary()
+                                .clicked();
+                            leave = ui.button("退出演示").small().ghost().clicked();
+                        });
+                });
+        });
+        if add_real {
+            self.wizard.open(ui);
+        }
+        if leave {
+            self.leave_demo_mode();
+        }
     }
 
     /// 首次启动（尚无账户）欢迎页：低频 / 首次体验场景，采用克制的非均匀编排入场。
@@ -1292,7 +1308,22 @@ impl MailApp {
         let ctas = motion::phase(elapsed, 90.0, 190.0, motion::EASE_OUT, reduced);
 
         let t = ui.theme();
-        ui.column().fill().center().p(32).children(|ui| {
+        // 没有账户时没有侧栏，设置入口放在右上角。
+        ui.row()
+            .w_fill()
+            .h(PANE_HEADER_H)
+            .px(12)
+            .items_center()
+            .children(|ui| {
+                ui.spacer();
+                ui.button("设置")
+                    .icon(IconName::Settings)
+                    .ghost()
+                    .icon_only()
+                    .action(Command::Settings)
+                    .tooltip("设置 (Ctrl+,)");
+            });
+        ui.column().fill().center().px(32).pb(PANE_HEADER_H).children(|ui| {
             ui.column()
                 .max_w(460)
                 .gap(14)
@@ -1357,100 +1388,137 @@ impl MailApp {
         });
     }
 
+    /// 侧栏：顶部写邮件、中部账户与文件夹、底部（演示提示卡）+ 添加账户与设置。
+    ///
+    /// 侧栏铺一层很淡的底色和右侧两栏区分开；选中文件夹的高亮（`sidebar_item` 用的是 `theme.muted`）
+    /// 在局部主题里换成强调色淡底，否则铺了底色就看不出选中了哪个文件夹。
     fn sidebar(&mut self, ui: &mut Ui<'_>) {
         let mut folder = self.folder.unwrap_or(0);
         let mut ask_delete: Option<(AccountId, String)> = None;
-        let mut retry_account: Option<AccountId> = None;
+        let mut sync_account: Option<AccountId> = None;
         let mut open_wizard = false;
+        let has_accounts = !self.accounts.is_empty();
 
-        ui.column().fill().children(|ui| {
-            // 不给侧栏铺底色：选中项的高亮就是 theme.muted，铺了同色底就看不出选中了哪个文件夹。
-            ui.scroll().fill().p(8).gap(2).children(|ui| {
-                for account in &self.accounts {
-                    let sync_state = self.account_states.get(&account.id).cloned();
-                    ui.key(account.id, |ui| {
-                        ui.row()
-                            .w_fill()
-                            .items_center()
-                            .pr(2)
-                            .gap(4)
-                            .children(|ui| {
-                                ui.column().w_fill().children(|ui| {
-                                    ui.sidebar_label(&account.email);
-                                });
-                                if !self.demo_mode
-                                    && let Some(state) = &sync_state
-                                {
-                                    account_status_dot(ui, account.id, state);
-                                }
-                                if ui
-                                    .button(format!("移除 {}", account.email))
-                                    .icon(IconName::Trash)
-                                    .small()
-                                    .ghost()
-                                    .icon_only()
-                                    .tooltip("移除此账户")
-                                    .clicked()
-                                {
+        let t = ui.theme();
+        let pane_bg = sidebar_background(&t);
+        let mut local = t;
+        local.muted = pane_bg.mix(t.accent, if t.is_dark() { 0.24 } else { 0.12 });
+
+        ui.column().fill().bg(pane_bg).children(|ui| {
+            ui.row()
+                .w_fill()
+                .h(PANE_HEADER_H)
+                .px(12)
+                .items_center()
+                .children(|ui| {
+                    ui.button("写邮件")
+                        .icon(IconName::Edit)
+                        .primary()
+                        .w_fill()
+                        .action(Command::Compose)
+                        .disabled(!has_accounts)
+                        .tooltip("写一封新邮件 (Ctrl+N)");
+                });
+
+            ui.with_theme(local, |ui| {
+                ui.scroll().fill().px(8).pb(8).gap(1).children(|ui| {
+                    for account in &self.accounts {
+                        let sync_state = self.account_states.get(&account.id).cloned();
+                        ui.key(account.id, |ui| {
+                            let action = account_header(
+                                ui,
+                                account,
+                                (!self.demo_mode).then_some(sync_state.as_ref()).flatten(),
+                            );
+                            match action {
+                                Some(AccountMenu::Sync) => sync_account = Some(account.id),
+                                Some(AccountMenu::Remove) => {
                                     ask_delete = Some((account.id, account.email.clone()));
                                 }
-                            });
-                        if !self.demo_mode
-                            && let Some(AccountSyncState::Error(msg)) = &sync_state
-                        {
-                            let t = ui.theme();
-                            ui.row()
-                                .w_fill()
-                                .px(8)
-                                .py(4)
-                                .gap(6)
-                                .items_center()
-                                .bg(t.danger.alpha(0.10))
-                                .rounded_sm()
-                                .children(|ui| {
-                                    ui.text(msg).text_sm().text_color(t.danger).truncate();
-                                    ui.spacer();
-                                    if ui.button("重试").small().link().clicked() {
-                                        retry_account = Some(account.id);
-                                    }
-                                });
-                        }
-                        for f in self.folders_of(account.id) {
-                            ui.key(f.id, |ui| {
+                                None => {}
+                            }
+                            if !self.demo_mode
+                                && let Some(AccountSyncState::Error(msg)) = &sync_state
+                            {
+                                let t = ui.theme();
                                 ui.row()
                                     .w_fill()
-                                    .pl(f.depth() as f32 * 14.0)
+                                    .px(8)
+                                    .py(4)
+                                    .mb(2)
+                                    .gap(6)
+                                    .items_center()
+                                    .bg(t.danger.alpha(0.10))
+                                    .rounded_sm()
                                     .children(|ui| {
-                                        ui.sidebar_item(&mut folder, f.id, f.display_name())
-                                            .icon(folder_icon(f))
-                                            .when(f.unread > 0, |item| item.badge(f.unread));
+                                        ui.text(msg).text_sm().text_color(t.danger).truncate();
+                                        ui.spacer();
+                                        if ui.button("重试").small().link().clicked() {
+                                            sync_account = Some(account.id);
+                                        }
                                     });
-                            });
-                        }
-                    });
-                }
+                            }
+                            for f in self.folders_of(account.id) {
+                                ui.key(f.id, |ui| {
+                                    ui.row()
+                                        .w_fill()
+                                        .pl(f.depth() as f32 * 14.0)
+                                        .children(|ui| {
+                                            ui.sidebar_item(&mut folder, f.id, f.display_name())
+                                                .icon(folder_icon(f))
+                                                .when(f.unread > 0, |item| item.badge(f.unread));
+                                        });
+                                });
+                            }
+                        });
+                    }
+                });
             });
+
+            if self.demo_mode {
+                self.demo_card(ui);
+            }
             ui.separator();
-            ui.row().w_fill().p(8).children(|ui| {
-                if ui
-                    .button("添加账户")
-                    .icon(IconName::Plus)
-                    .ghost()
-                    .w_fill()
-                    .clicked()
-                {
-                    open_wizard = true;
-                }
-            });
+            ui.row()
+                .w_fill()
+                .px(8)
+                .py(6)
+                .gap(4)
+                .items_center()
+                .children(|ui| {
+                    if ui
+                        .button("添加账户")
+                        .icon(IconName::Plus)
+                        .ghost()
+                        .tooltip("添加邮箱账户（支持 QQ / 163 / 126 / Gmail / Outlook / 自定义）")
+                        .clicked()
+                    {
+                        open_wizard = true;
+                    }
+                    ui.spacer();
+                    ui.button("设置")
+                        .icon(IconName::Settings)
+                        .ghost()
+                        .icon_only()
+                        .action(Command::Settings)
+                        .tooltip("设置 (Ctrl+,)");
+                });
         });
 
         if Some(folder) != self.folder && folder != 0 {
             self.select_folder(folder);
         }
-        if let Some(id) = retry_account
-            && let Some(engine) = &self.sync_engine
-        {
-            engine.sync_now(Some(id));
+        if let Some(id) = sync_account {
+            if self.demo_mode {
+                if let Some(msg) = self.fetch_now() {
+                    ui.toast(msg);
+                }
+            } else {
+                self.ensure_sync_engine();
+                if let Some(engine) = &self.sync_engine {
+                    engine.sync_now(Some(id));
+                }
+            }
         }
         if let Some(target) = ask_delete {
             self.pending_delete_account = Some(target);
@@ -1497,16 +1565,43 @@ impl MailApp {
         };
         let mut clicked = None;
         let reduced = self.reduced_motion;
+        let has_accounts = !self.accounts.is_empty();
+        let syncing = self.any_syncing();
+        let unread = self.list.iter().filter(|m| !m.flags.seen).count();
+        let subtitle = match (self.list.len(), unread) {
+            (0, _) => "没有邮件".to_owned(),
+            (n, 0) => format!("{n} 封"),
+            (n, u) => format!("{n} 封 · {u} 封未读"),
+        };
 
         ui.column().fill().children(|ui| {
-            ui.row().w_fill().px(14).py(10).gap(8).children(|ui| {
-                ui.heading(&title);
-                ui.spacer();
-                ui.text(format_args!("{} 封", self.list.len()))
-                    .text_sm()
-                    .muted();
-            });
+            ui.row()
+                .w_fill()
+                .h(PANE_HEADER_H)
+                .pl(16)
+                .pr(10)
+                .gap(8)
+                .items_center()
+                .children(|ui| {
+                    ui.column().w_fill().gap(1).children(|ui| {
+                        ui.text(&title).text_size(16).font_semibold().truncate();
+                        ui.text(&subtitle).text_sm().muted().truncate();
+                    });
+                    ui.button(if syncing { "同步中…" } else { "收取" })
+                        .icon(IconName::Refresh)
+                        .ghost()
+                        .icon_only()
+                        .loading(syncing)
+                        .action(Command::Fetch)
+                        .disabled(!has_accounts)
+                        .tooltip(if syncing {
+                            "正在同步…"
+                        } else {
+                            "收取新邮件 (F5)"
+                        });
+                });
             ui.separator();
+            self.search_bar(ui);
             if self.list.is_empty() {
                 let p = motion::enter_on_change(
                     ui,
@@ -1537,13 +1632,17 @@ impl MailApp {
                         {
                             ui.spinner();
                             ui.text(stage).text_sm().muted();
+                        } else if self.query.trim().is_empty() {
+                            ui.empty("这个文件夹是空的").icon(IconName::Inbox);
                         } else {
-                            let text = if self.query.trim().is_empty() {
-                                "这个文件夹是空的"
+                            let hint = if self.search_all_folders {
+                                "换个关键词试试"
                             } else {
-                                "没有匹配的邮件"
+                                "换个关键词，或点搜索框右侧的图标在全部文件夹中搜索"
                             };
-                            ui.empty(text);
+                            ui.empty("没有匹配的邮件")
+                                .icon(IconName::Search)
+                                .description(hint);
                         }
                     });
                 return;
@@ -1552,7 +1651,7 @@ impl MailApp {
             let selected = self.selected;
             // 高频邮件列表绝不做逐行 stagger 入场；行内状态切换（选中/悬停/未读/星标）走 150ms 平滑过渡。
             ui.list(list.len())
-                .row_height(80)
+                .row_height(MESSAGE_ROW_H)
                 .fill()
                 .row_key(|i| list[i].id)
                 .show(|ui, i| {
@@ -1578,6 +1677,7 @@ impl MailApp {
 
     fn reader(&mut self, ui: &mut Ui<'_>) {
         let reduced = self.reduced_motion;
+        self.reader_background = ui.theme().background;
         let Some(message) = self.selected.and_then(|id| self.message_by_id(id)) else {
             let p = motion::enter_on_change(
                 ui,
@@ -1594,7 +1694,9 @@ impl MailApp {
                 .opacity(p)
                 .offset(0.0, dy)
                 .children(|ui| {
-                    ui.empty("选择一封邮件阅读");
+                    ui.empty("选择一封邮件阅读")
+                        .icon(IconName::Mail)
+                        .description("在左侧列表中点选邮件，或用 Alt+↑ / Alt+↓ 切换");
                 });
             return;
         };
@@ -1613,94 +1715,113 @@ impl MailApp {
                 .folder_by_id(message.folder_id)
                 .is_some_and(|f| f.role == FolderRole::Drafts);
 
+        // 阅读区窄时回复 / 转发也收成图标（用上一帧量到的视口宽度判断，首帧按宽版排）。
+        let compact = self
+            .reader_viewport
+            .is_some_and(|r| r.w > 0.0 && r.w < READER_COMPACT_W);
+        let flagged = message.flags.flagged;
+
         ui.column().fill().children(|ui| {
-            ui.row().w_fill().px(16).py(8).gap(4).children(|ui| {
-                let button = |ui: &mut Ui<'_>, text: &str, icon: IconName| {
-                    ui.button(text).icon(icon).small().ghost().clicked()
-                };
-                if is_draft {
-                    if ui
-                        .button("继续编辑草稿")
-                        .icon(IconName::Edit)
-                        .small()
-                        .primary()
-                        .clicked()
-                    {
-                        action = Some(ReaderAction::EditDraft);
-                    }
-                } else {
-                    if button(ui, "回复", IconName::ArrowLeft) {
-                        action = Some(ReaderAction::Reply);
-                    }
-                    if button(ui, "全部回复", IconName::Users) {
-                        action = Some(ReaderAction::ReplyAll);
-                    }
-                    if button(ui, "转发", IconName::ArrowRight) {
-                        action = Some(ReaderAction::Forward);
-                    }
-                }
-                ui.spacer();
-                let view_label = if self.prefer_plain_text {
-                    "网页视图"
-                } else {
-                    "纯文本视图"
-                };
-                if ui
-                    .button(view_label)
-                    .icon(IconName::FileText)
-                    .small()
-                    .ghost()
-                    .icon_only()
-                    .tooltip(if self.prefer_plain_text {
-                        "切换回 HTML 富文本视图"
-                    } else {
-                        "切换为纯文本后备视图"
-                    })
-                    .clicked()
-                {
-                    action = Some(ReaderAction::TogglePlainText);
-                }
-                if ui
-                    .button("复制全文")
-                    .icon(IconName::Copy)
-                    .small()
-                    .ghost()
-                    .icon_only()
-                    .tooltip("复制正文纯文本")
-                    .clicked()
-                {
-                    action = Some(ReaderAction::CopyBody);
-                }
-                if !move_targets.is_empty() {
-                    let trigger = ui
-                        .button("移动")
-                        .icon(IconName::Folder)
-                        .small()
-                        .ghost()
-                        .response();
-                    ui.dropdown_menu(&trigger).children(|ui| {
-                        for (fid, name, icon) in &move_targets {
-                            if ui.menu_item(name).icon(*icon).clicked() {
-                                action = Some(ReaderAction::MoveTo(*fid));
-                            }
+            ui.row()
+                .w_fill()
+                .h(PANE_HEADER_H)
+                .px(12)
+                .gap(2)
+                .items_center()
+                .children(|ui| {
+                    // 主操作：宽时图标 + 文字，窄时只留图标（名称仍作为无障碍名称与提示）。
+                    let primary = |ui: &mut Ui<'_>, text: &str, icon: IconName, tip: &str| {
+                        let b = ui.button(text).icon(icon).ghost();
+                        if compact {
+                            b.icon_only().tooltip(tip).clicked()
+                        } else {
+                            b.tooltip(tip).clicked()
                         }
-                    });
-                }
-                if button(ui, "标为未读", IconName::Mail) {
-                    action = Some(ReaderAction::MarkUnread);
-                }
-                let star = if message.flags.flagged {
-                    "取消星标"
-                } else {
-                    "星标"
-                };
-                if button(ui, star, IconName::Star) {
-                    action = Some(ReaderAction::ToggleFlag);
-                }
-                if button(ui, "删除", IconName::Trash) {
-                    action = Some(ReaderAction::Delete);
-                }
-            });
+                    };
+                    // 次要操作：一律图标按钮，悬停给出说明。
+                    let tool = |ui: &mut Ui<'_>, text: &str, icon: IconName, tip: &str| {
+                        ui.button(text)
+                            .icon(icon)
+                            .ghost()
+                            .icon_only()
+                            .tooltip(tip)
+                            .clicked()
+                    };
+                    if is_draft {
+                        if ui
+                            .button("继续编辑草稿")
+                            .icon(IconName::Edit)
+                            .small()
+                            .primary()
+                            .clicked()
+                        {
+                            action = Some(ReaderAction::EditDraft);
+                        }
+                    } else {
+                        if primary(ui, "回复", IconName::Undo, "回复发件人") {
+                            action = Some(ReaderAction::Reply);
+                        }
+                        if primary(ui, "全部回复", IconName::Users, "回复全部 (Ctrl+Shift+R)")
+                        {
+                            action = Some(ReaderAction::ReplyAll);
+                        }
+                        if primary(ui, "转发", IconName::Redo, "转发这封邮件") {
+                            action = Some(ReaderAction::Forward);
+                        }
+                    }
+                    ui.spacer();
+
+                    let (view_label, view_tip) = if self.prefer_plain_text {
+                        ("网页视图", "切换回 HTML 富文本视图 (Ctrl+L)")
+                    } else {
+                        ("纯文本视图", "切换为纯文本后备视图 (Ctrl+L)")
+                    };
+                    if tool(ui, view_label, IconName::FileText, view_tip) {
+                        action = Some(ReaderAction::TogglePlainText);
+                    }
+                    if tool(ui, "复制全文", IconName::Copy, "复制正文纯文本") {
+                        action = Some(ReaderAction::CopyBody);
+                    }
+                    toolbar_divider(ui);
+                    if !move_targets.is_empty() {
+                        let trigger = ui
+                            .button("移动")
+                            .icon(IconName::FolderOpen)
+                            .ghost()
+                            .icon_only()
+                            .tooltip("移动到文件夹")
+                            .response();
+                        ui.dropdown_menu(&trigger).children(|ui| {
+                            for (fid, name, icon) in &move_targets {
+                                if ui.menu_item(name).icon(*icon).clicked() {
+                                    action = Some(ReaderAction::MoveTo(*fid));
+                                }
+                            }
+                        });
+                    }
+                    if tool(ui, "标为未读", IconName::Mail, "标为未读") {
+                        action = Some(ReaderAction::MarkUnread);
+                    }
+                    // 已加星标时星标按钮用琥珀色（局部主题只换前景色），一眼看出当前状态。
+                    let star_theme = {
+                        let mut th = ui.theme();
+                        if flagged {
+                            th.foreground = star_color(&th);
+                        }
+                        th
+                    };
+                    let (star, star_tip) = if flagged {
+                        ("取消星标", "取消星标")
+                    } else {
+                        ("星标", "加星标")
+                    };
+                    if ui.with_theme(star_theme, |ui| tool(ui, star, IconName::Star, star_tip)) {
+                        action = Some(ReaderAction::ToggleFlag);
+                    }
+                    if tool(ui, "删除", IconName::Trash, "删除 (Delete)") {
+                        action = Some(ReaderAction::Delete);
+                    }
+                });
             ui.separator();
 
             // 切换邮件时，整个阅读内容作为一个容器做 200ms 轻柔落位（起始透明度 0.15 避免快速连切闪白）。
@@ -1861,28 +1982,39 @@ impl MailApp {
         let mut save_all = false;
         ui.column()
             .w_fill()
-            .px(20)
-            .pt(16)
-            .pb(12)
-            .gap(10)
+            .px(24)
+            .pt(20)
+            .pb(16)
+            .gap(14)
             .children(|ui| {
-                ui.heading(if message.subject.is_empty() {
+                let subject = if message.subject.is_empty() {
                     "（无主题）"
                 } else {
                     &message.subject
-                });
-                ui.row().w_fill().gap(10).items_start().children(|ui| {
+                };
+                ui.text(subject).text_size(20).font_semibold().selectable();
+                ui.row().w_fill().gap(12).items_center().children(|ui| {
                     let from = message.from.clone().unwrap_or_default();
-                    ui.avatar(from.short());
-                    ui.column().w_fill().gap(2).children(|ui| {
-                        ui.row().w_fill().gap(8).children(|ui| {
-                            ui.text(from.short()).font_bold();
-                            ui.text(format_args!("<{}>", from.email))
+                    sender_avatar(ui, from.short(), &from.email, 40.0);
+                    ui.column().w_fill().gap(3).children(|ui| {
+                        // 窄阅读区里先截断名字与地址，日期保持完整一行（layout_priority 更高）。
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            ui.text(from.short())
+                                .font_semibold()
+                                .truncate()
+                                .layout_priority(1.0);
+                            ui.text(&from.email).muted().text_sm().truncate();
+                            ui.spacer();
+                            if message.flags.flagged {
+                                let star = star_color(&ui.theme());
+                                ui.icon(IconName::Star).text_color(star);
+                            }
+                            ui.text(format::full_date(message.date))
                                 .muted()
                                 .text_sm()
-                                .truncate();
-                            ui.spacer();
-                            ui.text(format::full_date(message.date)).muted().text_sm();
+                                .tabular_nums(true)
+                                .truncate()
+                                .layout_priority(2.0);
                         });
                         let to: Vec<String> = message.to.iter().map(ToString::to_string).collect();
                         ui.text(format_args!("收件人：{}", to.join("，")))
@@ -1900,14 +2032,13 @@ impl MailApp {
                     });
                 });
                 if !attachments.is_empty() {
-                    ui.flow().w_fill().gap(8).children(|ui| {
+                    ui.flow().w_fill().gap(8).items_center().children(|ui| {
                         for a in &attachments {
                             ui.key(a.index, |ui| {
-                                let label = format!("{}（{}）", a.filename, format::size(a.size));
+                                let label = format!("{} · {}", a.filename, format::size(a.size));
                                 if ui
                                     .button(label)
-                                    .icon(IconName::Paperclip)
-                                    .small()
+                                    .icon(attachment_icon(&a.filename))
                                     .outline()
                                     .tooltip("点击另存为附件")
                                     .clicked()
@@ -1920,8 +2051,8 @@ impl MailApp {
                             && ui
                                 .button("全部保存")
                                 .icon(IconName::Download)
-                                .small()
                                 .ghost()
+                                .tooltip("把全部附件保存到一个文件夹")
                                 .clicked()
                         {
                             save_all = true;
@@ -1929,6 +2060,11 @@ impl MailApp {
                     });
                 }
             });
+        ui.row()
+            .w_fill()
+            .px(24)
+            .pb(14)
+            .children(|ui| ui.separator());
         if let Some((idx, filename)) = save_one {
             let safe = sanitize_filename(&filename);
             self.pending_save_attachment = Some((message.id, idx, safe.clone()));
@@ -1948,7 +2084,7 @@ impl MailApp {
             let mut retry = false;
             ui.column()
                 .w_fill()
-                .px(20)
+                .px(24)
                 .py(28)
                 .gap(10)
                 .items_center()
@@ -1993,7 +2129,8 @@ impl MailApp {
             return None;
         }
 
-        let width = ui.available_width().max(200.0);
+        // 正文左右各留 BODY_GUTTER，加上 Blitz 自带的 16px 页边距，与标题区的 24px 左缘对齐。
+        let width = (ui.available_width() - BODY_GUTTER * 2.0).max(200.0);
         let scale = ui.scale_factor();
         let sender_email = message
             .from
@@ -2081,7 +2218,7 @@ impl MailApp {
             .children(|ui| {
                 let theme = ui.theme();
                 if !use_fallback && !allow_remote && blocked > 0 {
-                    ui.row().w_fill().px(20).pb(8).children(|ui| {
+                    ui.row().w_fill().px(24).pb(8).children(|ui| {
                         ui.row()
                             .w_fill()
                             .px(12)
@@ -2118,7 +2255,7 @@ impl MailApp {
                             });
                     });
                 } else if !use_fallback && sender_trusted && has_remote_images {
-                    ui.row().w_fill().px(20).pb(6).children(|ui| {
+                    ui.row().w_fill().px(24).pb(6).children(|ui| {
                         ui.row()
                             .w_fill()
                             .px(10)
@@ -2146,7 +2283,7 @@ impl MailApp {
                 if shrunk {
                     ui.row()
                         .w_fill()
-                        .px(20)
+                        .px(24)
                         .pb(6)
                         .gap(6)
                         .items_center()
@@ -2161,7 +2298,7 @@ impl MailApp {
 
                 if use_fallback {
                     if blitz_failed {
-                        ui.row().w_fill().px(20).pb(6).children(|ui| {
+                        ui.row().w_fill().px(24).pb(6).children(|ui| {
                             ui.alert("HTML 引擎未能渲染此邮件，已自动切换为安全纯文本视图")
                                 .warning();
                         });
@@ -2172,11 +2309,11 @@ impl MailApp {
                 } else {
                     // 宽度用 FILL 跟随容器，而不是把量到的宽度写死：写死的宽度会反过来撑住滚动内容，
                     // 量出来的永远是首帧的窗口宽度（阅读区比它窄时右侧内容被裁掉，也再缩不回去）。
-                    Some(
+                    Some(ui.row().w_fill().px(BODY_GUTTER).children(|ui| {
                         ui.custom_area(BODY_TAG, Sizing::FILL, height)
                             .revision(revision)
-                            .response(),
-                    )
+                            .response()
+                    }))
                 }
             });
 
@@ -2557,34 +2694,47 @@ impl cpui::Widget for MessageRow<'_> {
             motion::press(),
         );
 
+        // 选中用强调色淡底（比灰底更容易一眼找到当前邮件），悬停用 muted，按下再压暗一点。
+        let selected_bg = t
+            .background
+            .mix(t.accent, if t.is_dark() { 0.20 } else { 0.10 });
         let bg = t
             .background
             .mix(t.muted, hov)
-            .mix(t.secondary, sel)
+            .mix(selected_bg, sel)
             .mix(t.foreground, prs * 0.035);
 
+        // 外层整行（含行间留白）都可点击；内层是带圆角的卡片，四周留 6px / 2px 让选中态浮起来。
         let (_, response) = ui
             .row()
             .w_fill()
             .h_fill()
-            .pl(4)
-            .pr(12)
-            .py(8)
-            .gap(6)
-            .items_start()
-            .bg(bg)
+            .px(6)
+            .py(2)
             .children_with_response(|ui| {
-                // 左侧 3px 圆角选中指示条：在独立 canvas 中绘制，不触发布局抖动。
-                let accent = t.accent;
-                let reduced = self.reduced_motion;
-                ui.canvas(3, 64).paint(|p| {
-                    if sel > 0.01 {
-                        let bar_h = if reduced { 44.0 } else { 14.0 + 30.0 * sel };
-                        let y = (64.0 - bar_h) * 0.5;
-                        p.rounded(Rect::new(0.0, y, 3.0, bar_h), 1.5, accent.alpha(sel));
-                    }
-                });
-                message_row(ui, self.message, reduced);
+                ui.row()
+                    .w_fill()
+                    .h_fill()
+                    .pl(4)
+                    .pr(12)
+                    .py(8)
+                    .gap(6)
+                    .items_start()
+                    .rounded(8)
+                    .bg(bg)
+                    .children(|ui| {
+                        // 左侧 3px 圆角选中指示条：在独立 canvas 中绘制，不触发布局抖动。
+                        let accent = t.accent;
+                        let reduced = self.reduced_motion;
+                        ui.canvas(3, 64).paint(|p| {
+                            if sel > 0.01 {
+                                let bar_h = if reduced { 44.0 } else { 14.0 + 30.0 * sel };
+                                let y = (64.0 - bar_h) * 0.5;
+                                p.rounded(Rect::new(0.0, y, 3.0, bar_h), 1.5, accent.alpha(sel));
+                            }
+                        });
+                        message_row(ui, self.message, reduced);
+                    });
             });
 
         ui.local_mut(
@@ -2617,7 +2767,7 @@ fn row_label(m: &MessageSummary) -> String {
     format!("{unread}{from}，{subject}，{}", format::list_date(m.date))
 }
 
-/// 邮件行的内容：未读圆点 | 发件人、时间 / 主题 / 预览。
+/// 邮件行的内容：未读圆点 | 发件人头像 | 发件人、时间 / 主题 / 预览。
 fn message_row(ui: &mut Ui<'_>, m: &MessageSummary, reduced_motion: bool) {
     let unread = !m.flags.seen;
     let theme = ui.theme();
@@ -2643,10 +2793,14 @@ fn message_row(ui: &mut Ui<'_>, m: &MessageSummary, reduced_motion: bool) {
             });
         }
     });
-    ui.column().w_fill().gap(3).children(|ui| {
-        ui.row().w_fill().gap(6).children(|ui| {
-            let from = m.from.as_ref().map_or("（无发件人）", |a| a.short());
-            ui.text(from).truncate().when(unread, |t| t.font_bold());
+    let from = m.from.as_ref().map_or("（无发件人）", |a| a.short());
+    let from_email = m.from.as_ref().map_or("", |a| a.email.as_str());
+    ui.column().pt(2).children(|ui| {
+        sender_avatar(ui, from, from_email, 32.0);
+    });
+    ui.column().w_fill().gap(3).pl(4).children(|ui| {
+        ui.row().w_fill().gap(6).items_center().children(|ui| {
+            ui.text(from).truncate().when(unread, |t| t.font_semibold());
             ui.spacer();
             if m.has_attachments {
                 ui.icon(IconName::Paperclip)
@@ -2654,16 +2808,23 @@ fn message_row(ui: &mut Ui<'_>, m: &MessageSummary, reduced_motion: bool) {
             }
             if star_t > 0.01 {
                 ui.icon(IconName::Star)
-                    .text_color(Color::hex(0xf59e0b).alpha(star_t));
+                    .text_color(star_color(&theme).alpha(star_t));
             }
-            ui.text(format::list_date(m.date)).text_sm().muted();
+            // 未读邮件的时间用强调色，与左侧未读圆点呼应。
+            let time_color = theme.muted_foreground.mix(accent, unread_t);
+            ui.text(format::list_date(m.date))
+                .text_sm()
+                .tabular_nums(true)
+                .text_color(time_color);
         });
         let subject = if m.subject.is_empty() {
             "（无主题）"
         } else {
             &m.subject
         };
-        ui.text(subject).truncate().when(unread, |t| t.font_bold());
+        ui.text(subject)
+            .truncate()
+            .when(unread, |t| t.font_semibold());
         ui.text(&m.preview).text_sm().muted().truncate();
     });
 }
@@ -2700,6 +2861,175 @@ fn account_status_dot(ui: &mut Ui<'_>, account_id: AccountId, state: &AccountSyn
     });
     if !tip.is_empty() {
         ui.tooltip_with(&dot, tip);
+    }
+}
+
+/// 按窗口宽度算出侧栏与邮件列表这一帧实际用的宽度：放不下时先压邮件列表（到 LIST_MIN_W），
+/// 再压侧栏（到 SIDEBAR_MIN_W），让阅读区尽量保有 READER_MIN_W。
+fn fit_panes(window_w: f32, sidebar: f32, list: f32) -> (f32, f32) {
+    let overflow = sidebar + list + READER_MIN_W - window_w;
+    if overflow <= 0.0 {
+        return (sidebar, list);
+    }
+    let from_list = overflow.min((list - LIST_MIN_W).max(0.0));
+    let from_sidebar = (overflow - from_list).min((sidebar - SIDEBAR_MIN_W).max(0.0));
+    (sidebar - from_sidebar, list - from_list)
+}
+
+/// 侧栏账户分组标题上“更多”菜单里的操作。
+enum AccountMenu {
+    Sync,
+    Remove,
+}
+
+/// 侧栏账户分组标题：彩色首字母头像 + 邮箱 + 同步状态点 + “更多”菜单（立即收取 / 移除账户）。
+///
+/// 移除账户收进菜单，不再在每个账户旁常驻一个垃圾桶图标，侧栏更安静，也不容易误点。
+fn account_header(
+    ui: &mut Ui<'_>,
+    account: &Account,
+    state: Option<&AccountSyncState>,
+) -> Option<AccountMenu> {
+    let mut action = None;
+    let name = if account.display_name.trim().is_empty() {
+        account.email.as_str()
+    } else {
+        account.display_name.as_str()
+    };
+    ui.row()
+        .w_fill()
+        .items_center()
+        .pl(6)
+        .pr(2)
+        .pt(12)
+        .pb(4)
+        .gap(8)
+        .children(|ui| {
+            sender_avatar(ui, name, &account.email, 22.0);
+            ui.column().w_fill().children(|ui| {
+                ui.text(&account.email)
+                    .text_sm()
+                    .font_semibold()
+                    .muted()
+                    .truncate();
+            });
+            if let Some(state) = state {
+                account_status_dot(ui, account.id, state);
+            }
+            let trigger = ui
+                .button(format!("账户操作 {}", account.email))
+                .icon(IconName::More)
+                .small()
+                .ghost()
+                .icon_only()
+                .tooltip("账户操作")
+                .response();
+            ui.dropdown_menu(&trigger).children(|ui| {
+                if ui.menu_item("立即收取").icon(IconName::Refresh).clicked() {
+                    action = Some(AccountMenu::Sync);
+                }
+                ui.menu_separator();
+                if ui
+                    .menu_item("移除账户…")
+                    .icon(IconName::Trash)
+                    .danger()
+                    .clicked()
+                {
+                    action = Some(AccountMenu::Remove);
+                }
+            });
+        });
+    action
+}
+
+/// 侧栏底色：在背景上叠一层很淡的 muted，与右侧两栏区分开。
+fn sidebar_background(t: &cpui::Theme) -> Color {
+    t.background
+        .mix(t.muted, if t.is_dark() { 0.45 } else { 0.6 })
+}
+
+/// 星标的琥珀色（深色主题稍亮一点）。
+fn star_color(t: &cpui::Theme) -> Color {
+    if t.is_dark() {
+        Color::hex(0xfbbf24)
+    } else {
+        Color::hex(0xf59e0b)
+    }
+}
+
+/// 工具栏里分隔两组图标按钮的竖线。
+fn toolbar_divider(ui: &mut Ui<'_>) {
+    let border = ui.theme().border;
+    ui.row().w(1).h(18).mx(6).bg(border).children(|_| {});
+}
+
+/// 头像配色：同一个地址永远是同一种颜色，便于在列表里按颜色认人。
+const AVATAR_HUES: [u32; 8] = [
+    0x2563eb, 0x7c3aed, 0xdb2777, 0xea580c, 0x059669, 0x0891b2, 0x4f46e5, 0xca8a04,
+];
+
+fn avatar_hue(key: &str) -> Color {
+    // FNV-1a：稳定、跨平台一致，不受 HashMap 随机种子影响。
+    let hash = key
+        .trim()
+        .to_lowercase()
+        .bytes()
+        .fold(0x811c_9dc5_u32, |h, b| {
+            (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+        });
+    Color::hex(AVATAR_HUES[hash as usize % AVATAR_HUES.len()])
+}
+
+/// 头像上的字：名字里第一个字母或汉字（英文转大写）；没有就用 `?`。
+fn avatar_initial(name: &str) -> String {
+    name.chars()
+        .find(|c| c.is_alphanumeric())
+        .map_or_else(|| "?".to_owned(), |c| c.to_uppercase().collect())
+}
+
+/// 彩色首字母圆形头像（发件人 / 账户）。颜色由邮箱地址决定，文字取名字首字。
+fn sender_avatar(ui: &mut Ui<'_>, name: &str, key: &str, size: f32) {
+    let t = ui.theme();
+    let hue = avatar_hue(if key.is_empty() { name } else { key });
+    let (bg, fg) = if t.is_dark() {
+        (
+            t.background.mix(hue, 0.34),
+            hue.mix(Color::hex(0xffffff), 0.55),
+        )
+    } else {
+        (
+            t.background.mix(hue, 0.15),
+            hue.mix(Color::hex(0x000000), 0.1),
+        )
+    };
+    ui.row()
+        .size(size, size)
+        .center()
+        .rounded(size / 2.0)
+        .bg(bg)
+        .children(|ui| {
+            ui.text(avatar_initial(name))
+                .text_size((size * 0.44).round().max(11.0))
+                .font_semibold()
+                .text_color(fg);
+        });
+}
+
+/// 按附件扩展名挑一个更贴切的图标。
+fn attachment_icon(filename: &str) -> IconName {
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "heic" => IconName::FileImage,
+        "zip" | "rar" | "7z" | "gz" | "tar" | "xz" => IconName::FileArchive,
+        "mp3" | "wav" | "flac" | "m4a" | "ogg" => IconName::FileAudio,
+        "mp4" | "mov" | "avi" | "mkv" | "webm" => IconName::FileVideo,
+        "pdf" | "doc" | "docx" | "txt" | "md" | "rtf" | "odt" => IconName::FileText,
+        "xls" | "xlsx" | "csv" | "ods" => IconName::FileData,
+        _ => IconName::File,
     }
 }
 
@@ -2892,6 +3222,10 @@ fn unique_path_in_dir(dir: &Path, filename: &str) -> PathBuf {
 }
 
 #[cfg(test)]
+#[path = "snapshot_tests.rs"]
+mod snapshot_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2907,6 +3241,26 @@ mod tests {
                 cmd.name()
             );
         }
+    }
+
+    #[test]
+    fn fit_panes_shrinks_list_then_sidebar() {
+        // 宽窗口：保持用户设定的宽度。
+        assert_eq!(fit_panes(1240.0, 228.0, 380.0), (228.0, 380.0));
+        // 稍窄：只压邮件列表。
+        assert_eq!(fit_panes(940.0, 228.0, 380.0), (228.0, 352.0));
+        // 更窄：列表到底后再压侧栏。
+        assert_eq!(fit_panes(870.0, 228.0, 380.0), (210.0, LIST_MIN_W));
+        // 再窄也不低于两栏的最小宽度。
+        assert_eq!(fit_panes(600.0, 228.0, 380.0), (SIDEBAR_MIN_W, LIST_MIN_W));
+    }
+
+    #[test]
+    fn avatar_initial_and_hue_are_stable() {
+        assert_eq!(avatar_initial("韩梅梅"), "韩");
+        assert_eq!(avatar_initial("\"li lei\" "), "L");
+        assert_eq!(avatar_initial("  "), "?");
+        assert_eq!(avatar_hue("A@Example.com"), avatar_hue("a@example.com "));
     }
 
     #[test]
