@@ -23,11 +23,13 @@ use mail_core::model::{
     Account, AccountId, Folder, FolderId, FolderRole, MessageId, MessageSummary,
 };
 use mail_core::remote_fetch::RemoteImageLoader;
+use mail_core::smtp::{OutgoingAttachment, build_mime_message};
 use mail_core::store::{Store, default_data_dir};
 use mail_core::sync::{AccountSyncState, SyncEngine, SyncEvent};
-use mail_core::vault::Vault;
+use mail_core::vault::{Credential, Vault};
 
 use crate::body::{BODY_TAG, BodyView, render_fallback_body};
+use crate::compose::{ComposeAction, ComposeState, SendOutcome};
 use crate::wizard::{AccountWizard, WizardSubmission};
 use crate::{demo, format, icon, motion, platform};
 
@@ -73,17 +75,9 @@ fn main_options() -> Options {
         .centered()
 }
 
-/// 写信窗口里的草稿。
-#[derive(Default)]
-struct Draft {
-    account_id: Option<AccountId>,
-    to: String,
-    subject: String,
-    body: String,
-}
-
 /// 阅读区工具栏上的操作。
 enum ReaderAction {
+    EditDraft,
     Reply,
     ReplyAll,
     Forward,
@@ -152,7 +146,10 @@ pub struct MailApp {
     /// 等待二次确认删除的账户 `(id, email)`。
     pending_delete_account: Option<(AccountId, String)>,
 
-    draft: Draft,
+    compose: ComposeState,
+    close_compose_requested: bool,
+    /// 发信成功或草稿变更后需要显示在主窗口的提示 `(文案, 是否成功态)`。
+    pending_main_toast: Option<(String, bool)>,
     incoming: u32,
 }
 
@@ -206,7 +203,9 @@ impl MailApp {
             body_rect: None,
             wizard: AccountWizard::default(),
             pending_delete_account: None,
-            draft: Draft::default(),
+            compose: ComposeState::default(),
+            close_compose_requested: false,
+            pending_main_toast: None,
             incoming: 0,
         };
         app.refresh_snapshot();
@@ -657,6 +656,9 @@ impl App for MailApp {
         }
 
         self.drain_sync_events();
+        if let Some(outcome) = self.compose.poll_send() {
+            self.finish_sent_mail(outcome, false);
+        }
 
         if let Some(instance) = &self.instance {
             instance.wake_with(app.waker());
@@ -834,6 +836,13 @@ impl MailApp {
         }
         self.delete_account_dialog(ui);
         self.poll_attachment_dialogs(ui);
+        if let Some((text, ok)) = self.pending_main_toast.take() {
+            if ok {
+                ui.toast(text).success();
+            } else {
+                ui.toast(text);
+            }
+        }
     }
 
     fn ensure_remote_loader(&mut self) -> Option<Arc<RemoteImageLoader>> {
@@ -1376,19 +1385,36 @@ impl MailApp {
             .map(|f| (f.id, f.display_name().to_owned(), folder_icon(f)))
             .collect();
 
+        let is_draft = message.flags.draft
+            || self
+                .folder_by_id(message.folder_id)
+                .is_some_and(|f| f.role == FolderRole::Drafts);
+
         ui.column().fill().children(|ui| {
             ui.row().w_fill().px(16).py(8).gap(4).children(|ui| {
                 let button = |ui: &mut Ui<'_>, text: &str, icon: IconName| {
                     ui.button(text).icon(icon).small().ghost().clicked()
                 };
-                if button(ui, "回复", IconName::ArrowLeft) {
-                    action = Some(ReaderAction::Reply);
-                }
-                if button(ui, "全部回复", IconName::Users) {
-                    action = Some(ReaderAction::ReplyAll);
-                }
-                if button(ui, "转发", IconName::ArrowRight) {
-                    action = Some(ReaderAction::Forward);
+                if is_draft {
+                    if ui
+                        .button("继续编辑草稿")
+                        .icon(IconName::Edit)
+                        .small()
+                        .primary()
+                        .clicked()
+                    {
+                        action = Some(ReaderAction::EditDraft);
+                    }
+                } else {
+                    if button(ui, "回复", IconName::ArrowLeft) {
+                        action = Some(ReaderAction::Reply);
+                    }
+                    if button(ui, "全部回复", IconName::Users) {
+                        action = Some(ReaderAction::ReplyAll);
+                    }
+                    if button(ui, "转发", IconName::ArrowRight) {
+                        action = Some(ReaderAction::Forward);
+                    }
                 }
                 ui.spacer();
                 let view_label = if self.prefer_plain_text {
@@ -1502,19 +1528,38 @@ impl MailApp {
             self.follow_link(ui, &href);
         }
         match action {
+            Some(ReaderAction::EditDraft) => match self.store.load_draft(message.id) {
+                Ok(Some(saved)) => {
+                    self.open_compose(ui, ComposeState::from_saved_draft(saved));
+                }
+                Ok(None) => {
+                    ui.toast("未找到该草稿内容").warning();
+                }
+                Err(err) => {
+                    ui.toast(format!("读取草稿失败：{err}")).danger();
+                }
+            },
             Some(ReaderAction::Reply) => {
-                self.open_compose(ui, reply_draft(&message, false));
+                let full_text = self.current_plain_text(&message);
+                let (self_email, sig) = self.account_email_and_signature(message.account_id);
+                self.open_compose(
+                    ui,
+                    reply_draft(&message, &full_text, &self_email, &sig, false),
+                );
             }
             Some(ReaderAction::ReplyAll) => {
-                self.open_compose(ui, reply_draft(&message, true));
+                let full_text = self.current_plain_text(&message);
+                let (self_email, sig) = self.account_email_and_signature(message.account_id);
+                self.open_compose(
+                    ui,
+                    reply_draft(&message, &full_text, &self_email, &sig, true),
+                );
             }
             Some(ReaderAction::Forward) => {
-                let text = self
-                    .body
-                    .as_ref()
-                    .map(BodyView::plain_text)
-                    .unwrap_or_default();
-                self.open_compose(ui, forward_draft(&message, &text));
+                let full_text = self.current_plain_text(&message);
+                let (_, sig) = self.account_email_and_signature(message.account_id);
+                let attachments = self.forwardable_attachments(message.id);
+                self.open_compose(ui, forward_draft(&message, &full_text, &sig, attachments));
             }
             Some(ReaderAction::TogglePlainText) => {
                 self.prefer_plain_text = !self.prefer_plain_text;
@@ -2021,92 +2066,223 @@ impl MailApp {
         }
     }
 
-    fn new_draft(&self) -> Draft {
+    fn current_plain_text(&self, message: &MessageSummary) -> String {
+        let text = self
+            .body
+            .as_ref()
+            .filter(|b| b.message == message.id)
+            .map(BodyView::plain_text)
+            .unwrap_or_default();
+        if !text.trim().is_empty() {
+            return text;
+        }
+        message.preview.clone()
+    }
+
+    fn account_email_and_signature(&self, account_id: AccountId) -> (String, String) {
+        self.accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .map(|a| (a.email.clone(), a.signature.clone()))
+            .unwrap_or_default()
+    }
+
+    fn forwardable_attachments(&self, message_id: MessageId) -> Vec<OutgoingAttachment> {
+        let metas = self
+            .store
+            .body(message_id)
+            .ok()
+            .flatten()
+            .map(|b| b.attachments)
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for meta in metas
+            .into_iter()
+            .filter(|a| !a.inline || a.content_id.is_none())
+        {
+            if let Ok(Some(data)) = self.store.attachment_data(message_id, meta.index) {
+                out.push(OutgoingAttachment {
+                    filename: data.filename,
+                    mime_type: data.mime_type,
+                    data: data.data,
+                });
+            }
+        }
+        out
+    }
+
+    fn new_draft(&self) -> ComposeState {
         let current_account = self
             .folder
             .and_then(|fid| self.folder_by_id(fid))
             .map(|f| f.account_id)
             .or_else(|| self.accounts.first().map(|a| a.id));
-        Draft {
-            account_id: current_account,
-            ..Draft::default()
-        }
+        let body = current_account
+            .and_then(|id| self.accounts.iter().find(|a| a.id == id))
+            .map(|a| a.signature.trim())
+            .filter(|s| !s.is_empty())
+            .map(|sig| format!("\n\n{sig}"))
+            .unwrap_or_default();
+        let mut state = ComposeState::default();
+        state.account_id = current_account;
+        state.body = body;
+        state
     }
 
-    fn open_compose(&mut self, ui: &mut Ui<'_>, mut draft: Draft) {
+    fn open_compose(&mut self, ui: &mut Ui<'_>, mut draft: ComposeState) {
         if draft.account_id.is_none() {
             draft.account_id = self.new_draft().account_id;
         }
-        self.draft = draft;
+        self.compose = draft;
+        self.close_compose_requested = false;
         let options = Options::new("写邮件")
-            .size(680, 560)
-            .min_size(480, 360)
+            .size(720, 600)
+            .min_size(500, 380)
             .icon(icon::app_icon(64, false))
             .centered();
         ui.open_window(compose_window(), options);
     }
+
+    fn finish_sent_mail(&mut self, outcome: SendOutcome, demo: bool) {
+        if let Err(err) = self.store.record_sent_message(
+            outcome.account_id,
+            &outcome.outgoing,
+            &outcome.message_id_hdr,
+        ) {
+            log::warn!("写入本地已发送失败：{err}");
+        }
+        if let Some(draft_id) = outcome.draft_id {
+            let _ = self.store.delete_draft(draft_id);
+            if self.selected == Some(draft_id) {
+                self.selected = None;
+                self.body = None;
+                self.body_rect = None;
+            }
+        }
+        if let Some(orig_id) = outcome.reply_to_message {
+            let _ = self.store.set_answered(orig_id, true);
+            if !demo
+                && let Some(orig) = self.message_by_id(orig_id)
+                && let Some(engine) = &self.sync_engine
+            {
+                engine.set_answered(orig.account_id, orig.folder_id, orig.uid, true);
+            }
+        }
+        if !demo && let Some(engine) = &self.sync_engine {
+            engine.append_sent(outcome.account_id, outcome.raw_rfc5322);
+        }
+        self.refresh_snapshot();
+        self.reload_list();
+        self.close_compose_requested = true;
+        self.pending_main_toast = Some((
+            if demo {
+                "演示模式：邮件已保存到「已发送」".into()
+            } else {
+                "邮件已发送并保存到「已发送」".into()
+            },
+            true,
+        ));
+    }
 }
 
 // ---------------------------------------------------------------------------
-// 写信窗口（高频入口：打开即直接聚焦输入框，不做入场延迟；发送在 M4 实现）
+// 写信窗口（高频入口：打开即直接聚焦收件人输入框，不做入场延迟）
 // ---------------------------------------------------------------------------
 
 impl MailApp {
     fn compose(&mut self, ui: &mut Ui<'_>) {
-        let title = if self.draft.subject.trim().is_empty() {
-            "写邮件".to_owned()
-        } else {
-            self.draft.subject.clone()
-        };
-        ui.set_title(title);
+        if let Some(outcome) = self.compose.poll_send() {
+            self.finish_sent_mail(outcome, false);
+        }
+        if self.close_compose_requested {
+            self.close_compose_requested = false;
+            ui.close_window();
+            return;
+        }
 
-        let options: Vec<(AccountId, String)> = self
-            .accounts
-            .iter()
-            .map(|a| (a.id, format!("{} <{}>", a.display_name, a.email)))
-            .collect();
-        let mut from_id = self
-            .draft
-            .account_id
-            .filter(|id| options.iter().any(|(k, _)| k == id))
-            .or_else(|| options.first().map(|(k, _)| *k))
-            .unwrap_or(0);
+        let action = self
+            .compose
+            .show(ui, &self.accounts, self.demo_mode, self.reduced_motion);
 
-        ui.column().fill().p(16).gap(10).children(|ui| {
-            ui.form().children(|ui| {
-                ui.field("发件人").children(|ui| {
-                    if options.len() > 1 {
-                        ui.select(&mut from_id, &options).w_fill();
-                    } else if let Some((_, label)) = options.first() {
-                        ui.text(label).muted();
+        match action {
+            ComposeAction::None => {}
+            ComposeAction::SaveDraft => {
+                let fallback = self.accounts.first().map_or(0, |a| a.id);
+                if fallback == 0 {
+                    self.compose.set_error("请先添加邮箱账户再保存草稿");
+                    return;
+                }
+                let saved = self.compose.to_saved_draft(fallback);
+                match self.store.save_draft(&saved) {
+                    Ok(id) => {
+                        self.compose.draft_id = Some(id);
+                        self.compose.clear_error();
+                        self.refresh_snapshot();
+                        self.reload_list();
+                        ui.toast("草稿已保存到「草稿箱」").success();
                     }
-                });
-                ui.field("收件人").children(|ui| {
-                    ui.text_input(&mut self.draft.to)
-                        .placeholder("多个地址用逗号分隔")
-                        .w_fill()
-                        .autofocus();
-                });
-                ui.field("主题").children(|ui| {
-                    ui.text_input(&mut self.draft.subject).w_fill();
-                });
-            });
-            ui.text_input(&mut self.draft.body)
-                .placeholder("正文")
-                .multiline(12)
-                .h_fill();
-            ui.row().w_fill().gap(8).justify_end().children(|ui| {
-                if ui.button("取消").outline().clicked() {
-                    ui.close_window();
+                    Err(err) => {
+                        self.compose.set_error(format!("保存草稿失败：{err}"));
+                    }
                 }
-                if ui.button("发送").icon(IconName::Send).primary().clicked() {
-                    ui.toast("发送功能将在 M4 实现");
+            }
+            ComposeAction::DiscardDraft => {
+                if let Some(id) = self.compose.draft_id.take() {
+                    let _ = self.store.delete_draft(id);
+                    if self.selected == Some(id) {
+                        self.selected = None;
+                        self.body = None;
+                        self.body_rect = None;
+                    }
+                    self.refresh_snapshot();
+                    self.reload_list();
+                    self.pending_main_toast = Some(("草稿已丢弃".into(), false));
                 }
-            });
-        });
+                ui.close_window();
+            }
+            ComposeAction::Send {
+                account_id,
+                outgoing,
+            } => {
+                let outgoing = *outgoing;
+                if self.demo_mode {
+                    match build_mime_message(&outgoing) {
+                        Ok(receipt) => {
+                            let outcome = SendOutcome {
+                                account_id,
+                                outgoing,
+                                message_id_hdr: receipt.message_id,
+                                raw_rfc5322: receipt.raw_rfc5322,
+                                draft_id: self.compose.draft_id,
+                                reply_to_message: self.compose.reply_to_message,
+                            };
+                            self.finish_sent_mail(outcome, true);
+                            self.close_compose_requested = false;
+                            ui.close_window();
+                        }
+                        Err(err) => self.compose.set_error(format!("构造邮件失败：{err}")),
+                    }
+                    return;
+                }
 
-        if from_id != 0 {
-            self.draft.account_id = Some(from_id);
+                let Some(account) = self.accounts.iter().find(|a| a.id == account_id).cloned()
+                else {
+                    self.compose.set_error("未找到所选发件账户");
+                    return;
+                };
+                let secret = match self.vault.get(account.id) {
+                    Some(Credential::Password { secret }) => secret.clone(),
+                    Some(Credential::OAuth2 { access_token, .. }) => access_token.clone(),
+                    None => {
+                        self.compose
+                            .set_error("未找到该账户的发信凭据，请重新添加账户");
+                        return;
+                    }
+                };
+                let waker = self.waker.clone().unwrap_or_else(|| ui.waker());
+                self.compose
+                    .start_smtp_send(account, secret, outgoing, waker);
+            }
         }
     }
 }
@@ -2330,53 +2506,90 @@ fn forward_subject(subject: &str) -> String {
     prefixed(subject, "Fwd:", &["fw:", "fwd:", "转发：", "转发:"])
 }
 
-fn reply_draft(message: &MessageSummary, all: bool) -> Draft {
-    let mut to: Vec<String> = message.from.iter().map(|a| a.email.clone()).collect();
-    if all {
-        to.extend(
-            message
-                .to
-                .iter()
-                .chain(&message.cc)
-                .map(|a| a.email.clone()),
-        );
-        to.dedup();
+fn reply_draft(
+    message: &MessageSummary,
+    full_text: &str,
+    self_email: &str,
+    signature: &str,
+    all: bool,
+) -> ComposeState {
+    let to_list: Vec<String> = message.from.iter().map(|a| a.email.clone()).collect();
+    let self_lower = self_email.trim().to_ascii_lowercase();
+    let mut seen: HashSet<String> = to_list
+        .iter()
+        .map(|e| e.trim().to_ascii_lowercase())
+        .collect();
+    if !self_lower.is_empty() {
+        seen.insert(self_lower);
     }
+
+    let mut cc_list = Vec::new();
+    if all {
+        for addr in message.to.iter().chain(&message.cc) {
+            let lower = addr.email.trim().to_ascii_lowercase();
+            if !lower.is_empty() && seen.insert(lower) {
+                cc_list.push(addr.email.clone());
+            }
+        }
+    }
+
     let from = message
         .from
         .as_ref()
         .map(ToString::to_string)
         .unwrap_or_default();
-    Draft {
-        account_id: Some(message.account_id),
-        to: to.join(", "),
-        subject: reply_subject(&message.subject),
-        body: format!(
-            "\n\n在 {}，{} 写道：\n> {}",
-            format::full_date(message.date),
-            from,
-            message.preview
-        ),
-    }
+    let quoted: String = full_text.lines().map(|l| format!("> {l}\n")).collect();
+    let sig_part = if signature.trim().is_empty() {
+        String::new()
+    } else {
+        format!("\n\n{}", signature.trim())
+    };
+    let references = message.message_id.as_ref().map(|id| format!("<{id}>"));
+
+    let mut state = ComposeState::default();
+    state.account_id = Some(message.account_id);
+    state.to = to_list.join(", ");
+    state.cc = cc_list.join(", ");
+    state.show_cc_bcc = !cc_list.is_empty();
+    state.subject = reply_subject(&message.subject);
+    state.body = format!(
+        "{sig_part}\n\n在 {}，{} 写道：\n{quoted}",
+        format::full_date(message.date),
+        from,
+    );
+    state.in_reply_to = message.message_id.clone();
+    state.references = references;
+    state.reply_to_message = Some(message.id);
+    state
 }
 
-fn forward_draft(message: &MessageSummary, text: &str) -> Draft {
+fn forward_draft(
+    message: &MessageSummary,
+    text: &str,
+    signature: &str,
+    attachments: Vec<OutgoingAttachment>,
+) -> ComposeState {
     let from = message
         .from
         .as_ref()
         .map(ToString::to_string)
         .unwrap_or_default();
     let quoted: String = text.lines().map(|l| format!("> {l}\n")).collect();
-    Draft {
-        account_id: Some(message.account_id),
-        to: String::new(),
-        subject: forward_subject(&message.subject),
-        body: format!(
-            "\n\n---------- 转发的邮件 ----------\n发件人：{from}\n日期：{}\n主题：{}\n\n{quoted}",
-            format::full_date(message.date),
-            message.subject
-        ),
-    }
+    let sig_part = if signature.trim().is_empty() {
+        String::new()
+    } else {
+        format!("\n\n{}", signature.trim())
+    };
+    let mut state = ComposeState::default();
+    state.account_id = Some(message.account_id);
+    state.subject = forward_subject(&message.subject);
+    state.body = format!(
+        "{sig_part}\n\n---------- 转发的邮件 ----------\n发件人：{from}\n日期：{}\n主题：{}\n\n{quoted}",
+        format::full_date(message.date),
+        message.subject
+    );
+    state.attachments = attachments;
+    state
 }
 
 /// 清理附件文件名里的路径穿越与 Windows 非法字符，确保写入安全。

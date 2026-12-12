@@ -9,12 +9,17 @@ use anyhow::{Context, Result, anyhow};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::imap::RemoteFolder;
+use crate::mime::build_preview;
 use crate::model::{
     Account, AccountId, Address, Attachment, AttachmentData, AuthMethod, Flags, Folder, FolderId,
-    FolderRole, MessageBody, MessageId, MessageSummary, OAuthProvider, Security, ServerConfig,
+    FolderRole, MessageBody, MessageId, MessageSummary, OAuthProvider, SavedDraft, Security,
+    ServerConfig,
 };
+use crate::smtp::{OutgoingMessage, parse_recipient_input};
 
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
+/// 本地暂存记录（未同步草稿、发信乐观写入的已发送）使用的临时 UID 起点，避免与 IMAP 服务器 UID 冲突。
+const LOCAL_UID_BASE: u32 = 2_000_000_000;
 
 /// 文件夹的 IMAP 同步水位。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -176,6 +181,20 @@ impl Store {
                 );",
             )
             .context("迁移数据库至 v2 失败")?;
+        }
+        if version < 3 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS draft_meta (
+                    message_id        INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+                    to_raw            TEXT    NOT NULL DEFAULT '',
+                    cc_raw            TEXT    NOT NULL DEFAULT '',
+                    bcc_raw           TEXT    NOT NULL DEFAULT '',
+                    in_reply_to       TEXT,
+                    references_header TEXT,
+                    reply_to_message  INTEGER
+                );",
+            )
+            .context("迁移数据库至 v3 失败")?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)
             .context("更新数据库版本号失败")?;
@@ -404,7 +423,10 @@ impl Store {
                 if let (Some(old), Some(new)) = (old_uv, uidvalidity)
                     && old != new
                 {
-                    tx.execute("DELETE FROM messages WHERE folder_id = ?1", [id])?;
+                    tx.execute(
+                        "DELETE FROM messages WHERE folder_id = ?1 AND uidvalidity IS NOT NULL",
+                        [id],
+                    )?;
                     invalidated = true;
                 }
                 tx.execute(
@@ -465,7 +487,7 @@ impl Store {
             return Ok(None);
         };
         let max_uid: u32 = self.conn.query_row(
-            "SELECT COALESCE(MAX(uid), 0) FROM messages WHERE folder_id = ?1",
+            "SELECT COALESCE(MAX(uid), 0) FROM messages WHERE folder_id = ?1 AND uidvalidity IS NOT NULL",
             [folder_id],
             |r| r.get(0),
         )?;
@@ -496,7 +518,10 @@ impl Store {
         if let (Some(old), Some(new)) = (old_uv, uidvalidity)
             && old != new
         {
-            tx.execute("DELETE FROM messages WHERE folder_id = ?1", [folder_id])?;
+            tx.execute(
+                "DELETE FROM messages WHERE folder_id = ?1 AND uidvalidity IS NOT NULL",
+                [folder_id],
+            )?;
             invalidated = true;
         }
         tx.execute(
@@ -660,6 +685,17 @@ impl Store {
         uidvalidity: Option<u32>,
     ) -> Result<MessageId> {
         let tx = self.conn.transaction()?;
+        // 远端同步回来的正式邮件若与本地乐观写入（uidvalidity IS NULL）同属一封（Message-ID 相同），
+        // 先删掉临时占位行，避免“已发送”里出现两份重复记录。
+        if uidvalidity.is_some()
+            && let Some(mid) = msg.message_id.as_deref().filter(|s| !s.is_empty())
+        {
+            tx.execute(
+                "DELETE FROM messages
+                  WHERE folder_id = ?1 AND uidvalidity IS NULL AND message_id = ?2",
+                params![msg.folder_id, mid],
+            )?;
+        }
         let to_json = serde_json::to_string(&msg.to)?;
         let cc_json = serde_json::to_string(&msg.cc)?;
         let from_name = msg.from.as_ref().and_then(|a| a.name.as_deref());
@@ -831,7 +867,8 @@ impl Store {
         let existing: Vec<(MessageId, u32)> = match max_uid {
             Some(upper) => {
                 let mut stmt = tx.prepare(
-                    "SELECT id, uid FROM messages WHERE folder_id = ?1 AND uid >= ?2 AND uid <= ?3",
+                    "SELECT id, uid FROM messages
+                      WHERE folder_id = ?1 AND uidvalidity IS NOT NULL AND uid >= ?2 AND uid <= ?3",
                 )?;
                 let result = stmt
                     .query_map(params![folder_id, min_uid, upper], |r| {
@@ -841,8 +878,10 @@ impl Store {
                 result?
             }
             None => {
-                let mut stmt =
-                    tx.prepare("SELECT id, uid FROM messages WHERE folder_id = ?1 AND uid >= ?2")?;
+                let mut stmt = tx.prepare(
+                    "SELECT id, uid FROM messages
+                      WHERE folder_id = ?1 AND uidvalidity IS NOT NULL AND uid >= ?2",
+                )?;
                 let result = stmt
                     .query_map(params![folder_id, min_uid], |r| Ok((r.get(0)?, r.get(1)?)))?
                     .collect::<rusqlite::Result<Vec<_>>>();
@@ -930,6 +969,15 @@ impl Store {
             params![i64::from(next), id],
         )?;
         Ok(next)
+    }
+
+    /// 修改已回复标记（`\Answered`）。
+    pub fn set_answered(&mut self, id: MessageId, answered: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE messages SET answered = ?1 WHERE id = ?2",
+            params![i64::from(answered), id],
+        )?;
+        Ok(())
     }
 
     /// 删除邮件：不在“已删除”里时移入同账户的“已删除”，已在其中则彻底删除。
@@ -1112,6 +1160,406 @@ impl Store {
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    // -----------------------------------------------------------------------
+    // 草稿保存 / 加载与已发送落盘
+    // -----------------------------------------------------------------------
+
+    /// 保存或更新一封草稿到账户的“草稿箱”，返回草稿的 `MessageId`。
+    pub fn save_draft(&mut self, draft: &SavedDraft) -> Result<MessageId> {
+        let account = self
+            .account(draft.account_id)?
+            .ok_or_else(|| anyhow!("草稿所属账户不存在（id={}）", draft.account_id))?;
+        let drafts_folder =
+            self.ensure_role_folder(draft.account_id, FolderRole::Drafts, "Drafts")?;
+
+        let to_addrs = parse_recipient_input(&draft.to).unwrap_or_default();
+        let cc_addrs = parse_recipient_input(&draft.cc).unwrap_or_default();
+        let to_json = serde_json::to_string(&to_addrs)?;
+        let cc_json = serde_json::to_string(&cc_addrs)?;
+        let now = chrono::Utc::now().timestamp();
+
+        let attachments_meta: Vec<Attachment> = draft
+            .attachments
+            .iter()
+            .enumerate()
+            .map(|(i, a)| Attachment {
+                index: i,
+                filename: a.filename.clone(),
+                mime_type: a.mime_type.clone(),
+                size: a.data.len(),
+                content_id: a.content_id.clone(),
+                inline: false,
+            })
+            .collect();
+        let body = MessageBody {
+            text: Some(draft.body.clone()),
+            html: None,
+            attachments: attachments_meta,
+        };
+        let preview = build_preview(&body);
+        let attachments_json = serde_json::to_string(&body.attachments)?;
+        let total_size = (draft.body.len()
+            + draft
+                .attachments
+                .iter()
+                .map(|a| a.data.len())
+                .sum::<usize>()) as u32;
+
+        let tx = self.conn.transaction()?;
+        let existing_id = if let Some(id) = draft.message_id {
+            let found: Option<(AccountId, FolderId)> = tx
+                .query_row(
+                    "SELECT account_id, folder_id FROM messages WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            match found {
+                Some((acc_id, fid)) if acc_id == draft.account_id && fid == drafts_folder => {
+                    Some(id)
+                }
+                Some((_, old_fid)) => {
+                    // 切换了发件账户时，删掉旧草稿并在新账户草稿箱重建。
+                    tx.execute("DELETE FROM messages WHERE id = ?1", [id])?;
+                    recount_folder_tx(&tx, old_fid)?;
+                    None
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+
+        let msg_id = if let Some(id) = existing_id {
+            tx.execute(
+                "UPDATE messages
+                    SET subject = ?1, from_name = ?2, from_email = ?3,
+                        to_json = ?4, cc_json = ?5, date = ?6, preview = ?7,
+                        seen = 1, draft = 1, has_attachments = ?8, size = ?9
+                  WHERE id = ?10",
+                params![
+                    draft.subject,
+                    account.display_name,
+                    account.email,
+                    to_json,
+                    cc_json,
+                    now,
+                    preview,
+                    i64::from(!draft.attachments.is_empty()),
+                    total_size,
+                    id,
+                ],
+            )?;
+            id
+        } else {
+            let uid: u32 = tx.query_row(
+                "SELECT MAX(COALESCE(MAX(uid), 0) + 1, ?2) FROM messages WHERE folder_id = ?1",
+                params![drafts_folder, LOCAL_UID_BASE],
+                |r| r.get(0),
+            )?;
+            tx.execute(
+                "INSERT INTO messages (
+                    account_id, folder_id, uid, uidvalidity, message_id,
+                    subject, from_name, from_email, to_json, cc_json,
+                    date, preview, seen, flagged, answered, draft,
+                    has_attachments, size
+                ) VALUES (?1, ?2, ?3, NULL, NULL, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, 0, 0, 1, ?11, ?12)",
+                params![
+                    draft.account_id,
+                    drafts_folder,
+                    uid,
+                    draft.subject,
+                    account.display_name,
+                    account.email,
+                    to_json,
+                    cc_json,
+                    now,
+                    preview,
+                    i64::from(!draft.attachments.is_empty()),
+                    total_size,
+                ],
+            )?;
+            tx.last_insert_rowid()
+        };
+
+        tx.execute(
+            "INSERT INTO message_bodies (message_id, text, html, attachments_json)
+             VALUES (?1, ?2, NULL, ?3)
+             ON CONFLICT(message_id) DO UPDATE SET
+                text = excluded.text,
+                html = NULL,
+                attachments_json = excluded.attachments_json",
+            params![msg_id, draft.body, attachments_json],
+        )?;
+
+        tx.execute(
+            "DELETE FROM message_attachments WHERE message_id = ?1",
+            [msg_id],
+        )?;
+        for (i, att) in draft.attachments.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO message_attachments
+                    (message_id, idx, filename, mime_type, content_id, inline, data)
+                 VALUES (?1, ?2, ?3, ?4, NULL, 0, ?5)",
+                params![msg_id, i as i64, att.filename, att.mime_type, att.data],
+            )?;
+        }
+
+        tx.execute(
+            "INSERT INTO draft_meta
+                (message_id, to_raw, cc_raw, bcc_raw, in_reply_to, references_header, reply_to_message)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(message_id) DO UPDATE SET
+                to_raw = excluded.to_raw,
+                cc_raw = excluded.cc_raw,
+                bcc_raw = excluded.bcc_raw,
+                in_reply_to = excluded.in_reply_to,
+                references_header = excluded.references_header,
+                reply_to_message = excluded.reply_to_message",
+            params![
+                msg_id,
+                draft.to,
+                draft.cc,
+                draft.bcc,
+                draft.in_reply_to,
+                draft.references,
+                draft.reply_to_message,
+            ],
+        )?;
+
+        recount_folder_tx(&tx, drafts_folder)?;
+        tx.commit()?;
+        Ok(msg_id)
+    }
+
+    /// 从草稿箱读取一封草稿（若来自 IMAP 同步且无 `draft_meta`，自动从邮件摘要与正文回填）。
+    pub fn load_draft(&self, message_id: MessageId) -> Result<Option<SavedDraft>> {
+        let Some(msg) = self.message(message_id)? else {
+            return Ok(None);
+        };
+        let body = self.body(message_id)?.unwrap_or_default();
+        struct DraftMetaRow {
+            to_raw: String,
+            cc_raw: String,
+            bcc_raw: String,
+            in_reply_to: Option<String>,
+            references: Option<String>,
+            reply_to_message: Option<MessageId>,
+        }
+        let meta: Option<DraftMetaRow> = self
+            .conn
+            .query_row(
+                "SELECT to_raw, cc_raw, bcc_raw, in_reply_to, references_header, reply_to_message
+                       FROM draft_meta
+                      WHERE message_id = ?1",
+                [message_id],
+                |r| {
+                    Ok(DraftMetaRow {
+                        to_raw: r.get(0)?,
+                        cc_raw: r.get(1)?,
+                        bcc_raw: r.get(2)?,
+                        in_reply_to: r.get(3)?,
+                        references: r.get(4)?,
+                        reply_to_message: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+
+        let (to, cc, bcc, in_reply_to, references, reply_to_message) = match meta {
+            Some(m) => (
+                m.to_raw,
+                m.cc_raw,
+                m.bcc_raw,
+                m.in_reply_to,
+                m.references,
+                m.reply_to_message,
+            ),
+            None => (
+                msg.to
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                msg.cc
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                String::new(),
+                None,
+                None,
+                None,
+            ),
+        };
+
+        let mut stmt = self.conn.prepare(
+            "SELECT idx, filename, mime_type, content_id, inline, data
+               FROM message_attachments
+              WHERE message_id = ?1
+              ORDER BY idx ASC",
+        )?;
+        let attachments = stmt
+            .query_map([message_id], |r| {
+                Ok(AttachmentData {
+                    index: r.get::<_, i64>(0)? as usize,
+                    filename: r.get(1)?,
+                    mime_type: r.get(2)?,
+                    content_id: r.get(3)?,
+                    inline: r.get::<_, i64>(4)? != 0,
+                    data: r.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        Ok(Some(SavedDraft {
+            message_id: Some(message_id),
+            account_id: msg.account_id,
+            to,
+            cc,
+            bcc,
+            subject: msg.subject,
+            body: body.text.unwrap_or_default(),
+            in_reply_to,
+            references,
+            reply_to_message,
+            attachments,
+        }))
+    }
+
+    /// 彻底删除一封草稿（发出后或丢弃时调用）。
+    pub fn delete_draft(&mut self, message_id: MessageId) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let folder: Option<FolderId> = tx
+            .query_row(
+                "SELECT folder_id FROM messages WHERE id = ?1",
+                [message_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(fid) = folder {
+            tx.execute("DELETE FROM messages WHERE id = ?1", [message_id])?;
+            recount_folder_tx(&tx, fid)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 发信成功后立刻写入本地“已发送”文件夹（含正文与附件），让用户即时可见。
+    pub fn record_sent_message(
+        &mut self,
+        account_id: AccountId,
+        outgoing: &OutgoingMessage,
+        message_id_hdr: &str,
+    ) -> Result<MessageId> {
+        let sent_folder = self.ensure_role_folder(account_id, FolderRole::Sent, "Sent")?;
+        let uid: u32 = self.conn.query_row(
+            "SELECT MAX(COALESCE(MAX(uid), 0) + 1, ?2) FROM messages WHERE folder_id = ?1",
+            params![sent_folder, LOCAL_UID_BASE],
+            |r| r.get(0),
+        )?;
+        let attachments_meta: Vec<Attachment> = outgoing
+            .attachments
+            .iter()
+            .enumerate()
+            .map(|(i, a)| Attachment {
+                index: i,
+                filename: a.filename.clone(),
+                mime_type: a.mime_type.clone(),
+                size: a.data.len(),
+                content_id: None,
+                inline: false,
+            })
+            .collect();
+        let body = MessageBody {
+            text: Some(outgoing.body_text.clone()),
+            html: None,
+            attachments: attachments_meta,
+        };
+        let preview = build_preview(&body);
+        let size = (outgoing.body_text.len()
+            + outgoing
+                .attachments
+                .iter()
+                .map(|a| a.data.len())
+                .sum::<usize>()) as u32;
+
+        let id = self.upsert_message(
+            &MessageSummary {
+                id: 0,
+                account_id,
+                folder_id: sent_folder,
+                uid,
+                message_id: Some(message_id_hdr.to_owned()),
+                subject: outgoing.subject.clone(),
+                from: Some(outgoing.from.clone()),
+                to: outgoing.to.clone(),
+                cc: outgoing.cc.clone(),
+                date: chrono::Utc::now().timestamp(),
+                preview,
+                flags: Flags {
+                    seen: true,
+                    ..Flags::default()
+                },
+                has_attachments: !outgoing.attachments.is_empty(),
+                size,
+            },
+            None,
+        )?;
+        self.save_body(id, &body)?;
+        let att_data: Vec<AttachmentData> = outgoing
+            .attachments
+            .iter()
+            .enumerate()
+            .map(|(i, a)| AttachmentData {
+                index: i,
+                filename: a.filename.clone(),
+                mime_type: a.mime_type.clone(),
+                content_id: None,
+                inline: false,
+                data: a.data.clone(),
+            })
+            .collect();
+        if !att_data.is_empty() {
+            self.save_attachments(id, &att_data)?;
+        }
+        Ok(id)
+    }
+
+    fn ensure_role_folder(
+        &mut self,
+        account_id: AccountId,
+        role: FolderRole,
+        default_path: &str,
+    ) -> Result<FolderId> {
+        let existing: Option<FolderId> = self
+            .conn
+            .query_row(
+                "SELECT id FROM folders WHERE account_id = ?1 AND role = ?2 LIMIT 1",
+                params![account_id, role_to_str(role)],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = existing {
+            return Ok(id);
+        }
+        let (id, _) = self.upsert_folder(
+            &Folder {
+                id: 0,
+                account_id,
+                path: default_path.to_owned(),
+                delimiter: Some('/'),
+                role,
+                selectable: true,
+                unread: 0,
+                total: 0,
+            },
+            None,
+            None,
+        )?;
+        Ok(id)
     }
 }
 
@@ -1513,5 +1961,94 @@ mod tests {
         assert_eq!(store.trusted_senders().unwrap(), vec!["news@example.com"]);
         store.set_sender_trusted("news@example.com", false).unwrap();
         assert!(!store.is_sender_trusted("news@example.com").unwrap());
+    }
+
+    #[test]
+    fn drafts_and_sent_messages_roundtrip_with_attachments() {
+        let mut store = Store::open_in_memory().unwrap();
+        let acc = store
+            .add_account(&sample_account("compose@qq.com"))
+            .unwrap();
+
+        let draft = SavedDraft {
+            message_id: None,
+            account_id: acc.id,
+            to: "alice@example.com".into(),
+            cc: "bob@example.com".into(),
+            bcc: "secret@example.com".into(),
+            subject: "草稿主题".into(),
+            body: "这是一封未完成的草稿正文。".into(),
+            in_reply_to: Some("orig-42@example.com".into()),
+            references: Some("<orig-42@example.com>".into()),
+            reply_to_message: None,
+            attachments: vec![AttachmentData {
+                index: 0,
+                filename: "notes.txt".into(),
+                mime_type: "text/plain".into(),
+                content_id: None,
+                inline: false,
+                data: b"hello draft".to_vec(),
+            }],
+        };
+
+        let id1 = store.save_draft(&draft).unwrap();
+        let mut updated = draft.clone();
+        updated.message_id = Some(id1);
+        updated.subject = "草稿主题（已更新）".into();
+        let id2 = store.save_draft(&updated).unwrap();
+        assert_eq!(id1, id2);
+
+        let loaded = store.load_draft(id1).unwrap().unwrap();
+        assert_eq!(loaded.subject, "草稿主题（已更新）");
+        assert_eq!(loaded.bcc, "secret@example.com");
+        assert_eq!(loaded.in_reply_to.as_deref(), Some("orig-42@example.com"));
+        assert_eq!(loaded.attachments.len(), 1);
+        assert_eq!(loaded.attachments[0].data, b"hello draft");
+
+        // 发出后删草稿并记入已发送。
+        store.delete_draft(id1).unwrap();
+        assert!(store.load_draft(id1).unwrap().is_none());
+
+        let outgoing = OutgoingMessage {
+            from: Address::new(&acc.display_name, &acc.email),
+            to: vec![Address::new("", "alice@example.com")],
+            cc: vec![Address::new("", "bob@example.com")],
+            bcc: vec![],
+            subject: "已发出主题".into(),
+            body_text: "已发出正文".into(),
+            in_reply_to: None,
+            references: None,
+            attachments: vec![crate::smtp::OutgoingAttachment {
+                filename: "notes.txt".into(),
+                mime_type: "text/plain".into(),
+                data: b"hello sent".to_vec(),
+            }],
+        };
+        let sent_id = store
+            .record_sent_message(acc.id, &outgoing, "sent-1@qq.com")
+            .unwrap();
+        let sent = store.message(sent_id).unwrap().unwrap();
+        assert_eq!(sent.subject, "已发出主题");
+        assert!(sent.has_attachments);
+        assert_eq!(
+            store.attachment_data(sent_id, 0).unwrap().unwrap().data,
+            b"hello sent"
+        );
+
+        // 远端剪枝不得误删本地未同步的乐观已发送记录；远端同步回同 Message-ID 后自动去重替换。
+        let sent_fid = sent.folder_id;
+        assert_eq!(store.prune_missing_uids(sent_fid, 1, None, &[]).unwrap(), 0);
+        assert_eq!(store.list_messages(sent_fid, "").unwrap().len(), 1);
+        assert_eq!(
+            store.folder_sync_state(sent_fid).unwrap().unwrap().max_uid,
+            0
+        );
+
+        let mut synced = sent.clone();
+        synced.uid = 10;
+        store.upsert_message(&synced, Some(77)).unwrap();
+        let list = store.list_messages(sent_fid, "").unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].uid, 10);
     }
 }

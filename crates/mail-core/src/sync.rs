@@ -119,6 +119,16 @@ enum EngineCommand {
         uid: u32,
         flagged: bool,
     },
+    SetAnswered {
+        account_id: AccountId,
+        folder_id: FolderId,
+        uid: u32,
+        answered: bool,
+    },
+    AppendSent {
+        account_id: AccountId,
+        raw_rfc5322: Vec<u8>,
+    },
     MoveMessage {
         account_id: AccountId,
         from_folder_id: FolderId,
@@ -151,6 +161,14 @@ enum AccountCmd {
         folder_id: FolderId,
         uid: u32,
         flagged: bool,
+    },
+    SetAnswered {
+        folder_id: FolderId,
+        uid: u32,
+        answered: bool,
+    },
+    AppendSent {
+        raw_rfc5322: Vec<u8>,
     },
     MoveMessage {
         from_folder_id: FolderId,
@@ -270,6 +288,30 @@ impl SyncEngine {
             folder_id,
             uid,
             flagged,
+        });
+    }
+
+    /// 异步回写已回复标记（`\Answered`）到 IMAP 服务器。
+    pub fn set_answered(
+        &self,
+        account_id: AccountId,
+        folder_id: FolderId,
+        uid: u32,
+        answered: bool,
+    ) {
+        let _ = self.cmd_tx.send(EngineCommand::SetAnswered {
+            account_id,
+            folder_id,
+            uid,
+            answered,
+        });
+    }
+
+    /// 异步通过 IMAP `APPEND` 将发出的邮件保存到服务器的“已发送”文件夹。
+    pub fn append_sent(&self, account_id: AccountId, raw_rfc5322: Vec<u8>) {
+        let _ = self.cmd_tx.send(EngineCommand::AppendSent {
+            account_id,
+            raw_rfc5322,
         });
     }
 
@@ -433,6 +475,24 @@ async fn coordinator(
                     flagged,
                 },
             ),
+            EngineCommand::SetAnswered {
+                account_id,
+                folder_id,
+                uid,
+                answered,
+            } => dispatch(
+                &workers,
+                account_id,
+                AccountCmd::SetAnswered {
+                    folder_id,
+                    uid,
+                    answered,
+                },
+            ),
+            EngineCommand::AppendSent {
+                account_id,
+                raw_rfc5322,
+            } => dispatch(&workers, account_id, AccountCmd::AppendSent { raw_rfc5322 }),
             EngineCommand::MoveMessage {
                 account_id,
                 from_folder_id,
@@ -720,6 +780,34 @@ async fn handle_account_cmd(
             if let Some(folder) = load_folder(&config.data_dir, folder_id)? {
                 client.select_folder(&folder.path).await?;
                 client.store_flag(uid, r"\Flagged", flagged).await?;
+            }
+        }
+        AccountCmd::SetAnswered {
+            folder_id,
+            uid,
+            answered,
+        } => {
+            if let Some(folder) = load_folder(&config.data_dir, folder_id)? {
+                client.select_folder(&folder.path).await?;
+                client.store_flag(uid, r"\Answered", answered).await?;
+            }
+        }
+        AccountCmd::AppendSent { raw_rfc5322 } => {
+            if let Some(sent) = find_role(&config.data_dir, account.id, FolderRole::Sent)? {
+                // Gmail 的 SMTP 发信会自动在 [Gmail]/Sent Mail 留档，避免重复 APPEND。
+                let auto_saved_by_provider = account
+                    .imap
+                    .host
+                    .trim()
+                    .to_ascii_lowercase()
+                    .ends_with("gmail.com");
+                if !auto_saved_by_provider
+                    && let Err(err) = client.append(&sent.path, &[r"\Seen"], &raw_rfc5322).await
+                {
+                    log::warn!("IMAP APPEND 保存已发送邮件失败：{err}");
+                    return Ok(());
+                }
+                let _ = sync_single_folder(account, config, client, &sent, emitter, false).await;
             }
         }
         AccountCmd::MoveMessage {

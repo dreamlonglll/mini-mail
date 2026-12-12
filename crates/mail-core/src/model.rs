@@ -248,3 +248,21 @@ pub struct MessageBody {
     pub html: Option<String>,
     pub attachments: Vec<Attachment>,
 }
+
+/// 持久化到本地草稿箱的草稿。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SavedDraft {
+    /// 已保存到草稿箱的邮件 id；新建草稿为 `None`。
+    pub message_id: Option<MessageId>,
+    pub account_id: AccountId,
+    pub to: String,
+    pub cc: String,
+    pub bcc: String,
+    pub subject: String,
+    pub body: String,
+    pub in_reply_to: Option<String>,
+    pub references: Option<String>,
+    /// 若是回复邮件，记录原邮件 id（发送成功后标为 `\Answered`）。
+    pub reply_to_message: Option<MessageId>,
+    pub attachments: Vec<AttachmentData>,
+}

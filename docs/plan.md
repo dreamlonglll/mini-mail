@@ -46,7 +46,7 @@ crates/
 | M1 ✅ | 账户：添加账户向导（QQ / 163 / 126 / Gmail / Outlook / 自定义预设）、加密凭据（AES-256-GCM + DPAPI `vault.bin`）、SQLite 缓存、异步连接测试、全界面动效令牌与减弱动效 |
 | M2 ✅ | IMAP 同步：异步 IMAP4rev1 客户端（TLS/STARTTLS、Modified UTF-7、RFC 2971 ID、RFC 6154 SPECIAL-USE）、MIME/RFC 2047/GBK 解析、文件夹同步、增量拉信头（UID + UIDVALIDITY）、按需取正文、标记 / 删除 / 移动回写、IDLE 推送 + 轮询降级、新邮件批量提醒与托盘暂停提醒 |
 | M3 ✅ | 阅读：MIME 附件与 `cid:` 内嵌资源存储及 `<meta charset>` 嗅探、Blitz 窄阅读区自动缩小适应宽度、`mail_core::content` HTML→块后备视图与纯文本切换/复制全文、原生附件另存为/全部保存、远程图片异步下载与按发件人信任放行 |
-| M4 | 写信：SMTP、回复 / 全部回复 / 转发、附件、草稿、保存到已发送 |
+| M4 ✅ | 写信：异步 SMTP 发信（TLS/STARTTLS、AUTH PLAIN/LOGIN、RFC 5322/MIME/RFC 2047 编码）、回复 / 全部回复 / 转发（带原附件与 `In-Reply-To`/`References`）、多附件上传、本地草稿箱保存与恢复、IMAP `APPEND` 保存到已发送与 `\Answered` 回写 |
 | M5 | OAuth2：Gmail、Outlook（浏览器授权 + 回环端口 + PKCE） |
 | M6 | 打磨：本地搜索（FTS5）、设置、快捷键、开机自启、打包 |
 

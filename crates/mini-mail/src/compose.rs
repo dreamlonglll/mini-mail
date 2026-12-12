@@ -1,0 +1,496 @@
+//! 写信窗口状态与界面：支持多收件人 / 抄送 / 密送、回复 / 全部回复 / 转发、添加附件、
+//! 本地草稿箱保存与恢复，以及异步 SMTP 发信。
+
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::Duration;
+
+use cpui::{FileDialog, FileDialogOutcome, IconName, Ui, Waker};
+use mail_core::model::{Account, AccountId, Address, AttachmentData, MessageId, SavedDraft};
+use mail_core::smtp::{
+    OutgoingAttachment, OutgoingMessage, guess_mime_type, parse_recipient_input, send_mail_blocking,
+};
+use zeroize::Zeroize;
+
+use crate::{format, motion};
+
+const ADD_ATTACHMENTS_DIALOG: &str = "compose-add-attachments";
+/// 单附件体积上限（25 MiB，匹配主流邮箱服务商 SMTP 限制）。
+const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
+const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 写信窗口一次帧交互产出的动作，由 [`MailApp`](crate::app::MailApp) 执行落盘或发信。
+pub enum ComposeAction {
+    None,
+    SaveDraft,
+    DiscardDraft,
+    Send {
+        account_id: AccountId,
+        outgoing: Box<OutgoingMessage>,
+    },
+}
+
+/// 异步发信完成后的结果，回传给主状态写入“已发送”、触发 IMAP APPEND 与清理草稿。
+pub struct SendOutcome {
+    pub account_id: AccountId,
+    pub outgoing: OutgoingMessage,
+    pub message_id_hdr: String,
+    pub raw_rfc5322: Vec<u8>,
+    pub draft_id: Option<MessageId>,
+    pub reply_to_message: Option<MessageId>,
+}
+
+/// 写信窗口状态。
+#[derive(Default)]
+pub struct ComposeState {
+    pub draft_id: Option<MessageId>,
+    pub account_id: Option<AccountId>,
+    pub to: String,
+    pub cc: String,
+    pub bcc: String,
+    pub show_cc_bcc: bool,
+    pub subject: String,
+    pub body: String,
+    pub in_reply_to: Option<String>,
+    pub references: Option<String>,
+    pub reply_to_message: Option<MessageId>,
+    pub attachments: Vec<OutgoingAttachment>,
+    error: Option<String>,
+    error_seq: u64,
+    sending: Option<Receiver<Result<SendOutcome, String>>>,
+}
+
+impl ComposeState {
+    /// 从已保存的本地草稿恢复写信状态。
+    pub fn from_saved_draft(draft: SavedDraft) -> ComposeState {
+        let show_cc_bcc = !draft.cc.trim().is_empty() || !draft.bcc.trim().is_empty();
+        let attachments = draft
+            .attachments
+            .into_iter()
+            .map(|a| OutgoingAttachment {
+                filename: a.filename,
+                mime_type: a.mime_type,
+                data: a.data,
+            })
+            .collect();
+        ComposeState {
+            draft_id: draft.message_id,
+            account_id: Some(draft.account_id),
+            to: draft.to,
+            cc: draft.cc,
+            bcc: draft.bcc,
+            show_cc_bcc,
+            subject: draft.subject,
+            body: draft.body,
+            in_reply_to: draft.in_reply_to,
+            references: draft.references,
+            reply_to_message: draft.reply_to_message,
+            attachments,
+            error: None,
+            error_seq: 0,
+            sending: None,
+        }
+    }
+
+    /// 转为可存入 SQLite 草稿箱的 [`SavedDraft`]。
+    pub fn to_saved_draft(&self, fallback_account: AccountId) -> SavedDraft {
+        let attachments = self
+            .attachments
+            .iter()
+            .enumerate()
+            .map(|(i, a)| AttachmentData {
+                index: i,
+                filename: a.filename.clone(),
+                mime_type: a.mime_type.clone(),
+                content_id: None,
+                inline: false,
+                data: a.data.clone(),
+            })
+            .collect();
+        SavedDraft {
+            message_id: self.draft_id,
+            account_id: self.account_id.unwrap_or(fallback_account),
+            to: self.to.clone(),
+            cc: self.cc.clone(),
+            bcc: self.bcc.clone(),
+            subject: self.subject.clone(),
+            body: self.body.clone(),
+            in_reply_to: self.in_reply_to.clone(),
+            references: self.references.clone(),
+            reply_to_message: self.reply_to_message,
+            attachments,
+        }
+    }
+
+    pub fn is_sending(&self) -> bool {
+        self.sending.is_some()
+    }
+
+    pub fn set_error(&mut self, msg: impl Into<String>) {
+        self.error = Some(msg.into());
+        self.error_seq = self.error_seq.wrapping_add(1);
+    }
+
+    pub fn clear_error(&mut self) {
+        self.error = None;
+    }
+
+    /// 在后台线程启动真实的 SMTP 发信。
+    pub fn start_smtp_send(
+        &mut self,
+        account: Account,
+        mut secret: String,
+        outgoing: OutgoingMessage,
+        waker: Waker,
+    ) {
+        let draft_id = self.draft_id;
+        let reply_to_message = self.reply_to_message;
+        let (tx, rx) = mpsc::channel();
+        self.error = None;
+        self.sending = Some(rx);
+
+        std::thread::Builder::new()
+            .name("mini-mail-smtp".into())
+            .spawn(move || {
+                let res = send_mail_blocking(
+                    &account.smtp,
+                    &account.login,
+                    &secret,
+                    &outgoing,
+                    SEND_TIMEOUT,
+                )
+                .map(|receipt| SendOutcome {
+                    account_id: account.id,
+                    outgoing,
+                    message_id_hdr: receipt.message_id,
+                    raw_rfc5322: receipt.raw_rfc5322,
+                    draft_id,
+                    reply_to_message,
+                })
+                .map_err(|e| e.to_string());
+                secret.zeroize();
+                let _ = tx.send(res);
+                waker.wake();
+            })
+            .ok();
+    }
+
+    /// 轮询后台 SMTP 发信结果；成功返回 `Some(SendOutcome)`，失败写入窗口错误提示。
+    pub fn poll_send(&mut self) -> Option<SendOutcome> {
+        let rx = self.sending.as_ref()?;
+        match rx.try_recv() {
+            Ok(Ok(outcome)) => {
+                self.sending = None;
+                self.error = None;
+                Some(outcome)
+            }
+            Ok(Err(err)) => {
+                self.sending = None;
+                self.set_error(format!("发送失败：{err}"));
+                None
+            }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                self.sending = None;
+                self.set_error("发信线程意外中止，草稿内容已保留");
+                None
+            }
+        }
+    }
+
+    /// 渲染写信窗口界面并返回用户本帧触发的动作。
+    pub fn show(
+        &mut self,
+        ui: &mut Ui<'_>,
+        accounts: &[Account],
+        demo_mode: bool,
+        reduced_motion: bool,
+    ) -> ComposeAction {
+        let title = if self.subject.trim().is_empty() {
+            if self.draft_id.is_some() {
+                "写邮件（草稿）".to_owned()
+            } else {
+                "写邮件".to_owned()
+            }
+        } else {
+            self.subject.clone()
+        };
+        ui.set_title(title);
+
+        self.poll_attachment_dialog(ui);
+
+        let options: Vec<(AccountId, String)> = accounts
+            .iter()
+            .map(|a| (a.id, format!("{} <{}>", a.display_name, a.email)))
+            .collect();
+        let mut from_id = self
+            .account_id
+            .filter(|id| options.iter().any(|(k, _)| k == id))
+            .or_else(|| options.first().map(|(k, _)| *k))
+            .unwrap_or(0);
+
+        let sending = self.is_sending();
+        let mut action = ComposeAction::None;
+        let mut remove_att: Option<usize> = None;
+        let mut add_att = false;
+        let mut close_win = false;
+
+        ui.column().fill().p(16).gap(10).children(|ui| {
+            ui.form().children(|ui| {
+                ui.field("发件人").children(|ui| {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        if options.len() > 1 {
+                            ui.select(&mut from_id, &options).w_fill().disabled(sending);
+                        } else if let Some((_, label)) = options.first() {
+                            ui.text(label).muted();
+                            ui.spacer();
+                        }
+                        let cc_label = if self.show_cc_bcc {
+                            "隐藏抄送/密送"
+                        } else {
+                            "抄送 / 密送"
+                        };
+                        if ui
+                            .button(cc_label)
+                            .small()
+                            .ghost()
+                            .disabled(sending)
+                            .clicked()
+                        {
+                            self.show_cc_bcc = !self.show_cc_bcc;
+                        }
+                    });
+                });
+                ui.field("收件人").children(|ui| {
+                    ui.text_input(&mut self.to)
+                        .placeholder("多个地址用逗号分隔，如 张三 <a@example.com>")
+                        .w_fill()
+                        .disabled(sending)
+                        .autofocus();
+                });
+                if self.show_cc_bcc {
+                    ui.field("抄送").children(|ui| {
+                        ui.text_input(&mut self.cc)
+                            .placeholder("选填，多个地址用逗号分隔")
+                            .w_fill()
+                            .disabled(sending);
+                    });
+                    ui.field("密送").children(|ui| {
+                        ui.text_input(&mut self.bcc)
+                            .placeholder("选填，收件人彼此不可见")
+                            .w_fill()
+                            .disabled(sending);
+                    });
+                }
+                ui.field("主题").children(|ui| {
+                    ui.text_input(&mut self.subject)
+                        .placeholder("邮件主题")
+                        .w_fill()
+                        .disabled(sending);
+                });
+            });
+
+            if !self.attachments.is_empty() {
+                let theme = ui.theme();
+                ui.flow().w_fill().gap(6).children(|ui| {
+                    for (idx, att) in self.attachments.iter().enumerate() {
+                        ui.key(idx, |ui| {
+                            ui.row()
+                                .px(8)
+                                .py(4)
+                                .gap(6)
+                                .items_center()
+                                .bg(theme.muted)
+                                .border(1, theme.border)
+                                .rounded_sm()
+                                .children(|ui| {
+                                    ui.icon(IconName::Paperclip)
+                                        .text_color(theme.muted_foreground);
+                                    ui.text(format!(
+                                        "{}（{}）",
+                                        att.filename,
+                                        format::size(att.data.len())
+                                    ))
+                                    .text_sm();
+                                    if ui
+                                        .button(format!("移除附件 {}", att.filename))
+                                        .icon(IconName::Close)
+                                        .small()
+                                        .ghost()
+                                        .icon_only()
+                                        .disabled(sending)
+                                        .tooltip("移除此附件")
+                                        .clicked()
+                                    {
+                                        remove_att = Some(idx);
+                                    }
+                                });
+                        });
+                    }
+                });
+            }
+
+            ui.text_input(&mut self.body)
+                .placeholder("输入正文…")
+                .multiline(12)
+                .disabled(sending)
+                .h_fill();
+
+            if let Some(error) = &self.error {
+                let reveal = motion::enter_on_change(
+                    ui,
+                    "compose-error",
+                    self.error_seq,
+                    0.0,
+                    motion::fast(),
+                    reduced_motion,
+                );
+                let dy = motion::settle_offset(4.0, reveal, reduced_motion);
+                ui.column()
+                    .w_fill()
+                    .opacity(reveal)
+                    .offset(0.0, dy)
+                    .children(|ui| {
+                        ui.alert(error).danger();
+                    });
+            }
+
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                if ui
+                    .button("添加附件")
+                    .icon(IconName::Paperclip)
+                    .outline()
+                    .disabled(sending)
+                    .clicked()
+                {
+                    add_att = true;
+                }
+                if ui
+                    .button("存草稿")
+                    .icon(IconName::FileText)
+                    .outline()
+                    .disabled(sending)
+                    .clicked()
+                {
+                    action = ComposeAction::SaveDraft;
+                }
+                if self.draft_id.is_some()
+                    && ui
+                        .button("丢弃草稿")
+                        .icon(IconName::Trash)
+                        .ghost()
+                        .disabled(sending)
+                        .clicked()
+                {
+                    action = ComposeAction::DiscardDraft;
+                }
+                ui.spacer();
+                if demo_mode {
+                    ui.text("演示模式：发送后直接存入已发送").text_sm().muted();
+                }
+                if ui.button("取消").ghost().disabled(sending).clicked() {
+                    close_win = true;
+                }
+                let send_label = if sending { "正在发送…" } else { "发送" };
+                if ui
+                    .button(send_label)
+                    .icon(IconName::Send)
+                    .primary()
+                    .loading(sending)
+                    .clicked()
+                {
+                    match self.build_outgoing(accounts, from_id) {
+                        Ok(outgoing) => {
+                            self.error = None;
+                            action = ComposeAction::Send {
+                                account_id: from_id,
+                                outgoing: Box::new(outgoing),
+                            };
+                        }
+                        Err(err) => {
+                            self.set_error(err);
+                        }
+                    }
+                }
+            });
+        });
+
+        if from_id != 0 {
+            self.account_id = Some(from_id);
+        }
+        if let Some(idx) = remove_att
+            && idx < self.attachments.len()
+        {
+            self.attachments.remove(idx);
+        }
+        if add_att {
+            let dialog = FileDialog::open_files().title("选择附件");
+            ui.show_file_dialog(ADD_ATTACHMENTS_DIALOG, dialog);
+        }
+        if close_win {
+            ui.close_window();
+        }
+        action
+    }
+
+    fn poll_attachment_dialog(&mut self, ui: &mut Ui<'_>) {
+        match ui.file_dialog_outcome(ADD_ATTACHMENTS_DIALOG) {
+            Some(FileDialogOutcome::Chosen(paths)) => {
+                for path in paths {
+                    match std::fs::read(path) {
+                        Ok(data) if data.len() > MAX_ATTACHMENT_BYTES => {
+                            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("附件");
+                            self.set_error(format!("附件「{name}」超过 25 MB 限制"));
+                        }
+                        Ok(data) => {
+                            let filename = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("attachment")
+                                .to_owned();
+                            let mime_type = guess_mime_type(&filename).to_owned();
+                            self.attachments.push(OutgoingAttachment {
+                                filename,
+                                mime_type,
+                                data,
+                            });
+                        }
+                        Err(err) => {
+                            self.set_error(format!("读取附件失败：{err}"));
+                        }
+                    }
+                }
+            }
+            Some(FileDialogOutcome::Unavailable) => {
+                self.set_error("当前环境无法打开系统文件选择对话框");
+            }
+            _ => {}
+        }
+    }
+
+    fn build_outgoing(
+        &self,
+        accounts: &[Account],
+        account_id: AccountId,
+    ) -> Result<OutgoingMessage, String> {
+        let Some(account) = accounts.iter().find(|a| a.id == account_id) else {
+            return Err("请先选择有效的发件账户".into());
+        };
+        let to = parse_recipient_input(&self.to).map_err(|e| format!("收件人格式有误：{e}"))?;
+        let cc = parse_recipient_input(&self.cc).map_err(|e| format!("抄送格式有误：{e}"))?;
+        let bcc = parse_recipient_input(&self.bcc).map_err(|e| format!("密送格式有误：{e}"))?;
+        if to.is_empty() && cc.is_empty() && bcc.is_empty() {
+            return Err("请至少填写一位收件人".into());
+        }
+        Ok(OutgoingMessage {
+            from: Address::new(&account.display_name, &account.email),
+            to,
+            cc,
+            bcc,
+            subject: self.subject.trim().to_owned(),
+            body_text: self.body.clone(),
+            in_reply_to: self.in_reply_to.clone(),
+            references: self.references.clone(),
+            attachments: self.attachments.clone(),
+        })
+    }
+}

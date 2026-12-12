@@ -9,6 +9,7 @@
 
 mod app;
 mod body;
+mod compose;
 mod demo;
 mod format;
 mod icon;

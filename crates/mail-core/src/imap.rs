@@ -464,6 +464,42 @@ impl ImapClient {
         }
     }
 
+    /// 将一封 RFC 5322 原文追加写入目标文件夹（如“已发送”或“草稿箱”，RFC 3501 APPEND）。
+    pub async fn append(&mut self, folder_path: &str, flags: &[&str], raw: &[u8]) -> Result<()> {
+        let encoded = encode_mutf7(folder_path);
+        let mailbox = imap_quote(&encoded);
+        let flag_part = if flags.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", flags.join(" "))
+        };
+        let tag = self.alloc_tag();
+        let cmd = format!("{tag} APPEND {mailbox}{flag_part} {{{}}}\r\n", raw.len());
+        self.write_all_timeout(cmd.as_bytes()).await?;
+
+        let prefix = format!("{tag} ");
+        loop {
+            let resp = self
+                .read_response()
+                .await
+                .context("等待 IMAP APPEND 续行响应失败")?;
+            if resp.line.starts_with('+') {
+                break;
+            }
+            if let Some(rest) = resp.line.strip_prefix(&prefix) {
+                return Err(anyhow!("服务器拒绝 APPEND：{rest}"));
+            }
+        }
+
+        self.write_all_timeout(raw).await?;
+        self.write_all_timeout(b"\r\n").await?;
+        let _ = self
+            .read_until_tag(&tag)
+            .await
+            .with_context(|| format!("写入文件夹 {folder_path} 失败"))?;
+        Ok(())
+    }
+
     pub async fn noop(&mut self) -> Result<()> {
         self.command("NOOP").await.context("IMAP NOOP 失败")?;
         Ok(())

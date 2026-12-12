@@ -1,0 +1,760 @@
+//! SMTP 异步发信客户端与 RFC 5322 / MIME 邮件构造器。
+//!
+//! - 支持 SMTPS（465 直接 TLS）、STARTTLS（587 明文升级）与本地测试明文；
+//! - 自动识别服务端 `EHLO` 能力，按需选择 `AUTH PLAIN` 或 `AUTH LOGIN`；
+//! - 生成符合 RFC 5322 / RFC 2047 / RFC 2231 的纯文本及带附件 `multipart/mixed` 原始邮件，
+//!   发信成功后同一份原文可直接交给 IMAP `APPEND` 保存到服务器“已发送”。
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use ring::rand::{SecureRandom, SystemRandom};
+use rustls::ClientConfig;
+use rustls_pki_types::ServerName;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+
+use crate::model::{Address, Security, ServerConfig};
+
+/// 单封待发送的邮件附件。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutgoingAttachment {
+    pub filename: String,
+    pub mime_type: String,
+    pub data: Vec<u8>,
+}
+
+/// 一封待发送的邮件。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OutgoingMessage {
+    pub from: Address,
+    pub to: Vec<Address>,
+    pub cc: Vec<Address>,
+    pub bcc: Vec<Address>,
+    pub subject: String,
+    pub body_text: String,
+    pub in_reply_to: Option<String>,
+    pub references: Option<String>,
+    pub attachments: Vec<OutgoingAttachment>,
+}
+
+/// 发信成功后的回执：包含生成的 `Message-ID` 与完整 RFC 5322 原文（供保存到已发送）。
+#[derive(Clone, Debug)]
+pub struct SentReceipt {
+    pub message_id: String,
+    pub raw_rfc5322: Vec<u8>,
+}
+
+/// 解析收件人输入框（支持中英文逗号、分号分隔，支持 `张三 <a@b.com>` 或裸地址 `a@b.com`）。
+pub fn parse_recipient_input(input: &str) -> Result<Vec<Address>> {
+    let mut out = Vec::new();
+    for raw in split_recipients(input) {
+        let item = raw.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let addr = parse_single_recipient(item)?;
+        out.push(addr);
+    }
+    Ok(out)
+}
+
+fn split_recipients(input: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut in_quotes = false;
+    let mut start = 0usize;
+    for (idx, ch) in input.char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            ',' | ';' | '，' | '；' | '\n' if !in_quotes => {
+                out.push(&input[start..idx]);
+                start = idx + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    out.push(&input[start..]);
+    out
+}
+
+fn parse_single_recipient(item: &str) -> Result<Address> {
+    if let (Some(lt), Some(gt)) = (item.rfind('<'), item.rfind('>'))
+        && lt < gt
+    {
+        let email = item[lt + 1..gt].trim();
+        validate_email(email)?;
+        let name = item[..lt].trim().trim_matches('"').trim();
+        return Ok(Address::new(name, email));
+    }
+    let email = item.trim().trim_matches('"').trim();
+    validate_email(email)?;
+    Ok(Address::new("", email))
+}
+
+fn validate_email(email: &str) -> Result<()> {
+    if email.contains(['\r', '\n', ' ']) {
+        bail!("邮箱地址格式无效：{email}");
+    }
+    let Some((local, domain)) = email.split_once('@') else {
+        bail!("邮箱地址缺少 @：{email}");
+    };
+    if local.is_empty() || domain.is_empty() || !domain.contains('.') {
+        bail!("邮箱地址不完整：{email}");
+    }
+    Ok(())
+}
+
+/// 根据文件扩展名猜测常见 MIME 类型。
+pub fn guess_mime_type(filename: &str) -> &'static str {
+    let ext = filename
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "txt" | "log" | "md" => "text/plain",
+        "csv" => "text/csv",
+        "html" | "htm" => "text/html",
+        "json" => "application/json",
+        "zip" => "application/zip",
+        "gz" | "tgz" => "application/gzip",
+        "7z" => "application/x-7z-compressed",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        _ => "application/octet-stream",
+    }
+}
+
+/// 将 [`OutgoingMessage`] 编码为完整的 RFC 5322 / MIME 原文，返回 `(Message-ID, 原始字节)`。
+pub fn build_mime_message(msg: &OutgoingMessage) -> Result<SentReceipt> {
+    validate_email(&msg.from.email)?;
+    if msg.to.is_empty() && msg.cc.is_empty() && msg.bcc.is_empty() {
+        bail!("请至少填写一位收件人");
+    }
+    for addr in msg.to.iter().chain(&msg.cc).chain(&msg.bcc) {
+        validate_email(&addr.email)?;
+    }
+
+    let domain = msg
+        .from
+        .email
+        .split_once('@')
+        .map_or("mini-mail.local", |(_, d)| d);
+    let message_id = generate_message_id(domain);
+    let date = chrono::Local::now().to_rfc2822();
+
+    let mut raw = String::with_capacity(msg.body_text.len() + 512);
+    raw.push_str(&format!("From: {}\r\n", format_header_address(&msg.from)));
+    if !msg.to.is_empty() {
+        let to: Vec<String> = msg.to.iter().map(format_header_address).collect();
+        raw.push_str(&format!("To: {}\r\n", to.join(", ")));
+    }
+    if !msg.cc.is_empty() {
+        let cc: Vec<String> = msg.cc.iter().map(format_header_address).collect();
+        raw.push_str(&format!("Cc: {}\r\n", cc.join(", ")));
+    }
+    // Bcc 按 RFC 5322 规定绝不写入邮件头，仅用于 SMTP RCPT TO。
+    raw.push_str(&format!(
+        "Subject: {}\r\n",
+        encode_header_text(&msg.subject)
+    ));
+    raw.push_str(&format!("Date: {date}\r\n"));
+    raw.push_str(&format!("Message-ID: <{message_id}>\r\n"));
+    if let Some(irt) = msg.in_reply_to.as_deref().filter(|s| !s.trim().is_empty()) {
+        raw.push_str(&format!("In-Reply-To: {}\r\n", wrap_angle_id(irt)));
+    }
+    if let Some(refs) = msg.references.as_deref().filter(|s| !s.trim().is_empty()) {
+        raw.push_str(&format!("References: {}\r\n", sanitize_header_line(refs)));
+    }
+    raw.push_str("MIME-Version: 1.0\r\n");
+    raw.push_str("X-Mailer: mini-mail/0.1\r\n");
+
+    let normalized_body = msg.body_text.replace("\r\n", "\n").replace('\n', "\r\n");
+
+    if msg.attachments.is_empty() {
+        raw.push_str("Content-Type: text/plain; charset=utf-8\r\n");
+        raw.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+        raw.push_str(&wrap_base64(normalized_body.as_bytes()));
+    } else {
+        let boundary = format!("----=_mini_mail_{}", random_hex(12));
+        raw.push_str(&format!(
+            "Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n"
+        ));
+        raw.push_str(&format!("--{boundary}\r\n"));
+        raw.push_str("Content-Type: text/plain; charset=utf-8\r\n");
+        raw.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+        raw.push_str(&wrap_base64(normalized_body.as_bytes()));
+        raw.push_str("\r\n");
+
+        for att in &msg.attachments {
+            let safe_name = sanitize_header_line(&att.filename);
+            let encoded_name = encode_header_text(&safe_name);
+            let rfc2231_name = percent_encode_utf8(&safe_name);
+            let mime = if att.mime_type.trim().is_empty() {
+                guess_mime_type(&safe_name)
+            } else {
+                att.mime_type.trim()
+            };
+            raw.push_str(&format!("--{boundary}\r\n"));
+            raw.push_str(&format!(
+                "Content-Type: {mime}; name=\"{encoded_name}\"\r\n"
+            ));
+            raw.push_str(&format!(
+                "Content-Disposition: attachment; filename=\"{encoded_name}\"; filename*=UTF-8''{rfc2231_name}\r\n"
+            ));
+            raw.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+            raw.push_str(&wrap_base64(&att.data));
+            raw.push_str("\r\n");
+        }
+        raw.push_str(&format!("--{boundary}--\r\n"));
+    }
+
+    Ok(SentReceipt {
+        message_id,
+        raw_rfc5322: raw.into_bytes(),
+    })
+}
+
+/// 在后台独立线程上同步调用的发信入口。
+pub fn send_mail_blocking(
+    server: &ServerConfig,
+    login: &str,
+    secret: &str,
+    msg: &OutgoingMessage,
+    timeout: Duration,
+) -> Result<SentReceipt> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("创建发信异步运行时失败")?;
+    runtime.block_on(send_mail(server, login, secret, msg, timeout))
+}
+
+/// 通过 SMTP 发送邮件（支持 TLS / STARTTLS / 明文、AUTH PLAIN / LOGIN 与 RFC 5321 点填充）。
+pub async fn send_mail(
+    server: &ServerConfig,
+    login: &str,
+    secret: &str,
+    msg: &OutgoingMessage,
+    timeout: Duration,
+) -> Result<SentReceipt> {
+    let receipt = build_mime_message(msg)?;
+    let recipients = collect_envelope_recipients(msg);
+    if recipients.is_empty() {
+        bail!("请至少填写一位有效收件人");
+    }
+
+    let host = server.host.trim();
+    if host.is_empty() || server.port == 0 {
+        bail!("SMTP 服务器配置不完整");
+    }
+
+    tokio::time::timeout(timeout, async {
+        let tcp = TcpStream::connect((host, server.port))
+            .await
+            .with_context(|| format!("无法连接 SMTP 服务器 {host}:{}", server.port))?;
+
+        match server.security {
+            Security::Tls => {
+                let connector = tls_connector()?;
+                let tls = connector
+                    .connect(server_name(host)?, tcp)
+                    .await
+                    .context("SMTP TLS 握手失败")?;
+                smtp_session(
+                    BufReader::new(tls),
+                    login,
+                    secret,
+                    &msg.from.email,
+                    &recipients,
+                    &receipt.raw_rfc5322,
+                    false,
+                )
+                .await
+            }
+            Security::StartTls => {
+                let mut reader = BufReader::new(tcp);
+                let _ = expect_code(&mut reader, 220, "欢迎语").await?;
+                let _ = send_cmd(&mut reader, "EHLO mini-mail.local", 250, "EHLO").await?;
+                let _ = send_cmd(&mut reader, "STARTTLS", 220, "STARTTLS").await?;
+                let tcp = reader.into_inner();
+                let connector = tls_connector()?;
+                let tls = connector
+                    .connect(server_name(host)?, tcp)
+                    .await
+                    .context("SMTP STARTTLS 升级失败")?;
+                smtp_session(
+                    BufReader::new(tls),
+                    login,
+                    secret,
+                    &msg.from.email,
+                    &recipients,
+                    &receipt.raw_rfc5322,
+                    true,
+                )
+                .await
+            }
+            Security::None => {
+                smtp_session(
+                    BufReader::new(tcp),
+                    login,
+                    secret,
+                    &msg.from.email,
+                    &recipients,
+                    &receipt.raw_rfc5322,
+                    false,
+                )
+                .await
+            }
+        }
+    })
+    .await
+    .map_err(|_| anyhow!("SMTP 发送超时（{} 秒）", timeout.as_secs()))??;
+
+    Ok(receipt)
+}
+
+async fn smtp_session<S>(
+    mut reader: BufReader<S>,
+    login: &str,
+    secret: &str,
+    mail_from: &str,
+    recipients: &[String],
+    raw_message: &[u8],
+    after_starttls: bool,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if !after_starttls {
+        let _ = expect_code(&mut reader, 220, "欢迎语").await?;
+    }
+    let ehlo_lines = send_cmd(&mut reader, "EHLO mini-mail.local", 250, "EHLO").await?;
+
+    if !login.trim().is_empty() && !secret.is_empty() {
+        let caps = ehlo_lines.join("\n").to_ascii_uppercase();
+        if caps.contains("AUTH") && caps.contains("LOGIN") && !caps.contains("PLAIN") {
+            auth_login(&mut reader, login, secret).await?;
+        } else {
+            // 优先 AUTH PLAIN；若服务端不支持（504），自动回退 AUTH LOGIN。
+            let plain_bytes = format!("\0{login}\0{secret}");
+            let b64 = STANDARD.encode(plain_bytes.as_bytes());
+            let (code, text) = send_cmd_any(&mut reader, &format!("AUTH PLAIN {b64}")).await?;
+            if code == 235 {
+                // 认证通过
+            } else if code == 504 {
+                auth_login(&mut reader, login, secret).await?;
+            } else {
+                bail!("SMTP 认证失败（{code}）：{text}");
+            }
+        }
+    }
+
+    let _ = send_cmd(
+        &mut reader,
+        &format!("MAIL FROM:<{mail_from}>"),
+        250,
+        "MAIL FROM",
+    )
+    .await?;
+
+    for rcpt in recipients {
+        let (code, text) = send_cmd_any(&mut reader, &format!("RCPT TO:<{rcpt}>")).await?;
+        if code != 250 && code != 251 {
+            bail!("服务器拒绝收件人 {rcpt}（{code}）：{text}");
+        }
+    }
+
+    let _ = send_cmd(&mut reader, "DATA", 354, "DATA").await?;
+
+    let stuffed = dot_stuff(raw_message);
+    reader
+        .get_mut()
+        .write_all(&stuffed)
+        .await
+        .context("写入邮件正文失败")?;
+    if !stuffed.ends_with(b"\r\n") {
+        reader.get_mut().write_all(b"\r\n").await?;
+    }
+    reader
+        .get_mut()
+        .write_all(b".\r\n")
+        .await
+        .context("结束邮件正文传输失败")?;
+    reader.get_mut().flush().await?;
+
+    let _ = expect_code(&mut reader, 250, "提交邮件").await?;
+
+    let _ = reader.get_mut().write_all(b"QUIT\r\n").await;
+    let _ = reader.get_mut().flush().await;
+    Ok(())
+}
+
+async fn auth_login<S>(reader: &mut BufReader<S>, login: &str, secret: &str) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let _ = send_cmd(reader, "AUTH LOGIN", 334, "AUTH LOGIN").await?;
+    let user_b64 = STANDARD.encode(login.as_bytes());
+    let _ = send_cmd(reader, &user_b64, 334, "AUTH LOGIN 用户名").await?;
+    let pass_b64 = STANDARD.encode(secret.as_bytes());
+    let _ = send_cmd(reader, &pass_b64, 235, "AUTH LOGIN 密码").await?;
+    Ok(())
+}
+
+async fn send_cmd<S>(
+    reader: &mut BufReader<S>,
+    cmd: &str,
+    expected: u16,
+    stage: &str,
+) -> Result<Vec<String>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    write_line(reader, cmd).await?;
+    expect_code(reader, expected, stage).await
+}
+
+async fn send_cmd_any<S>(reader: &mut BufReader<S>, cmd: &str) -> Result<(u16, String)>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    write_line(reader, cmd).await?;
+    let (code, lines) = read_smtp_reply(reader).await?;
+    Ok((code, lines.join(" ")))
+}
+
+async fn write_line<S>(reader: &mut BufReader<S>, cmd: &str) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    reader.get_mut().write_all(cmd.as_bytes()).await?;
+    reader.get_mut().write_all(b"\r\n").await?;
+    reader.get_mut().flush().await?;
+    Ok(())
+}
+
+async fn expect_code<S>(
+    reader: &mut BufReader<S>,
+    expected: u16,
+    stage: &str,
+) -> Result<Vec<String>>
+where
+    S: AsyncRead + Unpin,
+{
+    let (code, lines) = read_smtp_reply(reader).await?;
+    if code == expected {
+        Ok(lines)
+    } else {
+        bail!("SMTP {stage} 失败（{code}）：{}", lines.join(" "))
+    }
+}
+
+async fn read_smtp_reply<S>(reader: &mut BufReader<S>) -> Result<(u16, Vec<String>)>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut lines = Vec::new();
+    for _ in 0..64 {
+        let mut line = String::new();
+        let n = reader
+            .read_line(&mut line)
+            .await
+            .context("读取 SMTP 响应失败")?;
+        if n == 0 {
+            bail!("SMTP 服务器提前断开连接");
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.len() < 3 {
+            bail!("SMTP 响应格式异常：{trimmed}");
+        }
+        let code = trimmed[..3]
+            .parse::<u16>()
+            .map_err(|_| anyhow!("SMTP 状态码无效：{trimmed}"))?;
+        let text = trimmed.get(4..).unwrap_or("").trim().to_owned();
+        lines.push(text);
+        if trimmed.as_bytes().get(3) != Some(&b'-') {
+            return Ok((code, lines));
+        }
+    }
+    bail!("SMTP 多行响应过长")
+}
+
+/// RFC 5321 §4.5.2 点填充：行首的 `.` 改为 `..`，防止正文中的孤立句点提前结束 DATA。
+fn dot_stuff(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() + 16);
+    let mut at_line_start = true;
+    for &b in raw {
+        if at_line_start && b == b'.' {
+            out.push(b'.');
+        }
+        out.push(b);
+        at_line_start = b == b'\n';
+    }
+    out
+}
+
+fn collect_envelope_recipients(msg: &OutgoingMessage) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for addr in msg.to.iter().chain(&msg.cc).chain(&msg.bcc) {
+        let lower = addr.email.trim().to_ascii_lowercase();
+        if !lower.is_empty() && seen.insert(lower) {
+            out.push(addr.email.trim().to_owned());
+        }
+    }
+    out
+}
+
+fn format_header_address(addr: &Address) -> String {
+    match addr
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(name) => format!("{} <{}>", encode_header_text(name), addr.email.trim()),
+        None => addr.email.trim().to_owned(),
+    }
+}
+
+fn encode_header_text(text: &str) -> String {
+    let cleaned = sanitize_header_line(text);
+    if cleaned.is_ascii() {
+        return cleaned;
+    }
+    format!("=?UTF-8?B?{}?=", STANDARD.encode(cleaned.as_bytes()))
+}
+
+fn sanitize_header_line(text: &str) -> String {
+    text.replace(['\r', '\n'], " ").trim().to_owned()
+}
+
+fn wrap_angle_id(id: &str) -> String {
+    let trimmed = sanitize_header_line(id);
+    if trimmed.starts_with('<') && trimmed.ends_with('>') {
+        trimmed
+    } else {
+        format!("<{trimmed}>")
+    }
+}
+
+fn wrap_base64(bytes: &[u8]) -> String {
+    let encoded = STANDARD.encode(bytes);
+    let mut out = String::with_capacity(encoded.len() + encoded.len() / 38);
+    for (i, chunk) in encoded.as_bytes().chunks(76).enumerate() {
+        if i > 0 {
+            out.push_str("\r\n");
+        }
+        out.push_str(std::str::from_utf8(chunk).unwrap_or(""));
+    }
+    out
+}
+
+fn percent_encode_utf8(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn generate_message_id(domain: &str) -> String {
+    let ts = chrono::Utc::now().timestamp_millis();
+    format!("{ts}.{}@{domain}", random_hex(8))
+}
+
+fn random_hex(len_bytes: usize) -> String {
+    let mut bytes = vec![0u8; len_bytes];
+    let rng = SystemRandom::new();
+    let _ = rng.fill(&mut bytes);
+    let mut out = String::with_capacity(len_bytes * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn tls_connector() -> Result<TlsConnector> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| anyhow!("初始化 SMTP TLS 失败：{e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(TlsConnector::from(Arc::new(config)))
+}
+
+fn server_name(host: &str) -> Result<ServerName<'static>> {
+    ServerName::try_from(host.trim().to_owned()).map_err(|_| anyhow!("无效的 SMTP 主机名：{host}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::mime::parse_message_full;
+
+    #[test]
+    fn builds_and_roundtrips_chinese_mime_with_attachment_and_hides_bcc() {
+        let msg = OutgoingMessage {
+            from: Address::new("李雷", "lilei@example.com"),
+            to: vec![Address::new("韩梅梅", "han@example.com")],
+            cc: vec![Address::new("", "cc@example.com")],
+            bcc: vec![Address::new("", "secret@example.com")],
+            subject: "Re: 项目进度与附件".into(),
+            body_text: "你好，\n.这一行以句点开头\n请查收附件。".into(),
+            in_reply_to: Some("orig-1@example.com".into()),
+            references: Some("<orig-1@example.com>".into()),
+            attachments: vec![OutgoingAttachment {
+                filename: "季度报告.pdf".into(),
+                mime_type: "application/pdf".into(),
+                data: b"%PDF-1.4 sample".to_vec(),
+            }],
+        };
+
+        let receipt = build_mime_message(&msg).unwrap();
+        let raw_text = String::from_utf8_lossy(&receipt.raw_rfc5322);
+        assert!(!raw_text.contains("secret@example.com"));
+        assert!(raw_text.contains("In-Reply-To: <orig-1@example.com>"));
+
+        let (headers, body, parts, _preview) = parse_message_full(&receipt.raw_rfc5322);
+        assert_eq!(headers.subject, "Re: 项目进度与附件");
+        assert_eq!(headers.from.unwrap().short(), "李雷");
+        assert_eq!(
+            body.text.as_deref().unwrap().replace("\r\n", "\n"),
+            msg.body_text
+        );
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].filename, "季度报告.pdf");
+        assert_eq!(parts[0].data, b"%PDF-1.4 sample");
+    }
+
+    #[test]
+    fn parses_mixed_chinese_and_english_recipients() {
+        let list = parse_recipient_input("张三 <z@ex.com>，lisi@ex.com; 王五 <w@ex.com>").unwrap();
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].short(), "张三");
+        assert_eq!(list[1].email, "lisi@ex.com");
+        assert_eq!(list[2].email, "w@ex.com");
+        assert!(parse_recipient_input("not-an-email").is_err());
+    }
+
+    #[tokio::test]
+    async fn smtp_sends_with_auth_and_dot_stuffing_against_local_mock() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<(Vec<String>, String)>();
+        tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(sock);
+            reader
+                .get_mut()
+                .write_all(b"220 mock-smtp ready\r\n")
+                .await
+                .unwrap();
+            let mut rcpts = Vec::new();
+            let mut data_buf = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap() == 0 {
+                    break;
+                }
+                let trimmed = line.trim();
+                let upper = trimmed.to_ascii_uppercase();
+                if upper.starts_with("EHLO") {
+                    reader
+                        .get_mut()
+                        .write_all(b"250-mock\r\n250 AUTH PLAIN LOGIN\r\n")
+                        .await
+                        .unwrap();
+                } else if upper.starts_with("AUTH PLAIN") {
+                    reader
+                        .get_mut()
+                        .write_all(b"235 2.7.0 Auth OK\r\n")
+                        .await
+                        .unwrap();
+                } else if upper.starts_with("MAIL FROM:") {
+                    reader.get_mut().write_all(b"250 OK\r\n").await.unwrap();
+                } else if upper.starts_with("RCPT TO:") {
+                    rcpts.push(trimmed.to_owned());
+                    reader.get_mut().write_all(b"250 OK\r\n").await.unwrap();
+                } else if upper == "DATA" {
+                    reader
+                        .get_mut()
+                        .write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                        .await
+                        .unwrap();
+                    loop {
+                        let mut dline = String::new();
+                        if reader.read_line(&mut dline).await.unwrap() == 0 {
+                            break;
+                        }
+                        if dline == ".\r\n" {
+                            break;
+                        }
+                        data_buf.push_str(&dline);
+                    }
+                    reader
+                        .get_mut()
+                        .write_all(b"250 2.0.0 Queued\r\n")
+                        .await
+                        .unwrap();
+                } else if upper == "QUIT" {
+                    reader.get_mut().write_all(b"221 Bye\r\n").await.unwrap();
+                    break;
+                }
+            }
+            let _ = tx.send((rcpts, data_buf));
+        });
+
+        let server = ServerConfig {
+            host: "127.0.0.1".into(),
+            port,
+            security: Security::None,
+        };
+        let msg = OutgoingMessage {
+            from: Address::new("测试", "me@mock.local"),
+            to: vec![Address::new("", "to@mock.local")],
+            cc: vec![Address::new("", "cc@mock.local")],
+            bcc: vec![Address::new("", "bcc@mock.local")],
+            subject: "SMTP 端到端测试".into(),
+            body_text: "正文第一行\n.单独句点测试\n结束".into(),
+            ..OutgoingMessage::default()
+        };
+
+        let receipt = send_mail(&server, "me@mock.local", "pw", &msg, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(!receipt.message_id.is_empty());
+
+        let (rcpts, data) = rx.await.unwrap();
+        assert_eq!(rcpts.len(), 3);
+        assert!(rcpts.iter().any(|r| r.contains("bcc@mock.local")));
+        assert!(!data.contains("bcc@mock.local"));
+    }
+}

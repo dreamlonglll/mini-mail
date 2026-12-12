@@ -151,7 +151,7 @@ impl Document {
                         row.iter()
                             .map(|c| spans_text(c))
                             .collect::<Vec<_>>()
-                            .join("\t")
+                            .join("  |  ")
                     })
                     .collect::<Vec<_>>()
                     .join("\n"),
