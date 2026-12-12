@@ -27,7 +27,15 @@ use tokio_rustls::client::TlsStream;
 
 use crate::mime::{self, ParsedHeaders};
 use crate::model::{Flags, FolderRole, Security, ServerConfig};
+use crate::oauth::xoauth2_sasl_b64;
 use crate::probe::imap_quote;
+
+/// IMAP 认证方式（传统密码/授权码或 OAuth2 `XOAUTH2` 令牌）。
+#[derive(Clone, Copy, Debug)]
+pub enum ImapAuth<'a> {
+    Password(&'a str),
+    XOAuth2(&'a str),
+}
 
 /// 服务器上列出的单个文件夹。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -134,11 +142,21 @@ pub struct ImapClient {
 }
 
 impl ImapClient {
-    /// 建立 TCP/TLS 连接并完成 LOGIN、CAPABILITY 与 RFC 2971 ID（若支持）。
+    /// 建立 TCP/TLS 连接并使用密码/授权码完成 LOGIN、CAPABILITY 与 RFC 2971 ID（若支持）。
     pub async fn connect(
         server: &ServerConfig,
         login: &str,
         secret: &str,
+        timeout: Duration,
+    ) -> Result<ImapClient> {
+        Self::connect_with_auth(server, login, ImapAuth::Password(secret), timeout).await
+    }
+
+    /// 建立 TCP/TLS 连接并按指定认证方式（`LOGIN` 或 `AUTHENTICATE XOAUTH2`）完成登录。
+    pub async fn connect_with_auth(
+        server: &ServerConfig,
+        login: &str,
+        auth: ImapAuth<'_>,
         timeout: Duration,
     ) -> Result<ImapClient> {
         let host = server.host.trim();
@@ -201,11 +219,41 @@ impl ImapClient {
             client.capabilities.clear();
         }
 
-        // 登录（不打印密码）。
-        let login_cmd = format!("LOGIN {} {}", imap_quote(login), imap_quote(secret));
-        let login_res = client.command(&login_cmd).await.context("IMAP 登录失败")?;
-        for resp in &login_res {
-            client.absorb_capabilities(&resp.line);
+        // 登录（不打印密码或令牌）。
+        match auth {
+            ImapAuth::Password(secret) => {
+                let login_cmd = format!("LOGIN {} {}", imap_quote(login), imap_quote(secret));
+                let login_res = client.command(&login_cmd).await.context("IMAP 登录失败")?;
+                for resp in &login_res {
+                    client.absorb_capabilities(&resp.line);
+                }
+            }
+            ImapAuth::XOAuth2(access_token) => {
+                let b64 = xoauth2_sasl_b64(login, access_token);
+                let tag = client.alloc_tag();
+                let line = format!("{tag} AUTHENTICATE XOAUTH2 {b64}\r\n");
+                client.write_all_timeout(line.as_bytes()).await?;
+                let prefix = format!("{tag} ");
+                loop {
+                    let resp = client
+                        .read_response()
+                        .await
+                        .context("读取 XOAUTH2 响应失败")?;
+                    if resp.line.starts_with('+') {
+                        // RFC 7628 / XOAUTH2 规范：遇到错误续行挑战需回空行以取最终 NO 原因。
+                        client.write_all_timeout(b"\r\n").await?;
+                        continue;
+                    }
+                    if let Some(rest) = resp.line.strip_prefix(&prefix) {
+                        if rest.starts_with("OK") {
+                            client.absorb_capabilities(rest);
+                            break;
+                        }
+                        return Err(anyhow!("IMAP XOAUTH2 认证失败：{rest}"));
+                    }
+                    client.absorb_capabilities(&resp.line);
+                }
+            }
         }
 
         // 登录后再查询一次 CAPABILITY（不少服务器仅在登录后声明 IDLE / MOVE / ID）。

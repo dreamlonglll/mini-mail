@@ -1,15 +1,18 @@
 //! 写信窗口状态与界面：支持多收件人 / 抄送 / 密送、回复 / 全部回复 / 转发、添加附件、
 //! 本地草稿箱保存与恢复，以及异步 SMTP 发信。
 
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
 use cpui::{FileDialog, FileDialogOutcome, IconName, Ui, Waker};
 use mail_core::model::{Account, AccountId, Address, AttachmentData, MessageId, SavedDraft};
+use mail_core::oauth::{OAuthConfig, is_token_expiring, refresh_access_token_blocking};
 use mail_core::smtp::{
-    OutgoingAttachment, OutgoingMessage, guess_mime_type, parse_recipient_input, send_mail_blocking,
+    OutgoingAttachment, OutgoingMessage, SmtpAuth, guess_mime_type, parse_recipient_input,
+    send_mail_blocking_with_auth,
 };
-use zeroize::Zeroize;
+use mail_core::vault::{Credential, Vault};
 
 use crate::{format, motion};
 
@@ -134,11 +137,12 @@ impl ComposeState {
         self.error = None;
     }
 
-    /// 在后台线程启动真实的 SMTP 发信。
+    /// 在后台线程启动真实的 SMTP 发信（支持密码与 OAuth2 `XOAUTH2`，令牌临期自动刷新并写回 Vault）。
     pub fn start_smtp_send(
         &mut self,
         account: Account,
-        mut secret: String,
+        credential: Credential,
+        data_dir: Option<PathBuf>,
         outgoing: OutgoingMessage,
         waker: Waker,
     ) {
@@ -151,23 +155,14 @@ impl ComposeState {
         std::thread::Builder::new()
             .name("mini-mail-smtp".into())
             .spawn(move || {
-                let res = send_mail_blocking(
-                    &account.smtp,
-                    &account.login,
-                    &secret,
-                    &outgoing,
-                    SEND_TIMEOUT,
-                )
-                .map(|receipt| SendOutcome {
-                    account_id: account.id,
+                let res = send_with_credential(
+                    &account,
+                    credential,
+                    data_dir.as_deref(),
                     outgoing,
-                    message_id_hdr: receipt.message_id,
-                    raw_rfc5322: receipt.raw_rfc5322,
                     draft_id,
                     reply_to_message,
-                })
-                .map_err(|e| e.to_string());
-                secret.zeroize();
+                );
                 let _ = tx.send(res);
                 waker.wake();
             })
@@ -493,4 +488,66 @@ impl ComposeState {
             attachments: self.attachments.clone(),
         })
     }
+}
+
+fn send_with_credential(
+    account: &Account,
+    credential: Credential,
+    data_dir: Option<&std::path::Path>,
+    outgoing: OutgoingMessage,
+    draft_id: Option<MessageId>,
+    reply_to_message: Option<MessageId>,
+) -> Result<SendOutcome, String> {
+    let receipt = match &credential {
+        Credential::Password { secret } => send_mail_blocking_with_auth(
+            &account.smtp,
+            &account.login,
+            SmtpAuth::Password(secret),
+            &outgoing,
+            SEND_TIMEOUT,
+        )
+        .map_err(|e| e.to_string())?,
+        Credential::OAuth2 {
+            provider,
+            client_id,
+            access_token,
+            refresh_token,
+            expires_at,
+        } => {
+            let mut active_token = access_token.clone();
+            if expires_at.is_some_and(is_token_expiring) {
+                let effective_id = if client_id.trim().is_empty() {
+                    OAuthConfig::env_client_id(*provider)
+                } else {
+                    client_id.clone()
+                };
+                let cfg = OAuthConfig::for_provider(*provider, effective_id.clone());
+                let refreshed = refresh_access_token_blocking(&cfg, refresh_token)
+                    .map_err(|e| format!("刷新 OAuth2 令牌失败：{e}"))?;
+                active_token = refreshed.access_token.clone();
+                if let Some(dir) = data_dir
+                    && let Ok(mut vault) = Vault::open(dir.join("vault.bin"))
+                {
+                    let _ = vault.set(account.id, refreshed.into_credential(effective_id));
+                }
+            }
+            send_mail_blocking_with_auth(
+                &account.smtp,
+                &account.login,
+                SmtpAuth::XOAuth2(&active_token),
+                &outgoing,
+                SEND_TIMEOUT,
+            )
+            .map_err(|e| e.to_string())?
+        }
+    };
+
+    Ok(SendOutcome {
+        account_id: account.id,
+        outgoing,
+        message_id_hdr: receipt.message_id,
+        raw_rfc5322: receipt.raw_rfc5322,
+        draft_id,
+        reply_to_message,
+    })
 }

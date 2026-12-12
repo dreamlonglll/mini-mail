@@ -20,6 +20,14 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 use crate::model::{Address, Security, ServerConfig};
+use crate::oauth::xoauth2_sasl_b64;
+
+/// SMTP 认证方式。
+#[derive(Clone, Copy, Debug)]
+pub enum SmtpAuth<'a> {
+    Password(&'a str),
+    XOAuth2(&'a str),
+}
 
 /// 单封待发送的邮件附件。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -230,7 +238,7 @@ pub fn build_mime_message(msg: &OutgoingMessage) -> Result<SentReceipt> {
     })
 }
 
-/// 在后台独立线程上同步调用的发信入口。
+/// 在后台独立线程上同步调用的发信入口（密码/授权码认证）。
 pub fn send_mail_blocking(
     server: &ServerConfig,
     login: &str,
@@ -238,18 +246,40 @@ pub fn send_mail_blocking(
     msg: &OutgoingMessage,
     timeout: Duration,
 ) -> Result<SentReceipt> {
+    send_mail_blocking_with_auth(server, login, SmtpAuth::Password(secret), msg, timeout)
+}
+
+/// 在后台独立线程上同步调用的发信入口（支持密码或 `XOAUTH2`）。
+pub fn send_mail_blocking_with_auth(
+    server: &ServerConfig,
+    login: &str,
+    auth: SmtpAuth<'_>,
+    msg: &OutgoingMessage,
+    timeout: Duration,
+) -> Result<SentReceipt> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("创建发信异步运行时失败")?;
-    runtime.block_on(send_mail(server, login, secret, msg, timeout))
+    runtime.block_on(send_mail_with_auth(server, login, auth, msg, timeout))
 }
 
-/// 通过 SMTP 发送邮件（支持 TLS / STARTTLS / 明文、AUTH PLAIN / LOGIN 与 RFC 5321 点填充）。
+/// 通过 SMTP 发送邮件（密码/授权码认证）。
 pub async fn send_mail(
     server: &ServerConfig,
     login: &str,
     secret: &str,
+    msg: &OutgoingMessage,
+    timeout: Duration,
+) -> Result<SentReceipt> {
+    send_mail_with_auth(server, login, SmtpAuth::Password(secret), msg, timeout).await
+}
+
+/// 通过 SMTP 发送邮件（支持 TLS / STARTTLS / 明文、AUTH PLAIN / LOGIN / XOAUTH2 与 RFC 5321 点填充）。
+pub async fn send_mail_with_auth(
+    server: &ServerConfig,
+    login: &str,
+    auth: SmtpAuth<'_>,
     msg: &OutgoingMessage,
     timeout: Duration,
 ) -> Result<SentReceipt> {
@@ -279,7 +309,7 @@ pub async fn send_mail(
                 smtp_session(
                     BufReader::new(tls),
                     login,
-                    secret,
+                    auth,
                     &msg.from.email,
                     &recipients,
                     &receipt.raw_rfc5322,
@@ -301,7 +331,7 @@ pub async fn send_mail(
                 smtp_session(
                     BufReader::new(tls),
                     login,
-                    secret,
+                    auth,
                     &msg.from.email,
                     &recipients,
                     &receipt.raw_rfc5322,
@@ -313,7 +343,7 @@ pub async fn send_mail(
                 smtp_session(
                     BufReader::new(tcp),
                     login,
-                    secret,
+                    auth,
                     &msg.from.email,
                     &recipients,
                     &receipt.raw_rfc5322,
@@ -332,7 +362,7 @@ pub async fn send_mail(
 async fn smtp_session<S>(
     mut reader: BufReader<S>,
     login: &str,
-    secret: &str,
+    auth: SmtpAuth<'_>,
     mail_from: &str,
     recipients: &[String],
     raw_message: &[u8],
@@ -346,23 +376,38 @@ where
     }
     let ehlo_lines = send_cmd(&mut reader, "EHLO mini-mail.local", 250, "EHLO").await?;
 
-    if !login.trim().is_empty() && !secret.is_empty() {
-        let caps = ehlo_lines.join("\n").to_ascii_uppercase();
-        if caps.contains("AUTH") && caps.contains("LOGIN") && !caps.contains("PLAIN") {
-            auth_login(&mut reader, login, secret).await?;
-        } else {
-            // 优先 AUTH PLAIN；若服务端不支持（504），自动回退 AUTH LOGIN。
-            let plain_bytes = format!("\0{login}\0{secret}");
-            let b64 = STANDARD.encode(plain_bytes.as_bytes());
-            let (code, text) = send_cmd_any(&mut reader, &format!("AUTH PLAIN {b64}")).await?;
-            if code == 235 {
-                // 认证通过
-            } else if code == 504 {
+    match auth {
+        SmtpAuth::Password(secret) if !login.trim().is_empty() && !secret.is_empty() => {
+            let caps = ehlo_lines.join("\n").to_ascii_uppercase();
+            if caps.contains("AUTH") && caps.contains("LOGIN") && !caps.contains("PLAIN") {
                 auth_login(&mut reader, login, secret).await?;
             } else {
-                bail!("SMTP 认证失败（{code}）：{text}");
+                // 优先 AUTH PLAIN；若服务端不支持（504），自动回退 AUTH LOGIN。
+                let plain_bytes = format!("\0{login}\0{secret}");
+                let b64 = STANDARD.encode(plain_bytes.as_bytes());
+                let (code, text) = send_cmd_any(&mut reader, &format!("AUTH PLAIN {b64}")).await?;
+                if code == 235 {
+                    // 认证通过
+                } else if code == 504 {
+                    auth_login(&mut reader, login, secret).await?;
+                } else {
+                    bail!("SMTP 认证失败（{code}）：{text}");
+                }
             }
         }
+        SmtpAuth::XOAuth2(token) if !login.trim().is_empty() && !token.is_empty() => {
+            let b64 = xoauth2_sasl_b64(login, token);
+            let (code, text) = send_cmd_any(&mut reader, &format!("AUTH XOAUTH2 {b64}")).await?;
+            if code == 334 {
+                // 服务器返回错误挑战，发送空行获取最终 535 错误文本。
+                let (err_code, err_text) = send_cmd_any(&mut reader, "").await?;
+                bail!("SMTP XOAUTH2 认证失败（{err_code}）：{err_text}");
+            }
+            if code != 235 {
+                bail!("SMTP XOAUTH2 认证失败（{code}）：{text}");
+            }
+        }
+        _ => {}
     }
 
     let _ = send_cmd(

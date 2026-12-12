@@ -2,6 +2,7 @@ pub mod content;
 pub mod imap;
 pub mod mime;
 pub mod model;
+pub mod oauth;
 pub mod preset;
 pub mod probe;
 pub mod remote_fetch;

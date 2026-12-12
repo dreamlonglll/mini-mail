@@ -14,6 +14,7 @@ use tokio_rustls::TlsConnector;
 use zeroize::Zeroize;
 
 use crate::model::{Security, ServerConfig};
+use crate::oauth::xoauth2_sasl_b64;
 
 /// 一次连接测试所需的参数。
 #[derive(Clone, Debug)]
@@ -22,6 +23,8 @@ pub struct ProbeConfig {
     pub smtp: ServerConfig,
     pub login: String,
     pub secret: String,
+    /// 为 `true` 时使用 `AUTHENTICATE XOAUTH2`（此时 `secret` 为 `access_token`）。
+    pub use_xoauth2: bool,
     pub timeout: Duration,
 }
 
@@ -67,7 +70,12 @@ pub async fn probe_account(config: &ProbeConfig) -> ProbeReport {
     let timeout = config.timeout;
     let imap_fut = tokio::time::timeout(
         timeout,
-        probe_imap(&config.imap, &config.login, &config.secret),
+        probe_imap(
+            &config.imap,
+            &config.login,
+            &config.secret,
+            config.use_xoauth2,
+        ),
     );
     let smtp_fut = tokio::time::timeout(timeout, probe_smtp(&config.smtp));
 
@@ -108,16 +116,21 @@ fn server_name(host: &str) -> Result<ServerName<'static>> {
     ServerName::try_from(host.trim().to_owned()).map_err(|_| anyhow!("无效的服务器主机名：{host}"))
 }
 
-async fn probe_imap(server: &ServerConfig, login: &str, secret: &str) -> Result<String> {
+async fn probe_imap(
+    server: &ServerConfig,
+    login: &str,
+    secret: &str,
+    use_xoauth2: bool,
+) -> Result<String> {
     let host = server.host.trim();
     if host.is_empty() || server.port == 0 {
         return Err(anyhow!("请填写有效的 IMAP 服务器与端口"));
     }
     if login.trim().is_empty() || secret.is_empty() {
-        return Err(anyhow!("请填写登录用户名与密码/授权码"));
+        return Err(anyhow!("请填写登录用户名与凭据"));
     }
     if login.contains(['\r', '\n']) || secret.contains(['\r', '\n']) {
-        return Err(anyhow!("用户名或密码不能包含换行符"));
+        return Err(anyhow!("用户名或凭据不能包含换行符"));
     }
 
     let tcp = TcpStream::connect((host, server.port))
@@ -131,7 +144,7 @@ async fn probe_imap(server: &ServerConfig, login: &str, secret: &str) -> Result<
                 .connect(server_name(host)?, tcp)
                 .await
                 .context("IMAP TLS 握手失败")?;
-            imap_login_on(BufReader::new(tls), login, secret).await
+            imap_login_on(BufReader::new(tls), login, secret, use_xoauth2).await
         }
         Security::StartTls => {
             let mut reader = BufReader::new(tcp);
@@ -150,45 +163,85 @@ async fn probe_imap(server: &ServerConfig, login: &str, secret: &str) -> Result<
                 .connect(server_name(host)?, tcp)
                 .await
                 .context("IMAP STARTTLS 升级失败")?;
-            imap_login_after_greeting(BufReader::new(tls), login, secret).await
+            imap_login_after_greeting(BufReader::new(tls), login, secret, use_xoauth2).await
         }
-        Security::None => imap_login_on(BufReader::new(tcp), login, secret).await,
+        Security::None => imap_login_on(BufReader::new(tcp), login, secret, use_xoauth2).await,
     }
 }
 
-async fn imap_login_on<S>(mut reader: BufReader<S>, login: &str, secret: &str) -> Result<String>
+async fn imap_login_on<S>(
+    mut reader: BufReader<S>,
+    login: &str,
+    secret: &str,
+    use_xoauth2: bool,
+) -> Result<String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     expect_imap_greeting(&mut reader).await?;
-    imap_login_after_greeting(reader, login, secret).await
+    imap_login_after_greeting(reader, login, secret, use_xoauth2).await
 }
 
 async fn imap_login_after_greeting<S>(
     mut reader: BufReader<S>,
     login: &str,
     secret: &str,
+    use_xoauth2: bool,
 ) -> Result<String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let cmd = format!(
-        "A002 LOGIN {} {}\r\n",
-        imap_quote(login),
-        imap_quote(secret)
-    );
-    reader
-        .get_mut()
-        .write_all(cmd.as_bytes())
-        .await
-        .context("发送 IMAP LOGIN 失败")?;
-    reader.get_mut().flush().await?;
-
-    expect_imap_tagged_ok(&mut reader, "A002", "登录").await?;
+    if use_xoauth2 {
+        let b64 = xoauth2_sasl_b64(login, secret);
+        let cmd = format!("A002 AUTHENTICATE XOAUTH2 {b64}\r\n");
+        reader
+            .get_mut()
+            .write_all(cmd.as_bytes())
+            .await
+            .context("发送 IMAP XOAUTH2 失败")?;
+        reader.get_mut().flush().await?;
+        let prefix = "A002 ";
+        for _ in 0..32 {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).await?;
+            if n == 0 {
+                return Err(anyhow!("IMAP XOAUTH2 期间服务器断开连接"));
+            }
+            let trimmed = line.trim();
+            if trimmed.starts_with('+') {
+                reader.get_mut().write_all(b"\r\n").await?;
+                reader.get_mut().flush().await?;
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                if rest.starts_with("OK") {
+                    break;
+                }
+                return Err(anyhow!("IMAP XOAUTH2 登录失败：{rest}"));
+            }
+        }
+    } else {
+        let cmd = format!(
+            "A002 LOGIN {} {}\r\n",
+            imap_quote(login),
+            imap_quote(secret)
+        );
+        reader
+            .get_mut()
+            .write_all(cmd.as_bytes())
+            .await
+            .context("发送 IMAP LOGIN 失败")?;
+        reader.get_mut().flush().await?;
+        expect_imap_tagged_ok(&mut reader, "A002", "登录").await?;
+    }
 
     let _ = reader.get_mut().write_all(b"A003 LOGOUT\r\n").await;
     let _ = reader.get_mut().flush().await;
-    Ok("IMAP 连接与登录验证通过".into())
+    Ok(if use_xoauth2 {
+        "IMAP XOAUTH2 连接与登录验证通过".into()
+    } else {
+        "IMAP 连接与登录验证通过".into()
+    })
 }
 
 async fn expect_imap_greeting<S>(reader: &mut BufReader<S>) -> Result<()>
@@ -430,6 +483,7 @@ mod tests {
             },
             login: "alice@example.com".into(),
             secret: "auth-code-123".into(),
+            use_xoauth2: false,
             timeout: Duration::from_secs(5),
         };
         let report = probe_account(&cfg).await;
@@ -491,11 +545,78 @@ mod tests {
             },
             login: "alice@example.com".into(),
             secret: "wrong".into(),
+            use_xoauth2: false,
             timeout: Duration::from_secs(5),
         };
         let report = probe_account(&cfg).await;
         assert!(!report.imap_ok);
         assert!(report.imap_detail.contains("Invalid credentials"));
         assert!(report.smtp_ok);
+    }
+
+    #[tokio::test]
+    async fn probe_supports_imap_xoauth2() {
+        let imap_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let imap_port = imap_listener.local_addr().unwrap().port();
+        let imap_task = tokio::spawn(async move {
+            let (stream, _) = imap_listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            reader
+                .get_mut()
+                .write_all(b"* OK Mock OAuth IMAP ready\r\n")
+                .await
+                .unwrap();
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("A002 AUTHENTICATE XOAUTH2 "));
+            reader
+                .get_mut()
+                .write_all(b"A002 OK XOAUTH2 completed\r\n")
+                .await
+                .unwrap();
+            line.clear();
+            let _ = reader.read_line(&mut line).await;
+            let _ = reader.get_mut().write_all(b"* BYE\r\nA003 OK\r\n").await;
+        });
+
+        let smtp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let smtp_port = smtp_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (stream, _) = smtp_listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            reader
+                .get_mut()
+                .write_all(b"220 mock.local ESMTP ready\r\n")
+                .await
+                .unwrap();
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            reader
+                .get_mut()
+                .write_all(b"250-mock.local\r\n250 AUTH XOAUTH2\r\n")
+                .await
+                .unwrap();
+        });
+
+        let cfg = ProbeConfig {
+            imap: ServerConfig {
+                host: "127.0.0.1".into(),
+                port: imap_port,
+                security: Security::None,
+            },
+            smtp: ServerConfig {
+                host: "127.0.0.1".into(),
+                port: smtp_port,
+                security: Security::None,
+            },
+            login: "alice@gmail.com".into(),
+            secret: "ya29.mock".into(),
+            use_xoauth2: true,
+            timeout: Duration::from_secs(5),
+        };
+        let report = probe_account(&cfg).await;
+        imap_task.await.unwrap();
+        assert!(report.all_ok(), "{report:?}");
+        assert!(report.imap_detail.contains("XOAUTH2"));
     }
 }

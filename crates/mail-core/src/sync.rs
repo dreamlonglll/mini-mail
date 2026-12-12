@@ -13,9 +13,10 @@ use std::time::Duration;
 use anyhow::{Result, anyhow};
 use tokio::sync::{Notify, mpsc as tokio_mpsc};
 
-use crate::imap::{IdleOutcome, ImapClient};
+use crate::imap::{IdleOutcome, ImapAuth, ImapClient};
 use crate::mime;
 use crate::model::{Account, AccountId, Folder, FolderId, FolderRole, MessageId, MessageSummary};
+use crate::oauth::{OAuthConfig, is_token_expiring, refresh_access_token};
 use crate::store::Store;
 use crate::vault::{Credential, Vault};
 
@@ -538,7 +539,9 @@ async fn account_worker(
     let mut active_folder: Option<FolderId> = None;
 
     loop {
-        let Some((account, secret)) = load_account_secret(&config.data_dir, account_id) else {
+        let Some((account, credential)) =
+            load_account_credential(&config.data_dir, account_id).await
+        else {
             emitter.send(SyncEvent::AccountState {
                 account_id,
                 state: AccountSyncState::Error("未找到该账户的凭据".into()),
@@ -556,31 +559,40 @@ async fn account_worker(
             state: AccountSyncState::Syncing("正在连接…".into()),
         });
 
-        let mut client =
-            match ImapClient::connect(&account.imap, &account.login, &secret, config.io_timeout)
-                .await
-            {
-                Ok(c) => c,
-                Err(err) => {
-                    let msg = err.to_string();
-                    log::warn!("账户 {} 连接失败：{msg}", account.email);
-                    emitter.send(SyncEvent::AccountState {
-                        account_id,
-                        state: AccountSyncState::Error(msg),
-                    });
-                    // 断线期间有正文下载请求直接回报失败，避免界面一直转圈。
-                    fail_pending_body_cmds(&mut cmd_rx, &emitter, "当前未连接到邮件服务器");
-                    tokio::select! {
-                        _ = wake.notified() => {
-                            backoff = config.backoff_initial;
-                        }
-                        _ = tokio::time::sleep(backoff) => {
-                            backoff = (backoff * 2).min(config.backoff_max);
-                        }
+        let auth = match &credential {
+            Credential::Password { secret } => ImapAuth::Password(secret.as_str()),
+            Credential::OAuth2 { access_token, .. } => ImapAuth::XOAuth2(access_token.as_str()),
+        };
+
+        let mut client = match ImapClient::connect_with_auth(
+            &account.imap,
+            &account.login,
+            auth,
+            config.io_timeout,
+        )
+        .await
+        {
+            Ok(c) => c,
+            Err(err) => {
+                let msg = err.to_string();
+                log::warn!("账户 {} 连接失败：{msg}", account.email);
+                emitter.send(SyncEvent::AccountState {
+                    account_id,
+                    state: AccountSyncState::Error(msg),
+                });
+                // 断线期间有正文下载请求直接回报失败，避免界面一直转圈。
+                fail_pending_body_cmds(&mut cmd_rx, &emitter, "当前未连接到邮件服务器");
+                tokio::select! {
+                    _ = wake.notified() => {
+                        backoff = config.backoff_initial;
                     }
-                    continue;
+                    _ = tokio::time::sleep(backoff) => {
+                        backoff = (backoff * 2).min(config.backoff_max);
+                    }
                 }
-            };
+                continue;
+            }
+        };
 
         // 连接成功，重置退避。
         backoff = config.backoff_initial;
@@ -1059,13 +1071,45 @@ fn find_role(data_dir: &Path, account_id: AccountId, role: FolderRole) -> Result
     Ok(folders.into_iter().find(|f| f.role == role && f.selectable))
 }
 
-fn load_account_secret(data_dir: &Path, account_id: AccountId) -> Option<(Account, String)> {
+async fn load_account_credential(
+    data_dir: &Path,
+    account_id: AccountId,
+) -> Option<(Account, Credential)> {
     let store = Store::open(data_dir.join("mail.db")).ok()?;
     let account = store.account(account_id).ok()??;
-    let vault = Vault::open(data_dir.join("vault.bin")).ok()?;
-    let secret = match vault.get(account_id)? {
-        Credential::Password { secret } => secret.clone(),
-        Credential::OAuth2 { access_token, .. } => access_token.clone(),
-    };
-    Some((account, secret))
+    let vault_path = data_dir.join("vault.bin");
+    let mut vault = Vault::open(&vault_path).ok()?;
+    let cred = vault.get(account_id)?.clone();
+
+    if let Credential::OAuth2 {
+        provider,
+        client_id,
+        refresh_token,
+        expires_at: Some(exp),
+        ..
+    } = &cred
+        && is_token_expiring(*exp)
+        && !refresh_token.is_empty()
+    {
+        let cid = if !client_id.trim().is_empty() {
+            client_id.clone()
+        } else {
+            OAuthConfig::env_client_id(*provider)
+        };
+        if !cid.is_empty() {
+            let cfg = OAuthConfig::for_provider(*provider, &cid);
+            match refresh_access_token(&cfg, refresh_token).await {
+                Ok(new_tok) => {
+                    let updated = new_tok.into_credential(cid);
+                    let _ = vault.set(account_id, updated.clone());
+                    return Some((account, updated));
+                }
+                Err(err) => {
+                    log::warn!("刷新账户 {} 的 OAuth2 令牌失败：{err}", account.email);
+                }
+            }
+        }
+    }
+
+    Some((account, cred))
 }

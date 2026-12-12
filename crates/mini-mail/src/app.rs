@@ -26,7 +26,7 @@ use mail_core::remote_fetch::RemoteImageLoader;
 use mail_core::smtp::{OutgoingAttachment, build_mime_message};
 use mail_core::store::{Store, default_data_dir};
 use mail_core::sync::{AccountSyncState, SyncEngine, SyncEvent};
-use mail_core::vault::{Credential, Vault};
+use mail_core::vault::Vault;
 
 use crate::body::{BODY_TAG, BodyView, render_fallback_body};
 use crate::compose::{ComposeAction, ComposeState, SendOutcome};
@@ -2270,18 +2270,24 @@ impl MailApp {
                     self.compose.set_error("未找到所选发件账户");
                     return;
                 };
-                let secret = match self.vault.get(account.id) {
-                    Some(Credential::Password { secret }) => secret.clone(),
-                    Some(Credential::OAuth2 { access_token, .. }) => access_token.clone(),
-                    None => {
-                        self.compose
-                            .set_error("未找到该账户的发信凭据，请重新添加账户");
-                        return;
+                // 若后台同步线程刚刷新过 OAuth2 令牌，先从磁盘 vault.bin 读最新凭据，避免用旧令牌发信。
+                let cred = if !self.demo_mode {
+                    if let Ok(fresh) = Vault::open(self.data_dir.join("vault.bin")) {
+                        self.vault = fresh;
                     }
+                    self.vault.get(account.id).cloned()
+                } else {
+                    self.vault.get(account.id).cloned()
                 };
+                let Some(credential) = cred else {
+                    self.compose
+                        .set_error("未找到该账户的发信凭据，请重新添加账户");
+                    return;
+                };
+                let data_dir = (!self.demo_mode).then(|| self.data_dir.clone());
                 let waker = self.waker.clone().unwrap_or_else(|| ui.waker());
                 self.compose
-                    .start_smtp_send(account, secret, outgoing, waker);
+                    .start_smtp_send(account, credential, data_dir, outgoing, waker);
             }
         }
     }

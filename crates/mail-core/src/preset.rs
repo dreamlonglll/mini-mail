@@ -1,6 +1,6 @@
 //! 常见邮箱服务商预设与按域名自动识别。
 
-use crate::model::{AuthMethod, Security, ServerConfig};
+use crate::model::{AuthMethod, OAuthProvider, Security, ServerConfig};
 
 /// 预设服务商标识。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -107,9 +107,9 @@ pub const PRESETS: &[ProviderPreset] = &[
         smtp_host: "smtp.gmail.com",
         smtp_port: 465,
         smtp_security: Security::Tls,
-        auth: AuthMethod::Password,
+        auth: AuthMethod::OAuth2(OAuthProvider::Google),
         secret_label: "应用专用密码",
-        secret_hint: "浏览器 OAuth2 授权将在 M5 支持；当前请先在 Google 账号开启两步验证并生成 16 位应用专用密码登录。",
+        secret_hint: "推荐使用浏览器 OAuth2（PKCE）安全登录 Gmail，也可在下方切换为 Google 两步验证生成的 16 位应用专用密码。",
     },
     ProviderPreset {
         id: ProviderId::Outlook,
@@ -122,9 +122,9 @@ pub const PRESETS: &[ProviderPreset] = &[
         smtp_host: "smtp.office365.com",
         smtp_port: 587,
         smtp_security: Security::StartTls,
-        auth: AuthMethod::Password,
+        auth: AuthMethod::OAuth2(OAuthProvider::Microsoft),
         secret_label: "应用专用密码",
-        secret_hint: "浏览器 OAuth2 授权将在 M5 支持；当前请使用 Microsoft 账户应用专用密码登录。",
+        secret_hint: "推荐使用浏览器 OAuth2（PKCE）安全登录 Outlook / Microsoft 365，也可按需切换为应用专用密码。",
     },
     ProviderPreset {
         id: ProviderId::Custom,

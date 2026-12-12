@@ -41,6 +41,8 @@ pub enum Credential {
     /// OAuth2 令牌（M5 Gmail / Outlook 用）。
     OAuth2 {
         provider: OAuthProvider,
+        #[serde(default)]
+        client_id: String,
         access_token: String,
         refresh_token: String,
         expires_at: Option<i64>,
@@ -403,6 +405,7 @@ mod tests {
                 2,
                 Credential::OAuth2 {
                     provider: OAuthProvider::Google,
+                    client_id: String::new(),
                     access_token: "ya29.access".into(),
                     refresh_token: "1//refresh".into(),
                     expires_at: Some(1_800_000_000),

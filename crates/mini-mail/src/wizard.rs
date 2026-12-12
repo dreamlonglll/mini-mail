@@ -11,7 +11,10 @@ use std::time::Duration;
 
 use cpui::accesskit::Role;
 use cpui::{IconName, Rect, Response, Ui, Widget};
-use mail_core::model::{Account, AuthMethod, Security, ServerConfig};
+use mail_core::model::{Account, AuthMethod, OAuthProvider, Security, ServerConfig};
+use mail_core::oauth::{
+    OAuthCancel, OAuthConfig, OAuthToken, authorize_loopback_blocking, cancel_pair,
+};
 use mail_core::preset::{
     PRESETS, ProviderId, ProviderPreset, detect_preset_by_email, preset_by_id,
 };
@@ -19,7 +22,7 @@ use mail_core::probe::{ProbeConfig, ProbeReport, probe_account_blocking};
 use mail_core::vault::Credential;
 use zeroize::Zeroize;
 
-use crate::motion;
+use crate::{motion, platform};
 
 /// 向导弹窗的 key。
 pub const DIALOG_KEY: &str = "add-account";
@@ -28,6 +31,21 @@ pub const DIALOG_KEY: &str = "add-account";
 pub struct WizardSubmission {
     pub account: Account,
     pub credential: Credential,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WizardAuthMode {
+    OAuth2,
+    Password,
+}
+
+enum OAuthFlowState {
+    Idle,
+    Running {
+        rx: Receiver<Result<OAuthToken, String>>,
+        cancel: Option<OAuthCancel>,
+    },
+    Done(OAuthToken),
 }
 
 enum ProbeState {
@@ -41,11 +59,15 @@ pub struct AccountWizard {
     /// +1 前进，-1 后退，用于决定步骤内容的水平入场方向。
     direction: i8,
     provider: ProviderId,
+    auth_mode: WizardAuthMode,
     display_name: String,
     email: String,
     login: String,
     login_edited: bool,
     secret: String,
+    oauth_client_id: String,
+    oauth_state: OAuthFlowState,
+    oauth_seq: u64,
     imap_host: String,
     imap_port: String,
     imap_security: Security,
@@ -65,11 +87,15 @@ impl Default for AccountWizard {
             step: 0,
             direction: 1,
             provider: ProviderId::Qq,
+            auth_mode: WizardAuthMode::Password,
             display_name: String::new(),
             email: String::new(),
             login: String::new(),
             login_edited: false,
             secret: String::new(),
+            oauth_client_id: String::new(),
+            oauth_state: OAuthFlowState::Idle,
+            oauth_seq: 0,
             imap_host: String::new(),
             imap_port: String::new(),
             imap_security: Security::Tls,
@@ -94,12 +120,18 @@ impl AccountWizard {
     }
 
     pub fn reset(&mut self) {
+        self.cancel_oauth();
         clear_secret(&mut self.secret);
+        if let OAuthFlowState::Done(tok) = &mut self.oauth_state {
+            tok.access_token.zeroize();
+            tok.refresh_token.zeroize();
+        }
         *self = AccountWizard::default();
     }
 
     /// 渲染弹窗；如果用户提交了账户，返回待写入 SQLite 与 Vault 的数据。
     pub fn show(&mut self, ui: &mut Ui<'_>, reduced_motion: bool) -> Option<WizardSubmission> {
+        self.poll_oauth();
         self.poll_probe();
 
         let mut submission = None;
@@ -146,7 +178,7 @@ impl AccountWizard {
                     .offset(shift_x, 0.0)
                     .children(|ui| match self.step {
                         0 => self.step_provider(ui, &mut close, reduced_motion),
-                        1 => self.step_credentials(ui, &mut close),
+                        1 => self.step_credentials(ui, &mut close, reduced_motion),
                         _ => self.step_verify(ui, &mut submission, &mut close, reduced_motion),
                     });
             });
@@ -162,9 +194,41 @@ impl AccountWizard {
         submission
     }
 
+    fn oauth_provider(&self) -> Option<OAuthProvider> {
+        match preset_by_id(self.provider).auth {
+            AuthMethod::OAuth2(p) => Some(p),
+            AuthMethod::Password => None,
+        }
+    }
+
+    fn is_oauth_active(&self) -> bool {
+        self.oauth_provider().is_some() && self.auth_mode == WizardAuthMode::OAuth2
+    }
+
+    fn cancel_oauth(&mut self) {
+        if let OAuthFlowState::Running { cancel, .. } = &mut self.oauth_state {
+            if let Some(handle) = cancel.take() {
+                handle.cancel();
+            }
+            self.oauth_state = OAuthFlowState::Idle;
+        }
+    }
+
     fn apply_preset(&mut self, id: ProviderId) {
+        self.cancel_oauth();
         let preset = preset_by_id(id);
         self.provider = id;
+        match preset.auth {
+            AuthMethod::OAuth2(p) => {
+                self.auth_mode = WizardAuthMode::OAuth2;
+                self.oauth_client_id = OAuthConfig::env_client_id(p);
+            }
+            AuthMethod::Password => {
+                self.auth_mode = WizardAuthMode::Password;
+                self.oauth_client_id.clear();
+            }
+        }
+        self.oauth_state = OAuthFlowState::Idle;
         self.imap_host = preset.imap_host.to_owned();
         self.imap_port = preset.imap_port.to_string();
         self.imap_security = preset.imap_security;
@@ -233,14 +297,30 @@ impl AccountWizard {
         });
     }
 
-    fn step_credentials(&mut self, ui: &mut Ui<'_>, close: &mut bool) {
+    fn step_credentials(&mut self, ui: &mut Ui<'_>, close: &mut bool, reduced_motion: bool) {
         let preset = preset_by_id(self.provider);
+        let oauth_provider = self.oauth_provider();
         ui.alert(preset.secret_hint);
 
         let mut email_changed = false;
         let mut login_changed = false;
+        let mut start_oauth = false;
+        let mut cancel_oauth = false;
+        let prev_mode = self.auth_mode;
 
         ui.form().children(|ui| {
+            if oauth_provider.is_some() {
+                ui.field("认证方式").children(|ui| {
+                    ui.segmented(&mut self.auth_mode)
+                        .small()
+                        .aria_label("选择认证方式")
+                        .children(|group| {
+                            group.item(WizardAuthMode::OAuth2, "浏览器 OAuth2");
+                            group.item(WizardAuthMode::Password, "应用密码");
+                        });
+                });
+            }
+
             ui.field("邮箱地址").children(|ui| {
                 let res = ui
                     .text_input(&mut self.email)
@@ -250,18 +330,96 @@ impl AccountWizard {
                     .response();
                 email_changed = res.changed();
             });
-            ui.field(preset.secret_label).children(|ui| {
-                ui.text_input(&mut self.secret)
-                    .placeholder(format!("请输入{}", preset.secret_label))
-                    .password()
-                    .w_fill();
-            });
+
+            if self.is_oauth_active() {
+                ui.field("OAuth2 Client ID").children(|ui| {
+                    ui.text_input(&mut self.oauth_client_id)
+                        .placeholder("填写桌面应用 Client ID（或通过环境变量预设）")
+                        .w_fill();
+                });
+            } else {
+                ui.field(preset.secret_label).children(|ui| {
+                    ui.text_input(&mut self.secret)
+                        .placeholder(format!("请输入{}", preset.secret_label))
+                        .password()
+                        .w_fill();
+                });
+            }
+
             ui.field("发件人名称").children(|ui| {
                 ui.text_input(&mut self.display_name)
                     .placeholder("选填，默认使用邮箱前缀")
                     .w_fill();
             });
         });
+
+        if prev_mode != self.auth_mode {
+            self.cancel_oauth();
+            self.error = None;
+            self.probe = ProbeState::Idle;
+        }
+
+        if self.is_oauth_active() {
+            match &self.oauth_state {
+                OAuthFlowState::Idle => {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        if ui
+                            .button("打开浏览器授权")
+                            .icon(IconName::ExternalLink)
+                            .primary()
+                            .clicked()
+                        {
+                            start_oauth = true;
+                        }
+                        ui.text("使用本地回环端口与 PKCE 校验，不在本地保存明文密码")
+                            .text_sm()
+                            .muted();
+                    });
+                }
+                OAuthFlowState::Running { .. } => {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.spinner();
+                        ui.text("等待浏览器完成授权，完成后将自动返回…").text_sm();
+                        ui.spacer();
+                        if ui.button("取消授权").small().outline().clicked() {
+                            cancel_oauth = true;
+                        }
+                    });
+                }
+                OAuthFlowState::Done(_) => {
+                    let reveal = motion::enter_on_change(
+                        ui,
+                        "wizard-oauth-done",
+                        self.oauth_seq,
+                        0.0,
+                        motion::standard(),
+                        reduced_motion,
+                    );
+                    let dy = motion::settle_offset(6.0, reveal, reduced_motion);
+                    ui.column()
+                        .w_fill()
+                        .gap(6)
+                        .opacity(reveal)
+                        .offset(0.0, dy)
+                        .children(|ui| {
+                            ui.alert("浏览器 OAuth2 授权已完成，请点击「下一步」验证服务器连接。")
+                                .success();
+                            ui.row().w_fill().justify_end().children(|ui| {
+                                if ui.button("重新授权").small().ghost().clicked() {
+                                    start_oauth = true;
+                                }
+                            });
+                        });
+                }
+            }
+        }
+
+        if cancel_oauth {
+            self.cancel_oauth();
+            self.error = Some("已取消浏览器授权".into());
+        } else if start_oauth && let Some(provider) = oauth_provider {
+            self.start_oauth(ui, provider);
+        }
 
         if email_changed {
             self.error = None;
@@ -335,6 +493,7 @@ impl AccountWizard {
                 .outline()
                 .clicked()
             {
+                self.cancel_oauth();
                 self.goto(0);
             }
             ui.spacer();
@@ -398,6 +557,13 @@ impl AccountWizard {
                     account_preview.smtp.port,
                     security_label(account_preview.smtp.security)
                 ))
+                .text_sm()
+                .muted();
+                ui.text(if self.is_oauth_active() {
+                    "认证方式：OAuth2（XOAUTH2 令牌，到期自动刷新）"
+                } else {
+                    "认证方式：密码 / 授权码"
+                })
                 .text_sm()
                 .muted();
                 ui.row().w_fill().gap(6).items_center().children(|ui| {
@@ -495,11 +661,10 @@ impl AccountWizard {
             {
                 match self.validate() {
                     Ok(()) => {
+                        let credential = self.build_credential();
                         *submission = Some(WizardSubmission {
                             account: self.build_account(),
-                            credential: Credential::Password {
-                                secret: self.secret.clone(),
-                            },
+                            credential,
                         });
                         *close = true;
                     }
@@ -509,13 +674,81 @@ impl AccountWizard {
         });
     }
 
+    fn start_oauth(&mut self, ui: &Ui<'_>, provider: OAuthProvider) {
+        self.cancel_oauth();
+        let client_id = self.oauth_client_id.trim().to_owned();
+        if client_id.is_empty() {
+            self.error = Some("请先填写 OAuth2 Client ID，或切换为「应用密码」".into());
+            return;
+        }
+        let cfg = OAuthConfig::for_provider(provider, client_id);
+        let hint = {
+            let trimmed = self.email.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
+        let (tx, rx) = mpsc::channel();
+        let (cancel_handle, cancel_rx) = cancel_pair();
+        let waker = ui.waker();
+        std::thread::Builder::new()
+            .name("mini-mail-oauth".into())
+            .spawn(move || {
+                let res = authorize_loopback_blocking(
+                    &cfg,
+                    hint.as_deref(),
+                    open_oauth_browser,
+                    cancel_rx,
+                )
+                .map_err(|e| e.to_string());
+                let _ = tx.send(res);
+                waker.wake();
+            })
+            .ok();
+        self.oauth_state = OAuthFlowState::Running {
+            rx,
+            cancel: Some(cancel_handle),
+        };
+        self.error = None;
+    }
+
+    fn poll_oauth(&mut self) {
+        let OAuthFlowState::Running { rx, .. } = &self.oauth_state else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(token)) => {
+                self.oauth_seq = self.oauth_seq.wrapping_add(1);
+                self.oauth_state = OAuthFlowState::Done(token);
+                self.error = None;
+            }
+            Ok(Err(err)) => {
+                self.oauth_state = OAuthFlowState::Idle;
+                self.error = Some(err);
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.oauth_state = OAuthFlowState::Idle;
+                self.error = Some("浏览器授权线程意外中止".into());
+            }
+        }
+    }
+
     fn start_probe(&mut self, ui: &Ui<'_>) {
         let account = self.build_account();
+        let (secret, use_xoauth2) = if self.is_oauth_active() {
+            let tok = match &self.oauth_state {
+                OAuthFlowState::Done(t) => t.access_token.clone(),
+                _ => String::new(),
+            };
+            (tok, true)
+        } else {
+            (self.secret.clone(), false)
+        };
         let config = ProbeConfig {
             imap: account.imap,
             smtp: account.smtp,
             login: account.login,
-            secret: self.secret.clone(),
+            secret,
+            use_xoauth2,
             timeout: Duration::from_secs(10),
         };
         let (tx, rx) = mpsc::channel();
@@ -557,7 +790,13 @@ impl AccountWizard {
         if local.is_empty() || domain.is_empty() || !domain.contains('.') {
             return Err("请输入完整的邮箱地址，例如 name@qq.com".into());
         }
-        if self.secret.is_empty() {
+        if self.is_oauth_active() {
+            if !matches!(self.oauth_state, OAuthFlowState::Done(_)) {
+                return Err(
+                    "请先点击「打开浏览器授权」完成 OAuth2 登录，或切换为「应用密码」".into(),
+                );
+            }
+        } else if self.secret.is_empty() {
             return Err(format!(
                 "请输入{}",
                 preset_by_id(self.provider).secret_label
@@ -605,10 +844,40 @@ impl AccountWizard {
                 port: parse_port(&self.smtp_port).unwrap_or(465),
                 security: self.smtp_security,
             },
-            auth: AuthMethod::Password,
+            auth: if self.is_oauth_active() {
+                AuthMethod::OAuth2(self.oauth_provider().unwrap_or(OAuthProvider::Google))
+            } else {
+                AuthMethod::Password
+            },
             signature: String::new(),
         }
     }
+
+    fn build_credential(&self) -> Credential {
+        if self.is_oauth_active()
+            && let OAuthFlowState::Done(tok) = &self.oauth_state
+        {
+            return tok.clone().into_credential(self.oauth_client_id.trim());
+        }
+        Credential::Password {
+            secret: self.secret.clone(),
+        }
+    }
+}
+
+/// 调起系统浏览器进行 OAuth2 授权；若设置了 `MINI_MAIL_OAUTH_URL_FILE`（供无头 E2E 测试使用），
+/// 则把授权 URL 原子写入该文件而不弹窗干扰用户真实桌面。
+fn open_oauth_browser(url: String) -> Result<(), String> {
+    if let Some(path) = std::env::var_os("MINI_MAIL_OAUTH_URL_FILE")
+        && !path.is_empty()
+    {
+        let target = std::path::PathBuf::from(path);
+        let tmp = target.with_extension("tmp");
+        std::fs::write(&tmp, url.as_bytes()).map_err(|e| format!("写入授权链接失败：{e}"))?;
+        std::fs::rename(&tmp, &target).map_err(|e| format!("提交授权链接失败：{e}"))?;
+        return Ok(());
+    }
+    platform::open_url(&url)
 }
 
 /// 服务商预设选择卡片：带平滑的悬停/选中边框与选中指示点动画。
