@@ -15,6 +15,7 @@ mod format;
 mod icon;
 mod motion;
 mod platform;
+mod settings;
 mod wizard;
 
 use cpui::Options;

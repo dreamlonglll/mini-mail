@@ -652,7 +652,14 @@ async fn run_connected_session(
         if client.supports_idle()
             && let Some(inbox_folder) = &inbox
         {
-            client.select_folder(&inbox_folder.path).await?;
+            let sel = client.select_folder(&inbox_folder.path).await?;
+            // 若在执行其他指令（如 APPEND / FETCH / 切换文件夹）期间收件箱已有新邮件或状态变化，
+            // Dovecot 等服务器在 SELECT 已回报最新 EXISTS 后不会在随后的 IDLE 里重推该事件，
+            // 因此进入 IDLE 前必须先核对 SELECT 状态并立即同步。
+            if inbox_has_remote_changes(&config.data_dir, inbox_folder, sel)? {
+                sync_single_folder(account, config, client, inbox_folder, emitter, true).await?;
+                continue;
+            }
             emitter.send(SyncEvent::AccountState {
                 account_id: account.id,
                 state: AccountSyncState::Listening,
@@ -1060,6 +1067,27 @@ fn open_store(data_dir: &Path) -> Result<Store> {
 
 fn load_folder(data_dir: &Path, folder_id: FolderId) -> Result<Option<Folder>> {
     open_store(data_dir)?.folder(folder_id)
+}
+
+fn inbox_has_remote_changes(
+    data_dir: &Path,
+    inbox: &Folder,
+    sel: crate::imap::SelectedFolder,
+) -> Result<bool> {
+    let store = open_store(data_dir)?;
+    let state = store.folder_sync_state(inbox.id)?.unwrap_or_default();
+    let local_total = store.folder(inbox.id)?.map_or(0, |f| f.total);
+    if sel.uidvalidity.is_some() && sel.uidvalidity != state.uidvalidity {
+        return Ok(true);
+    }
+    if let Some(remote_next) = sel.uidnext {
+        if state.uidnext != Some(remote_next) {
+            return Ok(true);
+        }
+        // 大邮箱受 initial_fetch_limit 限制时 sel.exists 可大于 local_total，故只在变少（远端删除）时补同步。
+        return Ok(sel.exists < local_total);
+    }
+    Ok(sel.exists != local_total)
 }
 
 fn find_inbox(data_dir: &Path, account_id: AccountId) -> Result<Option<Folder>> {

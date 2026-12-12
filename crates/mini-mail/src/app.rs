@@ -14,22 +14,24 @@ use std::time::{Duration, Instant};
 
 use cpui::accesskit::Role;
 use cpui::{
-    App, AppControl, Color, FileDialog, FileDialogOutcome, Frame, IconName, Keymap, Options, Rect,
-    Sizing, Ui, Waker, Window,
+    App, AppControl, Appearance, Color, FileDialog, FileDialogOutcome, Frame, IconName, Keymap,
+    Options, Rect, Sizing, Ui, Waker, Window,
 };
 use cpui_desktop::{SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
 use cpui_notify::{Notification, Notifications};
 use mail_core::model::{
-    Account, AccountId, Folder, FolderId, FolderRole, MessageId, MessageSummary,
+    Account, AccountId, AppSettings, Folder, FolderId, FolderRole, MessageId, MessageSummary,
+    MotionPreference, ThemeMode,
 };
 use mail_core::remote_fetch::RemoteImageLoader;
 use mail_core::smtp::{OutgoingAttachment, build_mime_message};
 use mail_core::store::{Store, default_data_dir};
-use mail_core::sync::{AccountSyncState, SyncEngine, SyncEvent};
+use mail_core::sync::{AccountSyncState, SyncConfig, SyncEngine, SyncEvent};
 use mail_core::vault::Vault;
 
 use crate::body::{BODY_TAG, BodyView, render_fallback_body};
 use crate::compose::{ComposeAction, ComposeState, SendOutcome};
+use crate::settings::{SettingsAction, SettingsDialog};
 use crate::wizard::{AccountWizard, WizardSubmission};
 use crate::{demo, format, icon, motion, platform};
 
@@ -47,8 +49,13 @@ cpui::actions! {
         Fetch = "fetch",
         Delete = "delete",
         Find = "find",
+        Settings = "settings",
         PageDown = "page-down",
         PageUp = "page-up",
+        NextMessage = "next-message",
+        PrevMessage = "prev-message",
+        ReplyAll = "reply-all",
+        TogglePlainText = "toggle-plain-text",
     }
 }
 
@@ -56,10 +63,16 @@ pub fn keymap() -> Keymap {
     Keymap::new()
         .bind("mod-n", Command::Compose)
         .bind("f5", Command::Fetch)
+        .bind("mod-r", Command::Fetch)
         .bind("delete", Command::Delete)
         .bind("mod-f", Command::Find)
+        .bind("mod-comma", Command::Settings)
         .bind("pagedown", Command::PageDown)
         .bind("pageup", Command::PageUp)
+        .bind("alt-down", Command::NextMessage)
+        .bind("alt-up", Command::PrevMessage)
+        .bind("mod-shift-r", Command::ReplyAll)
+        .bind("mod-l", Command::TogglePlainText)
 }
 
 fn compose_window() -> Window {
@@ -103,6 +116,10 @@ pub struct MailApp {
     close_hint_shown: bool,
     quit_requested: bool,
     reduced_motion: bool,
+    settings: AppSettings,
+    applied_theme: Option<ThemeMode>,
+    settings_dialog: SettingsDialog,
+    trusted_senders_cache: Vec<String>,
 
     data_dir: PathBuf,
     demo_mode: bool,
@@ -116,7 +133,7 @@ pub struct MailApp {
     /// 内存快照：界面按帧直接读，变更时从 `store` 同步刷新，避免 60fps 动效期间碰磁盘。
     accounts: Vec<Account>,
     folders: Vec<Folder>,
-    /// 当前文件夹（经搜索过滤）的邮件摘要，新的在前。
+    /// 当前文件夹（或全局 FTS5 搜索）的邮件摘要，新的在前。
     list: Vec<MessageSummary>,
     inbox_unread: u32,
 
@@ -124,6 +141,7 @@ pub struct MailApp {
     selected: Option<MessageId>,
     reset_reader_scroll: bool,
     query: String,
+    search_all_folders: bool,
     sidebar_width: f32,
     list_width: f32,
 
@@ -163,6 +181,10 @@ impl MailApp {
             open_real_backend(&data_dir)
         };
 
+        let settings = store.load_settings().unwrap_or_default();
+        let reduced_motion = effective_reduced_motion(settings.motion);
+        let prefer_plain_text = settings.default_plain_text;
+
         let mut app = MailApp {
             instance,
             start_hidden,
@@ -174,7 +196,11 @@ impl MailApp {
             mute_until: None,
             close_hint_shown: false,
             quit_requested: false,
-            reduced_motion: platform::prefers_reduced_motion(),
+            reduced_motion,
+            settings,
+            applied_theme: None,
+            settings_dialog: SettingsDialog::default(),
+            trusted_senders_cache: Vec::new(),
             data_dir,
             demo_mode: actual_demo,
             store,
@@ -191,12 +217,13 @@ impl MailApp {
             selected: None,
             reset_reader_scroll: false,
             query: String::new(),
+            search_all_folders: false,
             sidebar_width: 228.0,
             list_width: 380.0,
             body: None,
             remote_loader: None,
             allowed_remote_messages: HashSet::new(),
-            prefer_plain_text: false,
+            prefer_plain_text,
             pending_save_attachment: None,
             pending_save_all: None,
             reader_viewport: None,
@@ -224,6 +251,21 @@ impl MailApp {
             Vec::new()
         });
         self.inbox_unread = self.store.inbox_unread().unwrap_or(0);
+        self.trusted_senders_cache = self.store.trusted_senders().unwrap_or_default();
+    }
+
+    fn reload_settings_from_store(&mut self) {
+        self.settings = self.store.load_settings().unwrap_or_default();
+        self.reduced_motion = effective_reduced_motion(self.settings.motion);
+        self.prefer_plain_text = self.settings.default_plain_text;
+        self.applied_theme = None;
+    }
+
+    fn apply_appearance(&mut self, ui: &mut Ui<'_>) {
+        if self.applied_theme != Some(self.settings.theme) {
+            ui.set_appearance(theme_to_appearance(self.settings.theme));
+            self.applied_theme = Some(self.settings.theme);
+        }
     }
 
     fn pick_default_folder(&mut self) {
@@ -241,6 +283,16 @@ impl MailApp {
     }
 
     fn reload_list(&mut self) {
+        if self.search_all_folders && !self.query.trim().is_empty() {
+            self.list = self
+                .store
+                .search_messages(None, &self.query)
+                .unwrap_or_else(|e| {
+                    log::error!("全库搜索失败：{e}");
+                    Vec::new()
+                });
+            return;
+        }
         let Some(folder) = self.folder else {
             self.list.clear();
             return;
@@ -252,6 +304,29 @@ impl MailApp {
                 log::error!("读取邮件列表失败：{e}");
                 Vec::new()
             });
+    }
+
+    fn step_selection(&mut self, delta: isize) {
+        if self.list.is_empty() {
+            return;
+        }
+        let next_idx = match self
+            .selected
+            .and_then(|id| self.list.iter().position(|m| m.id == id))
+        {
+            Some(i) => (i as isize + delta).clamp(0, (self.list.len() - 1) as isize) as usize,
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    self.list.len() - 1
+                }
+            }
+        };
+        let target_id = self.list[next_idx].id;
+        if self.selected != Some(target_id) {
+            self.select_message(target_id);
+        }
     }
 
     fn folders_of(&self, account_id: AccountId) -> Vec<&Folder> {
@@ -283,7 +358,10 @@ impl MailApp {
         let Some(waker) = self.waker.clone() else {
             return;
         };
-        match SyncEngine::start(&self.data_dir, Arc::new(move || waker.wake())) {
+        let mut cfg = SyncConfig::new(&self.data_dir);
+        cfg.poll_interval =
+            Duration::from_secs(u64::from(self.settings.poll_interval_mins.max(1)) * 60);
+        match SyncEngine::start_with_config(cfg, Arc::new(move || waker.wake())) {
             Ok(engine) => self.sync_engine = Some(engine),
             Err(error) => log::error!("启动 IMAP 后台同步引擎失败：{error}"),
         }
@@ -350,6 +428,7 @@ impl MailApp {
 
     fn select_folder(&mut self, folder: FolderId) {
         self.folder = Some(folder);
+        self.search_all_folders = false;
         self.selected = None;
         self.body = None;
         self.body_rect = None;
@@ -433,6 +512,8 @@ impl MailApp {
         self.body = None;
         self.body_rect = None;
         self.query.clear();
+        self.search_all_folders = false;
+        self.reload_settings_from_store();
         self.refresh_snapshot();
         self.pick_default_folder();
         self.reload_list();
@@ -451,6 +532,7 @@ impl MailApp {
             self.store = store;
             self.vault = vault;
             self.demo_mode = false;
+            self.reload_settings_from_store();
         }
         let saved = self.store.add_account(&submission.account)?;
         if let Err(err) = self.vault.set(saved.id, submission.credential) {
@@ -538,7 +620,7 @@ impl MailApp {
     }
 
     fn notify_batch(&self, ids: &[MessageId]) {
-        if self.notifications_muted() || ids.is_empty() {
+        if !self.settings.notifications_enabled || self.notifications_muted() || ids.is_empty() {
             return;
         }
         let Some(notifications) = &self.notifications else {
@@ -726,7 +808,7 @@ impl App for MailApp {
             self.body = None;
             self.body_rect = None;
             self.reader_viewport = None;
-            if self.tray.is_none() {
+            if !self.settings.close_to_tray || self.tray.is_none() {
                 self.quit_requested = true;
             } else if !self.close_hint_shown {
                 self.close_hint_shown = true;
@@ -764,6 +846,7 @@ impl App for MailApp {
 
 impl MailApp {
     fn main_window(&mut self, ui: &mut Ui<'_>) {
+        self.apply_appearance(ui);
         let unread = self.inbox_unread;
         let title = match (self.demo_mode, unread > 0) {
             (true, true) => format!("mini-mail（演示 · {unread} 封未读）"),
@@ -774,9 +857,14 @@ impl MailApp {
         ui.set_title(title);
 
         let has_accounts = !self.accounts.is_empty();
+        let has_selection = self.selected.is_some();
         ui.set_action_enabled(Command::Compose, has_accounts);
         ui.set_action_enabled(Command::Fetch, has_accounts);
-        ui.set_action_enabled(Command::Delete, self.selected.is_some());
+        ui.set_action_enabled(Command::Delete, has_selection);
+        ui.set_action_enabled(Command::NextMessage, !self.list.is_empty());
+        ui.set_action_enabled(Command::PrevMessage, !self.list.is_empty());
+        ui.set_action_enabled(Command::ReplyAll, has_selection);
+        ui.set_action_enabled(Command::TogglePlainText, has_selection);
 
         // 快捷键动作即时响应，不做任何入场延迟。
         if ui.action(Command::Compose) && has_accounts {
@@ -787,10 +875,36 @@ impl MailApp {
         {
             ui.toast(msg);
         }
+        if ui.action(Command::Settings) {
+            self.settings_dialog.open(ui, &self.accounts);
+        }
         if ui.action(Command::Delete)
             && let Some(id) = self.selected
         {
             self.delete(id);
+        }
+        if ui.action(Command::NextMessage) {
+            self.step_selection(1);
+        }
+        if ui.action(Command::PrevMessage) {
+            self.step_selection(-1);
+        }
+        if ui.action(Command::TogglePlainText) && has_selection {
+            self.prefer_plain_text = !self.prefer_plain_text;
+            ui.toast(if self.prefer_plain_text {
+                "已切换为纯文本安全视图"
+            } else {
+                "已切换为 HTML 富文本视图"
+            });
+        }
+        if ui.action(Command::ReplyAll)
+            && let Some(id) = self.selected
+            && let Some(message) = self.message_by_id(id)
+        {
+            let full = self.current_plain_text(&message);
+            let (self_email, sig) = self.account_email_and_signature(message.account_id);
+            let draft = reply_draft(&message, &full, &self_email, &sig, true);
+            self.open_compose(ui, draft);
         }
 
         ui.column().fill().children(|ui| {
@@ -823,7 +937,7 @@ impl MailApp {
             }
         });
 
-        // 模态弹窗：添加账户向导 + 移除账户确认。
+        // 模态弹窗：添加账户向导 + 设置弹窗 + 移除账户确认。
         if let Some(submission) = self.wizard.show(ui, self.reduced_motion) {
             match self.save_wizard_account(submission) {
                 Ok(saved) => {
@@ -834,6 +948,16 @@ impl MailApp {
                 }
             }
         }
+        let settings_action = self.settings_dialog.show(
+            ui,
+            &self.settings,
+            platform::autostart_enabled(),
+            &self.trusted_senders_cache,
+            &self.accounts,
+            self.demo_mode,
+            self.reduced_motion,
+        );
+        self.handle_settings_action(ui, settings_action);
         self.delete_account_dialog(ui);
         self.poll_attachment_dialogs(ui);
         if let Some((text, ok)) = self.pending_main_toast.take() {
@@ -972,8 +1096,8 @@ impl MailApp {
 
                 let search = ui
                     .text_input(&mut self.query)
-                    .placeholder("搜索主题、发件人、内容")
-                    .w(280)
+                    .placeholder("全文搜索主题、发件人、正文")
+                    .w(260)
                     .disabled(!has_accounts)
                     .response();
                 if search.changed() {
@@ -1006,13 +1130,109 @@ impl MailApp {
                         });
                         if btn {
                             self.query.clear();
+                            self.search_all_folders = false;
                             self.selected = None;
                             self.body = None;
                             self.reload_list();
                         }
                     }
                 });
+
+                let scope_btn = if self.search_all_folders {
+                    ui.button("全库")
+                        .small()
+                        .primary()
+                        .tooltip("当前搜索范围：全部文件夹（点击切回当前文件夹）")
+                        .disabled(!has_accounts)
+                        .clicked()
+                } else {
+                    ui.button("全库")
+                        .small()
+                        .outline()
+                        .tooltip("点击切换到全部文件夹全文搜索（FTS5）")
+                        .disabled(!has_accounts)
+                        .clicked()
+                };
+                if scope_btn {
+                    self.search_all_folders = !self.search_all_folders;
+                    self.selected = None;
+                    self.body = None;
+                    self.reload_list();
+                }
+
+                ui.button("设置")
+                    .icon(IconName::Settings)
+                    .outline()
+                    .action(Command::Settings)
+                    .tooltip("应用设置与快捷键 (Ctrl+,)");
             });
+    }
+
+    fn handle_settings_action(&mut self, ui: &mut Ui<'_>, action: SettingsAction) {
+        match action {
+            SettingsAction::None => {}
+            SettingsAction::UpdateSettings(next) => {
+                let poll_changed = next.poll_interval_mins != self.settings.poll_interval_mins;
+                let plain_changed = next.default_plain_text != self.settings.default_plain_text;
+                let theme_changed = next.theme != self.settings.theme;
+                self.settings = next.clone();
+                self.reduced_motion = effective_reduced_motion(self.settings.motion);
+                if plain_changed {
+                    self.prefer_plain_text = self.settings.default_plain_text;
+                }
+                if theme_changed {
+                    ui.set_appearance(theme_to_appearance(self.settings.theme));
+                    self.applied_theme = Some(self.settings.theme);
+                }
+                if let Err(err) = self.store.save_settings(&self.settings) {
+                    ui.toast(format!("保存设置失败：{err}")).danger();
+                    return;
+                }
+                if poll_changed && !self.demo_mode && self.sync_engine.is_some() {
+                    self.sync_engine = None;
+                    self.ensure_sync_engine();
+                }
+            }
+            SettingsAction::SetAutostart(enable) => match platform::set_autostart(enable) {
+                Ok(()) => {
+                    self.tray_state = None;
+                    ui.toast(if enable {
+                        "已开启开机自启（后台托盘运行）"
+                    } else {
+                        "已关闭开机自启"
+                    })
+                    .success();
+                }
+                Err(err) => {
+                    ui.toast(format!("修改开机自启失败：{err}")).danger();
+                }
+            },
+            SettingsAction::UntrustSender(email) => {
+                if let Err(err) = self.store.set_sender_trusted(&email, false) {
+                    ui.toast(format!("取消信任失败：{err}")).danger();
+                } else {
+                    self.trusted_senders_cache = self.store.trusted_senders().unwrap_or_default();
+                    self.body = None;
+                    self.body_rect = None;
+                    ui.toast(format!("已取消信任 {email}"));
+                }
+            }
+            SettingsAction::SaveAccountProfile {
+                account_id,
+                display_name,
+                signature,
+            } => {
+                if let Err(err) =
+                    self.store
+                        .update_account_profile(account_id, &display_name, &signature)
+                {
+                    ui.toast(format!("保存账户信息失败：{err}")).danger();
+                } else {
+                    self.refresh_snapshot();
+                    ui.toast("已保存发件人名称与邮件签名").success();
+                }
+            }
+        }
     }
 
     /// 演示模式横幅：轻柔淡入，提供一键添加真实账户或退出演示。
@@ -1268,10 +1488,13 @@ impl MailApp {
     }
 
     fn message_list(&mut self, ui: &mut Ui<'_>) {
-        let title = self
-            .folder
-            .and_then(|id| self.folder_by_id(id))
-            .map_or_else(String::new, |f| f.display_name().to_owned());
+        let title = if self.search_all_folders && !self.query.trim().is_empty() {
+            "全库搜索".to_owned()
+        } else {
+            self.folder
+                .and_then(|id| self.folder_by_id(id))
+                .map_or_else(String::new, |f| f.display_name().to_owned())
+        };
         let mut clicked = None;
         let reduced = self.reduced_motion;
 
@@ -1966,6 +2189,7 @@ impl MailApp {
             if let Err(err) = self.store.set_sender_trusted(&sender_email, true) {
                 ui.toast(format!("保存信任发件人失败：{err}")).danger();
             } else {
+                self.trusted_senders_cache = self.store.trusted_senders().unwrap_or_default();
                 self.body = None;
                 self.body_rect = None;
                 ui.toast(format!("已信任 {sender_email}，今后将自动显示其远程图片"))
@@ -1975,6 +2199,7 @@ impl MailApp {
             if let Err(err) = self.store.set_sender_trusted(&sender_email, false) {
                 ui.toast(format!("取消信任失败：{err}")).danger();
             } else {
+                self.trusted_senders_cache = self.store.trusted_senders().unwrap_or_default();
                 self.allowed_remote_messages.remove(&message.id);
                 self.body = None;
                 self.body_rect = None;
@@ -2191,6 +2416,7 @@ impl MailApp {
 
 impl MailApp {
     fn compose(&mut self, ui: &mut Ui<'_>) {
+        ui.set_appearance(theme_to_appearance(self.settings.theme));
         if let Some(outcome) = self.compose.poll_send() {
             self.finish_sent_mail(outcome, false);
         }
@@ -2596,6 +2822,22 @@ fn forward_draft(
     );
     state.attachments = attachments;
     state
+}
+
+fn effective_reduced_motion(pref: MotionPreference) -> bool {
+    match pref {
+        MotionPreference::System => platform::prefers_reduced_motion(),
+        MotionPreference::Standard => false,
+        MotionPreference::Reduced => true,
+    }
+}
+
+fn theme_to_appearance(mode: ThemeMode) -> Appearance {
+    match mode {
+        ThemeMode::System => Appearance::System,
+        ThemeMode::Light => Appearance::Light,
+        ThemeMode::Dark => Appearance::Dark,
+    }
 }
 
 /// 清理附件文件名里的路径穿越与 Windows 非法字符，确保写入安全。

@@ -266,3 +266,51 @@ pub struct SavedDraft {
     pub reply_to_message: Option<MessageId>,
     pub attachments: Vec<AttachmentData>,
 }
+
+/// 应用界面外观主题。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+/// 界面动效偏好。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum MotionPreference {
+    #[default]
+    System,
+    Standard,
+    Reduced,
+}
+
+/// 持久化在本地 SQLite 的应用设置。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppSettings {
+    /// 关闭主窗口时最小化到系统托盘；关闭则直接退出进程。
+    pub close_to_tray: bool,
+    /// 不支持 IMAP IDLE 时的轮询间隔（分钟）。
+    pub poll_interval_mins: u32,
+    /// 界面外观主题（跟随系统 / 浅色 / 深色）。
+    pub theme: ThemeMode,
+    /// 动效偏好（跟随系统 / 标准动效 / 减弱动效）。
+    pub motion: MotionPreference,
+    /// 是否启用新邮件系统通知。
+    pub notifications_enabled: bool,
+    /// 阅读区是否默认以纯文本安全视图打开邮件。
+    pub default_plain_text: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        AppSettings {
+            close_to_tray: true,
+            poll_interval_mins: 5,
+            theme: ThemeMode::System,
+            motion: MotionPreference::System,
+            notifications_enabled: true,
+            default_plain_text: false,
+        }
+    }
+}

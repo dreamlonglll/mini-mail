@@ -440,43 +440,72 @@ impl AccountWizard {
             }
         }
 
-        // 高级服务器配置：自定义邮箱默认展开，其他预设可平滑折叠展开。
-        ui.collapsible("服务器高级设置")
-            .open(&mut self.advanced_open)
-            .children(|ui| {
-                ui.form().children(|ui| {
-                    ui.field("登录用户名").children(|ui| {
-                        let res = ui
-                            .text_input(&mut self.login)
-                            .placeholder("通常与邮箱地址相同")
-                            .w_fill()
-                            .response();
-                        login_changed = res.changed();
-                    });
-                    ui.field("IMAP 服务器").children(|ui| {
-                        ui.row().w_fill().gap(8).children(|ui| {
-                            ui.text_input(&mut self.imap_host)
-                                .placeholder("imap.example.com")
-                                .w_fill();
-                            ui.text_input(&mut self.imap_port).placeholder("993").w(76);
+        // 高级服务器配置：使用可完整无障碍触发的切换按钮，避免折叠控件在键盘/辅助技术下不可展开。
+        ui.row().w_fill().items_center().children(|ui| {
+            let toggle_label = if self.advanced_open {
+                "收起服务器高级设置"
+            } else {
+                "服务器高级设置"
+            };
+            if ui
+                .button(toggle_label)
+                .icon(IconName::Settings)
+                .small()
+                .ghost()
+                .clicked()
+            {
+                self.advanced_open = !self.advanced_open;
+            }
+        });
+        if self.advanced_open {
+            let reveal = motion::enter_on_change(
+                ui,
+                "wizard-advanced-open",
+                self.advanced_open,
+                0.0,
+                motion::fast(),
+                reduced_motion,
+            );
+            let dy = motion::settle_offset(4.0, reveal, reduced_motion);
+            ui.column()
+                .w_fill()
+                .opacity(reveal)
+                .offset(0.0, dy)
+                .children(|ui| {
+                    ui.form().children(|ui| {
+                        ui.field("登录用户名").children(|ui| {
+                            let res = ui
+                                .text_input(&mut self.login)
+                                .placeholder("通常与邮箱地址相同")
+                                .w_fill()
+                                .response();
+                            login_changed = res.changed();
                         });
-                    });
-                    ui.field("IMAP 加密").children(|ui| {
-                        security_picker(ui, &mut self.imap_security, "IMAP 加密方式");
-                    });
-                    ui.field("SMTP 服务器").children(|ui| {
-                        ui.row().w_fill().gap(8).children(|ui| {
-                            ui.text_input(&mut self.smtp_host)
-                                .placeholder("smtp.example.com")
-                                .w_fill();
-                            ui.text_input(&mut self.smtp_port).placeholder("465").w(76);
+                        ui.field("IMAP 服务器").children(|ui| {
+                            ui.row().w_fill().gap(8).children(|ui| {
+                                ui.text_input(&mut self.imap_host)
+                                    .placeholder("imap.example.com")
+                                    .w_fill();
+                                ui.text_input(&mut self.imap_port).placeholder("993").w(76);
+                            });
                         });
-                    });
-                    ui.field("SMTP 加密").children(|ui| {
-                        security_picker(ui, &mut self.smtp_security, "SMTP 加密方式");
+                        ui.field("IMAP 加密").children(|ui| {
+                            security_picker(ui, &mut self.imap_security, "IMAP 加密方式");
+                        });
+                        ui.field("SMTP 服务器").children(|ui| {
+                            ui.row().w_fill().gap(8).children(|ui| {
+                                ui.text_input(&mut self.smtp_host)
+                                    .placeholder("smtp.example.com")
+                                    .w_fill();
+                                ui.text_input(&mut self.smtp_port).placeholder("465").w(76);
+                            });
+                        });
+                        ui.field("SMTP 加密").children(|ui| {
+                            security_picker(ui, &mut self.smtp_security, "SMTP 加密方式");
+                        });
                     });
                 });
-            });
+        }
 
         if login_changed {
             self.login_edited = true;

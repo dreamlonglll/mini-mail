@@ -48,7 +48,7 @@ crates/
 | M3 ✅ | 阅读：MIME 附件与 `cid:` 内嵌资源存储及 `<meta charset>` 嗅探、Blitz 窄阅读区自动缩小适应宽度、`mail_core::content` HTML→块后备视图与纯文本切换/复制全文、原生附件另存为/全部保存、远程图片异步下载与按发件人信任放行 |
 | M4 ✅ | 写信：异步 SMTP 发信（TLS/STARTTLS、AUTH PLAIN/LOGIN、RFC 5322/MIME/RFC 2047 编码）、回复 / 全部回复 / 转发（带原附件与 `In-Reply-To`/`References`）、多附件上传、本地草稿箱保存与恢复、IMAP `APPEND` 保存到已发送与 `\Answered` 回写 |
 | M5 ✅ | OAuth2：Gmail、Outlook 浏览器回环端口 + PKCE S256 授权、IMAP/SMTP `XOAUTH2` 认证、到期自动刷新令牌写回加密 Vault，并支持切换应用密码 |
-| M6 | 打磨：本地搜索（FTS5）、设置、快捷键、开机自启、打包 |
+| M6 ✅ | 打磨：SQLite v4 FTS5 本地全文搜索（含 HTML 正文提取与跨文件夹全库检索）、多分页设置弹窗（外观浅/深色实时切换、关闭到托盘/直接退出、开机自启、轮询间隔、动效偏好、远程图片信任发件人管理、账户名称与签名编辑）、扩展快捷键与 Windows Release 打包脚本 |
 
 ## 已知问题
 
