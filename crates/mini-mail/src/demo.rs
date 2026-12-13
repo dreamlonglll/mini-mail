@@ -151,11 +151,20 @@ pub fn seed_store(store: &mut Store) -> Result<()> {
 
     let mut receipt = html(RECEIPT);
     let receipt_pdf = demo_invoice_pdf();
+    let receipt_preview_png = demo_logo_png();
     receipt.attachments.push(Attachment {
         index: 0,
         filename: "电子发票-202612120042.pdf".into(),
         mime_type: "application/pdf".into(),
         size: receipt_pdf.len(),
+        content_id: None,
+        inline: false,
+    });
+    receipt.attachments.push(Attachment {
+        index: 1,
+        filename: "订单商品截图.png".into(),
+        mime_type: "image/png".into(),
+        size: receipt_preview_png.len(),
         content_id: None,
         inline: false,
     });
@@ -173,14 +182,24 @@ pub fn seed_store(store: &mut Store) -> Result<()> {
     )?;
     store.save_attachments(
         receipt_id,
-        &[AttachmentData {
-            index: 0,
-            filename: "电子发票-202612120042.pdf".into(),
-            mime_type: "application/pdf".into(),
-            content_id: None,
-            inline: false,
-            data: receipt_pdf,
-        }],
+        &[
+            AttachmentData {
+                index: 0,
+                filename: "电子发票-202612120042.pdf".into(),
+                mime_type: "application/pdf".into(),
+                content_id: None,
+                inline: false,
+                data: receipt_pdf,
+            },
+            AttachmentData {
+                index: 1,
+                filename: "订单商品截图.png".into(),
+                mime_type: "image/png".into(),
+                content_id: None,
+                inline: false,
+                data: receipt_preview_png,
+            },
+        ],
     )?;
 
     let logo_png = demo_logo_png();

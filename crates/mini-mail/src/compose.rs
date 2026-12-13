@@ -1,11 +1,12 @@
 //! 写信窗口状态与界面：支持多收件人 / 抄送 / 密送、回复 / 全部回复 / 转发、添加附件、
 //! 本地草稿箱保存与恢复，以及异步 SMTP 发信。
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-use cpui::{FileDialog, FileDialogOutcome, IconName, Key, Shortcut, Ui, Waker};
+use cpui::{FileDialog, FileDialogOutcome, IconName, Key, Place, Rect, Shortcut, Ui, Waker};
 use mail_core::model::{Account, AccountId, Address, AttachmentData, MessageId, SavedDraft};
 use mail_core::oauth::{OAuthConfig, is_token_expiring, refresh_access_token_blocking};
 use mail_core::smtp::{
@@ -18,11 +19,14 @@ use crate::{format, motion};
 
 const ADD_ATTACHMENTS_DIALOG: &str = "compose-add-attachments";
 const COMPOSE_CLOSE_DIALOG: &str = "compose-close-confirm";
+const EMPTY_SUBJECT_DIALOG: &str = "compose-empty-subject";
 /// 单附件体积上限（25 MiB，匹配主流邮箱服务商 SMTP 限制）。
 const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// 停止输入后自动保存到草稿箱的延迟。
 const AUTO_SAVE_DELAY: Duration = Duration::from_secs(3);
+/// 收件人自动补全下拉最多显示的候选数量。
+const MAX_AUTOCOMPLETE_ITEMS: usize = 6;
 
 cpui::actions! {
     /// 写信窗口的命令。
@@ -41,6 +45,201 @@ pub enum ComposeFocus {
     To,
     /// 聚焦正文开头（回复、全部回复、继续编辑已有收件人的草稿）。
     Body,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecipientKind {
+    To,
+    Cc,
+    Bcc,
+}
+
+/// 收件人 / 抄送 / 密送胶囊输入字段：维护已确认的地址胶囊列表与正在输入的片段。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecipientField {
+    pub chips: Vec<String>,
+    pub input: String,
+}
+
+impl RecipientField {
+    /// 从逗号/分号分隔的地址串解析为胶囊列表。
+    pub fn from_raw(raw: &str) -> Self {
+        let mut field = Self::default();
+        for token in split_recipient_tokens(raw) {
+            field.push_chip(&token);
+        }
+        field
+    }
+
+    /// 用新的原始地址串替换当前胶囊和输入。
+    pub fn set_raw(&mut self, raw: &str) {
+        *self = Self::from_raw(raw);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.chips.is_empty() && self.input.trim().is_empty()
+    }
+
+    /// 序列化为逗号分隔字符串，用于草稿落盘、脏检测与 SMTP 解析。
+    pub fn to_raw(&self) -> String {
+        let mut parts: Vec<&str> = self
+            .chips
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        let trimmed = self.input.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed);
+        }
+        parts.join(", ")
+    }
+
+    /// 添加一个地址胶囊，按标准化邮箱（或小写文本）去重；实际加入时返回 `true`。
+    pub fn push_chip(&mut self, raw: &str) -> bool {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let key = recipient_dedup_key(trimmed);
+        if self
+            .chips
+            .iter()
+            .any(|existing| recipient_dedup_key(existing) == key)
+        {
+            return false;
+        }
+        self.chips.push(trimmed.to_owned());
+        true
+    }
+
+    /// 检测输入中是否键入了逗号或分号分隔符，将分隔符前的条目立即转为胶囊。
+    pub fn commit_delimiters(&mut self) -> bool {
+        if !contains_unquoted_delimiter(&self.input) {
+            return false;
+        }
+        let (tokens, tail) = split_tokens_with_tail(&self.input);
+        let mut added = false;
+        for token in tokens {
+            if self.push_chip(&token) {
+                added = true;
+            }
+        }
+        self.input = tail;
+        added
+    }
+
+    /// 将当前输入缓冲全部提交为胶囊并清空输入框（回车、失焦或点击发送时调用）。
+    pub fn commit_input(&mut self) -> bool {
+        if self.input.trim().is_empty() {
+            self.input.clear();
+            return false;
+        }
+        let raw = std::mem::take(&mut self.input);
+        let mut added = false;
+        for token in split_recipient_tokens(&raw) {
+            if self.push_chip(&token) {
+                added = true;
+            }
+        }
+        added
+    }
+
+    fn existing_keys(&self) -> HashSet<String> {
+        self.chips.iter().map(|c| recipient_dedup_key(c)).collect()
+    }
+}
+
+fn is_recipient_delimiter(ch: char) -> bool {
+    matches!(ch, ',' | '，' | ';' | '；')
+}
+
+fn contains_unquoted_delimiter(s: &str) -> bool {
+    let mut in_quotes = false;
+    for ch in s.chars() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if !in_quotes && is_recipient_delimiter(ch) {
+            return true;
+        }
+    }
+    false
+}
+
+fn split_recipient_tokens(raw: &str) -> Vec<String> {
+    let (mut tokens, tail) = split_tokens_with_tail(raw);
+    let trimmed = tail.trim();
+    if !trimmed.is_empty() {
+        tokens.push(trimmed.to_owned());
+    }
+    tokens
+}
+
+fn split_tokens_with_tail(raw: &str) -> (Vec<String>, String) {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    for ch in raw.chars() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            cur.push(ch);
+        } else if !in_quotes && is_recipient_delimiter(ch) {
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() {
+                tokens.push(trimmed.to_owned());
+            }
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    (tokens, cur)
+}
+
+fn recipient_dedup_key(raw: &str) -> String {
+    if let Ok(mut parsed) = parse_recipient_input(raw)
+        && parsed.len() == 1
+    {
+        return parsed.pop().unwrap().email.trim().to_ascii_lowercase();
+    }
+    raw.trim().to_ascii_lowercase()
+}
+
+/// 校验单个收件人胶囊并返回 `(展示文案, 校验结果)`。
+fn inspect_recipient_chip(raw: &str) -> (String, Result<Address, String>) {
+    match parse_recipient_input(raw) {
+        Ok(mut list) if list.len() == 1 => {
+            let addr = list.pop().unwrap();
+            let display = match addr.name.as_deref().map(str::trim) {
+                Some(n) if !n.is_empty() => n.to_owned(),
+                _ => addr.email.clone(),
+            };
+            (display, Ok(addr))
+        }
+        Ok(_) => (raw.to_owned(), Err("地址格式无效，请检查后重试".into())),
+        Err(err) => (raw.to_owned(), Err(err.to_string())),
+    }
+}
+
+/// 按当前输入片段从历史联系人中过滤尚未选中的补全候选。
+fn matching_contacts(field: &RecipientField, contacts: &[Address]) -> Vec<Address> {
+    let needle = field.input.trim().to_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let existing = field.existing_keys();
+    contacts
+        .iter()
+        .filter(|c| !existing.contains(&c.email.trim().to_ascii_lowercase()))
+        .filter(|c| {
+            c.email.to_ascii_lowercase().contains(&needle)
+                || c.name
+                    .as_deref()
+                    .is_some_and(|n| n.to_lowercase().contains(&needle))
+        })
+        .take(MAX_AUTOCOMPLETE_ITEMS)
+        .cloned()
+        .collect()
 }
 
 /// 写信窗口一次帧交互产出的动作，由 [`MailApp`](crate::app::MailApp) 执行落盘或发信。
@@ -84,9 +283,9 @@ pub struct SendOutcome {
 pub struct ComposeState {
     pub draft_id: Option<MessageId>,
     pub account_id: Option<AccountId>,
-    pub to: String,
-    pub cc: String,
-    pub bcc: String,
+    pub to: RecipientField,
+    pub cc: RecipientField,
+    pub bcc: RecipientField,
     pub show_cc_bcc: bool,
     pub subject: String,
     pub body: String,
@@ -96,6 +295,13 @@ pub struct ComposeState {
     pub attachments: Vec<OutgoingAttachment>,
     pub initial_focus: ComposeFocus,
     focus_applied: bool,
+    pending_focus_subject: bool,
+    /// 上一帧拥有焦点的收件人字段（用于 Backspace 删胶囊与自动补全按键拦截）。
+    focused_recipient: Option<RecipientKind>,
+    /// 上一帧存在可见补全候选的字段。
+    active_autocomplete: Option<RecipientKind>,
+    autocomplete_index: usize,
+    autocomplete_dismissed: Option<(RecipientKind, String)>,
     /// 打开或最近一次保存时的基线快照，用于判断是否有未保存改动。
     saved_snapshot: ComposeSnapshot,
     /// 仅包含默认签名时的初始正文，避免空白写信窗口误判为“有内容”而不断建空草稿。
@@ -104,6 +310,8 @@ pub struct ComposeState {
     auto_saved_at: Option<String>,
     pending_close_confirm: bool,
     force_close_confirmed: bool,
+    /// 空主题发送二次确认暂存的发信请求。
+    pending_empty_subject_send: Option<(AccountId, Box<OutgoingMessage>)>,
     error: Option<String>,
     error_seq: u64,
     sending: Option<Receiver<Result<SendOutcome, String>>>,
@@ -112,8 +320,11 @@ pub struct ComposeState {
 impl ComposeState {
     /// 从已保存的本地草稿恢复写信状态。
     pub fn from_saved_draft(draft: SavedDraft) -> ComposeState {
-        let show_cc_bcc = !draft.cc.trim().is_empty() || !draft.bcc.trim().is_empty();
-        let initial_focus = if draft.to.trim().is_empty() {
+        let to = RecipientField::from_raw(&draft.to);
+        let cc = RecipientField::from_raw(&draft.cc);
+        let bcc = RecipientField::from_raw(&draft.bcc);
+        let show_cc_bcc = !cc.is_empty() || !bcc.is_empty();
+        let initial_focus = if to.is_empty() {
             ComposeFocus::To
         } else {
             ComposeFocus::Body
@@ -130,9 +341,9 @@ impl ComposeState {
         let mut state = ComposeState {
             draft_id: draft.message_id,
             account_id: Some(draft.account_id),
-            to: draft.to,
-            cc: draft.cc,
-            bcc: draft.bcc,
+            to,
+            cc,
+            bcc,
             show_cc_bcc,
             subject: draft.subject,
             body: draft.body,
@@ -142,12 +353,18 @@ impl ComposeState {
             attachments,
             initial_focus,
             focus_applied: false,
+            pending_focus_subject: false,
+            focused_recipient: None,
+            active_autocomplete: None,
+            autocomplete_index: 0,
+            autocomplete_dismissed: None,
             saved_snapshot: ComposeSnapshot::default(),
             initial_signature_body: String::new(),
             last_edit_at: None,
             auto_saved_at: None,
             pending_close_confirm: false,
             force_close_confirmed: false,
+            pending_empty_subject_send: None,
             error: None,
             error_seq: 0,
             sending: None,
@@ -156,12 +373,28 @@ impl ComposeState {
         state
     }
 
+    fn recipient_field(&self, kind: RecipientKind) -> &RecipientField {
+        match kind {
+            RecipientKind::To => &self.to,
+            RecipientKind::Cc => &self.cc,
+            RecipientKind::Bcc => &self.bcc,
+        }
+    }
+
+    fn recipient_field_mut(&mut self, kind: RecipientKind) -> &mut RecipientField {
+        match kind {
+            RecipientKind::To => &mut self.to,
+            RecipientKind::Cc => &mut self.cc,
+            RecipientKind::Bcc => &mut self.bcc,
+        }
+    }
+
     fn capture_snapshot(&self) -> ComposeSnapshot {
         ComposeSnapshot {
             account_id: self.account_id,
-            to: self.to.clone(),
-            cc: self.cc.clone(),
-            bcc: self.bcc.clone(),
+            to: self.to.to_raw(),
+            cc: self.cc.to_raw(),
+            bcc: self.bcc.to_raw(),
             subject: self.subject.clone(),
             body: self.body.clone(),
             attachments: self
@@ -200,9 +433,9 @@ impl ComposeState {
 
     /// 除了默认签名外，是否包含值得保护的用户输入内容。
     pub fn has_meaningful_content(&self) -> bool {
-        !self.to.trim().is_empty()
-            || !self.cc.trim().is_empty()
-            || !self.bcc.trim().is_empty()
+        !self.to.is_empty()
+            || !self.cc.is_empty()
+            || !self.bcc.is_empty()
             || !self.subject.trim().is_empty()
             || !self.attachments.is_empty()
             || (!self.body.trim().is_empty()
@@ -243,9 +476,9 @@ impl ComposeState {
         SavedDraft {
             message_id: self.draft_id,
             account_id: self.account_id.unwrap_or(fallback_account),
-            to: self.to.clone(),
-            cc: self.cc.clone(),
-            bcc: self.bcc.clone(),
+            to: self.to.to_raw(),
+            cc: self.cc.to_raw(),
+            bcc: self.bcc.to_raw(),
             subject: self.subject.clone(),
             body: self.body.clone(),
             in_reply_to: self.in_reply_to.clone(),
@@ -328,6 +561,7 @@ impl ComposeState {
         &mut self,
         ui: &mut Ui<'_>,
         accounts: &[Account],
+        known_contacts: &[Address],
         demo_mode: bool,
         reduced_motion: bool,
     ) -> ComposeAction {
@@ -365,10 +599,69 @@ impl ComposeState {
             .unwrap_or(0);
 
         let sending = self.is_sending();
-        let close_dialog_open = ui.is_dialog_open(COMPOSE_CLOSE_DIALOG);
-        ui.set_action_enabled(ComposeCommand::Send, !sending && !close_dialog_open);
-        ui.set_action_enabled(ComposeCommand::SaveDraft, !sending && !close_dialog_open);
-        ui.set_action_enabled(ComposeCommand::Close, !sending && !close_dialog_open);
+        let modal_open =
+            ui.is_dialog_open(COMPOSE_CLOSE_DIALOG) || ui.is_dialog_open(EMPTY_SUBJECT_DIALOG);
+
+        // 文件拖入支持：松手后批量添加为附件。
+        if !sending && !modal_open {
+            let dropped: Vec<PathBuf> = ui.dropped_files().to_vec();
+            if !dropped.is_empty() {
+                let added = self.add_attachment_paths(&dropped);
+                if added > 0 {
+                    ui.toast(format!("已添加 {added} 个附件")).success();
+                }
+            }
+        }
+
+        // 收件人空输入按 Backspace 删除最后一个胶囊。
+        if !sending
+            && !modal_open
+            && let Some(kind) = self.focused_recipient
+        {
+            let field = self.recipient_field(kind);
+            if field.input.is_empty() && !field.chips.is_empty() && ui.take_key(Key::Backspace) {
+                self.recipient_field_mut(kind).chips.pop();
+            }
+        }
+
+        // 自动补全键盘导航（在声明 text_input 与读取 Esc 关闭命令前截获按键）。
+        let mut autocomplete_consumed_esc = false;
+        let mut autocomplete_consumed_enter = false;
+        if !sending
+            && !modal_open
+            && let Some(kind) = self.active_autocomplete
+        {
+            let candidates = self.autocomplete_candidates(kind, known_contacts);
+            if !candidates.is_empty() {
+                if self.autocomplete_index >= candidates.len() {
+                    self.autocomplete_index = 0;
+                }
+                if ui.take_key(Key::Down) {
+                    self.autocomplete_index = (self.autocomplete_index + 1) % candidates.len();
+                } else if ui.take_key(Key::Up) {
+                    self.autocomplete_index = if self.autocomplete_index == 0 {
+                        candidates.len() - 1
+                    } else {
+                        self.autocomplete_index - 1
+                    };
+                } else if ui.take_key(Key::Enter) || ui.take_key(Key::Tab) {
+                    let chosen = &candidates[self.autocomplete_index];
+                    self.apply_autocomplete_pick(kind, chosen);
+                    autocomplete_consumed_enter = true;
+                } else if ui.take_key(Key::Escape) {
+                    let query = self.recipient_field(kind).input.clone();
+                    self.autocomplete_dismissed = Some((kind, query));
+                    autocomplete_consumed_esc = true;
+                }
+            }
+        }
+
+        ui.set_action_enabled(ComposeCommand::Send, !sending && !modal_open);
+        ui.set_action_enabled(ComposeCommand::SaveDraft, !sending && !modal_open);
+        ui.set_action_enabled(
+            ComposeCommand::Close,
+            !sending && !modal_open && !autocomplete_consumed_esc,
+        );
 
         let mut action = ComposeAction::None;
         let mut remove_att: Option<usize> = None;
@@ -378,7 +671,7 @@ impl ComposeState {
 
         // Ctrl+Enter：多行正文框会认领 Key::Enter，必须在声明输入框前截获，避免正文多插入一个换行。
         if !sending
-            && !close_dialog_open
+            && !modal_open
             && ui
                 .input()
                 .shortcuts
@@ -387,244 +680,452 @@ impl ComposeState {
             let _ = ui.take_key(Key::Enter);
             trigger_send = true;
         }
-        if ui.action(ComposeCommand::Send) && !sending && !close_dialog_open {
+        if ui.action(ComposeCommand::Send) && !sending && !modal_open {
             trigger_send = true;
         }
-        if ui.action(ComposeCommand::SaveDraft) && !sending && !close_dialog_open {
+        if ui.action(ComposeCommand::SaveDraft) && !sending && !modal_open {
             action = ComposeAction::SaveDraft {
                 silent: false,
                 close_after: false,
             };
         }
-        if ui.action(ComposeCommand::Close) && !sending && !close_dialog_open {
+        if ui.action(ComposeCommand::Close) && !sending && !modal_open && !autocomplete_consumed_esc
+        {
             request_close = true;
         }
 
         let mut to_resp = None;
+        let mut cc_resp = None;
+        let mut bcc_resp = None;
+        let mut subject_resp = None;
         let mut body_resp = None;
 
-        // 版式：无边框的字段行（发件人 / 收件人 / 抄送 / 密送 / 主题）用细线分隔，聚焦的那一行淡淡着色；
-        // 正文是一整块无边框的编辑区；底部操作栏铺一层浅底，与编辑区分开。
+        let mut next_focused_recipient: Option<RecipientKind> = None;
+        let mut active_overlay: Option<(RecipientKind, Rect, Vec<Address>)> = None;
+        let mut lost_focus_field: Option<RecipientKind> = None;
+
         let t = ui.theme();
         let footer_bg = t
             .background
             .mix(t.muted, if t.is_dark() { 0.45 } else { 0.6 });
-        ui.column().fill().children(|ui| {
-            field_row(ui, "发件人", |ui| {
-                if options.len() > 1 {
-                    ui.select(&mut from_id, &options).w_fill().disabled(sending);
-                } else if let Some((_, label)) = options.first() {
-                    ui.text(label).truncate();
-                    ui.spacer();
-                }
-                let cc_label = if self.show_cc_bcc {
-                    "隐藏抄送/密送"
-                } else {
-                    "抄送 / 密送"
-                };
-                if ui
-                    .button(cc_label)
-                    .small()
-                    .ghost()
-                    .disabled(sending)
-                    .clicked()
-                {
-                    self.show_cc_bcc = !self.show_cc_bcc;
-                }
-            });
-            ui.separator();
-            field_row(ui, "收件人", |ui| {
-                to_resp = Some(
-                    ui.text_input(&mut self.to)
-                        .placeholder("多个地址用逗号分隔，如 张三 <a@example.com>")
-                        .aria_label("收件人")
-                        .unframed()
-                        .w_fill()
-                        .disabled(sending)
-                        .response(),
-                );
-            });
-            ui.separator();
-            if self.show_cc_bcc {
-                field_row(ui, "抄送", |ui| {
-                    ui.text_input(&mut self.cc)
-                        .placeholder("选填，多个地址用逗号分隔")
-                        .aria_label("抄送")
-                        .unframed()
-                        .w_fill()
-                        .disabled(sending);
-                });
-                ui.separator();
-                field_row(ui, "密送", |ui| {
-                    ui.text_input(&mut self.bcc)
-                        .placeholder("选填，收件人彼此不可见")
-                        .aria_label("密送")
-                        .unframed()
-                        .w_fill()
-                        .disabled(sending);
-                });
-                ui.separator();
-            }
-            field_row(ui, "主题", |ui| {
-                ui.text_input(&mut self.subject)
-                    .placeholder("邮件主题")
-                    .aria_label("主题")
-                    .unframed()
-                    .w_fill()
-                    .disabled(sending);
-            });
-            ui.separator();
+        let hovering_files = ui.files_hovering() && !sending && !modal_open;
 
-            if !self.attachments.is_empty() {
-                ui.flow().w_fill().px(16).pt(10).gap(6).children(|ui| {
-                    for (idx, att) in self.attachments.iter().enumerate() {
-                        ui.key(idx, |ui| {
-                            ui.row()
-                                .pl(10)
-                                .pr(4)
-                                .py(4)
-                                .gap(6)
-                                .items_center()
-                                .bg(t.muted)
-                                .border(1, t.border)
-                                .rounded(8)
-                                .children(|ui| {
-                                    ui.icon(IconName::Paperclip).text_color(t.muted_foreground);
-                                    ui.text(&att.filename).text_sm();
-                                    ui.text(format::size(att.data.len())).text_sm().muted();
-                                    if ui
-                                        .button(format!("移除附件 {}", att.filename))
-                                        .icon(IconName::Close)
-                                        .small()
-                                        .ghost()
-                                        .icon_only()
-                                        .disabled(sending)
-                                        .tooltip("移除此附件")
-                                        .clicked()
-                                    {
-                                        remove_att = Some(idx);
-                                    }
-                                });
-                        });
+        ui.stack().fill().children(|ui| {
+            ui.column().fill().children(|ui| {
+                field_row(ui, "发件人", |ui| {
+                    if options.len() > 1 {
+                        ui.select(&mut from_id, &options).w_fill().disabled(sending);
+                    } else if let Some((_, label)) = options.first() {
+                        ui.text(label).truncate();
+                        ui.spacer();
+                    }
+                    let cc_label = if self.show_cc_bcc {
+                        "隐藏抄送/密送"
+                    } else {
+                        "抄送 / 密送"
+                    };
+                    if ui
+                        .button(cc_label)
+                        .small()
+                        .ghost()
+                        .disabled(sending)
+                        .clicked()
+                    {
+                        self.show_cc_bcc = !self.show_cc_bcc;
                     }
                 });
-            }
+                ui.separator();
 
-            ui.column().w_fill().h_fill().px(16).py(10).children(|ui| {
-                body_resp = Some(
-                    ui.text_input(&mut self.body)
-                        .placeholder("输入正文…")
-                        .aria_label("邮件正文")
-                        .multiline(12)
-                        .unframed()
-                        .disabled(sending)
-                        .w_fill()
-                        .h_fill()
-                        .response(),
-                );
-            });
-
-            if let Some(error) = &self.error {
-                let reveal = motion::enter_on_change(
+                let to_out = render_recipient_row(
                     ui,
-                    "compose-error",
-                    self.error_seq,
-                    0.0,
-                    motion::fast(),
-                    reduced_motion,
+                    "收件人",
+                    "输入邮箱或姓名，逗号 / 回车确认",
+                    "收件人",
+                    &mut self.to,
+                    sending,
+                    !autocomplete_consumed_enter,
                 );
-                let dy = motion::settle_offset(4.0, reveal, reduced_motion);
-                ui.column()
-                    .w_fill()
-                    .px(16)
-                    .pb(10)
-                    .opacity(reveal)
-                    .offset(0.0, dy)
-                    .children(|ui| {
-                        ui.alert(error).danger();
-                    });
-            }
+                if to_out.input_resp.focused() {
+                    next_focused_recipient = Some(RecipientKind::To);
+                }
+                if to_out.input_resp.lost_focus() {
+                    lost_focus_field = Some(RecipientKind::To);
+                }
+                if to_out.input_resp.changed() {
+                    self.clear_dismissed_if_changed(RecipientKind::To);
+                }
+                if to_out.input_resp.focused() {
+                    let cands = self.autocomplete_candidates(RecipientKind::To, known_contacts);
+                    if !cands.is_empty() {
+                        active_overlay = Some((RecipientKind::To, to_out.row_rect, cands));
+                    }
+                }
+                to_resp = Some(to_out.input_resp);
+                ui.separator();
 
-            ui.separator();
-            ui.row()
-                .w_fill()
-                .px(12)
-                .py(10)
-                .gap(4)
-                .items_center()
-                .bg(footer_bg)
-                .children(|ui| {
-                    if ui
-                        .button("添加附件")
-                        .icon(IconName::Paperclip)
-                        .ghost()
-                        .disabled(sending)
-                        .tooltip("添加附件（单个不超过 25 MB）")
-                        .clicked()
-                    {
-                        add_att = true;
+                if self.show_cc_bcc {
+                    let cc_out = render_recipient_row(
+                        ui,
+                        "抄送",
+                        "选填，逗号 / 回车确认",
+                        "抄送",
+                        &mut self.cc,
+                        sending,
+                        !autocomplete_consumed_enter,
+                    );
+                    if cc_out.input_resp.focused() {
+                        next_focused_recipient = Some(RecipientKind::Cc);
                     }
-                    if ui
-                        .button("存草稿")
-                        .icon(IconName::Save)
-                        .ghost()
-                        .disabled(sending)
-                        .tooltip("保存到「草稿箱」(Ctrl+S)")
-                        .clicked()
-                    {
-                        action = ComposeAction::SaveDraft {
-                            silent: false,
-                            close_after: false,
-                        };
+                    if cc_out.input_resp.lost_focus() {
+                        lost_focus_field = Some(RecipientKind::Cc);
                     }
-                    if self.draft_id.is_some()
-                        && ui
-                            .button("丢弃草稿")
-                            .icon(IconName::Trash)
+                    if cc_out.input_resp.changed() {
+                        self.clear_dismissed_if_changed(RecipientKind::Cc);
+                    }
+                    if cc_out.input_resp.focused() {
+                        let cands = self.autocomplete_candidates(RecipientKind::Cc, known_contacts);
+                        if !cands.is_empty() {
+                            active_overlay = Some((RecipientKind::Cc, cc_out.row_rect, cands));
+                        }
+                    }
+                    cc_resp = Some(cc_out.input_resp);
+                    ui.separator();
+
+                    let bcc_out = render_recipient_row(
+                        ui,
+                        "密送",
+                        "选填，收件人彼此不可见",
+                        "密送",
+                        &mut self.bcc,
+                        sending,
+                        !autocomplete_consumed_enter,
+                    );
+                    if bcc_out.input_resp.focused() {
+                        next_focused_recipient = Some(RecipientKind::Bcc);
+                    }
+                    if bcc_out.input_resp.lost_focus() {
+                        lost_focus_field = Some(RecipientKind::Bcc);
+                    }
+                    if bcc_out.input_resp.changed() {
+                        self.clear_dismissed_if_changed(RecipientKind::Bcc);
+                    }
+                    if bcc_out.input_resp.focused() {
+                        let cands =
+                            self.autocomplete_candidates(RecipientKind::Bcc, known_contacts);
+                        if !cands.is_empty() {
+                            active_overlay = Some((RecipientKind::Bcc, bcc_out.row_rect, cands));
+                        }
+                    }
+                    bcc_resp = Some(bcc_out.input_resp);
+                    ui.separator();
+                }
+
+                field_row(ui, "主题", |ui| {
+                    subject_resp = Some(
+                        ui.text_input(&mut self.subject)
+                            .placeholder("邮件主题")
+                            .aria_label("主题")
+                            .unframed()
+                            .w_fill()
+                            .disabled(sending)
+                            .response(),
+                    );
+                });
+                ui.separator();
+
+                if !self.attachments.is_empty() {
+                    let total_bytes: usize = self.attachments.iter().map(|a| a.data.len()).sum();
+                    let over_warn = total_bytes > MAX_ATTACHMENT_BYTES;
+                    ui.column().w_fill().px(16).pt(10).gap(6).children(|ui| {
+                        ui.row().w_fill().gap(6).items_center().children(|ui| {
+                            ui.icon(if over_warn {
+                                IconName::Alert
+                            } else {
+                                IconName::Paperclip
+                            })
+                            .text_color(if over_warn {
+                                t.warning
+                            } else {
+                                t.muted_foreground
+                            });
+                            let summary = if over_warn {
+                                format!(
+                                    "共 {} 个附件 · 总计 {}（超过 25 MB，部分邮箱服务器可能拒收）",
+                                    self.attachments.len(),
+                                    format::size(total_bytes)
+                                )
+                            } else {
+                                format!(
+                                    "共 {} 个附件 · 总计 {}",
+                                    self.attachments.len(),
+                                    format::size(total_bytes)
+                                )
+                            };
+                            ui.text(summary).text_sm().text_color(if over_warn {
+                                t.warning
+                            } else {
+                                t.muted_foreground
+                            });
+                        });
+                        ui.flow().w_fill().gap(6).children(|ui| {
+                            for (idx, att) in self.attachments.iter().enumerate() {
+                                ui.key(idx, |ui| {
+                                    ui.row()
+                                        .pl(10)
+                                        .pr(4)
+                                        .py(4)
+                                        .gap(6)
+                                        .items_center()
+                                        .bg(t.muted)
+                                        .border(1, t.border)
+                                        .rounded(8)
+                                        .children(|ui| {
+                                            ui.icon(IconName::Paperclip)
+                                                .text_color(t.muted_foreground);
+                                            ui.text(&att.filename).text_sm();
+                                            ui.text(format::size(att.data.len())).text_sm().muted();
+                                            if ui
+                                                .button(format!("移除附件 {}", att.filename))
+                                                .icon(IconName::Close)
+                                                .small()
+                                                .ghost()
+                                                .icon_only()
+                                                .disabled(sending)
+                                                .tooltip("移除此附件")
+                                                .clicked()
+                                            {
+                                                remove_att = Some(idx);
+                                            }
+                                        });
+                                });
+                            }
+                        });
+                    });
+                }
+
+                ui.column().w_fill().h_fill().px(16).py(10).children(|ui| {
+                    body_resp = Some(
+                        ui.text_input(&mut self.body)
+                            .placeholder("输入正文…（也可将文件直接拖入此窗口添加为附件）")
+                            .aria_label("邮件正文")
+                            .multiline(12)
+                            .unframed()
+                            .disabled(sending)
+                            .w_fill()
+                            .h_fill()
+                            .response(),
+                    );
+                });
+
+                if let Some(error) = &self.error {
+                    let reveal = motion::enter_on_change(
+                        ui,
+                        "compose-error",
+                        self.error_seq,
+                        0.0,
+                        motion::fast(),
+                        reduced_motion,
+                    );
+                    let dy = motion::settle_offset(4.0, reveal, reduced_motion);
+                    ui.column()
+                        .w_fill()
+                        .px(16)
+                        .pb(10)
+                        .opacity(reveal)
+                        .offset(0.0, dy)
+                        .children(|ui| {
+                            ui.alert(error).danger();
+                        });
+                }
+
+                ui.separator();
+                ui.row()
+                    .w_fill()
+                    .px(12)
+                    .py(10)
+                    .gap(4)
+                    .items_center()
+                    .bg(footer_bg)
+                    .children(|ui| {
+                        if ui
+                            .button("添加附件")
+                            .icon(IconName::Paperclip)
                             .ghost()
                             .disabled(sending)
+                            .tooltip("添加附件，或直接拖拽文件到窗口（单个不超过 25 MB）")
                             .clicked()
-                    {
-                        action = ComposeAction::DiscardDraft;
-                    }
-                    ui.spacer();
-                    if let Some(saved_at) = &self.auto_saved_at
-                        && !self.is_dirty()
-                    {
-                        ui.text(format_args!("已保存草稿 {saved_at}"))
-                            .text_sm()
-                            .muted()
-                            .truncate();
-                    } else if self.is_dirty() && self.has_meaningful_content() {
-                        ui.text("有未保存修改").text_sm().muted().truncate();
-                    } else if demo_mode {
-                        ui.text("演示模式：发送后直接存入已发送")
-                            .text_sm()
-                            .muted()
-                            .truncate();
-                    }
-                    if ui
-                        .button("取消")
-                        .ghost()
-                        .disabled(sending)
-                        .tooltip("关闭写信窗口 (Esc)")
-                        .clicked()
-                    {
-                        request_close = true;
-                    }
-                    let send_label = if sending { "正在发送…" } else { "发送" };
-                    if ui
-                        .button(send_label)
-                        .icon(IconName::Send)
-                        .primary()
-                        .loading(sending)
-                        .tooltip("发送邮件 (Ctrl+Enter)")
-                        .clicked()
-                    {
-                        trigger_send = true;
+                        {
+                            add_att = true;
+                        }
+                        if ui
+                            .button("存草稿")
+                            .icon(IconName::Save)
+                            .ghost()
+                            .disabled(sending)
+                            .tooltip("保存到「草稿箱」(Ctrl+S)")
+                            .clicked()
+                        {
+                            action = ComposeAction::SaveDraft {
+                                silent: false,
+                                close_after: false,
+                            };
+                        }
+                        if self.draft_id.is_some()
+                            && ui
+                                .button("丢弃草稿")
+                                .icon(IconName::Trash)
+                                .ghost()
+                                .disabled(sending)
+                                .clicked()
+                        {
+                            action = ComposeAction::DiscardDraft;
+                        }
+                        ui.spacer();
+                        if let Some(saved_at) = &self.auto_saved_at
+                            && !self.is_dirty()
+                        {
+                            ui.text(format_args!("已保存草稿 {saved_at}"))
+                                .text_sm()
+                                .muted()
+                                .truncate();
+                        } else if self.is_dirty() && self.has_meaningful_content() {
+                            ui.text("有未保存修改").text_sm().muted().truncate();
+                        } else if demo_mode {
+                            ui.text("演示模式：发送后直接存入已发送")
+                                .text_sm()
+                                .muted()
+                                .truncate();
+                        }
+                        if ui
+                            .button("取消")
+                            .ghost()
+                            .disabled(sending)
+                            .tooltip("关闭写信窗口 (Esc)")
+                            .clicked()
+                        {
+                            request_close = true;
+                        }
+                        let send_label = if sending { "正在发送…" } else { "发送" };
+                        if ui
+                            .button(send_label)
+                            .icon(IconName::Send)
+                            .primary()
+                            .loading(sending)
+                            .tooltip("发送邮件 (Ctrl+Enter)")
+                            .clicked()
+                        {
+                            trigger_send = true;
+                        }
+                    });
+            });
+
+            if hovering_files {
+                // 拖入文件悬停提示层：虚线边框卡片，松开即添加为附件。
+                ui.column()
+                    .fill()
+                    .center()
+                    .bg(t.background.alpha(0.76))
+                    .children(|ui| {
+                        ui.column()
+                            .px(28)
+                            .py(22)
+                            .gap(8)
+                            .items_center()
+                            .rounded(12)
+                            .bg(t.surface)
+                            .border(2, t.accent)
+                            .border_dashed()
+                            .children(|ui| {
+                                ui.icon(IconName::Paperclip).size(28).text_color(t.accent);
+                                ui.text("松开鼠标添加附件").font_semibold();
+                                ui.text("支持一次拖入多个文件（单个不超过 25 MB）")
+                                    .text_sm()
+                                    .muted();
+                            });
+                    });
+            }
+        });
+
+        // 历史联系人自动补全浮层（锚定在当前聚焦收件人行下方）。
+        let mut picked_contact: Option<(RecipientKind, Address)> = None;
+        if let Some((kind, anchor, candidates)) = &active_overlay {
+            let sel_idx = self
+                .autocomplete_index
+                .min(candidates.len().saturating_sub(1));
+            self.autocomplete_index = sel_idx;
+            let width = anchor.w.clamp(260.0, 440.0);
+            let highlight_bg = t
+                .surface
+                .mix(t.accent, if t.is_dark() { 0.24 } else { 0.12 });
+            ui.overlay(Place::Below(*anchor))
+                .w(width)
+                .p(4)
+                .gap(2)
+                .bg(t.surface)
+                .border(1, t.border)
+                .rounded_md()
+                .shadow(
+                    12,
+                    2,
+                    cpui::Color::hex(0x000000).alpha(if t.is_dark() { 0.35 } else { 0.12 }),
+                )
+                .children(|ui| {
+                    for (idx, contact) in candidates.iter().enumerate() {
+                        let is_selected = idx == sel_idx;
+                        let item_bg = if is_selected {
+                            highlight_bg
+                        } else {
+                            t.surface.alpha(0.0)
+                        };
+                        let (_, item_resp) = ui
+                            .row()
+                            .w_fill()
+                            .px(8)
+                            .py(6)
+                            .gap(8)
+                            .items_center()
+                            .rounded_sm()
+                            .bg(item_bg)
+                            .hover(|s| s.bg(highlight_bg))
+                            .children_with_response(|ui| {
+                                ui.icon(IconName::User).text_color(t.muted_foreground);
+                                match contact.name.as_deref().map(str::trim) {
+                                    Some(name) if !name.is_empty() => {
+                                        ui.text(name).text_sm().font_semibold().truncate();
+                                        ui.text(&contact.email).text_sm().muted().truncate();
+                                    }
+                                    _ => {
+                                        ui.text(&contact.email).text_sm().truncate();
+                                    }
+                                }
+                            });
+                        if item_resp.hovered() {
+                            self.autocomplete_index = idx;
+                        }
+                        if item_resp.pressed() || item_resp.clicked() {
+                            picked_contact = Some((*kind, contact.clone()));
+                        }
                     }
                 });
-        });
+        }
+
+        if let Some((kind, contact)) = picked_contact {
+            self.apply_autocomplete_pick(kind, &contact);
+            let resp = match kind {
+                RecipientKind::To => to_resp,
+                RecipientKind::Cc => cc_resp,
+                RecipientKind::Bcc => bcc_resp,
+            };
+            if let Some(resp) = resp {
+                ui.focus(&resp);
+            }
+            next_focused_recipient = Some(kind);
+        } else if let Some(lost_kind) = lost_focus_field {
+            self.recipient_field_mut(lost_kind).commit_input();
+        }
+
+        self.focused_recipient = next_focused_recipient;
+        self.active_autocomplete = active_overlay.map(|(kind, _, _)| kind);
 
         if !self.focus_applied {
             self.focus_applied = true;
@@ -642,15 +1143,29 @@ impl ComposeState {
                 }
             }
         }
+        if std::mem::take(&mut self.pending_focus_subject)
+            && let Some(resp) = subject_resp
+        {
+            ui.focus(&resp);
+        }
 
         if trigger_send && !sending {
+            // 发送前自动提交尚未按回车的收件人文本。
+            self.to.commit_input();
+            self.cc.commit_input();
+            self.bcc.commit_input();
             match self.build_outgoing(accounts, from_id) {
                 Ok(outgoing) => {
                     self.error = None;
-                    action = ComposeAction::Send {
-                        account_id: from_id,
-                        outgoing: Box::new(outgoing),
-                    };
+                    if outgoing.subject.trim().is_empty() {
+                        self.pending_empty_subject_send = Some((from_id, Box::new(outgoing)));
+                        ui.open_dialog(EMPTY_SUBJECT_DIALOG);
+                    } else {
+                        action = ComposeAction::Send {
+                            account_id: from_id,
+                            outgoing: Box::new(outgoing),
+                        };
+                    }
                 }
                 Err(err) => {
                     self.set_error(err);
@@ -679,7 +1194,7 @@ impl ComposeState {
         if matches!(action, ComposeAction::None)
             && !sending
             && !request_close
-            && !close_dialog_open
+            && !modal_open
             && !accounts.is_empty()
             && self.is_dirty()
             && self.has_meaningful_content()
@@ -702,6 +1217,27 @@ impl ComposeState {
             } else {
                 self.allow_close();
                 ui.close_window();
+            }
+        }
+
+        // 空主题发送二次提醒弹窗。
+        if self.pending_empty_subject_send.is_some() {
+            let confirmed = ui
+                .alert_dialog(EMPTY_SUBJECT_DIALOG, "这封邮件没有主题")
+                .description("主题为空可能会让收件人难以识别邮件内容，确定要继续发送吗？")
+                .cancel("回去填写")
+                .confirm("仍然发送")
+                .confirmed();
+            if confirmed {
+                if let Some((account_id, outgoing)) = self.pending_empty_subject_send.take() {
+                    action = ComposeAction::Send {
+                        account_id,
+                        outgoing,
+                    };
+                }
+            } else if ui.dialog_dismissed(EMPTY_SUBJECT_DIALOG) {
+                self.pending_empty_subject_send = None;
+                self.pending_focus_subject = true;
             }
         }
 
@@ -755,6 +1291,207 @@ impl ComposeState {
 
         action
     }
+
+    fn clear_dismissed_if_changed(&mut self, kind: RecipientKind) {
+        if let Some((k, prev)) = &self.autocomplete_dismissed
+            && *k == kind
+            && prev != &self.recipient_field(kind).input
+        {
+            self.autocomplete_dismissed = None;
+        }
+    }
+
+    fn autocomplete_candidates(&self, kind: RecipientKind, contacts: &[Address]) -> Vec<Address> {
+        let field = self.recipient_field(kind);
+        if let Some((k, dismissed)) = &self.autocomplete_dismissed
+            && *k == kind
+            && dismissed == &field.input
+        {
+            return Vec::new();
+        }
+        matching_contacts(field, contacts)
+    }
+
+    fn apply_autocomplete_pick(&mut self, kind: RecipientKind, addr: &Address) {
+        let formatted = addr.to_string();
+        let field = self.recipient_field_mut(kind);
+        field.push_chip(&formatted);
+        field.input.clear();
+        self.autocomplete_index = 0;
+        self.autocomplete_dismissed = None;
+    }
+
+    fn add_attachment_paths(&mut self, paths: &[PathBuf]) -> usize {
+        let mut added = 0usize;
+        for path in paths {
+            if path.is_dir() {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("文件夹");
+                self.set_error(format!("不支持直接添加文件夹「{name}」，请先压缩后再添加"));
+                continue;
+            }
+            match std::fs::read(path) {
+                Ok(data) if data.len() > MAX_ATTACHMENT_BYTES => {
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("附件");
+                    self.set_error(format!("附件「{name}」超过 25 MB 限制"));
+                }
+                Ok(data) => {
+                    let filename = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("attachment")
+                        .to_owned();
+                    let mime_type = guess_mime_type(&filename).to_owned();
+                    self.attachments.push(OutgoingAttachment {
+                        filename,
+                        mime_type,
+                        data,
+                    });
+                    added += 1;
+                }
+                Err(err) => {
+                    self.set_error(format!("读取附件失败：{err}"));
+                }
+            }
+        }
+        added
+    }
+}
+
+struct RecipientRowOutput {
+    input_resp: cpui::Response,
+    row_rect: Rect,
+}
+
+/// 渲染收件人 / 抄送 / 密送胶囊输入行：地址胶囊 + 行内无边框输入 + 即时格式校验。
+fn render_recipient_row(
+    ui: &mut Ui<'_>,
+    label: &str,
+    placeholder: &str,
+    aria_label: &str,
+    field: &mut RecipientField,
+    disabled: bool,
+    commit_on_enter: bool,
+) -> RecipientRowOutput {
+    let t = ui.theme();
+    let focus_bg = t
+        .background
+        .mix(t.accent, if t.is_dark() { 0.08 } else { 0.04 });
+    let mut remove_idx: Option<usize> = None;
+
+    let (input_resp, row_resp) = ui
+        .row()
+        .w_fill()
+        .min_h(44)
+        .px(16)
+        .py(6)
+        .gap(12)
+        .items_start()
+        .focus_within(|s| s.bg(focus_bg))
+        .children_with_response(|ui| {
+            ui.text(label).muted().w(48).mt(5);
+            ui.flow().w_fill().gap(6).items_center().children(|ui| {
+                let mut chip_btn_theme = t;
+                chip_btn_theme.control_height_sm = 18.0;
+                for (idx, raw) in field.chips.iter().enumerate() {
+                    let (display, check) = inspect_recipient_chip(raw);
+                    ui.key(idx, |ui| match check {
+                        Ok(addr) => {
+                            let full_tip = addr.to_string();
+                            let (_, chip_resp) = ui
+                                .row()
+                                .pl(8)
+                                .pr(3)
+                                .py(2)
+                                .gap(4)
+                                .items_center()
+                                .bg(t.muted)
+                                .border(1, t.border)
+                                .rounded_full()
+                                .children_with_response(|ui| {
+                                    ui.text(&display).text_sm();
+                                    if ui.with_theme(chip_btn_theme, |ui| {
+                                        ui.button(format!("移除收件人 {display}"))
+                                            .icon(IconName::Close)
+                                            .small()
+                                            .ghost()
+                                            .icon_only()
+                                            .disabled(disabled)
+                                            .tooltip("移除")
+                                            .clicked()
+                                    }) {
+                                        remove_idx = Some(idx);
+                                    }
+                                });
+                            ui.tooltip(&chip_resp, full_tip);
+                        }
+                        Err(err) => {
+                            let err_tip = format!("地址格式有误：{err}");
+                            let (_, chip_resp) = ui
+                                .row()
+                                .pl(8)
+                                .pr(3)
+                                .py(2)
+                                .gap(4)
+                                .items_center()
+                                .bg(t.danger.alpha(0.10))
+                                .border(1, t.danger)
+                                .rounded_full()
+                                .children_with_response(|ui| {
+                                    ui.icon(IconName::Alert).text_color(t.danger);
+                                    ui.text(&display).text_sm().text_color(t.danger);
+                                    if ui.with_theme(chip_btn_theme, |ui| {
+                                        ui.button(format!("移除无效地址 {display}"))
+                                            .icon(IconName::Close)
+                                            .small()
+                                            .ghost()
+                                            .icon_only()
+                                            .disabled(disabled)
+                                            .tooltip("移除无效地址")
+                                            .clicked()
+                                    }) {
+                                        remove_idx = Some(idx);
+                                    }
+                                });
+                            ui.tooltip(&chip_resp, err_tip);
+                        }
+                    });
+                }
+                let ph = if field.chips.is_empty() {
+                    placeholder
+                } else {
+                    "继续添加…"
+                };
+                ui.row().min_w(140).w_fill().children(|ui| {
+                    ui.text_input(&mut field.input)
+                        .placeholder(ph)
+                        .aria_label(aria_label)
+                        .unframed()
+                        .w_fill()
+                        .disabled(disabled)
+                        .response()
+                })
+            })
+        });
+
+    if let Some(idx) = remove_idx
+        && idx < field.chips.len()
+    {
+        field.chips.remove(idx);
+    }
+    if input_resp.changed() {
+        field.commit_delimiters();
+    }
+    if commit_on_enter && input_resp.submitted() {
+        field.commit_input();
+    }
+
+    RecipientRowOutput {
+        input_resp,
+        row_rect: row_resp.rect(),
+    }
 }
 
 /// 写信窗口的一条字段行：左侧固定宽度的灰色标签 + 右侧内容；行内有焦点时整行淡淡着色。
@@ -780,30 +1517,8 @@ impl ComposeState {
     fn poll_attachment_dialog(&mut self, ui: &mut Ui<'_>) {
         match ui.file_dialog_outcome(ADD_ATTACHMENTS_DIALOG) {
             Some(FileDialogOutcome::Chosen(paths)) => {
-                for path in paths {
-                    match std::fs::read(path) {
-                        Ok(data) if data.len() > MAX_ATTACHMENT_BYTES => {
-                            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("附件");
-                            self.set_error(format!("附件「{name}」超过 25 MB 限制"));
-                        }
-                        Ok(data) => {
-                            let filename = path
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("attachment")
-                                .to_owned();
-                            let mime_type = guess_mime_type(&filename).to_owned();
-                            self.attachments.push(OutgoingAttachment {
-                                filename,
-                                mime_type,
-                                data,
-                            });
-                        }
-                        Err(err) => {
-                            self.set_error(format!("读取附件失败：{err}"));
-                        }
-                    }
-                }
+                let paths = paths.to_vec();
+                self.add_attachment_paths(&paths);
             }
             Some(FileDialogOutcome::Unavailable) => {
                 self.set_error("当前环境无法打开系统文件选择对话框");
@@ -820,9 +1535,12 @@ impl ComposeState {
         let Some(account) = accounts.iter().find(|a| a.id == account_id) else {
             return Err("请先选择有效的发件账户".into());
         };
-        let to = parse_recipient_input(&self.to).map_err(|e| format!("收件人格式有误：{e}"))?;
-        let cc = parse_recipient_input(&self.cc).map_err(|e| format!("抄送格式有误：{e}"))?;
-        let bcc = parse_recipient_input(&self.bcc).map_err(|e| format!("密送格式有误：{e}"))?;
+        let to =
+            parse_recipient_input(&self.to.to_raw()).map_err(|e| format!("收件人格式有误：{e}"))?;
+        let cc =
+            parse_recipient_input(&self.cc.to_raw()).map_err(|e| format!("抄送格式有误：{e}"))?;
+        let bcc =
+            parse_recipient_input(&self.bcc.to_raw()).map_err(|e| format!("密送格式有误：{e}"))?;
         if to.is_empty() && cc.is_empty() && bcc.is_empty() {
             return Err("请至少填写一位收件人".into());
         }
@@ -930,5 +1648,51 @@ mod tests {
         assert!(c.should_confirm_close());
         c.allow_close();
         assert!(!c.should_confirm_close());
+    }
+
+    #[test]
+    fn recipient_field_splits_deduplicates_and_validates_chips() {
+        let mut field = RecipientField::from_raw(
+            "\"张, 三\" <zhang@example.com>, han@example.com; HAN@example.com",
+        );
+        assert_eq!(field.chips.len(), 2);
+        assert_eq!(field.chips[0], "\"张, 三\" <zhang@example.com>");
+        assert_eq!(field.chips[1], "han@example.com");
+
+        field.input = "li@example.com，invalid-addr；next".into();
+        assert!(field.commit_delimiters());
+        assert_eq!(field.chips.len(), 4);
+        assert_eq!(field.input, "next");
+
+        let (label_ok, res_ok) = inspect_recipient_chip(&field.chips[2]);
+        assert_eq!(label_ok, "li@example.com");
+        assert!(res_ok.is_ok());
+
+        let (label_bad, res_bad) = inspect_recipient_chip(&field.chips[3]);
+        assert_eq!(label_bad, "invalid-addr");
+        assert!(res_bad.is_err());
+
+        field.commit_input();
+        assert_eq!(field.chips.len(), 5);
+        assert!(field.input.is_empty());
+        assert!(field.to_raw().contains("next"));
+    }
+
+    #[test]
+    fn matching_contacts_excludes_existing_and_filters_by_name_or_email() {
+        let contacts = vec![
+            Address::new("韩梅梅", "han@example.com"),
+            Address::new("李伟", "liwei@example.com"),
+            Address::new("GitHub", "notifications@github.com"),
+        ];
+        let mut field = RecipientField::from_raw("han@example.com");
+        field.input = "han".into();
+        // 韩梅梅已选，应被排除；其余联系人均不含 han，因此无匹配。
+        assert!(matching_contacts(&field, &contacts).is_empty());
+
+        field.input = "李".into();
+        let matched = matching_contacts(&field, &contacts);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].email, "liwei@example.com");
     }
 }

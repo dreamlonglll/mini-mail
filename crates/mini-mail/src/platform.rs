@@ -1,4 +1,32 @@
-//! 少量系统接口：用默认程序打开链接、开机自启。
+//! 少量系统接口：用默认程序打开链接/本地附件、开机自启。
+
+use std::path::Path;
+
+/// 拒绝直接运行的危险可执行扩展名，避免在阅读区误点直接执行恶意脚本或程序。
+const BLOCKED_OPEN_EXTS: &[&str] = &[
+    "exe", "com", "bat", "cmd", "msi", "msp", "scr", "pif", "vbs", "vbe", "js", "jse", "wsf",
+    "wsh", "ps1", "hta", "cpl", "jar", "reg", "lnk", "dll",
+];
+
+/// 用系统默认程序打开本地附件文件（拒绝常见可执行后缀）。
+pub fn open_file(path: &Path) -> Result<(), String> {
+    if !is_safe_to_open_directly(path) {
+        return Err(
+            "出于安全考虑，不允许直接打开可执行类型的附件，请点击右侧另存为后再检查".into(),
+        );
+    }
+    imp::open_file(path)
+}
+
+/// 判断附件路径后缀是否允许在阅读区直接用系统默认程序打开。
+pub fn is_safe_to_open_directly(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    !BLOCKED_OPEN_EXTS.contains(&ext.as_str())
+}
 
 /// 用系统默认程序打开 `http(s):`、`mailto:` 链接。其他协议一律拒绝，
 /// 防止邮件里的 `file:`、`ms-msdt:` 之类链接被当成命令执行。
@@ -66,8 +94,16 @@ mod imp {
     }
 
     pub fn open_url(url: &str) -> Result<(), String> {
+        shell_open(url, "无法打开链接")
+    }
+
+    pub fn open_file(path: &std::path::Path) -> Result<(), String> {
+        shell_open(&path.to_string_lossy(), "无法打开附件")
+    }
+
+    fn shell_open(target: &str, err_prefix: &str) -> Result<(), String> {
         let verb = wide("open");
-        let file = wide(url);
+        let file = wide(target);
         // ShellExecuteW 成功时返回大于 32 的值。
         let result = unsafe {
             ShellExecuteW(
@@ -82,7 +118,7 @@ mod imp {
         if result as isize > 32 {
             Ok(())
         } else {
-            Err(format!("无法打开链接（错误 {}）", result as isize))
+            Err(format!("{err_prefix}（错误 {}）", result as isize))
         }
     }
 
@@ -165,6 +201,10 @@ mod imp {
         Err("当前平台暂不支持打开链接".into())
     }
 
+    pub fn open_file(_path: &std::path::Path) -> Result<(), String> {
+        Err("当前平台暂不支持直接打开附件".into())
+    }
+
     pub fn autostart_enabled() -> bool {
         false
     }
@@ -175,5 +215,19 @@ mod imp {
 
     pub fn prefers_reduced_motion() -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_file_blocks_executable_extensions() {
+        assert!(is_safe_to_open_directly(Path::new("report.pdf")));
+        assert!(is_safe_to_open_directly(Path::new("photo.PNG")));
+        assert!(!is_safe_to_open_directly(Path::new("invoice.exe")));
+        assert!(!is_safe_to_open_directly(Path::new("script.PS1")));
+        assert!(!is_safe_to_open_directly(Path::new("run.bat")));
     }
 }
