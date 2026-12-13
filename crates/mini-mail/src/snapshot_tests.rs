@@ -34,7 +34,9 @@ impl App for Harness {
             Scene::Settings => {
                 if !self.opened {
                     self.opened = true;
-                    self.app.settings_dialog.open(ui, &self.app.accounts);
+                    self.app
+                        .settings_dialog
+                        .open(ui, &self.app.accounts, &self.app.settings);
                 }
                 self.app.main_window(ui);
             }

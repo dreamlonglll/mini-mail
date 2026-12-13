@@ -1,0 +1,470 @@
+name: Build & Release
+
+# 发布形态（参考 mini-term 流水线，适配 mini-mail 单二进制 CPUI 桌面端）：
+# - Windows x64：NSIS 安装包（scripts/windows-installer.nsi，makensis 三级兜底：镜像自带 /
+#   choco / SourceForge 官方便携包；用户级安装、升级先卸旧版、支持 /S /LAUNCH 静默在线更新）
+#   + 独立调试符号 zip（mini_mail.pdb，不进安装包）；
+# - macOS arm64 + x64：Mini-Mail.app 打成 .dmg（显式 -size 给足余量 + 5 次重试规避
+#   Actions runner 的 hdiutil 偶发空间估算失败；CFBundleIdentifier 与 APP_ID 保持一致）；
+# - Linux x64：.deb + .tar.gz（deb 版本号把 `-` 换成 `~` 保证预发布序正确；Depends 在构建机
+#   上经 dpkg-shlibdeps 实算并补齐 Ubuntu 24.04 t64 改名备选）；
+# - 先由 create-release 建 draft release（tag 含 `-` 自动标 prerelease），编译与打包拆成两阶段
+#   （打包失败重跑无需重编 Rust），全部平台成功上传后由 publish 生成 SHA256SUMS.txt 并把 draft
+#   转正，保证应用内更新检查（mail_core::update）不会在产物传齐前看到空 release；
+# - 支持 workflow_dispatch 给已发布版本补建指定平台产物并重算 SHA256SUMS.txt（不改发布状态）。
+# - 安全口径：顶层 contents: read，仅写 release 的作业提权；checkout 一律 persist-credentials: false；
+#   所有第三方 Action 钉死 commit SHA。
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '已存在的 release tag（如 v0.1.0），产物从该 tag 的代码构建'
+        required: true
+        type: string
+      platforms:
+        description: '要补建的平台 key，逗号分隔：windows / macos-arm64 / macos-x64 / linux'
+        required: true
+        default: 'macos-x64'
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  CARGO_TERM_COLOR: always
+
+jobs:
+  create-release:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Generate changelog
+        shell: bash
+        run: |
+          CURRENT_TAG="$RELEASE_TAG"
+          PREV_TAG=$(git describe --tags --abbrev=0 --match 'v*' "${CURRENT_TAG}^" 2>/dev/null || true)
+          if [ -z "$PREV_TAG" ]; then
+            RANGE="$CURRENT_TAG"
+          else
+            RANGE="${PREV_TAG}..${CURRENT_TAG}"
+          fi
+          echo "changelog range: $RANGE"
+          LOGS=$(git log "$RANGE" --pretty=format:"- %s" --no-merges)
+          {
+            echo "## 更新内容"
+            echo ""
+            echo "$LOGS"
+            echo ""
+          } > "$RUNNER_TEMP/release-notes.md"
+
+      - name: Create draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "::notice::release $RELEASE_TAG 已存在，沿用"
+            exit 0
+          fi
+          flags=(--draft --verify-tag --title "Mini-Mail $RELEASE_TAG"
+                 --notes-file "$RUNNER_TEMP/release-notes.md")
+          case "$RELEASE_TAG" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$RELEASE_TAG" "${flags[@]}"
+
+  plan:
+    runs-on: ubuntu-22.04
+    outputs:
+      include: ${{ steps.plan.outputs.include }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PLATFORMS: ${{ inputs.platforms }}
+        run: node .github/scripts/release_matrix.mjs
+
+  build-desktop:
+    needs: [create-release, plan]
+    if: >-
+      needs.plan.result == 'success' &&
+      !cancelled() &&
+      (needs.create-release.result == 'success' || needs.create-release.result == 'skipped')
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.include) }}
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
+
+      - name: Install Linux dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libfontconfig1-dev libwayland-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-dev libxcb1-dev
+
+      - name: Setup Rust (rust-toolchain.toml)
+        shell: bash
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
+        run: |
+          rustup toolchain install --no-self-update
+          rustup target add "$MATRIX_TARGET"
+          rustc -vV
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: release
+          save-if: false
+          workspaces: . -> target
+
+      - name: Build release app
+        run: cargo build --locked --release -p mini-mail
+
+      - name: Compute Debian shlibdeps (Linux)
+        if: matrix.platform == 'ubuntu-22.04'
+        shell: bash
+        run: |
+          mkdir -p staging/desktop
+          SHLIBS_DIR="$(mktemp -d)"
+          mkdir -p "$SHLIBS_DIR/debian"
+          printf 'Source: mini-mail\n\nPackage: mini-mail\nArchitecture: amd64\n' > "$SHLIBS_DIR/debian/control"
+          DEPENDS=""
+          if SHLIBS=$(cd "$SHLIBS_DIR" && dpkg-shlibdeps -O "-e$PWD/target/release/mini-mail") \
+             && [ "${SHLIBS#shlibs:Depends=}" != "$SHLIBS" ]; then
+            DEPENDS="${SHLIBS#shlibs:Depends=}"
+          else
+            echo "::warning::dpkg-shlibdeps 没算出依赖，deb 不带 Depends: ${SHLIBS:-<no output>}"
+          fi
+          # Ubuntu 24.04 的 64 位 time_t 过渡改名库补 `| <名>t64` 备选，兼容 22.04 与 24.04+。
+          T64_RENAMED=" libasound2 libglib2.0-0 libgtk-3-0 libatk1.0-0 libatk-bridge2.0-0 libcups2 libssl3 libcurl4 libpng16-16 "
+          if [ -n "$DEPENDS" ]; then
+            DEPENDS=$(printf '%s\n' "$DEPENDS" | tr ',' '\n' | sed 's/^ *//; s/ *$//' \
+              | while IFS= read -r dep; do
+                  name="${dep%% *}"
+                  case "$T64_RENAMED" in
+                    *" $name "*) printf '%s | %st64\n' "$dep" "$name" ;;
+                    *) printf '%s\n' "$dep" ;;
+                  esac
+                done | paste -sd, - | sed 's/,/, /g')
+          fi
+          echo "Depends: ${DEPENDS:-<none>}"
+          printf '%s' "$DEPENDS" > staging/desktop/deb-depends.txt
+
+      - name: Stage desktop build (Windows)
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force staging/desktop | Out-Null
+          foreach ($f in @('mini-mail.exe', 'mini_mail.pdb')) {
+            $src = Join-Path 'target/release' $f
+            if (-not (Test-Path $src)) { throw "缺少构建产物: $src" }
+            Copy-Item -Path $src -Destination 'staging/desktop/' -Force
+          }
+
+      # Unix 用 tar 打包保留 0755 可执行位（upload-artifact 的 zip 不保留 Unix 权限位）。
+      - name: Stage desktop build archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p staging/desktop
+          test -x "target/release/mini-mail" || { echo "::error::缺少可执行构建产物: target/release/mini-mail"; exit 1; }
+          tar -C target/release -cf staging/desktop/desktop-build.tar mini-mail
+
+      - name: Upload desktop build artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: desktop-build-${{ matrix.key }}
+          path: staging/desktop/
+          if-no-files-found: error
+          retention-days: 7
+
+  package-release:
+    needs: [create-release, plan, build-desktop]
+    if: >-
+      !cancelled() &&
+      needs.plan.result == 'success' &&
+      (needs.create-release.result == 'success' || needs.create-release.result == 'skipped') &&
+      (needs.build-desktop.result == 'success' || needs.build-desktop.result == 'failure')
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.include) }}
+    runs-on: ${{ matrix.platform }}
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
+
+      - name: Download desktop build artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: desktop-build-${{ matrix.key }}
+          path: staging/desktop
+
+      - name: Restore desktop build (Windows)
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force target | Out-Null
+          if (Test-Path 'target/release') { Remove-Item -Recurse -Force 'target/release' }
+          Move-Item -Path 'staging/desktop' -Destination 'target/release'
+
+      - name: Restore desktop build (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p target/release
+          tar -C target/release -xf staging/desktop/desktop-build.tar
+          test -x "target/release/mini-mail" || { echo "::error::解包后缺少可执行产物: target/release/mini-mail"; exit 1; }
+
+      - name: Build NSIS installer (Windows)
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          $tag = $env:RELEASE_TAG
+          $version = $tag.TrimStart('v')
+          $versionNum = ($version -split '[-+]')[0] + '.0'
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $src = (Resolve-Path 'target/release').Path
+          $ico = (Resolve-Path 'resources/icon.ico').Path
+          $out = Join-Path (Resolve-Path 'dist').Path "Mini-Mail_${version}_x64-setup.exe"
+          # makensis 三级兜底：镜像自带 → choco → SourceForge 官方便携包。
+          function Resolve-MakeNsis {
+            $cmd = Get-Command makensis -ErrorAction SilentlyContinue
+            if ($cmd) { return $cmd.Source }
+            foreach ($p in @(
+              'C:\Program Files (x86)\NSIS\makensis.exe',
+              'C:\Program Files\NSIS\makensis.exe',
+              'C:\ProgramData\chocolatey\bin\makensis.exe'
+            )) { if (Test-Path $p) { return $p } }
+            return $null
+          }
+          $mk = Resolve-MakeNsis
+          if (-not $mk) {
+            Write-Host '::group::choco install nsis'
+            try { choco install nsis -y --no-progress } catch { Write-Host "choco 失败: $_" }
+            Write-Host '::endgroup::'
+            $mk = Resolve-MakeNsis
+          }
+          if (-not $mk) {
+            Write-Host '::group::download portable NSIS'
+            $zip = Join-Path $env:RUNNER_TEMP 'nsis.zip'
+            $dir = Join-Path $env:RUNNER_TEMP 'nsis'
+            foreach ($url in @(
+              'https://downloads.sourceforge.net/project/nsis/NSIS%203/3.10/nsis-3.10.zip',
+              'https://cfhcable.dl.sourceforge.net/project/nsis/NSIS%203/3.10/nsis-3.10.zip'
+            )) {
+              try {
+                Invoke-WebRequest -Uri $url -OutFile $zip -MaximumRetryCount 3 -RetryIntervalSec 10
+                Expand-Archive -Path $zip -DestinationPath $dir -Force
+                $mk = (Get-ChildItem $dir -Recurse -Filter makensis.exe | Select-Object -First 1).FullName
+                if ($mk) { break }
+              } catch { Write-Host "$url 取不到: $_" }
+            }
+            Write-Host '::endgroup::'
+          }
+          if (-not $mk) { throw 'makensis 三级兜底全部失败（镜像自带 / choco / 官方便携包）' }
+          Write-Host "makensis: $mk"
+          & $mk /DVERSION=$version /DVERSION_NUM=$versionNum `
+            /DSOURCE_DIR=$src /DICON_FILE=$ico /DOUT_FILE=$out `
+            scripts/windows-installer.nsi
+          if ($LASTEXITCODE -ne 0) { throw "makensis 退出码 $LASTEXITCODE" }
+          Get-ChildItem dist
+
+      - name: Package debug symbols (Windows)
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          $version = $env:RELEASE_TAG.TrimStart('v')
+          $pdb = 'target/release/mini_mail.pdb'
+          if (-not (Test-Path $pdb)) { throw "没找到 ${pdb}（release profile 的 debug 设置被改掉了？）" }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Compress-Archive -Path $pdb -DestinationPath "dist/Mini-Mail_${version}_x64-pdb.zip" -CompressionLevel Optimal -Force
+          Get-ChildItem dist
+
+      - name: Assemble .app bundle + dmg (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          TAG="$RELEASE_TAG"
+          VERSION="${TAG#v}"
+          APP="dist/Mini-Mail.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp target/release/mini-mail "$APP/Contents/MacOS/"
+          mkdir -p icon.iconset
+          for size in 16 32 128 256 512; do
+            sips -z "$size" "$size" resources/icon.png --out "icon.iconset/icon_${size}x${size}.png" >/dev/null
+          done
+          iconutil -c icns icon.iconset -o "$APP/Contents/Resources/icon.icns"
+          cat > "$APP/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>Mini-Mail</string>
+            <key>CFBundleDisplayName</key><string>Mini-Mail</string>
+            <key>CFBundleIdentifier</key><string>io.github.dreamlonglll.minimail</string>
+            <key>CFBundleExecutable</key><string>mini-mail</string>
+            <key>CFBundleIconFile</key><string>icon</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+            <key>CFBundleVersion</key><string>${VERSION}</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          DMG="dist/Mini-Mail_${VERSION}_${{ matrix.arch }}.dmg"
+          df -h .
+          SIZE_MB=$(( $(du -sm "$APP" | cut -f1) * 2 + 64 ))
+          for attempt in 1 2 3 4 5; do
+            if hdiutil create -volname "Mini-Mail" -srcfolder "$APP" -ov -format UDZO \
+                 -size "${SIZE_MB}m" "$DMG"; then
+              break
+            fi
+            echo "::warning::hdiutil 第 $attempt 次失败（size=${SIZE_MB}m）"
+            [ "$attempt" -lt 5 ] || { echo "::error::hdiutil 连续 5 次失败"; exit 1; }
+            hdiutil detach /Volumes/Mini-Mail -force >/dev/null 2>&1 || true
+            rm -f "$DMG"
+            SIZE_MB=$(( SIZE_MB * 2 ))
+            sleep 15
+          done
+          ls -la dist
+
+      - name: Assemble deb + tar.gz (Linux)
+        if: matrix.platform == 'ubuntu-22.04'
+        shell: bash
+        run: |
+          TAG="$RELEASE_TAG"
+          VERSION="${TAG#v}"
+          # 必须转义 \~，避免 bash 对替换串做 tilde 展开。
+          DEB_VERSION="${VERSION//-/\~}"
+          STAGE="dist/mini-mail"
+          mkdir -p "$STAGE"
+          cp target/release/mini-mail "$STAGE/"
+          tar -C dist -czf "dist/Mini-Mail_${VERSION}_amd64.tar.gz" mini-mail
+
+          PKG="dist/deb/mini-mail_${DEB_VERSION}_amd64"
+          mkdir -p "$PKG/DEBIAN" "$PKG/usr/bin" "$PKG/usr/lib/mini-mail" \
+            "$PKG/usr/share/applications" "$PKG/usr/share/icons/hicolor/512x512/apps"
+          cp target/release/mini-mail "$PKG/usr/lib/mini-mail/"
+          DEPENDS="$(cat staging/desktop/deb-depends.txt)"
+          echo "Depends: ${DEPENDS:-<none>}"
+          ln -s ../lib/mini-mail/mini-mail "$PKG/usr/bin/mini-mail"
+          cp resources/icon.png "$PKG/usr/share/icons/hicolor/512x512/apps/mini-mail.png"
+          cat > "$PKG/usr/share/applications/mini-mail.desktop" <<'DESKTOP'
+          [Desktop Entry]
+          Name=Mini-Mail
+          Exec=mini-mail
+          Icon=mini-mail
+          Type=Application
+          Categories=Network;Email;
+          DESKTOP
+          cat > "$PKG/DEBIAN/control" <<CONTROL
+          Package: mini-mail
+          Version: ${DEB_VERSION}
+          Architecture: amd64
+          Maintainer: mini-mail
+          Section: mail
+          Priority: optional
+          Description: Lightweight native desktop email client
+           Fast CPU-rendered desktop mail client with IMAP/SMTP, OAuth2 and local encrypted vault.
+          CONTROL
+          if [ -n "$DEPENDS" ]; then
+            sed -i "/^Architecture:/a Depends: ${DEPENDS}" "$PKG/DEBIAN/control"
+          fi
+          cat "$PKG/DEBIAN/control"
+          dpkg-deb --build --root-owner-group "$PKG" \
+            "dist/Mini-Mail_${DEB_VERSION}_amd64.deb"
+          dpkg-deb --field "dist/Mini-Mail_${DEB_VERSION}_amd64.deb" Depends || true
+          ls -la dist
+
+      - name: Upload bundles to release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          shopt -s nullglob
+          files=(dist/Mini-Mail_*-setup.exe dist/Mini-Mail_*-pdb.zip dist/Mini-Mail_*.dmg dist/Mini-Mail_*.tar.gz dist/Mini-Mail_*.deb)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::dist/ 下没有可上传的产物"
+            exit 1
+          fi
+          printf 'upload: %s\n' "${files[@]}"
+          gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
+
+  publish:
+    needs: [create-release, build-desktop, package-release]
+    if: >-
+      !cancelled() &&
+      needs.build-desktop.result == 'success' &&
+      needs.package-release.result == 'success' &&
+      (needs.create-release.result == 'success' || needs.create-release.result == 'skipped')
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Generate & upload SHA256SUMS.txt
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          export LC_ALL=C
+          dir="$RUNNER_TEMP/assets"
+          mkdir -p "$dir"
+          gh release download "$RELEASE_TAG" --dir "$dir"
+          rm -f "$dir/SHA256SUMS.txt"
+          cd "$dir"
+          shopt -s nullglob
+          files=(*)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::release $RELEASE_TAG 没有任何资产"
+            exit 1
+          fi
+          sha256sum -- "${files[@]}" > "$RUNNER_TEMP/SHA256SUMS.txt"
+          cat "$RUNNER_TEMP/SHA256SUMS.txt"
+          gh release upload "$RELEASE_TAG" "$RUNNER_TEMP/SHA256SUMS.txt" --clobber
+
+      - name: Publish release
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          case "$RELEASE_TAG" in
+            *-*) pre=true ;;
+            *) pre=false ;;
+          esac
+          gh release edit "$RELEASE_TAG" --draft=false --prerelease="$pre"

@@ -33,13 +33,21 @@ use mail_core::security::{
 use mail_core::smtp::{OutgoingAttachment, build_mime_message};
 use mail_core::store::{Store, default_data_dir};
 use mail_core::sync::{AccountSyncState, SyncConfig, SyncEngine, SyncEvent};
+use mail_core::update::{
+    ReleaseInfo, compare_versions, resolve_include_prerelease, should_announce,
+};
 use mail_core::vault::{Credential, Vault};
 use mail_html::{Appearance as BodyAppearance, BodyScheme, LinkHit};
 
 use crate::body::{BODY_TAG, BodyView, render_fallback_body};
 use crate::compose::{ComposeAction, ComposeCommand, ComposeFocus, ComposeState, SendOutcome};
 use crate::reauth::ReauthDialog;
-use crate::settings::{SettingsAction, SettingsDialog};
+use crate::settings::{self, SettingsAction, SettingsDialog};
+use crate::update_dialog::{self, UpdateDialogAction};
+use crate::updater::{
+    InstallMode, UpdateStage, UpdaterEvent, UpdaterService, should_recheck_on_prerelease_toggle,
+    spawn_windows_silent_installer,
+};
 use crate::wizard::{AccountWizard, WizardSubmission};
 use crate::{demo, format, icon, motion, platform};
 
@@ -128,6 +136,13 @@ cpui::actions! {
         ZoomIn = "zoom-in",
         ZoomOut = "zoom-out",
         ZoomReset = "zoom-reset",
+    }
+}
+
+cpui::actions! {
+    /// 后台更新 Toast 的动作按钮（不绑定全局快捷键）。
+    enum UpdateToastAction {
+        OpenUpdate = "open-update",
     }
 }
 
@@ -372,6 +387,8 @@ pub struct MailApp {
     /// 发信成功或草稿变更后需要显示在主窗口的提示 `(文案, 是否成功态)`。
     pending_main_toast: Option<(String, bool)>,
     incoming: u32,
+    updater: UpdaterService,
+    update_dialog_release: Option<ReleaseInfo>,
 }
 
 impl MailApp {
@@ -471,6 +488,8 @@ impl MailApp {
             close_compose_requested: false,
             pending_main_toast: None,
             incoming: 0,
+            updater: UpdaterService::new(),
+            update_dialog_release: None,
         };
         app.refresh_snapshot();
         app.pick_default_folder();
@@ -1340,6 +1359,21 @@ impl App for MailApp {
                 }
             };
             self.ensure_sync_engine();
+            self.updater.set_waker(app.waker());
+            self.updater
+                .set_download_template(self.settings.update_download_url.clone());
+            if !self.demo_mode {
+                self.updater.schedule_startup_cleanup();
+                let no_update_check =
+                    std::env::var_os("MINI_MAIL_NO_UPDATE_CHECK").is_some_and(|v| !v.is_empty());
+                if !no_update_check {
+                    let include_pre = resolve_include_prerelease(
+                        self.settings.include_prerelease_updates,
+                        env!("CARGO_PKG_VERSION"),
+                    );
+                    self.updater.check_startup(include_pre);
+                }
+            }
             // 没有托盘就没有别的入口，后台启动也得开窗口。
             if !self.start_hidden || self.tray.is_none() {
                 Self::open_main(app);
@@ -1355,8 +1389,15 @@ impl App for MailApp {
 
         if let Some(instance) = &self.instance {
             instance.wake_with(app.waker());
-            // 再次启动程序：把已有窗口带到前台。
-            if instance.activations().count() > 0 {
+            let mut should_open = false;
+            for activation in instance.activations() {
+                if activation.args().iter().any(|arg| arg == "--quit") {
+                    self.quit_requested = true;
+                } else {
+                    should_open = true;
+                }
+            }
+            if should_open && !self.quit_requested {
                 Self::open_main(app);
             }
         }
@@ -1528,7 +1569,13 @@ impl MailApp {
         }
         if ui.action(Command::Settings) {
             self.autostart_cached = platform::autostart_enabled();
-            self.settings_dialog.open(ui, &self.accounts);
+            self.settings_dialog
+                .open(ui, &self.accounts, &self.settings);
+        }
+        if ui.action(UpdateToastAction::OpenUpdate)
+            && let Some(release) = self.announced_or_active_update()
+        {
+            self.open_update_dialog(ui, release);
         }
         if ui.action(Command::Delete)
             && let Some(id) = self.selected
@@ -1641,10 +1688,20 @@ impl MailApp {
             self.autostart_cached,
             &self.trusted_senders_cache,
             &self.accounts,
+            &self.updater,
             self.demo_mode,
             self.reduced_motion,
         );
         self.handle_settings_action(ui, settings_action);
+        let update_stage = self
+            .update_dialog_release
+            .as_ref()
+            .map(|r| self.updater.stage_for(&r.version))
+            .unwrap_or(UpdateStage::Idle);
+        let update_action =
+            update_dialog::show(ui, self.update_dialog_release.as_ref(), &update_stage);
+        self.handle_update_dialog_action(ui, update_action);
+        self.drain_updater_events(ui);
         self.delete_account_dialog(ui);
         self.permanent_delete_dialog(ui);
         self.confirm_dangerous_attachment_dialog(ui);
@@ -2030,6 +2087,9 @@ impl MailApp {
                 let poll_changed = next.poll_interval_mins != self.settings.poll_interval_mins;
                 let plain_changed = next.default_plain_text != self.settings.default_plain_text;
                 let theme_changed = next.theme != self.settings.theme;
+                let prerelease_changed =
+                    next.include_prerelease_updates != self.settings.include_prerelease_updates;
+                let mirror_changed = next.update_download_url != self.settings.update_download_url;
                 self.settings = next.clone();
                 self.reduced_motion = effective_reduced_motion(self.settings.motion);
                 if plain_changed {
@@ -2039,9 +2099,31 @@ impl MailApp {
                     ui.set_appearance(theme_to_appearance(self.settings.theme));
                     self.applied_theme = Some(self.settings.theme);
                 }
+                if mirror_changed {
+                    self.updater
+                        .set_download_template(self.settings.update_download_url.clone());
+                }
                 if let Err(err) = self.store.save_settings(&self.settings) {
                     ui.toast(format!("保存设置失败：{err}")).danger();
                     return;
+                }
+                if mirror_changed {
+                    ui.toast("已保存更新包下载源设置").success();
+                }
+                if prerelease_changed {
+                    let include_pre = resolve_include_prerelease(
+                        self.settings.include_prerelease_updates,
+                        env!("CARGO_PKG_VERSION"),
+                    );
+                    if should_recheck_on_prerelease_toggle(
+                        include_pre,
+                        &self.updater.manual_state(),
+                    ) {
+                        self.updater.check_manual(include_pre);
+                    }
+                    if !self.demo_mode {
+                        self.updater.check_startup(include_pre);
+                    }
                 }
                 if poll_changed && !self.demo_mode && self.sync_engine.is_some() {
                     self.sync_engine = None;
@@ -2088,7 +2170,214 @@ impl MailApp {
                     ui.toast("已保存发件人名称与邮件签名").success();
                 }
             }
+            SettingsAction::CheckUpdate => {
+                let include_pre = resolve_include_prerelease(
+                    self.settings.include_prerelease_updates,
+                    env!("CARGO_PKG_VERSION"),
+                );
+                self.updater.check_manual(include_pre);
+            }
+            SettingsAction::UnignoreUpdateVersion => {
+                self.set_ignored_update_version(ui, None);
+            }
+            SettingsAction::StartUpdateDownload(release) => {
+                self.updater.start_download(release);
+            }
+            SettingsAction::CancelUpdateDownload => {
+                self.updater.cancel_download();
+            }
+            SettingsAction::InstallReadyUpdate(version) => {
+                self.install_ready_update(ui, &version);
+            }
+            SettingsAction::RevealDownloadedUpdate(version) => {
+                if let Err(err) = self.updater.reveal_downloaded(&version) {
+                    ui.toast(err).danger();
+                }
+            }
+            SettingsAction::OpenUrl(url) => {
+                if let Err(err) = platform::open_url(&url) {
+                    ui.toast(err).danger();
+                }
+            }
         }
+    }
+
+    /// 计算当前应当在侧栏/顶栏展示的更新版本：优先正在下载或已就绪的更新，否则看启动自检结果是否满足播报条件。
+    fn announced_or_active_update(&self) -> Option<ReleaseInfo> {
+        let current = env!("CARGO_PKG_VERSION");
+        if let Some((release, stage)) = self.updater.active_release() {
+            let active = stage.is_busy() || matches!(stage, UpdateStage::Ready { .. });
+            if active && compare_versions(&release.version, current).is_gt() {
+                return Some(release);
+            }
+        }
+        let include_pre =
+            resolve_include_prerelease(self.settings.include_prerelease_updates, current);
+        let ignored = self.settings.ignored_update_version.as_deref();
+        self.updater
+            .startup_release()
+            .filter(|rel| should_announce(rel, current, ignored, include_pre))
+    }
+
+    fn open_update_dialog(&mut self, ui: &mut Ui<'_>, release: ReleaseInfo) {
+        self.update_dialog_release = Some(release);
+        ui.open_dialog(update_dialog::DIALOG_KEY);
+    }
+
+    fn set_ignored_update_version(&mut self, ui: &mut Ui<'_>, version: Option<String>) {
+        self.settings.ignored_update_version = version;
+        if let Err(err) = self.store.save_settings(&self.settings) {
+            ui.toast(format!("保存设置失败：{err}")).danger();
+        }
+    }
+
+    fn handle_update_dialog_action(&mut self, ui: &mut Ui<'_>, action: UpdateDialogAction) {
+        match action {
+            UpdateDialogAction::None => {}
+            UpdateDialogAction::IgnoreVersion(version) => {
+                self.set_ignored_update_version(ui, Some(version));
+            }
+            UpdateDialogAction::OpenUrl(url) => {
+                if let Err(err) = platform::open_url(&url) {
+                    ui.toast(err).danger();
+                }
+            }
+            UpdateDialogAction::StartDownload(release) => {
+                self.updater.start_download(release);
+            }
+            UpdateDialogAction::CancelDownload => {
+                self.updater.cancel_download();
+            }
+            UpdateDialogAction::InstallReady(version) => {
+                self.install_ready_update(ui, &version);
+            }
+            UpdateDialogAction::RevealDownloaded(version) => {
+                if let Err(err) = self.updater.reveal_downloaded(&version) {
+                    ui.toast(err).danger();
+                }
+            }
+        }
+    }
+
+    fn drain_updater_events(&mut self, ui: &mut Ui<'_>) {
+        let events = self.updater.take_events();
+        if events.is_empty() {
+            return;
+        }
+        let dialog_visible =
+            ui.is_dialog_open(update_dialog::DIALOG_KEY) || ui.is_dialog_open(settings::DIALOG_KEY);
+        if dialog_visible {
+            return;
+        }
+        for event in events {
+            match event {
+                UpdaterEvent::Ready(release) => {
+                    self.update_dialog_release = Some(release.clone());
+                    ui.toast(format!("新版本 {} 已下载就绪", release.version))
+                        .key("app-update")
+                        .description("已通过 SHA256 校验，点击查看并安装更新")
+                        .action("查看更新", UpdateToastAction::OpenUpdate)
+                        .success();
+                }
+                UpdaterEvent::Failed(release, err) => {
+                    self.update_dialog_release = Some(release.clone());
+                    ui.toast(format!("下载 {} 更新失败", release.version))
+                        .key("app-update")
+                        .description(err.describe())
+                        .action("查看详情", UpdateToastAction::OpenUpdate)
+                        .danger();
+                }
+            }
+        }
+    }
+
+    fn install_ready_update(&mut self, ui: &mut Ui<'_>, version: &str) {
+        let Some((release, path, mode)) = self.updater.ready_info(version) else {
+            return;
+        };
+        if !path.is_file() {
+            let msg = format!("安装包不存在：{}", path.display());
+            self.updater.mark_launch_failed(release, msg.clone());
+            ui.toast(msg).danger();
+            return;
+        }
+        match mode {
+            InstallMode::WindowsSilent => {
+                if self.compose.is_sending() {
+                    ui.toast("邮件正在发送中，请等待发送完成后再重启更新")
+                        .warning();
+                    return;
+                }
+                if self.compose_open
+                    && self.compose.is_dirty()
+                    && self.compose.has_meaningful_content()
+                    && let Err(err) = self.save_compose_draft_silently()
+                {
+                    ui.toast(format!("自动保存草稿失败，已取消重启更新：{err}"))
+                        .danger();
+                    return;
+                }
+                self.flush_pending_undo();
+                self.sync_engine = None;
+                let _ = self.store.save_settings(&self.settings);
+                match spawn_windows_silent_installer(&path) {
+                    Ok(()) => {
+                        self.quit_requested = true;
+                    }
+                    Err(err) => {
+                        self.updater.mark_launch_failed(release, err.clone());
+                        ui.toast(format!("启动静默更新失败：{err}")).danger();
+                    }
+                }
+            }
+            InstallMode::WindowsInteractive
+            | InstallMode::OpenInstaller
+            | InstallMode::RevealPackage => {
+                if let Err(err) = platform::open_verified_installer(&path) {
+                    self.updater.mark_launch_failed(release, err.clone());
+                    ui.toast(err).danger();
+                }
+            }
+        }
+    }
+
+    /// 渲染更新提示按钮（发现新版 / 下载中 / 已就绪），供侧栏底部与欢迎页顶栏共用。
+    fn update_badge_button(&mut self, ui: &mut Ui<'_>) -> Option<ReleaseInfo> {
+        let release = self.announced_or_active_update()?;
+        let stage = self.updater.stage_for(&release.version);
+        let ready = matches!(stage, UpdateStage::Ready { .. });
+        let tip = match &stage {
+            UpdateStage::FetchingChecksum => {
+                format!("发现新版本 {}（正在获取校验值…）", release.version)
+            }
+            UpdateStage::Downloading { .. } => {
+                format!("正在下载更新 {}（{}%）", release.version, stage.percent())
+            }
+            UpdateStage::Verifying => format!("正在校验更新 {}…", release.version),
+            UpdateStage::Ready { .. } => format!("新版本 {} 已就绪，点击安装", release.version),
+            UpdateStage::Idle | UpdateStage::Failed(_) => {
+                format!("发现新版本 {}，点击查看更新说明", release.version)
+            }
+        };
+        let mut btn_theme = ui.theme();
+        btn_theme.foreground = if ready {
+            btn_theme.success
+        } else {
+            btn_theme.accent
+        };
+        let clicked = ui.with_theme(btn_theme, |ui| {
+            ui.button(format!("更新 {}", release.version))
+                .icon(if ready {
+                    IconName::Rocket
+                } else {
+                    IconName::Download
+                })
+                .ghost()
+                .icon_only()
+                .tooltip(tip)
+                .clicked()
+        });
+        clicked.then_some(release)
     }
 
     /// 演示模式提示卡（侧栏底部）：支持一键收起为紧凑单行条，避免在矮窗口占据过多侧栏空间。
@@ -2214,14 +2503,19 @@ impl MailApp {
         let ctas = motion::phase(elapsed, 90.0, 190.0, motion::EASE_OUT, reduced);
 
         let t = ui.theme();
-        // 没有账户时没有侧栏，设置入口放在右上角。
+        // 没有账户时没有侧栏，设置与更新入口放在右上角。
+        let mut open_update: Option<ReleaseInfo> = None;
         ui.row()
             .w_fill()
             .h(PANE_HEADER_H)
             .px(12)
+            .gap(4)
             .items_center()
             .children(|ui| {
                 ui.spacer();
+                if let Some(rel) = self.update_badge_button(ui) {
+                    open_update = Some(rel);
+                }
                 ui.button("设置")
                     .icon(IconName::Settings)
                     .ghost()
@@ -2229,6 +2523,9 @@ impl MailApp {
                     .action(Command::Settings)
                     .tooltip("设置 (Ctrl+,)");
             });
+        if let Some(rel) = open_update {
+            self.open_update_dialog(ui, rel);
+        }
         ui.column().fill().center().px(32).pb(PANE_HEADER_H).children(|ui| {
             ui.column()
                 .max_w(460)
@@ -2307,6 +2604,7 @@ impl MailApp {
         let mut reauth_account: Option<Account> = None;
         let mut reset_vault = false;
         let mut open_wizard = false;
+        let mut open_update: Option<ReleaseInfo> = None;
         let has_accounts = !self.accounts.is_empty();
 
         let t = ui.theme();
@@ -2486,6 +2784,9 @@ impl MailApp {
                         open_wizard = true;
                     }
                     ui.spacer();
+                    if let Some(rel) = self.update_badge_button(ui) {
+                        open_update = Some(rel);
+                    }
                     ui.button("设置")
                         .icon(IconName::Settings)
                         .ghost()
@@ -2494,6 +2795,10 @@ impl MailApp {
                         .tooltip("设置 (Ctrl+,)");
                 });
         });
+
+        if let Some(rel) = open_update {
+            self.open_update_dialog(ui, rel);
+        }
 
         if let Some(id) = toggle_account
             && !self.collapsed_accounts.remove(&id)

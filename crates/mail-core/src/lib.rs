@@ -12,4 +12,5 @@ pub mod smtp;
 pub mod store;
 pub mod sync;
 pub mod tls;
+pub mod update;
 pub mod vault;

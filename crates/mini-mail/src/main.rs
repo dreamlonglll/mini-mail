@@ -3,6 +3,8 @@
 //! 启动参数：
 //! - `--background`：只出托盘图标、不开窗口（开机自启用）。
 //! - `--demo`：以内存演示邮箱启动，不读写本地数据库与凭据文件（供试用与 E2E 测试）。
+//! - `--quit`：经单实例通道请求正在运行的正式实例优雅退出（供安装器升级/卸载清场用）；
+//!   若当前没有正在运行的实例则直接退出。
 
 // release 构建不弹控制台窗口。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -17,6 +19,8 @@ mod motion;
 mod platform;
 mod reauth;
 mod settings;
+mod update_dialog;
+mod updater;
 mod wizard;
 
 use std::fs::{self, OpenOptions};
@@ -119,25 +123,36 @@ impl log::Log for RollingFileLogger {
 fn main() -> Result<(), cpui::Error> {
     let mut background = false;
     let mut demo_mode = false;
+    let mut quit_running = false;
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--background" => background = true,
             "--demo" => demo_mode = true,
+            "--quit" => quit_running = true,
             _ => {}
         }
     }
 
     RollingFileLogger::init(demo_mode);
 
-    // 正式模式只允许一个实例：再次启动时把参数交给已运行的那个（它会把窗口带到前台），自己退出。
+    // 正式模式只允许一个实例：再次启动时把参数交给已运行的那个（它会把窗口带到前台或响应 `--quit`），自己退出。
     // `--demo` 演示/E2E 模式使用独立内存库，不与正式实例互斥，也不唤醒前台已有窗口。
     let instance = if demo_mode {
         None
     } else {
         match SingleInstance::acquire(APP_ID) {
-            Ok(Acquired::Held(instance)) => Some(instance),
+            Ok(Acquired::Held(instance)) => {
+                if quit_running {
+                    // 没有其他正式实例在运行，`--quit` 无需再启动界面。
+                    return Ok(());
+                }
+                Some(instance)
+            }
             Ok(Acquired::Forwarded) => return Ok(()),
             Err(error) => {
+                if quit_running {
+                    return Ok(());
+                }
                 log::warn!("无法确认是否已有实例在运行，继续启动：{error}");
                 None
             }

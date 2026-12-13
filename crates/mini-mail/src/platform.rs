@@ -64,6 +64,24 @@ pub fn open_directory(path: &Path) -> Result<(), String> {
     imp::open_directory(path)
 }
 
+/// 在系统文件管理器中定位并选中指定文件（在线更新下载完成后「打开所在文件夹」用）。
+pub fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
+    imp::reveal_in_file_manager(path)
+}
+
+/// 启动经 SHA256 校验通过的安装包（Windows 交互式安装向导 / macOS 挂载 dmg / Linux 默认打开）。
+/// 不经过附件的黑名单拦截，仅由应用内在线更新器在校验通过后调用。
+pub fn open_verified_installer(path: &Path) -> Result<(), String> {
+    imp::open_verified_installer(path)
+}
+
+/// Windows 上读取 NSIS 安装器写入的正式安装目录（`HKCU\...\Uninstall\Mini-Mail\InstallLocation`）。
+/// 非 Windows 平台始终返回 `None`。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn read_windows_install_location() -> Option<std::path::PathBuf> {
+    imp::read_windows_install_location()
+}
+
 /// 保存来自邮件的附件文件，并在 Windows 上附加 Mark-of-the-Web（`:Zone.Identifier`, `ZoneId=3`），
 /// 提示系统与 Defender 该文件来自互联网。
 pub fn write_file_with_motw(path: &Path, data: &[u8]) -> std::io::Result<()> {
@@ -102,8 +120,10 @@ pub fn prefers_reduced_motion() -> bool {
 
 #[cfg(windows)]
 mod imp {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
+    use std::ffi::{OsStr, OsString};
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
     use std::ptr::{null, null_mut};
 
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
@@ -119,6 +139,9 @@ mod imp {
     use super::RUN_VALUE;
 
     const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    const UNINST_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Mini-Mail";
+    const LEGACY_UNINST_KEY: &str =
+        r"Software\Microsoft\Windows\CurrentVersion\Uninstall\mini-mail";
 
     fn wide(text: &str) -> Vec<u16> {
         OsStr::new(text).encode_wide().chain(Some(0)).collect()
@@ -153,7 +176,7 @@ mod imp {
         }
     }
 
-    pub fn open_directory(path: &std::path::Path) -> Result<(), String> {
+    pub fn open_directory(path: &Path) -> Result<(), String> {
         let verb = wide("open");
         let file = wide(&path.to_string_lossy());
         let result = unsafe {
@@ -171,6 +194,85 @@ mod imp {
         } else {
             Err(format!("无法打开目录（错误 {}）", result as isize))
         }
+    }
+
+    pub fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
+        // explorer.exe 的 `/select,<path>` 要求用原始参数拼写避免额外引号破坏解析。
+        use std::os::windows::process::CommandExt as _;
+        let mut arg = OsString::from("/select,");
+        arg.push(path.as_os_str());
+        Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{}\"", path.display()))
+            .spawn()
+            .or_else(|_| Command::new("explorer.exe").arg(arg).spawn())
+            .map(|_| ())
+            .map_err(|err| format!("无法在资源管理器中定位文件：{err}"))
+    }
+
+    pub fn open_verified_installer(path: &Path) -> Result<(), String> {
+        Command::new(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| format!("启动安装程序失败：{err}"))
+    }
+
+    pub fn read_windows_install_location() -> Option<PathBuf> {
+        read_reg_sz_hkcu(UNINST_KEY, "InstallLocation")
+            .or_else(|| read_reg_sz_hkcu(LEGACY_UNINST_KEY, "InstallLocation"))
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    }
+
+    fn read_reg_sz_hkcu(subkey: &str, value_name: &str) -> Option<String> {
+        let path = wide(subkey);
+        let mut key: HKEY = null_mut();
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                path.as_ptr(),
+                0,
+                KEY_QUERY_VALUE,
+                &mut key,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+        let name = wide(value_name);
+        let mut value_type: u32 = 0;
+        let mut bytes: u32 = 0;
+        let q1 = unsafe {
+            RegQueryValueExW(
+                key,
+                name.as_ptr(),
+                null(),
+                &mut value_type,
+                null_mut(),
+                &mut bytes,
+            )
+        };
+        if q1 != ERROR_SUCCESS || value_type != REG_SZ || bytes < 2 {
+            unsafe { RegCloseKey(key) };
+            return None;
+        }
+        let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+        let q2 = unsafe {
+            RegQueryValueExW(
+                key,
+                name.as_ptr(),
+                null(),
+                &mut value_type,
+                buf.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        unsafe { RegCloseKey(key) };
+        if q2 != ERROR_SUCCESS {
+            return None;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let os = OsString::from_wide(&buf[..len]);
+        Some(os.to_string_lossy().into_owned())
     }
 
     /// 写入 NTFS 备用数据流 `<path>:Zone.Identifier`（ZoneId=3 = Internet）。
@@ -259,19 +361,65 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
-    pub fn open_url(_url: &str) -> Result<(), String> {
-        Err("当前平台暂不支持打开链接".into())
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    #[cfg(target_os = "macos")]
+    fn open_cmd(target: impl AsRef<std::ffi::OsStr>, err_prefix: &str) -> Result<(), String> {
+        Command::new("open")
+            .arg(target)
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| format!("{err_prefix}：{err}"))
     }
 
-    pub fn open_file(_path: &std::path::Path) -> Result<(), String> {
-        Err("当前平台暂不支持直接打开附件".into())
+    #[cfg(not(target_os = "macos"))]
+    fn open_cmd(target: impl AsRef<std::ffi::OsStr>, err_prefix: &str) -> Result<(), String> {
+        Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| format!("{err_prefix}：{err}"))
     }
 
-    pub fn open_directory(_path: &std::path::Path) -> Result<(), String> {
-        Err("当前平台暂不支持打开目录".into())
+    pub fn open_url(url: &str) -> Result<(), String> {
+        open_cmd(url, "无法打开链接")
     }
 
-    pub fn attach_motw(_path: &std::path::Path) {}
+    pub fn open_file(path: &Path) -> Result<(), String> {
+        open_cmd(path, "无法打开附件")
+    }
+
+    pub fn open_directory(path: &Path) -> Result<(), String> {
+        open_cmd(path, "无法打开目录")
+    }
+
+    pub fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        {
+            Command::new("open")
+                .arg("-R")
+                .arg(path)
+                .spawn()
+                .map(|_| ())
+                .map_err(|err| format!("无法在访达中定位文件：{err}"))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let dir = path.parent().unwrap_or(path);
+            open_directory(dir)
+        }
+    }
+
+    pub fn open_verified_installer(path: &Path) -> Result<(), String> {
+        open_cmd(path, "无法打开安装包")
+    }
+
+    pub fn read_windows_install_location() -> Option<PathBuf> {
+        None
+    }
+
+    pub fn attach_motw(_path: &Path) {}
     pub fn autostart_enabled() -> bool {
         false
     }
