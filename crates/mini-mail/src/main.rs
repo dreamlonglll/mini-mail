@@ -36,13 +36,18 @@ fn main() -> Result<(), cpui::Error> {
         }
     }
 
-    // 只允许一个实例：再次启动时把参数交给已运行的那个（它会把窗口带到前台），自己退出。
-    let instance = match SingleInstance::acquire(APP_ID) {
-        Ok(Acquired::Held(instance)) => Some(instance),
-        Ok(Acquired::Forwarded) => return Ok(()),
-        Err(error) => {
-            log::warn!("无法确认是否已有实例在运行，继续启动：{error}");
-            None
+    // 正式模式只允许一个实例：再次启动时把参数交给已运行的那个（它会把窗口带到前台），自己退出。
+    // `--demo` 演示/E2E 模式使用独立内存库，不与正式实例互斥，也不唤醒前台已有窗口。
+    let instance = if demo_mode {
+        None
+    } else {
+        match SingleInstance::acquire(APP_ID) {
+            Ok(Acquired::Held(instance)) => Some(instance),
+            Ok(Acquired::Forwarded) => return Ok(()),
+            Err(error) => {
+                log::warn!("无法确认是否已有实例在运行，继续启动：{error}");
+                None
+            }
         }
     };
 

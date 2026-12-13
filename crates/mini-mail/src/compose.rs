@@ -691,6 +691,8 @@ impl ComposeState {
         }
         if ui.action(ComposeCommand::Close) && !sending && !modal_open && !autocomplete_consumed_esc
         {
+            // 消耗本帧 Escape，避免稍后打开未保存确认对话框时被同一帧的 escape_closes 立即关掉。
+            let _ = ui.take_key(Key::Escape);
             request_close = true;
         }
 
@@ -1213,6 +1215,7 @@ impl ComposeState {
 
         if request_close {
             if self.should_confirm_close() {
+                let _ = ui.take_key(Key::Escape);
                 ui.open_dialog(COMPOSE_CLOSE_DIALOG);
             } else {
                 self.allow_close();
@@ -1694,5 +1697,49 @@ mod tests {
         let matched = matching_contacts(&field, &contacts);
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].email, "liwei@example.com");
+    }
+
+    #[test]
+    fn escape_opens_close_confirm_dialog_instead_of_dismissing_immediately() {
+        struct Harness {
+            compose: ComposeState,
+            dialog_open: bool,
+        }
+        impl cpui::App for Harness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let _ = self.compose.show(ui, &[], &[], true, true);
+                self.dialog_open = ui.is_dialog_open(COMPOSE_CLOSE_DIALOG);
+            }
+        }
+
+        let mut compose = ComposeState::default();
+        compose.mark_clean();
+        compose.subject = "未保存主题".into();
+        assert!(compose.should_confirm_close());
+
+        let mut target = cpui::Offscreen::new(720.0, 600.0, 1.0).expect("创建离屏画布失败");
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        ctx.set_keymap(crate::app::keymap());
+        let mut app = Harness {
+            compose,
+            dialog_open: false,
+        };
+
+        // 首帧稳定布局与初始状态。
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.dialog_open);
+
+        // 第一次按 Esc：应打开未保存确认对话框，而不是在同一帧被立即 dismiss。
+        ctx.input.push_shortcut(Shortcut::new(Key::Escape));
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            app.dialog_open,
+            "按 Esc 触发关闭确认后，对话框应保持打开状态"
+        );
+
+        // 再按一次 Esc：此时弹窗本身作为顶层 closer 接收 Esc 并关闭（回到继续编辑）。
+        ctx.input.push_shortcut(Shortcut::new(Key::Escape));
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.dialog_open, "在关闭确认弹窗打开时再按 Esc 应关闭弹窗");
     }
 }

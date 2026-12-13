@@ -1448,8 +1448,8 @@ impl MailApp {
         }
     }
 
-    /// 邮件列表顶部的搜索条：搜索框（内嵌清除按钮、200ms 防抖）+ “全库”范围切换开关。
-    fn search_bar(&mut self, ui: &mut Ui<'_>) {
+    /// 搜索防抖到期后立即触发列表重查（保留当前阅读区选中态）；未到期则预约下一次重绘。
+    fn flush_search_debounce(&mut self, ui: &mut Ui<'_>) {
         if let Some(since) = self.search_dirty_at {
             let elapsed = since.elapsed();
             if elapsed >= SEARCH_DEBOUNCE {
@@ -1459,6 +1459,11 @@ impl MailApp {
                 ui.request_repaint_after(SEARCH_DEBOUNCE - elapsed);
             }
         }
+    }
+
+    /// 邮件列表顶部的搜索条：搜索框（内嵌清除按钮、200ms 防抖）+ “全库”范围切换开关。
+    fn search_bar(&mut self, ui: &mut Ui<'_>) {
+        self.flush_search_debounce(ui);
         let has_accounts = !self.accounts.is_empty();
         ui.row()
             .w_fill()
@@ -2252,6 +2257,8 @@ impl MailApp {
     }
 
     fn message_list(&mut self, ui: &mut Ui<'_>) {
+        // 先兑现已到期的搜索防抖，确保标题计数与列表条目在同一帧保持同步。
+        self.flush_search_debounce(ui);
         let is_searching = !self.query.trim().is_empty();
         let folder_name = self
             .folder
@@ -2268,7 +2275,7 @@ impl MailApp {
         let reduced = self.reduced_motion;
         let has_accounts = !self.accounts.is_empty();
         let syncing = self.any_syncing();
-        let entries = build_list_entries(&self.list, self.list_filter);
+        let mut entries = build_list_entries(&self.list, self.list_filter);
         let visible_count = entries
             .iter()
             .filter(|e| matches!(e, ListRowItem::Message(_)))
@@ -2320,8 +2327,6 @@ impl MailApp {
             }
         }
 
-        let show_location = self.search_all_folders && is_searching;
-        let compact_list = self.settings.compact_list;
         let mut list_resp = None;
         let mut pending_row_action: Option<(MessageId, RowAction)> = None;
         let mut clear_filter = false;
@@ -2355,6 +2360,11 @@ impl MailApp {
             ui.separator();
             self.search_bar(ui);
             self.filter_bar(ui);
+            // search_bar / filter_bar 在本帧可能刷新 self.list 或变更筛选条件，必须重新构建 entries，
+            // 否则旧下标索引新 list 会越界 panic。
+            entries = build_list_entries(&self.list, self.list_filter);
+            let show_location = self.search_all_folders && !self.query.trim().is_empty();
+            let compact_list = self.settings.compact_list;
             if entries.is_empty() {
                 let p = motion::enter_on_change(
                     ui,
@@ -4563,8 +4573,9 @@ fn message_row(
                         .rounded_sm()
                         .bg(theme.muted)
                         .border(1, theme.border)
+                        .layout_priority(1.0)
                         .children(|ui| {
-                            ui.text(loc).text_size(11).muted();
+                            ui.text(loc).text_size(11).muted().truncate();
                         });
                 }
             });
@@ -4580,8 +4591,9 @@ fn message_row(
                         .rounded_sm()
                         .bg(theme.muted)
                         .border(1, theme.border)
+                        .layout_priority(1.0)
                         .children(|ui| {
-                            ui.text(loc).text_size(11).muted();
+                            ui.text(loc).text_size(11).muted().truncate();
                         });
                     ui.text(&m.preview).text_sm().muted().truncate();
                 });
@@ -5497,5 +5509,27 @@ mod tests {
             !cache.thumbs.is_empty(),
             "PNG 附件应解码出图片缩略图 Bitmap"
         );
+    }
+
+    #[test]
+    fn search_debounce_shrinking_list_does_not_panic() {
+        let mut app = MailApp::new(None, false, true);
+        let initial_len = app.list.len();
+        assert!(initial_len > 1, "演示收件箱应包含多封邮件");
+        let kept_id = app.list[0].id;
+        app.select_message(kept_id);
+
+        // 模拟防抖到期：此时 self.list 仍为完整列表，首帧渲染期间到期搜索会缩短 self.list。
+        app.query = "进度同步".into();
+        app.search_dirty_at = Some(Instant::now() - SEARCH_DEBOUNCE - Duration::from_millis(50));
+
+        let mut target = cpui::Offscreen::new(1280.0, 820.0, 1.0).expect("创建离屏画布失败");
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        ctx.set_keymap(keymap());
+        ctx.frame(&mut target, &mut app);
+
+        assert!(app.search_dirty_at.is_none());
+        assert!(app.list.len() < initial_len, "搜索应缩小结果集");
+        assert_eq!(app.selected, Some(kept_id), "搜索不应清空当前阅读区选中态");
     }
 }
