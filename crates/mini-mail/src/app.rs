@@ -3227,11 +3227,7 @@ impl MailApp {
                         });
 
                         let measured = chip_rects.iter().all(|r| r.w > 0.0 && r.h > 0.0);
-                        ui.local_mut(
-                            "filter-bar-measured",
-                            || false,
-                            |ready| *ready = measured,
-                        );
+                        ui.local_mut("filter-bar-measured", || false, |ready| *ready = measured);
 
                         if measured {
                             let origin_x = chip_rects[0].x;
@@ -3264,8 +3260,7 @@ impl MailApp {
                                     if chip_pressed[target_idx] { 1.0 } else { 0.0 },
                                     motion::press(),
                                 );
-                                let pill_bg =
-                                    active_bg.mix(t.accent, hov * 0.05 + prs * 0.08);
+                                let pill_bg = active_bg.mix(t.accent, hov * 0.05 + prs * 0.08);
                                 let paint_data = FilterPillPaint {
                                     slots,
                                     pill: (pill_x, pill_w),
@@ -3561,149 +3556,148 @@ impl MailApp {
                 Vec::new()
             };
             // 高频邮件列表绝不做逐行 stagger 入场；行内状态切换（选中/悬停/未读/星标）走 150ms 平滑过渡。
-            let resp = ui
-                .column()
-                .fill()
-                .opacity(filter_fade)
-                .children(|ui| {
-                    let mut list_widget = ui.list(entries.len()).estimated_row_height(row_h).fill();
-                    if !reduced {
-                        list_widget = list_widget.scroll_smooth();
-                    }
-                    list_widget
-                        .row_key(|i| match entries[i] {
-                            ListRowItem::Group(label) => (0u8, label, 0i64),
-                            ListRowItem::Message(idx) => (1u8, "", list[idx].id),
-                        })
-                        .show(|ui, i| match entries[i] {
-                    ListRowItem::Group(label) => {
-                        ui.row()
-                            .w_fill()
-                            .h(LIST_GROUP_HEADER_H)
-                            .px(14)
-                            .pt(6)
-                            .pb(2)
-                            .items_center()
-                            .children(|ui| {
-                                ui.text(label).text_size(11).font_semibold().muted();
+            let resp = ui.column().fill().opacity(filter_fade).children(|ui| {
+                let mut list_widget = ui.list(entries.len()).estimated_row_height(row_h).fill();
+                if !reduced {
+                    list_widget = list_widget.scroll_smooth();
+                }
+                list_widget
+                    .row_key(|i| match entries[i] {
+                        ListRowItem::Group(label) => (0u8, label, 0i64),
+                        ListRowItem::Message(idx) => (1u8, "", list[idx].id),
+                    })
+                    .show(|ui, i| match entries[i] {
+                        ListRowItem::Group(label) => {
+                            ui.row()
+                                .w_fill()
+                                .h(LIST_GROUP_HEADER_H)
+                                .px(14)
+                                .pt(6)
+                                .pb(2)
+                                .items_center()
+                                .children(|ui| {
+                                    ui.text(label).text_size(11).font_semibold().muted();
+                                });
+                        }
+                        ListRowItem::Message(idx) => {
+                            let m = &list[idx];
+                            let role = folder_roles.get(&m.folder_id).copied();
+                            let loc = locations.get(idx).and_then(Option::as_deref);
+                            let mut quick_action = None;
+                            let row = MessageRow {
+                                message: m,
+                                folder_role: role,
+                                location_badge: loc,
+                                selected: selected == Some(m.id),
+                                compact: compact_list,
+                                reduced_motion: reduced,
+                                quick_action: &mut quick_action,
+                                terms: &terms,
+                                snippet: snippets.get(&m.id).map(String::as_str),
+                            };
+                            let row = ui
+                                .add(row)
+                                .aria_role(Role::ListBoxOption)
+                                .aria_label(row_label(m, role))
+                                .response();
+                            let is_draft = m.flags.draft || role == Some(FolderRole::Drafts);
+                            let is_trash = role == Some(FolderRole::Trash);
+                            let targets = account_folders.get(&m.account_id);
+                            let has_archive = targets.is_some_and(|fs| {
+                                fs.iter().any(|(fid, _, _, r)| {
+                                    *r == FolderRole::Archive && *fid != m.folder_id
+                                })
                             });
-                    }
-                    ListRowItem::Message(idx) => {
-                        let m = &list[idx];
-                        let role = folder_roles.get(&m.folder_id).copied();
-                        let loc = locations.get(idx).and_then(Option::as_deref);
-                        let mut quick_action = None;
-                        let row = MessageRow {
-                            message: m,
-                            folder_role: role,
-                            location_badge: loc,
-                            selected: selected == Some(m.id),
-                            compact: compact_list,
-                            reduced_motion: reduced,
-                            quick_action: &mut quick_action,
-                            terms: &terms,
-                            snippet: snippets.get(&m.id).map(String::as_str),
-                        };
-                        let row = ui
-                            .add(row)
-                            .aria_role(Role::ListBoxOption)
-                            .aria_label(row_label(m, role))
-                            .response();
-                        let is_draft = m.flags.draft || role == Some(FolderRole::Drafts);
-                        let is_trash = role == Some(FolderRole::Trash);
-                        let targets = account_folders.get(&m.account_id);
-                        let has_archive = targets.is_some_and(|fs| {
-                            fs.iter().any(|(fid, _, _, r)| {
-                                *r == FolderRole::Archive && *fid != m.folder_id
-                            })
-                        });
-                        ui.context_menu(&row).children(|ui| {
-                            if is_draft {
-                                if ui.menu_item("继续编辑草稿").icon(IconName::Edit).clicked()
-                                {
-                                    pending_row_action = Some((m.id, RowAction::EditDraft));
+                            ui.context_menu(&row).children(|ui| {
+                                if is_draft {
+                                    if ui.menu_item("继续编辑草稿").icon(IconName::Edit).clicked()
+                                    {
+                                        pending_row_action = Some((m.id, RowAction::EditDraft));
+                                    }
+                                    if ui
+                                        .menu_item("丢弃草稿")
+                                        .icon(IconName::Trash)
+                                        .danger()
+                                        .clicked()
+                                    {
+                                        pending_row_action = Some((m.id, RowAction::DiscardDraft));
+                                    }
+                                } else {
+                                    if ui.menu_item("回复").icon(IconName::Rollback).clicked() {
+                                        pending_row_action = Some((m.id, RowAction::Reply));
+                                    }
+                                    if ui.menu_item("全部回复").icon(IconName::Users).clicked()
+                                    {
+                                        pending_row_action = Some((m.id, RowAction::ReplyAll));
+                                    }
+                                    if ui.menu_item("转发").icon(IconName::ArrowUpRight).clicked()
+                                    {
+                                        pending_row_action = Some((m.id, RowAction::Forward));
+                                    }
                                 }
+                                ui.menu_separator();
+                                let seen_label = if m.flags.seen {
+                                    "标为未读"
+                                } else {
+                                    "标为已读"
+                                };
+                                if ui.menu_item(seen_label).icon(IconName::Mail).clicked() {
+                                    pending_row_action = Some((m.id, RowAction::ToggleSeen));
+                                }
+                                let star_label = if m.flags.flagged {
+                                    "取消星标"
+                                } else {
+                                    "加星标"
+                                };
+                                if ui.menu_item(star_label).icon(IconName::Star).clicked() {
+                                    pending_row_action = Some((m.id, RowAction::ToggleFlag));
+                                }
+                                if has_archive
+                                    && ui.menu_item("归档").icon(IconName::Archive).clicked()
+                                {
+                                    pending_row_action = Some((m.id, RowAction::Archive));
+                                }
+                                if let Some(fs) = targets {
+                                    let move_list: Vec<_> = fs
+                                        .iter()
+                                        .filter(|(fid, _, _, _)| *fid != m.folder_id)
+                                        .collect();
+                                    if !move_list.is_empty() {
+                                        ui.submenu("移动到").icon(IconName::FolderOpen).children(
+                                            |ui| {
+                                                for (fid, name, icon, _) in move_list {
+                                                    if ui.menu_item(name).icon(*icon).clicked() {
+                                                        pending_row_action =
+                                                            Some((m.id, RowAction::MoveTo(*fid)));
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    }
+                                }
+                                ui.menu_separator();
+                                let del_label = if is_trash {
+                                    "永久删除…"
+                                } else {
+                                    "删除"
+                                };
                                 if ui
-                                    .menu_item("丢弃草稿")
+                                    .menu_item(del_label)
                                     .icon(IconName::Trash)
                                     .danger()
                                     .clicked()
                                 {
-                                    pending_row_action = Some((m.id, RowAction::DiscardDraft));
+                                    pending_row_action = Some((m.id, RowAction::Delete));
                                 }
-                            } else {
-                                if ui.menu_item("回复").icon(IconName::Rollback).clicked() {
-                                    pending_row_action = Some((m.id, RowAction::Reply));
-                                }
-                                if ui.menu_item("全部回复").icon(IconName::Users).clicked() {
-                                    pending_row_action = Some((m.id, RowAction::ReplyAll));
-                                }
-                                if ui.menu_item("转发").icon(IconName::ArrowUpRight).clicked() {
-                                    pending_row_action = Some((m.id, RowAction::Forward));
-                                }
+                            });
+                            if let Some(act) = quick_action {
+                                pending_row_action = Some((m.id, act));
+                            } else if row.clicked() {
+                                clicked = Some(m.id);
                             }
-                            ui.menu_separator();
-                            let seen_label = if m.flags.seen {
-                                "标为未读"
-                            } else {
-                                "标为已读"
-                            };
-                            if ui.menu_item(seen_label).icon(IconName::Mail).clicked() {
-                                pending_row_action = Some((m.id, RowAction::ToggleSeen));
-                            }
-                            let star_label = if m.flags.flagged {
-                                "取消星标"
-                            } else {
-                                "加星标"
-                            };
-                            if ui.menu_item(star_label).icon(IconName::Star).clicked() {
-                                pending_row_action = Some((m.id, RowAction::ToggleFlag));
-                            }
-                            if has_archive && ui.menu_item("归档").icon(IconName::Archive).clicked()
-                            {
-                                pending_row_action = Some((m.id, RowAction::Archive));
-                            }
-                            if let Some(fs) = targets {
-                                let move_list: Vec<_> = fs
-                                    .iter()
-                                    .filter(|(fid, _, _, _)| *fid != m.folder_id)
-                                    .collect();
-                                if !move_list.is_empty() {
-                                    ui.submenu("移动到").icon(IconName::FolderOpen).children(
-                                        |ui| {
-                                            for (fid, name, icon, _) in move_list {
-                                                if ui.menu_item(name).icon(*icon).clicked() {
-                                                    pending_row_action =
-                                                        Some((m.id, RowAction::MoveTo(*fid)));
-                                                }
-                                            }
-                                        },
-                                    );
-                                }
-                            }
-                            ui.menu_separator();
-                            let del_label = if is_trash {
-                                "永久删除…"
-                            } else {
-                                "删除"
-                            };
-                            if ui
-                                .menu_item(del_label)
-                                .icon(IconName::Trash)
-                                .danger()
-                                .clicked()
-                            {
-                                pending_row_action = Some((m.id, RowAction::Delete));
-                            }
-                        });
-                        if let Some(act) = quick_action {
-                            pending_row_action = Some((m.id, act));
-                        } else if row.clicked() {
-                            clicked = Some(m.id);
                         }
-                    }
-                })
-                });
+                    })
+            });
             list_resp = Some(resp);
             if can_remote_search && let Some(f) = &current_folder_meta {
                 ui.separator();
@@ -7589,7 +7583,10 @@ mod tests {
         assert!(!idle.repaint, "筛选条静止后空闲帧不应继续请求重绘");
 
         let slots = app.filter_pill_paint.slots;
-        assert!(slots[0].1 > 0.0 && slots[3].1 > slots[0].1, "「有附件」应比「全部」宽");
+        assert!(
+            slots[0].1 > 0.0 && slots[3].1 > slots[0].1,
+            "「有附件」应比「全部」宽"
+        );
         assert!(
             slots[0].0 < slots[1].0 && slots[1].0 < slots[2].0 && slots[2].0 < slots[3].0,
             "四个筛选项应自左向右排列：{slots:?}"
@@ -7721,7 +7718,10 @@ mod tests {
         click_filter_button(&mut ctx, &mut target, &mut app, &mut now, "有附件");
         assert_eq!(app.list_filter, ListFilter::HasAttachments);
         let during_fade = step_frame(&mut ctx, &mut target, &mut app, &mut now, 32);
-        assert!(during_fade.repaint, "减弱动效下应保留 160ms 柔和色彩/淡入过渡");
+        assert!(
+            during_fade.repaint,
+            "减弱动效下应保留 160ms 柔和色彩/淡入过渡"
+        );
         assert_eq!(
             app.filter_pill_paint.pill, prev_paint.pill,
             "减弱动效下不应绘制水平滑动胶囊"
