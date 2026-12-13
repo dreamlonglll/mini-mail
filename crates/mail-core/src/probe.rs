@@ -2,19 +2,17 @@
 //!
 //! M1 只验证连通性与凭据是否正确，M2 再复用同一套 tokio + rustls 通道做完整同步与 IDLE。
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use rustls::ClientConfig;
 use rustls_pki_types::ServerName;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
 use zeroize::Zeroize;
 
 use crate::model::{Security, ServerConfig};
 use crate::oauth::xoauth2_sasl_b64;
+use crate::tls::{configure_tcp_keepalive, tls_connector};
 
 /// 一次连接测试所需的参数。
 #[derive(Clone, Debug)]
@@ -83,12 +81,12 @@ pub async fn probe_account(config: &ProbeConfig) -> ProbeReport {
 
     let (imap_ok, imap_detail) = match imap_res {
         Ok(Ok(msg)) => (true, msg),
-        Ok(Err(err)) => (false, err.to_string()),
+        Ok(Err(err)) => (false, format!("{err:#}")),
         Err(_) => (false, format!("连接超时（{} 秒）", timeout.as_secs())),
     };
     let (smtp_ok, smtp_detail) = match smtp_res {
         Ok(Ok(msg)) => (true, msg),
-        Ok(Err(err)) => (false, err.to_string()),
+        Ok(Err(err)) => (false, format!("{err:#}")),
         Err(_) => (false, format!("连接超时（{} 秒）", timeout.as_secs())),
     };
 
@@ -98,18 +96,6 @@ pub async fn probe_account(config: &ProbeConfig) -> ProbeReport {
         smtp_ok,
         smtp_detail,
     }
-}
-
-fn tls_connector() -> Result<TlsConnector> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| anyhow!("初始化 TLS 协议版本失败：{e}"))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(TlsConnector::from(Arc::new(config)))
 }
 
 fn server_name(host: &str) -> Result<ServerName<'static>> {
@@ -136,6 +122,7 @@ async fn probe_imap(
     let tcp = TcpStream::connect((host, server.port))
         .await
         .with_context(|| format!("无法连接到 {host}:{}", server.port))?;
+    configure_tcp_keepalive(&tcp);
 
     match server.security {
         Security::Tls => {
@@ -317,6 +304,7 @@ async fn probe_smtp(server: &ServerConfig) -> Result<String> {
     let tcp = TcpStream::connect((host, server.port))
         .await
         .with_context(|| format!("无法连接到 {host}:{}", server.port))?;
+    configure_tcp_keepalive(&tcp);
 
     match server.security {
         Security::Tls => {

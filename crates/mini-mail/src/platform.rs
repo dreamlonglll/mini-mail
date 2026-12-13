@@ -1,6 +1,8 @@
-//! 少量系统接口：用默认程序打开链接/本地附件、开机自启。
+//! 少量系统接口：用默认程序打开链接/目录/安全附件、带 Mark-of-the-Web 写附件、开机自启。
 
 use std::path::Path;
+
+use mail_core::security::inspect_link;
 
 /// 拒绝直接运行的危险可执行扩展名，避免在阅读区误点直接执行恶意脚本或程序。
 const BLOCKED_OPEN_EXTS: &[&str] = &[
@@ -28,17 +30,46 @@ pub fn is_safe_to_open_directly(path: &Path) -> bool {
     !BLOCKED_OPEN_EXTS.contains(&ext.as_str())
 }
 
+/// 校验并规范化外部链接（仅放行 `http:`、`https:`、`mailto:`，经 `url::Url` 解析重序列化）。
+pub fn validate_open_url(url: &str) -> Result<String, String> {
+    inspect_link(url, None).map(|info| info.normalized_url)
+}
+
 /// 用系统默认程序打开 `http(s):`、`mailto:` 链接。其他协议一律拒绝，
 /// 防止邮件里的 `file:`、`ms-msdt:` 之类链接被当成命令执行。
 pub fn open_url(url: &str) -> Result<(), String> {
-    let lower = url.trim().to_ascii_lowercase();
-    if !(lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("mailto:"))
+    let normalized = validate_open_url(url)?;
+    imp::open_url(&normalized)
+}
+
+/// 调起系统浏览器进行 OAuth2 授权；若设置了 `MINI_MAIL_OAUTH_URL_FILE`（供无头 E2E 测试使用），
+/// 则把授权 URL 原子写入该文件而不弹窗干扰用户真实桌面。
+pub fn open_oauth_url(url: &str) -> Result<(), String> {
+    let normalized = validate_open_url(url)?;
+    if let Some(path) = std::env::var_os("MINI_MAIL_OAUTH_URL_FILE")
+        && !path.is_empty()
     {
-        return Err(format!("不支持打开这种链接：{url}"));
+        let target = std::path::PathBuf::from(path);
+        let tmp = target.with_extension("tmp");
+        std::fs::write(&tmp, normalized.as_bytes())
+            .map_err(|e| format!("写入授权链接失败：{e}"))?;
+        std::fs::rename(&tmp, &target).map_err(|e| format!("提交授权链接失败：{e}"))?;
+        return Ok(());
     }
-    imp::open_url(url.trim())
+    imp::open_url(&normalized)
+}
+
+/// 在系统文件管理器中打开本地目录（用于存储错误恢复页打开数据目录）。
+pub fn open_directory(path: &Path) -> Result<(), String> {
+    imp::open_directory(path)
+}
+
+/// 保存来自邮件的附件文件，并在 Windows 上附加 Mark-of-the-Web（`:Zone.Identifier`, `ZoneId=3`），
+/// 提示系统与 Defender 该文件来自互联网。
+pub fn write_file_with_motw(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    std::fs::write(path, data)?;
+    imp::attach_motw(path);
+    Ok(())
 }
 
 /// 开机自启的注册表值名。
@@ -119,6 +150,37 @@ mod imp {
             Ok(())
         } else {
             Err(format!("{err_prefix}（错误 {}）", result as isize))
+        }
+    }
+
+    pub fn open_directory(path: &std::path::Path) -> Result<(), String> {
+        let verb = wide("open");
+        let file = wide(&path.to_string_lossy());
+        let result = unsafe {
+            ShellExecuteW(
+                null_mut(),
+                verb.as_ptr(),
+                file.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if result as isize > 32 {
+            Ok(())
+        } else {
+            Err(format!("无法打开目录（错误 {}）", result as isize))
+        }
+    }
+
+    /// 写入 NTFS 备用数据流 `<path>:Zone.Identifier`（ZoneId=3 = Internet）。
+    /// FAT32/exFAT 等不支持 ADS 的文件系统会返回错误，仅记日志不阻断文件保存。
+    pub fn attach_motw(path: &std::path::Path) {
+        let mut ads = path.as_os_str().to_os_string();
+        ads.push(":Zone.Identifier");
+        let ads_path = std::path::PathBuf::from(ads);
+        if let Err(err) = std::fs::write(&ads_path, "[ZoneTransfer]\r\nZoneId=3\r\n") {
+            log::debug!("写入附件 Zone.Identifier 失败（可能非 NTFS 卷）：{err}");
         }
     }
 
@@ -205,6 +267,11 @@ mod imp {
         Err("当前平台暂不支持直接打开附件".into())
     }
 
+    pub fn open_directory(_path: &std::path::Path) -> Result<(), String> {
+        Err("当前平台暂不支持打开目录".into())
+    }
+
+    pub fn attach_motw(_path: &std::path::Path) {}
     pub fn autostart_enabled() -> bool {
         false
     }
@@ -229,5 +296,56 @@ mod tests {
         assert!(!is_safe_to_open_directly(Path::new("invoice.exe")));
         assert!(!is_safe_to_open_directly(Path::new("script.PS1")));
         assert!(!is_safe_to_open_directly(Path::new("run.bat")));
+    }
+
+    #[test]
+    fn open_url_whitelist_allows_http_https_mailto_and_blocks_others() {
+        assert_eq!(
+            validate_open_url("https://example.com/a?x=1").as_deref(),
+            Ok("https://example.com/a?x=1")
+        );
+        assert_eq!(
+            validate_open_url("http://example.com").as_deref(),
+            Ok("http://example.com/")
+        );
+        assert_eq!(
+            validate_open_url("mailto:alice@example.com").as_deref(),
+            Ok("mailto:alice@example.com")
+        );
+        for dangerous in [
+            "file:///C:/Windows/System32/cmd.exe",
+            "ms-msdt:/id PCWDiagnostic",
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "cmd://calc",
+            "\\\\evil.example\\share\\payload.exe",
+        ] {
+            assert!(
+                validate_open_url(dangerous).is_err(),
+                "{dangerous} 必须被 open_url 白名单拦截"
+            );
+        }
+    }
+
+    #[test]
+    fn write_file_with_motw_writes_content_and_zone_identifier_on_windows() {
+        let dir = std::env::temp_dir().join(format!("mini-mail-motw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sample.txt");
+        write_file_with_motw(&file, b"hello attachment").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"hello attachment");
+        #[cfg(windows)]
+        {
+            let mut ads = file.as_os_str().to_os_string();
+            ads.push(":Zone.Identifier");
+            if let Ok(zone) = std::fs::read_to_string(std::path::PathBuf::from(ads)) {
+                assert!(
+                    zone.contains("ZoneId=3"),
+                    "Zone.Identifier 内容异常：{zone}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

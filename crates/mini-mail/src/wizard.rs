@@ -724,7 +724,7 @@ impl AccountWizard {
                 let res = authorize_loopback_blocking(
                     &cfg,
                     hint.as_deref(),
-                    open_oauth_browser,
+                    |url| platform::open_oauth_url(&url),
                     cancel_rx,
                 )
                 .map_err(|e| e.to_string());
@@ -892,21 +892,6 @@ impl AccountWizard {
             secret: self.secret.clone(),
         }
     }
-}
-
-/// 调起系统浏览器进行 OAuth2 授权；若设置了 `MINI_MAIL_OAUTH_URL_FILE`（供无头 E2E 测试使用），
-/// 则把授权 URL 原子写入该文件而不弹窗干扰用户真实桌面。
-fn open_oauth_browser(url: String) -> Result<(), String> {
-    if let Some(path) = std::env::var_os("MINI_MAIL_OAUTH_URL_FILE")
-        && !path.is_empty()
-    {
-        let target = std::path::PathBuf::from(path);
-        let tmp = target.with_extension("tmp");
-        std::fs::write(&tmp, url.as_bytes()).map_err(|e| format!("写入授权链接失败：{e}"))?;
-        std::fs::rename(&tmp, &target).map_err(|e| format!("提交授权链接失败：{e}"))?;
-        return Ok(());
-    }
-    platform::open_url(&url)
 }
 
 /// 服务商预设选择卡片：带平滑的悬停/选中边框与选中指示点动画。

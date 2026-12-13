@@ -15,17 +15,108 @@ mod format;
 mod icon;
 mod motion;
 mod platform;
+mod reauth;
 mod settings;
 mod wizard;
 
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
 use cpui::Options;
 use cpui_desktop::{Acquired, SingleInstance};
+use mail_core::store::default_data_dir;
 
 use crate::app::{APP_ID, MailApp};
 
-fn main() -> Result<(), cpui::Error> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_LOG_FILES: usize = 3;
 
+/// 按大小滚动的本地文件日志器（写入 `data_dir/logs/mini-mail.log`，debug 模式同时输出到 stderr）。
+struct RollingFileLogger {
+    level: log::LevelFilter,
+    log_path: Option<PathBuf>,
+    file_lock: Mutex<()>,
+}
+
+impl RollingFileLogger {
+    fn init(demo_mode: bool) {
+        let level = std::env::var("RUST_LOG")
+            .ok()
+            .and_then(|v| v.parse::<log::LevelFilter>().ok())
+            .unwrap_or(log::LevelFilter::Info);
+        let log_path = if demo_mode {
+            None
+        } else {
+            let dir = default_data_dir().join("logs");
+            if fs::create_dir_all(&dir).is_ok() {
+                Some(dir.join("mini-mail.log"))
+            } else {
+                None
+            }
+        };
+        let logger = Box::new(RollingFileLogger {
+            level,
+            log_path,
+            file_lock: Mutex::new(()),
+        });
+        if log::set_boxed_logger(logger).is_ok() {
+            log::set_max_level(level);
+        }
+    }
+
+    fn rotate_if_needed(&self, path: &PathBuf) {
+        let Ok(meta) = fs::metadata(path) else {
+            return;
+        };
+        if meta.len() < MAX_LOG_BYTES {
+            return;
+        }
+        for i in (1..MAX_LOG_FILES).rev() {
+            let from = path.with_extension(format!("log.{i}"));
+            let to = path.with_extension(format!("log.{}", i + 1));
+            let _ = fs::rename(&from, &to);
+        }
+        let first = path.with_extension("log.1");
+        let _ = fs::rename(path, &first);
+    }
+}
+
+impl log::Log for RollingFileLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() <= self.level
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+        let line = format!(
+            "[{} {:5} {}] {}\n",
+            now,
+            record.level(),
+            record.target(),
+            record.args()
+        );
+        #[cfg(debug_assertions)]
+        {
+            let _ = std::io::stderr().write_all(line.as_bytes());
+        }
+        if let Some(path) = &self.log_path {
+            let _guard = self.file_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.rotate_if_needed(path);
+            if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+                let _ = file.write_all(line.as_bytes());
+            }
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+fn main() -> Result<(), cpui::Error> {
     let mut background = false;
     let mut demo_mode = false;
     for arg in std::env::args().skip(1) {
@@ -35,6 +126,8 @@ fn main() -> Result<(), cpui::Error> {
             _ => {}
         }
     }
+
+    RollingFileLogger::init(demo_mode);
 
     // 正式模式只允许一个实例：再次启动时把参数交给已运行的那个（它会把窗口带到前台），自己退出。
     // `--demo` 演示/E2E 模式使用独立内存库，不与正式实例互斥，也不唤醒前台已有窗口。

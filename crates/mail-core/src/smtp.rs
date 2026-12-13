@@ -6,21 +6,22 @@
 //!   发信成功后同一份原文可直接交给 IMAP `APPEND` 保存到服务器“已发送”。
 
 use std::collections::HashSet;
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use ring::rand::{SecureRandom, SystemRandom};
-use rustls::ClientConfig;
 use rustls_pki_types::ServerName;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
 
 use crate::model::{Address, Security, ServerConfig};
 use crate::oauth::xoauth2_sasl_b64;
+use crate::tls::{configure_tcp_keepalive, tls_connector};
+
+/// SMTP 流式发送大附件时的分块大小（32 KiB），按无进展超时计时。
+const SMTP_CHUNK_BYTES: usize = 32 * 1024;
 
 /// SMTP 认证方式。
 #[derive(Clone, Copy, Debug)]
@@ -294,71 +295,73 @@ pub async fn send_mail_with_auth(
         bail!("SMTP 服务器配置不完整");
     }
 
-    tokio::time::timeout(timeout, async {
-        let tcp = TcpStream::connect((host, server.port))
-            .await
-            .with_context(|| format!("无法连接 SMTP 服务器 {host}:{}", server.port))?;
+    let tcp = tokio::time::timeout(timeout, TcpStream::connect((host, server.port)))
+        .await
+        .map_err(|_| anyhow!("连接 SMTP 服务器 {host}:{} 超时", server.port))?
+        .with_context(|| format!("无法连接 SMTP 服务器 {host}:{}", server.port))?;
+    configure_tcp_keepalive(&tcp);
 
-        match server.security {
-            Security::Tls => {
-                let connector = tls_connector()?;
-                let tls = connector
-                    .connect(server_name(host)?, tcp)
-                    .await
-                    .context("SMTP TLS 握手失败")?;
-                smtp_session(
-                    BufReader::new(tls),
-                    login,
-                    auth,
-                    &msg.from.email,
-                    &recipients,
-                    &receipt.raw_rfc5322,
-                    false,
-                )
+    match server.security {
+        Security::Tls => {
+            let connector = tls_connector()?;
+            let tls = tokio::time::timeout(timeout, connector.connect(server_name(host)?, tcp))
                 .await
-            }
-            Security::StartTls => {
-                let mut reader = BufReader::new(tcp);
-                let _ = expect_code(&mut reader, 220, "欢迎语").await?;
-                let _ = send_cmd(&mut reader, "EHLO mini-mail.local", 250, "EHLO").await?;
-                let _ = send_cmd(&mut reader, "STARTTLS", 220, "STARTTLS").await?;
-                let tcp = reader.into_inner();
-                let connector = tls_connector()?;
-                let tls = connector
-                    .connect(server_name(host)?, tcp)
-                    .await
-                    .context("SMTP STARTTLS 升级失败")?;
-                smtp_session(
-                    BufReader::new(tls),
-                    login,
-                    auth,
-                    &msg.from.email,
-                    &recipients,
-                    &receipt.raw_rfc5322,
-                    true,
-                )
-                .await
-            }
-            Security::None => {
-                smtp_session(
-                    BufReader::new(tcp),
-                    login,
-                    auth,
-                    &msg.from.email,
-                    &recipients,
-                    &receipt.raw_rfc5322,
-                    false,
-                )
-                .await
-            }
+                .map_err(|_| anyhow!("SMTP TLS 握手超时"))?
+                .context("SMTP TLS 握手失败")?;
+            smtp_session(
+                BufReader::new(tls),
+                login,
+                auth,
+                &msg.from.email,
+                &recipients,
+                &receipt.raw_rfc5322,
+                false,
+                timeout,
+            )
+            .await?;
         }
-    })
-    .await
-    .map_err(|_| anyhow!("SMTP 发送超时（{} 秒）", timeout.as_secs()))??;
+        Security::StartTls => {
+            let mut reader = BufReader::new(tcp);
+            let _ = expect_code(&mut reader, 220, "欢迎语", timeout).await?;
+            let _ = send_cmd(&mut reader, "EHLO mini-mail.local", 250, "EHLO", timeout).await?;
+            let _ = send_cmd(&mut reader, "STARTTLS", 220, "STARTTLS", timeout).await?;
+            let tcp = reader.into_inner();
+            let connector = tls_connector()?;
+            let tls = tokio::time::timeout(timeout, connector.connect(server_name(host)?, tcp))
+                .await
+                .map_err(|_| anyhow!("SMTP STARTTLS 握手超时"))?
+                .context("SMTP STARTTLS 升级失败")?;
+            smtp_session(
+                BufReader::new(tls),
+                login,
+                auth,
+                &msg.from.email,
+                &recipients,
+                &receipt.raw_rfc5322,
+                true,
+                timeout,
+            )
+            .await?;
+        }
+        Security::None => {
+            smtp_session(
+                BufReader::new(tcp),
+                login,
+                auth,
+                &msg.from.email,
+                &recipients,
+                &receipt.raw_rfc5322,
+                false,
+                timeout,
+            )
+            .await?;
+        }
+    }
 
     Ok(receipt)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn smtp_session<S>(
     mut reader: BufReader<S>,
     login: &str,
@@ -367,29 +370,43 @@ async fn smtp_session<S>(
     recipients: &[String],
     raw_message: &[u8],
     after_starttls: bool,
+    io_timeout: Duration,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     if !after_starttls {
-        let _ = expect_code(&mut reader, 220, "欢迎语").await?;
+        let _ = expect_code(&mut reader, 220, "欢迎语", io_timeout).await?;
     }
-    let ehlo_lines = send_cmd(&mut reader, "EHLO mini-mail.local", 250, "EHLO").await?;
+    let ehlo_lines = send_cmd(&mut reader, "EHLO mini-mail.local", 250, "EHLO", io_timeout).await?;
+
+    // RFC 1870：发信前检查服务器 EHLO 声明的 SIZE 上限，避免白传几十 MB 后被拒。
+    if let Some(max_size) = parse_ehlo_size(&ehlo_lines)
+        && max_size > 0
+        && raw_message.len() as u64 > max_size
+    {
+        let actual_mb = raw_message.len() as f64 / (1024.0 * 1024.0);
+        let limit_mb = max_size as f64 / (1024.0 * 1024.0);
+        bail!(
+            "邮件编码后体积（{actual_mb:.1} MB）超过服务器限制（{limit_mb:.1} MB），请精简附件后再发送"
+        );
+    }
 
     match auth {
         SmtpAuth::Password(secret) if !login.trim().is_empty() && !secret.is_empty() => {
             let caps = ehlo_lines.join("\n").to_ascii_uppercase();
             if caps.contains("AUTH") && caps.contains("LOGIN") && !caps.contains("PLAIN") {
-                auth_login(&mut reader, login, secret).await?;
+                auth_login(&mut reader, login, secret, io_timeout).await?;
             } else {
                 // 优先 AUTH PLAIN；若服务端不支持（504），自动回退 AUTH LOGIN。
                 let plain_bytes = format!("\0{login}\0{secret}");
                 let b64 = STANDARD.encode(plain_bytes.as_bytes());
-                let (code, text) = send_cmd_any(&mut reader, &format!("AUTH PLAIN {b64}")).await?;
+                let (code, text) =
+                    send_cmd_any(&mut reader, &format!("AUTH PLAIN {b64}"), io_timeout).await?;
                 if code == 235 {
                     // 认证通过
                 } else if code == 504 {
-                    auth_login(&mut reader, login, secret).await?;
+                    auth_login(&mut reader, login, secret, io_timeout).await?;
                 } else {
                     bail!("SMTP 认证失败（{code}）：{text}");
                 }
@@ -397,10 +414,11 @@ where
         }
         SmtpAuth::XOAuth2(token) if !login.trim().is_empty() && !token.is_empty() => {
             let b64 = xoauth2_sasl_b64(login, token);
-            let (code, text) = send_cmd_any(&mut reader, &format!("AUTH XOAUTH2 {b64}")).await?;
+            let (code, text) =
+                send_cmd_any(&mut reader, &format!("AUTH XOAUTH2 {b64}"), io_timeout).await?;
             if code == 334 {
                 // 服务器返回错误挑战，发送空行获取最终 535 错误文本。
-                let (err_code, err_text) = send_cmd_any(&mut reader, "").await?;
+                let (err_code, err_text) = send_cmd_any(&mut reader, "", io_timeout).await?;
                 bail!("SMTP XOAUTH2 认证失败（{err_code}）：{err_text}");
             }
             if code != 235 {
@@ -415,50 +433,102 @@ where
         &format!("MAIL FROM:<{mail_from}>"),
         250,
         "MAIL FROM",
+        io_timeout,
     )
     .await?;
 
     for rcpt in recipients {
-        let (code, text) = send_cmd_any(&mut reader, &format!("RCPT TO:<{rcpt}>")).await?;
+        let (code, text) =
+            send_cmd_any(&mut reader, &format!("RCPT TO:<{rcpt}>"), io_timeout).await?;
         if code != 250 && code != 251 {
             bail!("服务器拒绝收件人 {rcpt}（{code}）：{text}");
         }
     }
 
-    let _ = send_cmd(&mut reader, "DATA", 354, "DATA").await?;
+    let _ = send_cmd(&mut reader, "DATA", 354, "DATA", io_timeout).await?;
 
+    // 按块流式写出正文，每块只要有进展即刷新无进展超时，大附件不再受限于整个会话固定时长。
     let stuffed = dot_stuff(raw_message);
-    reader
-        .get_mut()
-        .write_all(&stuffed)
+    write_all_progress(&mut reader, &stuffed, io_timeout)
         .await
         .context("写入邮件正文失败")?;
     if !stuffed.ends_with(b"\r\n") {
-        reader.get_mut().write_all(b"\r\n").await?;
+        write_all_progress(&mut reader, b"\r\n", io_timeout).await?;
     }
-    reader
-        .get_mut()
-        .write_all(b".\r\n")
+    write_all_progress(&mut reader, b".\r\n", io_timeout)
         .await
         .context("结束邮件正文传输失败")?;
-    reader.get_mut().flush().await?;
 
-    let _ = expect_code(&mut reader, 250, "提交邮件").await?;
+    // 结束标记 `.\r\n` 已经发完，此时超时说明服务器可能已经投递成功，明确提示用户避免误重发。
+    match tokio::time::timeout(io_timeout, read_smtp_reply(&mut reader, io_timeout)).await {
+        Ok(Ok((250, _))) => {}
+        Ok(Ok((code, lines))) => {
+            bail!("SMTP 提交邮件失败（{code}）：{}", lines.join(" "));
+        }
+        Ok(Err(err)) => {
+            return Err(err.context(
+                "邮件正文已发出但读取提交确认失败（邮件可能已发送，请检查“已发送”后再决定是否重发）",
+            ));
+        }
+        Err(_) => {
+            bail!(
+                "邮件正文已发送，但等待服务器最终确认超时（邮件可能已发送，请检查“已发送”后再决定是否重发）"
+            );
+        }
+    }
 
-    let _ = reader.get_mut().write_all(b"QUIT\r\n").await;
-    let _ = reader.get_mut().flush().await;
+    let _ = write_all_progress(&mut reader, b"QUIT\r\n", Duration::from_secs(3)).await;
     Ok(())
 }
 
-async fn auth_login<S>(reader: &mut BufReader<S>, login: &str, secret: &str) -> Result<()>
+async fn write_all_progress<S>(
+    reader: &mut BufReader<S>,
+    data: &[u8],
+    io_timeout: Duration,
+) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let _ = send_cmd(reader, "AUTH LOGIN", 334, "AUTH LOGIN").await?;
+    for chunk in data.chunks(SMTP_CHUNK_BYTES) {
+        tokio::time::timeout(io_timeout, reader.get_mut().write_all(chunk))
+            .await
+            .map_err(|_| anyhow!("向 SMTP 服务器发送数据超时（无进展）"))??;
+    }
+    tokio::time::timeout(io_timeout, reader.get_mut().flush())
+        .await
+        .map_err(|_| anyhow!("刷新 SMTP 发送缓冲超时"))??;
+    Ok(())
+}
+
+/// 解析 EHLO 响应中的 RFC 1870 `SIZE <bytes>` 最大邮件体积声明。
+fn parse_ehlo_size(ehlo_lines: &[String]) -> Option<u64> {
+    for line in ehlo_lines {
+        let mut tokens = line.split_whitespace();
+        if let Some(first) = tokens.next()
+            && first.eq_ignore_ascii_case("SIZE")
+            && let Some(val) = tokens.next()
+            && let Ok(bytes) = val.parse::<u64>()
+        {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+async fn auth_login<S>(
+    reader: &mut BufReader<S>,
+    login: &str,
+    secret: &str,
+    io_timeout: Duration,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let _ = send_cmd(reader, "AUTH LOGIN", 334, "AUTH LOGIN", io_timeout).await?;
     let user_b64 = STANDARD.encode(login.as_bytes());
-    let _ = send_cmd(reader, &user_b64, 334, "AUTH LOGIN 用户名").await?;
+    let _ = send_cmd(reader, &user_b64, 334, "AUTH LOGIN 用户名", io_timeout).await?;
     let pass_b64 = STANDARD.encode(secret.as_bytes());
-    let _ = send_cmd(reader, &pass_b64, 235, "AUTH LOGIN 密码").await?;
+    let _ = send_cmd(reader, &pass_b64, 235, "AUTH LOGIN 密码", io_timeout).await?;
     Ok(())
 }
 
@@ -467,42 +537,48 @@ async fn send_cmd<S>(
     cmd: &str,
     expected: u16,
     stage: &str,
+    io_timeout: Duration,
 ) -> Result<Vec<String>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    write_line(reader, cmd).await?;
-    expect_code(reader, expected, stage).await
+    write_line(reader, cmd, io_timeout).await?;
+    expect_code(reader, expected, stage, io_timeout).await
 }
 
-async fn send_cmd_any<S>(reader: &mut BufReader<S>, cmd: &str) -> Result<(u16, String)>
+async fn send_cmd_any<S>(
+    reader: &mut BufReader<S>,
+    cmd: &str,
+    io_timeout: Duration,
+) -> Result<(u16, String)>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    write_line(reader, cmd).await?;
-    let (code, lines) = read_smtp_reply(reader).await?;
+    write_line(reader, cmd, io_timeout).await?;
+    let (code, lines) = read_smtp_reply(reader, io_timeout).await?;
     Ok((code, lines.join(" ")))
 }
 
-async fn write_line<S>(reader: &mut BufReader<S>, cmd: &str) -> Result<()>
+async fn write_line<S>(reader: &mut BufReader<S>, cmd: &str, io_timeout: Duration) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    reader.get_mut().write_all(cmd.as_bytes()).await?;
-    reader.get_mut().write_all(b"\r\n").await?;
-    reader.get_mut().flush().await?;
-    Ok(())
+    let mut wire = Vec::with_capacity(cmd.len() + 2);
+    wire.extend_from_slice(cmd.as_bytes());
+    wire.extend_from_slice(b"\r\n");
+    write_all_progress(reader, &wire, io_timeout).await
 }
 
 async fn expect_code<S>(
     reader: &mut BufReader<S>,
     expected: u16,
     stage: &str,
+    io_timeout: Duration,
 ) -> Result<Vec<String>>
 where
     S: AsyncRead + Unpin,
 {
-    let (code, lines) = read_smtp_reply(reader).await?;
+    let (code, lines) = read_smtp_reply(reader, io_timeout).await?;
     if code == expected {
         Ok(lines)
     } else {
@@ -510,16 +586,19 @@ where
     }
 }
 
-async fn read_smtp_reply<S>(reader: &mut BufReader<S>) -> Result<(u16, Vec<String>)>
+async fn read_smtp_reply<S>(
+    reader: &mut BufReader<S>,
+    io_timeout: Duration,
+) -> Result<(u16, Vec<String>)>
 where
     S: AsyncRead + Unpin,
 {
     let mut lines = Vec::new();
     for _ in 0..64 {
         let mut line = String::new();
-        let n = reader
-            .read_line(&mut line)
+        let n = tokio::time::timeout(io_timeout, reader.read_line(&mut line))
             .await
+            .map_err(|_| anyhow!("等待 SMTP 响应超时"))?
             .context("读取 SMTP 响应失败")?;
         if n == 0 {
             bail!("SMTP 服务器提前断开连接");
@@ -637,18 +716,6 @@ fn random_hex(len_bytes: usize) -> String {
         out.push_str(&format!("{b:02x}"));
     }
     out
-}
-
-fn tls_connector() -> Result<TlsConnector> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| anyhow!("初始化 SMTP TLS 失败：{e}"))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(TlsConnector::from(Arc::new(config)))
 }
 
 fn server_name(host: &str) -> Result<ServerName<'static>> {
@@ -801,5 +868,90 @@ mod tests {
         assert_eq!(rcpts.len(), 3);
         assert!(rcpts.iter().any(|r| r.contains("bcc@mock.local")));
         assert!(!data.contains("bcc@mock.local"));
+    }
+
+    #[tokio::test]
+    async fn smtp_checks_ehlo_size_limit_and_reports_ambiguous_post_data_timeout() {
+        // 1. 服务器声明 SIZE 64，邮件远超 64 字节时在 MAIL FROM 前提前拒绝。
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv1 = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(sock);
+            let _ = reader.get_mut().write_all(b"220 ready\r\n").await;
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line).await;
+            let _ = reader
+                .get_mut()
+                .write_all(b"250-mock\r\n250 SIZE 64\r\n")
+                .await;
+        });
+
+        let server = ServerConfig {
+            host: "127.0.0.1".into(),
+            port,
+            security: Security::None,
+        };
+        let msg = OutgoingMessage {
+            from: Address::new("", "me@mock.local"),
+            to: vec![Address::new("", "to@mock.local")],
+            subject: "大邮件".into(),
+            body_text: "x".repeat(200),
+            ..OutgoingMessage::default()
+        };
+        let err = send_mail(&server, "", "", &msg, Duration::from_secs(3))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("超过服务器限制"),
+            "应因 EHLO SIZE 超限被拒，实际错误：{err:#}"
+        );
+        srv1.abort();
+
+        // 2. DATA 结束发送 `.\r\n` 后服务器迟迟不回 250：提示「可能已发送」。
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let srv2 = tokio::spawn(async move {
+            let (sock, _) = listener2.accept().await.unwrap();
+            let mut reader = BufReader::new(sock);
+            let _ = reader.get_mut().write_all(b"220 ready\r\n").await;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                let upper = line.trim().to_ascii_uppercase();
+                if upper.starts_with("EHLO")
+                    || upper.starts_with("MAIL FROM")
+                    || upper.starts_with("RCPT TO")
+                {
+                    let _ = reader.get_mut().write_all(b"250 OK\r\n").await;
+                } else if upper == "DATA" {
+                    let _ = reader.get_mut().write_all(b"354 Go ahead\r\n").await;
+                    loop {
+                        let mut d = String::new();
+                        if reader.read_line(&mut d).await.unwrap_or(0) == 0 || d == ".\r\n" {
+                            break;
+                        }
+                    }
+                    // 故意卡住不回 250，触发 DATA 提交后的超时提示。
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            }
+        });
+
+        let server2 = ServerConfig {
+            host: "127.0.0.1".into(),
+            port: port2,
+            security: Security::None,
+        };
+        let err2 = send_mail(&server2, "", "", &msg, Duration::from_millis(250))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err2:#}").contains("可能已发送"),
+            "DATA 结束等待确认超时应提示可能已发送，实际：{err2:#}"
+        );
+        srv2.abort();
     }
 }

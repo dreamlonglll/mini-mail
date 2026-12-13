@@ -1577,10 +1577,11 @@ fn send_with_credential(
             &outgoing,
             SEND_TIMEOUT,
         )
-        .map_err(|e| e.to_string())?,
+        .map_err(|e| format!("{e:#}"))?,
         Credential::OAuth2 {
             provider,
             client_id,
+            client_secret,
             access_token,
             refresh_token,
             expires_at,
@@ -1592,14 +1593,27 @@ fn send_with_credential(
                 } else {
                     client_id.clone()
                 };
-                let cfg = OAuthConfig::for_provider(*provider, effective_id.clone());
+                let cfg = OAuthConfig::for_provider_with_secret(
+                    *provider,
+                    effective_id.clone(),
+                    client_secret.as_deref(),
+                );
+                let effective_secret = cfg.client_secret.clone();
                 let refreshed = refresh_access_token_blocking(&cfg, refresh_token)
-                    .map_err(|e| format!("刷新 OAuth2 令牌失败：{e}"))?;
+                    .map_err(|e| format!("刷新 OAuth2 令牌失败：{e:#}"))?;
                 active_token = refreshed.access_token.clone();
-                if let Some(dir) = data_dir
-                    && let Ok(mut vault) = Vault::open(dir.join("vault.bin"))
-                {
-                    let _ = vault.set(account.id, refreshed.into_credential(effective_id));
+                if let Some(dir) = data_dir {
+                    match Vault::open(dir.join("vault.bin")).and_then(|mut vault| {
+                        vault.set(
+                            account.id,
+                            refreshed.into_credential_with_secret(effective_id, effective_secret),
+                        )
+                    }) {
+                        Ok(()) => {}
+                        Err(err) => {
+                            log::error!("发信刷新令牌后写回 vault 失败：{err:#}");
+                        }
+                    }
                 }
             }
             send_mail_blocking_with_auth(
@@ -1609,7 +1623,7 @@ fn send_with_credential(
                 &outgoing,
                 SEND_TIMEOUT,
             )
-            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("{e:#}"))?
         }
     };
 

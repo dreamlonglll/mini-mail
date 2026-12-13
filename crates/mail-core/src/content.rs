@@ -289,6 +289,14 @@ impl HtmlToBlocks {
                     i = tag_end + 1;
                     continue;
                 }
+                // 找不到闭合 `>`（例如 `a < b` 或截断的 `<img src="x`）：
+                // 把当前 `<` 当成普通文本，从 `i + 1` 开始继续搜索，确保游标严格前进不死循环。
+                let next_lt = input[i + 1..]
+                    .find('<')
+                    .map_or(bytes.len(), |rel| i + 1 + rel);
+                self.handle_text(&input[i..next_lt]);
+                i = next_lt;
+                continue;
             }
             let next_lt = input[i..].find('<').map_or(bytes.len(), |rel| i + rel);
             let text_slice = &input[i..next_lt];
@@ -932,6 +940,80 @@ mod tests {
             doc.blocks
                 .iter()
                 .any(|b| matches!(b.kind, BlockKind::ListItem { .. }))
+        );
+    }
+
+    #[test]
+    fn from_html_does_not_hang_on_unclosed_angle_brackets_or_quotes() {
+        for sample in [
+            "a < b",
+            "<",
+            "<<<",
+            r#"<img src="https://example.com/x"#,
+            "<a href='https://example.com/x>",
+            "<p>前文 a < b</p><img src=\"unterminated",
+            "<!-- unclosed comment < <",
+        ] {
+            let doc = Document::from_html(sample);
+            let _ = doc.plain_text();
+        }
+        let math = Document::from_html("a < b");
+        assert_eq!(math.plain_text(), "a < b");
+        let broken = Document::from_html("<p>正常段落</p><a href='x>");
+        assert!(broken.plain_text().contains("正常段落"));
+    }
+
+    #[test]
+    fn fuzz_malformed_html_never_panics_or_hangs() {
+        let alphabet: &[&str] = &[
+            "<",
+            ">",
+            "</",
+            "/>",
+            "\"",
+            "'",
+            "<!--",
+            "-->",
+            "&",
+            ";",
+            "=",
+            " ",
+            "\n",
+            "a",
+            "p",
+            "div",
+            "table",
+            "tr",
+            "td",
+            "img",
+            "src",
+            "href",
+            "style",
+            "script",
+            "blockquote",
+            "pre",
+            "中",
+            "文",
+            "\u{202E}",
+        ];
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let start = std::time::Instant::now();
+        for case in 0..1500 {
+            let len = (case % 64) + 1;
+            let mut s = String::with_capacity(len * 4);
+            for _ in 0..len {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                s.push_str(alphabet[(seed as usize) % alphabet.len()]);
+            }
+            let doc = Document::from_html(&s);
+            let _ = doc.plain_text();
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "1500 组畸形 HTML 解析耗时过长：{:?}",
+            start.elapsed()
         );
     }
 }

@@ -11,6 +11,7 @@ use blitz_traits::shell::{ColorScheme, Viewport};
 use peniko::kurbo::{Affine, Rect};
 use peniko::{Color, Fill};
 
+use crate::dark::{self, Appearance, BodyScheme, Palette};
 use crate::resources::{MailNetProvider, Resources};
 
 /// 叠在 Blitz 默认 UA 样式表之后的邮件默认样式。作者样式（邮件自己的 CSS）仍然优先。
@@ -50,6 +51,13 @@ pub struct Pixels {
     pub rgba: Vec<u8>,
 }
 
+/// 命中正文中的一个链接：包含真实 `href` 与元素可见文字（供悬停预览与钓鱼域名比对）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkHit {
+    pub href: String,
+    pub text: String,
+}
+
 /// 一封 HTML 正文。
 pub struct HtmlView {
     doc: HtmlDocument,
@@ -64,19 +72,33 @@ pub struct HtmlView {
     zoom: f32,
     /// 每个逻辑像素对应的物理像素数。
     scale: f32,
+    /// 实际采用的配色（深色主题下按邮件内容判定）。
+    scheme: BodyScheme,
+    /// 排版时告诉邮件的配色偏好（`prefers-color-scheme`）。
+    color_scheme: ColorScheme,
+    /// 纸色：渲染前铺的底色，也是还没渲染出来的区域该显示的颜色。
+    paper: [u8; 3],
     renderer: Option<VelloCpuImageRenderer>,
 }
 
 impl HtmlView {
     /// 解析 `html` 并按 `width`（逻辑像素）排版；超宽固定模板自动缩小以适应宽度。
-    pub fn new(html: &str, resources: Arc<Resources>, width: f32, scale: f32) -> HtmlView {
+    ///
+    /// `appearance` 为深色时按邮件内容决定配色，见 [`BodyScheme`]。
+    pub fn new(
+        html: &str,
+        resources: Arc<Resources>,
+        width: f32,
+        scale: f32,
+        appearance: Appearance,
+    ) -> HtmlView {
         let width = width.max(1.0);
         let scale = scale.max(0.1);
         let net = Arc::new(MailNetProvider {
             resources: Arc::clone(&resources),
         });
         let config = DocumentConfig {
-            viewport: Some(viewport(width, scale)),
+            viewport: Some(viewport(width, scale, ColorScheme::Light)),
             ua_stylesheets: vec![
                 UserAgentStylesheet::default_sheet(),
                 UserAgentStylesheet::parse(MAIL_CSS),
@@ -84,7 +106,27 @@ impl HtmlView {
             net_provider: Some(net),
             ..DocumentConfig::default()
         };
-        let doc = HtmlDocument::from_html(html, config);
+        let mut doc = HtmlDocument::from_html(html, config);
+
+        let mut scheme = BodyScheme::Original;
+        let mut color_scheme = ColorScheme::Light;
+        let mut paper = [0xff, 0xff, 0xff];
+        if let Appearance::Dark { canvas } = appearance {
+            scheme = dark::classify(&doc);
+            if scheme != BodyScheme::Original {
+                let palette = Palette::new(canvas);
+                doc.add_user_agent_stylesheet(UserAgentStylesheet::parse(
+                    &dark::dark_user_agent_css(&palette),
+                ));
+                if scheme == BodyScheme::Adapted {
+                    dark::adapt(&mut doc, &palette);
+                } else {
+                    color_scheme = ColorScheme::Dark;
+                }
+                paper = palette.canvas();
+            }
+        }
+
         let mut view = HtmlView {
             doc,
             resources,
@@ -93,6 +135,9 @@ impl HtmlView {
             fit_scale: 1.0,
             zoom: 1.0,
             scale,
+            scheme,
+            color_scheme,
+            paper,
             renderer: None,
         };
         view.settle_and_fit();
@@ -116,8 +161,11 @@ impl HtmlView {
         let target_logical = (self.width / self.zoom).max(120.0);
         self.doc_width = target_logical;
         self.fit_scale = 1.0;
-        self.doc
-            .set_viewport(viewport(target_logical, self.scale * self.zoom));
+        self.doc.set_viewport(viewport(
+            target_logical,
+            self.scale * self.zoom,
+            self.color_scheme,
+        ));
         self.settle();
 
         let natural_width = self.measure_doc_width();
@@ -130,6 +178,7 @@ impl HtmlView {
             self.doc.set_viewport(viewport(
                 self.doc_width,
                 self.scale * self.zoom * self.fit_scale,
+                self.color_scheme,
             ));
             self.settle();
         }
@@ -216,6 +265,16 @@ impl HtmlView {
         self.resources.blocked_remote()
     }
 
+    /// 实际采用的配色。
+    pub fn scheme(&self) -> BodyScheme {
+        self.scheme
+    }
+
+    /// 纸色（sRGB）：正文区域还没渲染出来的部分应当显示的底色。
+    pub fn paper(&self) -> [u8; 3] {
+        self.paper
+    }
+
     /// 渲染内容中 `[top, top + height)`（展示坐标逻辑像素）这一段，宽度是阅读区展示宽度。
     pub fn render(&mut self, top: f32, height: f32) -> Pixels {
         let width_px = physical(self.width, self.scale);
@@ -233,14 +292,15 @@ impl HtmlView {
         renderer.resize(width_px, height_px);
 
         let doc = &mut self.doc;
+        let [r, g, b] = self.paper;
         let mut rgba = Vec::new();
         renderer.render_to_vec(
             |scene| {
-                // 白底：邮件按浅色背景设计，深色主题下也当作一张白纸显示。
+                // 先铺纸色：原样呈现时是白纸，深色呈现时是阅读区底色。
                 scene.fill(
                     Fill::NonZero,
                     Affine::IDENTITY,
-                    Color::WHITE,
+                    Color::from_rgb8(r, g, b),
                     None,
                     &Rect::new(0.0, 0.0, width_px as f64, height_px as f64),
                     AntiAliasing::Enabled,
@@ -258,6 +318,11 @@ impl HtmlView {
 
     /// 内容坐标 `(x, y)`（展示坐标逻辑像素）处的链接地址。
     pub fn link_at(&self, x: f32, y: f32) -> Option<String> {
+        self.link_hit_at(x, y).map(|hit| hit.href)
+    }
+
+    /// 内容坐标 `(x, y)`（展示坐标逻辑像素）处的链接目标与显示文字。
+    pub fn link_hit_at(&self, x: f32, y: f32) -> Option<LinkHit> {
         let eff = self.effective_zoom();
         let doc_x = x / eff;
         let doc_y = y / eff;
@@ -268,7 +333,10 @@ impl HtmlView {
             if current.data.is_element_with_tag_name(&local_name!("a"))
                 && let Some(href) = current.attr(local_name!("href"))
             {
-                return Some(href.trim().to_owned());
+                return Some(LinkHit {
+                    href: href.trim().to_owned(),
+                    text: current.text_content().trim().to_owned(),
+                });
             }
             node = current.parent.and_then(|parent| self.doc.get_node(parent));
         }
@@ -288,12 +356,12 @@ fn physical(logical: f32, scale: f32) -> u32 {
     ((logical * scale).round() as u32).max(1)
 }
 
-fn viewport(width: f32, scale: f32) -> Viewport {
+fn viewport(width: f32, scale: f32, color_scheme: ColorScheme) -> Viewport {
     Viewport::new(
         physical(width, scale),
         physical(LAYOUT_VIEWPORT_HEIGHT, scale),
         scale,
-        ColorScheme::Light,
+        color_scheme,
     )
 }
 
@@ -313,7 +381,13 @@ mod tests {
             </table>
         </body></html>"#;
 
-        let mut narrow = HtmlView::new(html, Arc::new(Resources::new()), 400.0, 1.0);
+        let mut narrow = HtmlView::new(
+            html,
+            Arc::new(Resources::new()),
+            400.0,
+            1.0,
+            Appearance::Light,
+        );
         assert!(narrow.is_shrunk(), "fit_scale={}", narrow.fit_scale());
         assert!(narrow.fit_scale() < 0.7 && narrow.fit_scale() > 0.5);
         let pixels = narrow.render(0.0, 60.0);
@@ -334,7 +408,13 @@ mod tests {
             <a href="https://example.com/zoom" style="display:block;width:120px;height:40px;">缩放测试链接</a>
         </body></html>"#;
 
-        let mut view = HtmlView::new(html, Arc::new(Resources::new()), 480.0, 1.0);
+        let mut view = HtmlView::new(
+            html,
+            Arc::new(Resources::new()),
+            480.0,
+            1.0,
+            Appearance::Light,
+        );
         let base_h = view.content_height();
         assert_eq!(
             view.link_at(60.0, 20.0).as_deref(),
@@ -348,5 +428,114 @@ mod tests {
             view.link_at(90.0, 45.0).as_deref(),
             Some("https://example.com/zoom")
         );
+    }
+
+    const CANVAS: [u8; 3] = [0x1b, 0x1b, 0x1f];
+
+    fn dark_view(html: &str) -> HtmlView {
+        HtmlView::new(
+            html,
+            Arc::new(Resources::new()),
+            320.0,
+            1.0,
+            Appearance::Dark { canvas: CANVAS },
+        )
+    }
+
+    /// 渲染结果里最亮的像素的平均通道值（找文字的颜色）。
+    fn brightest(pixels: &Pixels) -> u8 {
+        let (rgba, _) = pixels.rgba.as_chunks::<4>();
+        rgba.iter()
+            .map(|p| ((p[0] as u32 + p[1] as u32 + p[2] as u32) / 3) as u8)
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn plain_mail_turns_dark_with_light_text() {
+        let mut view = dark_view(
+            r#"<p style="color:#222">正文文字 Body text</p><blockquote>引用</blockquote>"#,
+        );
+        assert_eq!(view.scheme(), BodyScheme::Adapted);
+        assert_eq!(view.paper(), CANVAS);
+        let pixels = view.render(0.0, 60.0);
+        assert_eq!(&pixels.rgba[..3], &CANVAS, "左上角应是纸色");
+        assert!(brightest(&pixels) > 170, "文字应被反转成浅色");
+    }
+
+    #[test]
+    fn designed_mail_keeps_white_paper() {
+        let mut view = dark_view(
+            r##"<table><tr><td bgcolor="#0055ff" style="color:#fff">促销</td></tr></table>"##,
+        );
+        assert_eq!(view.scheme(), BodyScheme::Original);
+        assert_eq!(view.paper(), [0xff, 0xff, 0xff]);
+        let pixels = view.render(0.0, 40.0);
+        assert_eq!(&pixels.rgba[..3], &[0xff, 0xff, 0xff]);
+    }
+
+    #[test]
+    fn mail_with_dark_media_query_uses_its_own_styles() {
+        let mut view = dark_view(
+            r#"<style>
+                body { background: #ffffff; color: #111111; }
+                @media (prefers-color-scheme: dark) { body { background: #000000; color: #eeeeee; } }
+            </style><p>自带深色适配</p>"#,
+        );
+        assert_eq!(view.scheme(), BodyScheme::Native);
+        let pixels = view.render(0.0, 60.0);
+        // body 外边距之内是邮件自己的深色背景。
+        let inside = ((30 * 320 + 40) * 4) as usize;
+        assert_eq!(&pixels.rgba[inside..inside + 3], &[0, 0, 0]);
+    }
+
+    #[test]
+    fn light_appearance_is_untouched() {
+        let mut view = HtmlView::new(
+            r#"<p style="color:#222">正文</p>"#,
+            Arc::new(Resources::new()),
+            320.0,
+            1.0,
+            Appearance::Light,
+        );
+        assert_eq!(view.scheme(), BodyScheme::Original);
+        let pixels = view.render(0.0, 40.0);
+        assert_eq!(&pixels.rgba[..3], &[0xff, 0xff, 0xff]);
+    }
+
+    #[test]
+    fn blocks_and_counts_remote_resources_while_allowing_cid_and_data() {
+        let html = r#"<!DOCTYPE html><html><head>
+            <link rel="stylesheet" href="https://tracker.example/a.css">
+            <style>
+                @import url("https://tracker.example/b.css");
+                .hero { background-image: url("https://tracker.example/bg.png"); }
+            </style>
+        </head><body>
+            <div class="hero">
+                <img src="https://tracker.example/pixel.gif" width="10" height="10">
+                <img src="cid:inline@mini-mail" width="10" height="10">
+                <img src="data:image/png;base64,iVBORw0KGgo=" width="10" height="10">
+                <a href="https://real.example/go">https://fake.example/go</a>
+            </div>
+        </body></html>"#;
+
+        let resources = Arc::new(Resources::new().with_inline("inline@mini-mail", b"PNG".to_vec()));
+        let mut view = HtmlView::new(html, resources, 600.0, 1.0, Appearance::Light);
+        let _ = view.render(0.0, 120.0);
+        assert!(
+            view.blocked_remote() >= 2,
+            "远程图片/样式表必须全部被拦截并计数，实际 blocked_remote={}",
+            view.blocked_remote()
+        );
+        // 仅 cid/data 不应被计入远程拦截。
+        let safe_only = HtmlView::new(
+            r#"<img src="cid:inline@mini-mail"><img src="data:text/plain;base64,SGk=">"#,
+            Arc::new(Resources::new().with_inline("inline@mini-mail", b"PNG".to_vec())),
+            400.0,
+            1.0,
+            Appearance::Light,
+        );
+        assert_eq!(safe_only.blocked_remote(), 0);
     }
 }

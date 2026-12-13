@@ -1,39 +1,46 @@
 //! 后台 IMAP 同步引擎：文件夹同步、增量信头拉取（UID + UIDVALIDITY）、按需正文下载、
-//! 远端标记/移动/删除回写、RFC 2177 IDLE 推送、轮询回退与断线指数退避重连。
+//! 持久化 `pending_ops` 远端回写与失败回滚、RFC 2177 IDLE 推送、轮询回退与带抖动指数退避重连。
 //!
 //! 本模块运行在 `mail-core` 自持的轻量 tokio 运行时上，不依赖任何界面库；
+//! 所有 SQLite 访问经账户级长期连接与 `spawn_blocking` 执行，不阻塞异步工作线程；
 //! 有状态变化时通过调用方传入的 `wake` 回调唤醒界面线程读取事件队列。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc as std_mpsc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
+use ring::rand::{SecureRandom, SystemRandom};
 use tokio::sync::{Notify, mpsc as tokio_mpsc};
 
-use crate::imap::{IdleOutcome, ImapAuth, ImapClient};
+use crate::imap::{self, IdleOutcome, ImapAuth, ImapClient};
 use crate::mime;
 use crate::model::{Account, AccountId, Folder, FolderId, FolderRole, MessageId, MessageSummary};
-use crate::oauth::{OAuthConfig, is_token_expiring, refresh_access_token};
-use crate::store::Store;
+use crate::oauth::{
+    OAuthConfig, is_oauth_reauth_required, is_token_expiring, refresh_access_token,
+};
+use crate::security::verify_sender_auth;
+use crate::store::{PendingOp, PendingOpKind, Store};
 use crate::vault::{Credential, Vault};
 
 /// 同步引擎参数（默认值面向真实邮箱；单元测试可缩短超时与轮询间隔）。
 #[derive(Clone, Debug)]
 pub struct SyncConfig {
     pub data_dir: PathBuf,
-    /// 单次网络操作超时。
+    /// 单次网络操作无进展超时。
     pub io_timeout: Duration,
     /// 不支持 IDLE 时的轮询间隔（默认 5 分钟）。
     pub poll_interval: Duration,
-    /// RFC 2177 IDLE 自动重续间隔（默认 14 分钟）。
+    /// RFC 2177 IDLE 自动重续与链路探活间隔（默认 5 分钟，显著缩短断线发现时间）。
     pub idle_renew: Duration,
     /// 断线重连初始退避（默认 2 秒）。
     pub backoff_initial: Duration,
     /// 断线重连最大退避（默认 120 秒）。
     pub backoff_max: Duration,
+    /// 连接需稳定运行至少多久才重置退避（默认 60 秒，避免登录后立即失败引发 2 秒死循环重连）。
+    pub backoff_reset_after: Duration,
     /// 首次同步一个大文件夹时最多拉取最近多少封信头（默认 100 封）。
     pub initial_fetch_limit: usize,
 }
@@ -44,9 +51,10 @@ impl SyncConfig {
             data_dir: data_dir.into(),
             io_timeout: Duration::from_secs(20),
             poll_interval: Duration::from_secs(300),
-            idle_renew: Duration::from_secs(14 * 60),
+            idle_renew: Duration::from_secs(5 * 60),
             backoff_initial: Duration::from_secs(2),
             backoff_max: Duration::from_secs(120),
+            backoff_reset_after: Duration::from_secs(60),
             initial_fetch_limit: 100,
         }
     }
@@ -59,6 +67,8 @@ pub enum AccountSyncState {
     Syncing(String),
     /// 已在收件箱进入 IMAP IDLE 实时监听。
     Listening,
+    /// 认证失败或 OAuth2 授权失效，已停止自动重试，等待用户重新授权或修改密码。
+    AuthFailed(String),
     Error(String),
 }
 
@@ -89,18 +99,54 @@ pub enum SyncEvent {
         folder_id: FolderId,
         message_ids: Vec<MessageId>,
     },
+    /// 某条远端回写操作被服务器明确拒绝（NO/BAD 或 UIDVALIDITY 变更），本地已回滚并通知界面。
+    OperationFailed {
+        account_id: AccountId,
+        folder_id: Option<FolderId>,
+        message: String,
+    },
+    /// 历史邮件分页回填完成。
+    OlderLoaded {
+        account_id: AccountId,
+        folder_id: FolderId,
+        added: usize,
+        has_more: bool,
+    },
+    /// 服务端搜索完成（已将命中的远端信头写入本地库，并附上命中的本地 `MessageId` 便于展示尚未下载正文的命中项）。
+    RemoteSearchDone {
+        account_id: AccountId,
+        folder_id: FolderId,
+        query: String,
+        matched: usize,
+        matched_ids: Vec<MessageId>,
+        error: Option<String>,
+    },
 }
 
 /// 界面发给后台同步引擎的指令。
 #[derive(Debug)]
 enum EngineCommand {
     ReloadAccounts,
+    ReconnectAll,
     SyncNow {
         account_id: Option<AccountId>,
     },
     SyncFolder {
         account_id: AccountId,
         folder_id: FolderId,
+    },
+    FlushPendingOps {
+        account_id: AccountId,
+    },
+    LoadOlder {
+        account_id: AccountId,
+        folder_id: FolderId,
+        limit: usize,
+    },
+    SearchRemote {
+        account_id: AccountId,
+        folder_id: FolderId,
+        query: String,
     },
     FetchBody {
         account_id: AccountId,
@@ -147,7 +193,17 @@ enum EngineCommand {
 #[derive(Debug)]
 enum AccountCmd {
     SyncAll,
+    Reconnect,
     SyncFolder(FolderId),
+    FlushPendingOps,
+    LoadOlder {
+        folder_id: FolderId,
+        limit: usize,
+    },
+    SearchRemote {
+        folder_id: FolderId,
+        query: String,
+    },
     FetchBody {
         folder_id: FolderId,
         message_id: MessageId,
@@ -186,6 +242,37 @@ struct WorkerHandle {
     tx: tokio_mpsc::UnboundedSender<AccountCmd>,
     wake: Arc<Notify>,
     abort: tokio::task::AbortHandle,
+}
+
+/// 每个账户长期复用的线程安全 SQLite 包装：所有读写均通过 `spawn_blocking` 脱离异步工作线程。
+#[derive(Clone)]
+struct AsyncStore {
+    inner: Arc<Mutex<Store>>,
+}
+
+impl AsyncStore {
+    async fn open(db_path: PathBuf) -> Result<AsyncStore> {
+        let store = tokio::task::spawn_blocking(move || Store::open(&db_path))
+            .await
+            .map_err(|e| anyhow!("数据库初始化任务异常：{e}"))??;
+        Ok(AsyncStore {
+            inner: Arc::new(Mutex::new(store)),
+        })
+    }
+
+    async fn run<T, F>(&self, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Store) -> Result<T> + Send + 'static,
+    {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+            f(&mut guard)
+        })
+        .await
+        .map_err(|e| anyhow!("数据库操作任务异常：{e}"))?
+    }
 }
 
 /// 后台 IMAP 同步引擎句柄。
@@ -238,9 +325,14 @@ impl SyncEngine {
         out
     }
 
-    /// 账户增删后通知引擎重新核对后台任务。
+    /// 账户增删或凭据更新后通知引擎重新核对后台任务（并唤醒等待重授权的账户）。
     pub fn reload_accounts(&self) {
         let _ = self.cmd_tx.send(EngineCommand::ReloadAccounts);
+    }
+
+    /// 强制断开并重建全部账户连接（网络切换或系统唤醒时调用）。
+    pub fn reconnect_all(&self) {
+        let _ = self.cmd_tx.send(EngineCommand::ReconnectAll);
     }
 
     /// 立即同步指定账户或全部账户（会立刻打断 IDLE 或退避等待）。
@@ -253,6 +345,31 @@ impl SyncEngine {
         let _ = self.cmd_tx.send(EngineCommand::SyncFolder {
             account_id,
             folder_id,
+        });
+    }
+
+    /// 通知指定账户的同步线程立即重放持久化在 `pending_ops` 表中的待办写操作。
+    pub fn flush_pending_ops(&self, account_id: AccountId) {
+        let _ = self
+            .cmd_tx
+            .send(EngineCommand::FlushPendingOps { account_id });
+    }
+
+    /// 分页回填指定文件夹更早的历史邮件（最多加载 `limit` 封）。
+    pub fn load_older(&self, account_id: AccountId, folder_id: FolderId, limit: usize) {
+        let _ = self.cmd_tx.send(EngineCommand::LoadOlder {
+            account_id,
+            folder_id,
+            limit,
+        });
+    }
+
+    /// 在 IMAP 服务器端搜索当前文件夹并拉回未缓存的匹配信头。
+    pub fn search_remote(&self, account_id: AccountId, folder_id: FolderId, query: String) {
+        let _ = self.cmd_tx.send(EngineCommand::SearchRemote {
+            account_id,
+            folder_id,
+            query,
         });
     }
 
@@ -272,7 +389,7 @@ impl SyncEngine {
         });
     }
 
-    /// 异步回写已读/未读标记到 IMAP 服务器。
+    /// 异步回写已读/未读标记到 IMAP 服务器（先持久化至 `pending_ops`）。
     pub fn set_seen(&self, account_id: AccountId, folder_id: FolderId, uid: u32, seen: bool) {
         let _ = self.cmd_tx.send(EngineCommand::SetSeen {
             account_id,
@@ -282,7 +399,7 @@ impl SyncEngine {
         });
     }
 
-    /// 异步回写星标标记到 IMAP 服务器。
+    /// 异步回写星标标记到 IMAP 服务器（先持久化至 `pending_ops`）。
     pub fn set_flagged(&self, account_id: AccountId, folder_id: FolderId, uid: u32, flagged: bool) {
         let _ = self.cmd_tx.send(EngineCommand::SetFlagged {
             account_id,
@@ -292,7 +409,7 @@ impl SyncEngine {
         });
     }
 
-    /// 异步回写已回复标记（`\Answered`）到 IMAP 服务器。
+    /// 异步回写已回复标记（`\Answered`）到 IMAP 服务器（先持久化至 `pending_ops`）。
     pub fn set_answered(
         &self,
         account_id: AccountId,
@@ -308,7 +425,7 @@ impl SyncEngine {
         });
     }
 
-    /// 异步通过 IMAP `APPEND` 将发出的邮件保存到服务器的“已发送”文件夹。
+    /// 异步通过 IMAP `APPEND` 将发出的邮件保存到服务器的“已发送”文件夹（持久化防丢）。
     pub fn append_sent(&self, account_id: AccountId, raw_rfc5322: Vec<u8>) {
         let _ = self.cmd_tx.send(EngineCommand::AppendSent {
             account_id,
@@ -316,7 +433,7 @@ impl SyncEngine {
         });
     }
 
-    /// 异步移动邮件到另一文件夹。
+    /// 异步移动邮件到另一文件夹（先持久化至 `pending_ops`）。
     pub fn move_message(
         &self,
         account_id: AccountId,
@@ -332,7 +449,7 @@ impl SyncEngine {
         });
     }
 
-    /// 异步删除邮件（非垃圾箱移入垃圾箱，已在垃圾箱彻底删除）。
+    /// 异步删除邮件（非垃圾箱移入垃圾箱，已在垃圾箱彻底删除；先持久化至 `pending_ops`）。
     pub fn delete_message(&self, account_id: AccountId, folder_id: FolderId, uid: u32) {
         let _ = self.cmd_tx.send(EngineCommand::DeleteMessage {
             account_id,
@@ -382,15 +499,22 @@ async fn coordinator(
             }
             EngineCommand::ReloadAccounts => {
                 let db_path = config.data_dir.join("mail.db");
-                let accounts = match Store::open(&db_path).and_then(|s| s.list_accounts()) {
-                    Ok(list) => list,
+                let accounts_res = tokio::task::spawn_blocking(move || {
+                    Store::open(&db_path).and_then(|s| s.list_accounts())
+                })
+                .await;
+                let accounts = match accounts_res {
+                    Ok(Ok(list)) => list,
+                    Ok(Err(err)) => {
+                        log::warn!("同步引擎读取账户列表失败：{err:#}");
+                        continue;
+                    }
                     Err(err) => {
-                        log::warn!("同步引擎读取账户列表失败：{err}");
+                        log::warn!("同步引擎读取账户任务失败：{err}");
                         continue;
                     }
                 };
-                let live_ids: std::collections::HashSet<AccountId> =
-                    accounts.iter().map(|a| a.id).collect();
+                let live_ids: HashSet<AccountId> = accounts.iter().map(|a| a.id).collect();
                 workers.retain(|id, handle| {
                     if !live_ids.contains(id) {
                         handle.abort.abort();
@@ -400,7 +524,9 @@ async fn coordinator(
                     }
                 });
                 for account in accounts {
-                    if workers.contains_key(&account.id) {
+                    if let Some(existing) = workers.get(&account.id) {
+                        // 已有账户可能是刚更新完密码/重新授权，唤醒它立即重连。
+                        existing.wake.notify_one();
                         continue;
                     }
                     let (tx, rx) = tokio_mpsc::unbounded_channel();
@@ -422,6 +548,11 @@ async fn coordinator(
                     );
                 }
             }
+            EngineCommand::ReconnectAll => {
+                for id in workers.keys().copied().collect::<Vec<_>>() {
+                    dispatch(&workers, id, AccountCmd::Reconnect);
+                }
+            }
             EngineCommand::SyncNow { account_id } => match account_id {
                 Some(id) => dispatch(&workers, id, AccountCmd::SyncAll),
                 None => {
@@ -434,6 +565,27 @@ async fn coordinator(
                 account_id,
                 folder_id,
             } => dispatch(&workers, account_id, AccountCmd::SyncFolder(folder_id)),
+            EngineCommand::FlushPendingOps { account_id } => {
+                dispatch(&workers, account_id, AccountCmd::FlushPendingOps);
+            }
+            EngineCommand::LoadOlder {
+                account_id,
+                folder_id,
+                limit,
+            } => dispatch(
+                &workers,
+                account_id,
+                AccountCmd::LoadOlder { folder_id, limit },
+            ),
+            EngineCommand::SearchRemote {
+                account_id,
+                folder_id,
+                query,
+            } => dispatch(
+                &workers,
+                account_id,
+                AccountCmd::SearchRemote { folder_id, query },
+            ),
             EngineCommand::FetchBody {
                 account_id,
                 folder_id,
@@ -528,6 +680,12 @@ fn dispatch(workers: &HashMap<AccountId, WorkerHandle>, account_id: AccountId, c
     }
 }
 
+enum CredentialLoadOutcome {
+    Ready(Box<(Account, Credential)>),
+    AuthFailed(String),
+    TransientError(String),
+}
+
 async fn account_worker(
     account_id: AccountId,
     config: SyncConfig,
@@ -537,147 +695,278 @@ async fn account_worker(
 ) {
     let mut backoff = config.backoff_initial;
     let mut active_folder: Option<FolderId> = None;
+    let mut queued_cmds: VecDeque<AccountCmd> = VecDeque::new();
+    let db_path = config.data_dir.join("mail.db");
 
-    loop {
-        let Some((account, credential)) =
-            load_account_credential(&config.data_dir, account_id).await
-        else {
-            emitter.send(SyncEvent::AccountState {
-                account_id,
-                state: AccountSyncState::Error("未找到该账户的凭据".into()),
-            });
-            // 等待用户重新添加/更新或点击重试。
-            tokio::select! {
-                _ = wake.notified() => {}
-                _ = tokio::time::sleep(config.backoff_max) => {}
-            }
-            continue;
-        };
-
-        emitter.send(SyncEvent::AccountState {
-            account_id,
-            state: AccountSyncState::Syncing("正在连接…".into()),
-        });
-
-        let auth = match &credential {
-            Credential::Password { secret } => ImapAuth::Password(secret.as_str()),
-            Credential::OAuth2 { access_token, .. } => ImapAuth::XOAuth2(access_token.as_str()),
-        };
-
-        let mut client = match ImapClient::connect_with_auth(
-            &account.imap,
-            &account.login,
-            auth,
-            config.io_timeout,
-        )
-        .await
-        {
-            Ok(c) => c,
+    let store = loop {
+        match AsyncStore::open(db_path.clone()).await {
+            Ok(s) => break s,
             Err(err) => {
-                let msg = err.to_string();
-                log::warn!("账户 {} 连接失败：{msg}", account.email);
                 emitter.send(SyncEvent::AccountState {
                     account_id,
-                    state: AccountSyncState::Error(msg),
+                    state: AccountSyncState::Error(format!("打开本地数据库失败：{err:#}")),
                 });
-                // 断线期间有正文下载请求直接回报失败，避免界面一直转圈。
-                fail_pending_body_cmds(&mut cmd_rx, &emitter, "当前未连接到邮件服务器");
+                tokio::select! {
+                    _ = wake.notified() => {}
+                    _ = tokio::time::sleep(jittered_duration(backoff)) => {
+                        backoff = (backoff * 2).min(config.backoff_max);
+                    }
+                }
+            }
+        }
+    };
+
+    loop {
+        match load_account_credential(&store, &config.data_dir, account_id).await {
+            CredentialLoadOutcome::Ready(ready) => {
+                let (account, credential) = *ready;
+                emitter.send(SyncEvent::AccountState {
+                    account_id,
+                    state: AccountSyncState::Syncing("正在连接…".into()),
+                });
+
+                let auth = match &credential {
+                    Credential::Password { secret } => ImapAuth::Password(secret.as_str()),
+                    Credential::OAuth2 { access_token, .. } => {
+                        ImapAuth::XOAuth2(access_token.as_str())
+                    }
+                };
+
+                let mut client = match ImapClient::connect_with_auth(
+                    &account.imap,
+                    &account.login,
+                    auth,
+                    config.io_timeout,
+                )
+                .await
+                {
+                    Ok(c) => c,
+                    Err(err) => {
+                        let msg = format!("{err:#}");
+                        log::warn!("账户 {} 连接失败：{msg}", account.email);
+                        let is_auth = imap::is_auth_failed(&err);
+                        emitter.send(SyncEvent::AccountState {
+                            account_id,
+                            state: if is_auth {
+                                AccountSyncState::AuthFailed(msg)
+                            } else {
+                                AccountSyncState::Error(msg)
+                            },
+                        });
+                        // 断线期间：只回报正文下载失败；写操作全部落盘到 pending_ops 保留，绝不静默丢弃！
+                        preserve_or_fail_offline_cmds(
+                            account_id,
+                            &store,
+                            &mut cmd_rx,
+                            &mut queued_cmds,
+                            &emitter,
+                            "当前未连接到邮件服务器",
+                        )
+                        .await;
+                        if is_auth {
+                            // 认证失败停止死循环自动重试，仅等待用户更新凭据或手动重试。
+                            wake.notified().await;
+                            backoff = config.backoff_initial;
+                        } else {
+                            let wait = jittered_duration(backoff);
+                            tokio::select! {
+                                _ = wake.notified() => {
+                                    backoff = config.backoff_initial;
+                                }
+                                _ = tokio::time::sleep(wait) => {
+                                    backoff = (backoff * 2).min(config.backoff_max);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                };
+
+                // 连接建立后不立即重置退避；记录会话开始时间，只有稳定进入 IDLE/运行超过阈值才重置。
+                let session_started = Instant::now();
+                let mut became_stable = false;
+
+                let session_result = run_connected_session(
+                    &account,
+                    &config,
+                    &store,
+                    &mut client,
+                    &mut cmd_rx,
+                    &mut queued_cmds,
+                    &wake,
+                    &emitter,
+                    &mut active_folder,
+                    session_started,
+                    &mut became_stable,
+                )
+                .await;
+
+                if became_stable || session_started.elapsed() >= config.backoff_reset_after {
+                    backoff = config.backoff_initial;
+                }
+
+                let _ = client.logout().await;
+
+                match session_result {
+                    Ok(SessionExit::ReconnectNow) => {
+                        backoff = config.backoff_initial;
+                    }
+                    Err(err) => {
+                        let msg = format!("{err:#}");
+                        log::warn!("账户 {} 同步连接中断：{msg}", account.email);
+                        emitter.send(SyncEvent::AccountState {
+                            account_id,
+                            state: AccountSyncState::Error(msg),
+                        });
+                        preserve_or_fail_offline_cmds(
+                            account_id,
+                            &store,
+                            &mut cmd_rx,
+                            &mut queued_cmds,
+                            &emitter,
+                            "与邮件服务器的连接已中断",
+                        )
+                        .await;
+                        let wait = jittered_duration(backoff);
+                        tokio::select! {
+                            _ = wake.notified() => {
+                                backoff = config.backoff_initial;
+                            }
+                            _ = tokio::time::sleep(wait) => {
+                                backoff = (backoff * 2).min(config.backoff_max);
+                            }
+                        }
+                    }
+                }
+            }
+            CredentialLoadOutcome::AuthFailed(reason) => {
+                emitter.send(SyncEvent::AccountState {
+                    account_id,
+                    state: AccountSyncState::AuthFailed(reason),
+                });
+                preserve_or_fail_offline_cmds(
+                    account_id,
+                    &store,
+                    &mut cmd_rx,
+                    &mut queued_cmds,
+                    &emitter,
+                    "账户凭据无效或已过期，请重新授权",
+                )
+                .await;
+                // 认证类失败停止自动重试，等待用户重新输入凭据/授权后通过 wake 唤醒。
+                wake.notified().await;
+                backoff = config.backoff_initial;
+            }
+            CredentialLoadOutcome::TransientError(reason) => {
+                emitter.send(SyncEvent::AccountState {
+                    account_id,
+                    state: AccountSyncState::Error(reason),
+                });
+                preserve_or_fail_offline_cmds(
+                    account_id,
+                    &store,
+                    &mut cmd_rx,
+                    &mut queued_cmds,
+                    &emitter,
+                    "暂时无法刷新认证信息",
+                )
+                .await;
+                let wait = jittered_duration(backoff);
                 tokio::select! {
                     _ = wake.notified() => {
                         backoff = config.backoff_initial;
                     }
-                    _ = tokio::time::sleep(backoff) => {
+                    _ = tokio::time::sleep(wait) => {
                         backoff = (backoff * 2).min(config.backoff_max);
                     }
-                }
-                continue;
-            }
-        };
-
-        // 连接成功，重置退避。
-        backoff = config.backoff_initial;
-
-        let session_result = run_connected_session(
-            &account,
-            &config,
-            &mut client,
-            &mut cmd_rx,
-            &wake,
-            &emitter,
-            &mut active_folder,
-        )
-        .await;
-
-        let _ = client.logout().await;
-
-        if let Err(err) = session_result {
-            let msg = err.to_string();
-            log::warn!("账户 {} 同步连接中断：{msg}", account.email);
-            emitter.send(SyncEvent::AccountState {
-                account_id,
-                state: AccountSyncState::Error(msg),
-            });
-            tokio::select! {
-                _ = wake.notified() => {
-                    backoff = config.backoff_initial;
-                }
-                _ = tokio::time::sleep(backoff) => {
-                    backoff = (backoff * 2).min(config.backoff_max);
                 }
             }
         }
     }
 }
 
+enum SessionExit {
+    ReconnectNow,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_connected_session(
     account: &Account,
     config: &SyncConfig,
+    store: &AsyncStore,
     client: &mut ImapClient,
     cmd_rx: &mut tokio_mpsc::UnboundedReceiver<AccountCmd>,
+    queued_cmds: &mut VecDeque<AccountCmd>,
     wake: &Arc<Notify>,
     emitter: &EventEmitter,
     active_folder: &mut Option<FolderId>,
-) -> Result<()> {
-    // 1. 同步文件夹与收件箱。
-    sync_folders_and_inbox(account, config, client, emitter, *active_folder).await?;
+    session_started: Instant,
+    became_stable: &mut bool,
+) -> Result<SessionExit> {
+    // 1. 先排空离线或之前尚未回写的持久化 pending_ops，确保用户操作优先于远端同步，避免旧标记覆盖本地操作。
+    absorb_channel_cmds(account.id, store, cmd_rx, queued_cmds).await?;
+    drain_pending_ops(account, config, store, client, emitter).await?;
+
+    // 2. 同步文件夹与收件箱。
+    sync_folders_and_inbox(account, config, store, client, emitter, *active_folder).await?;
 
     loop {
-        // 2. 先排空全部已到达的操作指令（按需取正文、标记/移动/删除、手动同步）。
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            handle_account_cmd(account, config, client, cmd, emitter, active_folder).await?;
+        // 3. 把通道里新到达的指令吸收进来（写操作统一先落盘 pending_ops），再依次重放与执行。
+        absorb_channel_cmds(account.id, store, cmd_rx, queued_cmds).await?;
+        drain_pending_ops(account, config, store, client, emitter).await?;
+
+        while let Some(cmd) = queued_cmds.pop_front() {
+            if matches!(cmd, AccountCmd::Reconnect) {
+                return Ok(SessionExit::ReconnectNow);
+            }
+            handle_account_cmd(account, config, store, client, cmd, emitter, active_folder).await?;
+            // 每条即时命令完成后再顺手吸收并刷一遍可能新产生的待办写操作。
+            absorb_channel_cmds(account.id, store, cmd_rx, queued_cmds).await?;
+            drain_pending_ops(account, config, store, client, emitter).await?;
         }
 
-        // 3. 空闲时进入 IDLE（优先）或定时轮询。
-        let inbox = find_inbox(&config.data_dir, account.id)?;
+        // 4. 空闲时进入 IDLE（优先）或定时轮询。
+        let inbox = find_inbox(store, account.id).await?;
         if client.supports_idle()
             && let Some(inbox_folder) = &inbox
         {
             let sel = client.select_folder(&inbox_folder.path).await?;
-            // 若在执行其他指令（如 APPEND / FETCH / 切换文件夹）期间收件箱已有新邮件或状态变化，
-            // Dovecot 等服务器在 SELECT 已回报最新 EXISTS 后不会在随后的 IDLE 里重推该事件，
-            // 因此进入 IDLE 前必须先核对 SELECT 状态并立即同步。
-            if inbox_has_remote_changes(&config.data_dir, inbox_folder, sel)? {
-                sync_single_folder(account, config, client, inbox_folder, emitter, true).await?;
+            if inbox_has_remote_changes(store, inbox_folder, sel).await? {
+                sync_single_folder(account, config, store, client, inbox_folder, emitter, true)
+                    .await?;
                 continue;
             }
             emitter.send(SyncEvent::AccountState {
                 account_id: account.id,
                 state: AccountSyncState::Listening,
             });
+            if session_started.elapsed() >= config.backoff_reset_after {
+                *became_stable = true;
+            }
             match client.idle(config.idle_renew, wake).await? {
                 IdleOutcome::ServerEvent => {
-                    sync_single_folder(account, config, client, inbox_folder, emitter, true)
+                    *became_stable = true;
+                    sync_single_folder(account, config, store, client, inbox_folder, emitter, true)
                         .await?;
                 }
                 IdleOutcome::Interrupted => {
-                    // 下轮 loop 立刻处理新指令。
+                    if session_started.elapsed() >= config.backoff_reset_after {
+                        *became_stable = true;
+                    }
                 }
                 IdleOutcome::TimedOut => {
-                    sync_single_folder(account, config, client, inbox_folder, emitter, true)
+                    *became_stable = true;
+                    sync_single_folder(account, config, store, client, inbox_folder, emitter, true)
                         .await?;
+                    check_other_folders_status(account, store, client, emitter, *active_folder)
+                        .await;
                 }
                 IdleOutcome::Disconnected => {
-                    return Err(anyhow!("IMAP IDLE 连接已断开"));
+                    let reason = client
+                        .last_bye_reason()
+                        .map(|r| format!("IMAP IDLE 连接已断开：{r}"))
+                        .unwrap_or_else(|| "IMAP IDLE 连接已断开".into());
+                    return Err(anyhow!(reason));
                 }
             }
         } else {
@@ -685,21 +974,510 @@ async fn run_connected_session(
                 account_id: account.id,
                 state: AccountSyncState::Idle,
             });
+            if session_started.elapsed() >= config.backoff_reset_after {
+                *became_stable = true;
+            }
             let timed_out = tokio::select! {
                 _ = wake.notified() => false,
                 _ = tokio::time::sleep(config.poll_interval) => true,
             };
             if timed_out {
+                *became_stable = true;
                 client.noop().await?;
-                sync_folders_and_inbox(account, config, client, emitter, *active_folder).await?;
+                sync_folders_and_inbox(account, config, store, client, emitter, *active_folder)
+                    .await?;
             }
         }
     }
 }
 
+/// 将通道里到达的指令归类吸收：
+/// - 写操作（SetSeen/SetFlagged/SetAnswered/Move/Delete/AppendSent）立刻持久化到 `pending_ops`；
+/// - 读/同步指令推入内存 `queued_cmds`，确保任何单条失败或断线都不会静默丢弃指令。
+async fn absorb_channel_cmds(
+    account_id: AccountId,
+    store: &AsyncStore,
+    cmd_rx: &mut tokio_mpsc::UnboundedReceiver<AccountCmd>,
+    queued_cmds: &mut VecDeque<AccountCmd>,
+) -> Result<()> {
+    while let Ok(cmd) = cmd_rx.try_recv() {
+        match cmd {
+            AccountCmd::FlushPendingOps => {}
+            AccountCmd::SetSeen {
+                folder_id,
+                uid,
+                seen,
+            } => {
+                let kind = PendingOpKind::SetSeen {
+                    folder_id,
+                    uid,
+                    uidvalidity: None,
+                    seen,
+                    prev_seen: !seen,
+                };
+                store
+                    .run(move |s| s.enqueue_remote_op(account_id, None, &kind).map(|_| ()))
+                    .await?;
+            }
+            AccountCmd::SetFlagged {
+                folder_id,
+                uid,
+                flagged,
+            } => {
+                let kind = PendingOpKind::SetFlagged {
+                    folder_id,
+                    uid,
+                    uidvalidity: None,
+                    flagged,
+                    prev_flagged: !flagged,
+                };
+                store
+                    .run(move |s| s.enqueue_remote_op(account_id, None, &kind).map(|_| ()))
+                    .await?;
+            }
+            AccountCmd::SetAnswered {
+                folder_id,
+                uid,
+                answered,
+            } => {
+                let kind = PendingOpKind::SetAnswered {
+                    folder_id,
+                    uid,
+                    uidvalidity: None,
+                    answered,
+                    prev_answered: !answered,
+                };
+                store
+                    .run(move |s| s.enqueue_remote_op(account_id, None, &kind).map(|_| ()))
+                    .await?;
+            }
+            AccountCmd::MoveMessage {
+                from_folder_id,
+                to_folder_id,
+                uid,
+            } => {
+                let kind = PendingOpKind::Move {
+                    from_folder_id,
+                    dest_folder_id: to_folder_id,
+                    uid,
+                    uidvalidity: None,
+                };
+                store
+                    .run(move |s| s.enqueue_remote_op(account_id, None, &kind).map(|_| ()))
+                    .await?;
+            }
+            AccountCmd::DeleteMessage { folder_id, uid } => {
+                let trash_id = find_role(store, account_id, FolderRole::Trash)
+                    .await?
+                    .filter(|t| t.id != folder_id)
+                    .map(|t| t.id);
+                let kind = PendingOpKind::Delete {
+                    folder_id,
+                    dest_trash_id: trash_id,
+                    uid,
+                    uidvalidity: None,
+                };
+                store
+                    .run(move |s| s.enqueue_remote_op(account_id, None, &kind).map(|_| ()))
+                    .await?;
+            }
+            AccountCmd::AppendSent { raw_rfc5322 } => {
+                let msg_id_hdr = mime::parse_headers(&raw_rfc5322).message_id;
+                let kind = PendingOpKind::AppendSent {
+                    raw_rfc5322,
+                    message_id_hdr: msg_id_hdr,
+                };
+                store
+                    .run(move |s| s.enqueue_remote_op(account_id, None, &kind).map(|_| ()))
+                    .await?;
+            }
+            other => queued_cmds.push_back(other),
+        }
+    }
+    Ok(())
+}
+
+/// 断线或连接失败时处理通道中积压的指令：
+/// - `FetchBody` 立即回报失败（避免界面转圈卡住）；
+/// - `SearchRemote` 立即回报失败；
+/// - 所有写操作持久化写入 `pending_ops`，重连后自动重放；
+/// - `SyncAll` / `SyncFolder` 等保留到重连后执行。
+async fn preserve_or_fail_offline_cmds(
+    account_id: AccountId,
+    store: &AsyncStore,
+    cmd_rx: &mut tokio_mpsc::UnboundedReceiver<AccountCmd>,
+    queued_cmds: &mut VecDeque<AccountCmd>,
+    emitter: &EventEmitter,
+    reason: &str,
+) {
+    let _ = absorb_channel_cmds(account_id, store, cmd_rx, queued_cmds).await;
+    let mut kept = VecDeque::new();
+    while let Some(cmd) = queued_cmds.pop_front() {
+        match cmd {
+            AccountCmd::FetchBody { message_id, .. } => {
+                emitter.send(SyncEvent::BodyFailed {
+                    message_id,
+                    error: reason.to_owned(),
+                });
+            }
+            AccountCmd::SearchRemote {
+                folder_id, query, ..
+            } => {
+                emitter.send(SyncEvent::RemoteSearchDone {
+                    account_id,
+                    folder_id,
+                    query,
+                    matched: 0,
+                    matched_ids: Vec::new(),
+                    error: Some(reason.to_owned()),
+                });
+            }
+            other => kept.push_back(other),
+        }
+    }
+    *queued_cmds = kept;
+}
+
+/// 按入队顺序重放持久化在 `pending_ops` 里的全部远端写操作。
+///
+/// - 网络断线/超时/BYE：保留 `pending_ops` 记录，返回 `Err` 触发重连；
+/// - 服务器明确返回 `NO`/`BAD` 或 `UIDVALIDITY` 失配：**不拆断连接**，回滚本地修改并通知界面。
+async fn drain_pending_ops(
+    account: &Account,
+    config: &SyncConfig,
+    store: &AsyncStore,
+    client: &mut ImapClient,
+    emitter: &EventEmitter,
+) -> Result<()> {
+    let account_id = account.id;
+    let ops = store.run(move |s| s.list_pending_ops(account_id)).await?;
+    for op in ops {
+        match execute_single_pending_op(account, config, store, client, emitter, &op).await {
+            Ok(()) => {}
+            Err(OpOutcome::PermanentReject(reason)) => {
+                log::warn!(
+                    "账户 {} 回写操作 #{} 被拒绝，回滚本地：{reason}",
+                    account.email,
+                    op.id
+                );
+                let op_id = op.id;
+                let affected = store
+                    .run(move |s| s.rollback_pending_op(op_id))
+                    .await
+                    .unwrap_or(None);
+                emitter.send(SyncEvent::OperationFailed {
+                    account_id: account.id,
+                    folder_id: affected,
+                    message: reason,
+                });
+                if let Some(fid) = affected {
+                    emitter.send(SyncEvent::MessagesUpdated {
+                        account_id: account.id,
+                        folder_id: fid,
+                    });
+                }
+            }
+            Err(OpOutcome::TransportError(err)) => {
+                // 保留 pending_ops 行，等待重连后重放。
+                return Err(err);
+            }
+        }
+    }
+    Ok(())
+}
+
+enum OpOutcome {
+    PermanentReject(String),
+    TransportError(anyhow::Error),
+}
+
+fn classify_imap_err(err: anyhow::Error) -> OpOutcome {
+    if imap::is_command_rejected(&err) {
+        OpOutcome::PermanentReject(format!("{err:#}"))
+    } else {
+        OpOutcome::TransportError(err)
+    }
+}
+
+async fn select_and_verify_uidvalidity(
+    client: &mut ImapClient,
+    folder_path: &str,
+    expected_uv: Option<u32>,
+) -> std::result::Result<(), OpOutcome> {
+    let sel = client
+        .select_folder(folder_path)
+        .await
+        .map_err(classify_imap_err)?;
+    if let (Some(exp), Some(actual)) = (expected_uv, sel.uidvalidity)
+        && exp != actual
+    {
+        return Err(OpOutcome::PermanentReject(format!(
+            "文件夹「{folder_path}」的 UIDVALIDITY 已变更（本地 {exp} ≠ 远端 {actual}），取消旧操作并回滚"
+        )));
+    }
+    Ok(())
+}
+
+async fn execute_single_pending_op(
+    account: &Account,
+    config: &SyncConfig,
+    store: &AsyncStore,
+    client: &mut ImapClient,
+    emitter: &EventEmitter,
+    op: &PendingOp,
+) -> std::result::Result<(), OpOutcome> {
+    let op_id = op.id;
+    match &op.kind {
+        PendingOpKind::SetSeen {
+            folder_id,
+            uid,
+            uidvalidity,
+            seen,
+            ..
+        } => {
+            let Some(folder) = load_folder(store, *folder_id)
+                .await
+                .map_err(OpOutcome::TransportError)?
+            else {
+                let _ = store.run(move |s| s.complete_pending_op(op_id)).await;
+                return Ok(());
+            };
+            select_and_verify_uidvalidity(client, &folder.path, *uidvalidity).await?;
+            client
+                .store_flag(*uid, r"\Seen", *seen)
+                .await
+                .map_err(classify_imap_err)?;
+            store
+                .run(move |s| s.complete_pending_op(op_id))
+                .await
+                .map_err(OpOutcome::TransportError)?;
+        }
+        PendingOpKind::SetFlagged {
+            folder_id,
+            uid,
+            uidvalidity,
+            flagged,
+            ..
+        } => {
+            let Some(folder) = load_folder(store, *folder_id)
+                .await
+                .map_err(OpOutcome::TransportError)?
+            else {
+                let _ = store.run(move |s| s.complete_pending_op(op_id)).await;
+                return Ok(());
+            };
+            select_and_verify_uidvalidity(client, &folder.path, *uidvalidity).await?;
+            client
+                .store_flag(*uid, r"\Flagged", *flagged)
+                .await
+                .map_err(classify_imap_err)?;
+            store
+                .run(move |s| s.complete_pending_op(op_id))
+                .await
+                .map_err(OpOutcome::TransportError)?;
+        }
+        PendingOpKind::SetAnswered {
+            folder_id,
+            uid,
+            uidvalidity,
+            answered,
+            ..
+        } => {
+            let Some(folder) = load_folder(store, *folder_id)
+                .await
+                .map_err(OpOutcome::TransportError)?
+            else {
+                let _ = store.run(move |s| s.complete_pending_op(op_id)).await;
+                return Ok(());
+            };
+            select_and_verify_uidvalidity(client, &folder.path, *uidvalidity).await?;
+            client
+                .store_flag(*uid, r"\Answered", *answered)
+                .await
+                .map_err(classify_imap_err)?;
+            store
+                .run(move |s| s.complete_pending_op(op_id))
+                .await
+                .map_err(OpOutcome::TransportError)?;
+        }
+        PendingOpKind::Move {
+            from_folder_id,
+            dest_folder_id,
+            uid,
+            uidvalidity,
+        } => {
+            let (Some(from), Some(to)) = (
+                load_folder(store, *from_folder_id)
+                    .await
+                    .map_err(OpOutcome::TransportError)?,
+                load_folder(store, *dest_folder_id)
+                    .await
+                    .map_err(OpOutcome::TransportError)?,
+            ) else {
+                let _ = store.run(move |s| s.complete_pending_op(op_id)).await;
+                return Ok(());
+            };
+            select_and_verify_uidvalidity(client, &from.path, *uidvalidity).await?;
+            let copyuid = client
+                .move_uid(*uid, &to.path)
+                .await
+                .map_err(classify_imap_err)?;
+            if let Some((dest_uv, dest_uid)) = copyuid {
+                let mid = op.message_id;
+                let dest_fid = to.id;
+                store
+                    .run(move |s| {
+                        s.bind_remote_uid_and_complete_op(op_id, mid, dest_fid, dest_uid, dest_uv)
+                    })
+                    .await
+                    .map_err(OpOutcome::TransportError)?;
+                emitter.send(SyncEvent::MessagesUpdated {
+                    account_id: account.id,
+                    folder_id: to.id,
+                });
+            } else {
+                store
+                    .run(move |s| s.complete_pending_op(op_id))
+                    .await
+                    .map_err(OpOutcome::TransportError)?;
+                // 无 COPYUID 时同步目标文件夹，通过 Message-ID 就地升级占位行。
+                let _ =
+                    sync_single_folder(account, config, store, client, &to, emitter, false).await;
+            }
+        }
+        PendingOpKind::Delete {
+            folder_id,
+            dest_trash_id,
+            uid,
+            uidvalidity,
+        } => {
+            let Some(from) = load_folder(store, *folder_id)
+                .await
+                .map_err(OpOutcome::TransportError)?
+            else {
+                let _ = store.run(move |s| s.complete_pending_op(op_id)).await;
+                return Ok(());
+            };
+            select_and_verify_uidvalidity(client, &from.path, *uidvalidity).await?;
+            let target_trash = match dest_trash_id {
+                Some(tid) => load_folder(store, *tid)
+                    .await
+                    .map_err(OpOutcome::TransportError)?,
+                None => None,
+            };
+            match target_trash {
+                Some(trash) if trash.id != from.id => {
+                    let copyuid = client
+                        .move_uid(*uid, &trash.path)
+                        .await
+                        .map_err(classify_imap_err)?;
+                    if let Some((dest_uv, dest_uid)) = copyuid {
+                        let mid = op.message_id;
+                        let trash_fid = trash.id;
+                        store
+                            .run(move |s| {
+                                s.bind_remote_uid_and_complete_op(
+                                    op_id, mid, trash_fid, dest_uid, dest_uv,
+                                )
+                            })
+                            .await
+                            .map_err(OpOutcome::TransportError)?;
+                        emitter.send(SyncEvent::MessagesUpdated {
+                            account_id: account.id,
+                            folder_id: trash.id,
+                        });
+                    } else {
+                        store
+                            .run(move |s| s.complete_pending_op(op_id))
+                            .await
+                            .map_err(OpOutcome::TransportError)?;
+                    }
+                }
+                _ => {
+                    client.delete_uid(*uid).await.map_err(classify_imap_err)?;
+                    store
+                        .run(move |s| s.complete_pending_op(op_id))
+                        .await
+                        .map_err(OpOutcome::TransportError)?;
+                }
+            }
+        }
+        PendingOpKind::AppendSent {
+            raw_rfc5322,
+            message_id_hdr,
+        } => {
+            let Some(sent) = find_role(store, account.id, FolderRole::Sent)
+                .await
+                .map_err(OpOutcome::TransportError)?
+            else {
+                let _ = store.run(move |s| s.complete_pending_op(op_id)).await;
+                return Ok(());
+            };
+
+            let mut already_exists_remotely = provider_auto_saves_sent(&account.imap.host);
+            if !already_exists_remotely
+                && let Some(mid) = message_id_hdr.as_deref().filter(|s| !s.is_empty())
+            {
+                // 通用协议级防重复：APPEND 前按 Message-ID 查远端“已发送”，避免任何服务商自动保存导致出现两份。
+                if client.select_folder(&sent.path).await.is_ok()
+                    && let Ok(found) = client.uid_search_header_message_id(mid).await
+                    && !found.is_empty()
+                {
+                    already_exists_remotely = true;
+                }
+            }
+
+            if !already_exists_remotely {
+                let appenduid = client
+                    .append(&sent.path, &[r"\Seen"], raw_rfc5322)
+                    .await
+                    .map_err(classify_imap_err)?;
+                if let Some((dest_uv, dest_uid)) = appenduid {
+                    let mid = op.message_id;
+                    let sent_fid = sent.id;
+                    store
+                        .run(move |s| {
+                            s.bind_remote_uid_and_complete_op(
+                                op_id, mid, sent_fid, dest_uid, dest_uv,
+                            )
+                        })
+                        .await
+                        .map_err(OpOutcome::TransportError)?;
+                } else {
+                    store
+                        .run(move |s| s.complete_pending_op(op_id))
+                        .await
+                        .map_err(OpOutcome::TransportError)?;
+                }
+            } else {
+                store
+                    .run(move |s| s.complete_pending_op(op_id))
+                    .await
+                    .map_err(OpOutcome::TransportError)?;
+            }
+            let _ = sync_single_folder(account, config, store, client, &sent, emitter, false).await;
+        }
+    }
+    Ok(())
+}
+
+/// 识别 SMTP 发信后服务端会自动在“已发送”文件夹留档的主流邮箱服务商。
+fn provider_auto_saves_sent(imap_host: &str) -> bool {
+    let host = imap_host.trim().to_ascii_lowercase();
+    host.ends_with("gmail.com")
+        || host.ends_with("googlemail.com")
+        || host.ends_with("office365.com")
+        || host.ends_with("outlook.com")
+        || host.ends_with("hotmail.com")
+        || host.ends_with("live.com")
+        || host.ends_with("qq.com")
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_account_cmd(
     account: &Account,
     config: &SyncConfig,
+    store: &AsyncStore,
     client: &mut ImapClient,
     cmd: AccountCmd,
     emitter: &EventEmitter,
@@ -707,11 +1485,11 @@ async fn handle_account_cmd(
 ) -> Result<()> {
     match cmd {
         AccountCmd::SyncAll => {
-            sync_folders_and_inbox(account, config, client, emitter, *active_folder).await?;
+            sync_folders_and_inbox(account, config, store, client, emitter, *active_folder).await?;
         }
         AccountCmd::SyncFolder(folder_id) => {
             *active_folder = Some(folder_id);
-            if let Some(folder) = load_folder(&config.data_dir, folder_id)?
+            if let Some(folder) = load_folder(store, folder_id).await?
                 && folder.selectable
             {
                 emitter.send(SyncEvent::AccountState {
@@ -722,7 +1500,93 @@ async fn handle_account_cmd(
                     )),
                 });
                 let notify = folder.role == FolderRole::Inbox;
-                sync_single_folder(account, config, client, &folder, emitter, notify).await?;
+                if let Err(err) =
+                    sync_single_folder(account, config, store, client, &folder, emitter, notify)
+                        .await
+                {
+                    if imap::is_command_rejected(&err) {
+                        log::warn!("同步文件夹 {} 被拒绝：{err:#}", folder.path);
+                    } else {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        AccountCmd::LoadOlder { folder_id, limit } => {
+            if let Some(folder) = load_folder(store, folder_id).await?
+                && folder.selectable
+            {
+                match load_older_messages(account, store, client, &folder, limit).await {
+                    Ok((added, has_more)) => {
+                        if added > 0 {
+                            emitter.send(SyncEvent::MessagesUpdated {
+                                account_id: account.id,
+                                folder_id,
+                            });
+                        }
+                        emitter.send(SyncEvent::OlderLoaded {
+                            account_id: account.id,
+                            folder_id,
+                            added,
+                            has_more,
+                        });
+                    }
+                    Err(err) if imap::is_command_rejected(&err) => {
+                        emitter.send(SyncEvent::OlderLoaded {
+                            account_id: account.id,
+                            folder_id,
+                            added: 0,
+                            has_more: false,
+                        });
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        AccountCmd::SearchRemote { folder_id, query } => {
+            if let Some(folder) = load_folder(store, folder_id).await?
+                && folder.selectable
+            {
+                match search_remote_folder(account, store, client, &folder, &query).await {
+                    Ok(matched_ids) => {
+                        let matched = matched_ids.len();
+                        if matched > 0 {
+                            emitter.send(SyncEvent::MessagesUpdated {
+                                account_id: account.id,
+                                folder_id,
+                            });
+                        }
+                        emitter.send(SyncEvent::RemoteSearchDone {
+                            account_id: account.id,
+                            folder_id,
+                            query,
+                            matched,
+                            matched_ids,
+                            error: None,
+                        });
+                    }
+                    Err(err) if imap::is_command_rejected(&err) => {
+                        emitter.send(SyncEvent::RemoteSearchDone {
+                            account_id: account.id,
+                            folder_id,
+                            query,
+                            matched: 0,
+                            matched_ids: Vec::new(),
+                            error: Some(format!("{err:#}")),
+                        });
+                    }
+                    Err(err) => {
+                        emitter.send(SyncEvent::RemoteSearchDone {
+                            account_id: account.id,
+                            folder_id,
+                            query,
+                            matched: 0,
+                            matched_ids: Vec::new(),
+                            error: Some(format!("{err:#}")),
+                        });
+                        return Err(err);
+                    }
+                }
             }
         }
         AccountCmd::FetchBody {
@@ -730,14 +1594,15 @@ async fn handle_account_cmd(
             message_id,
             uid,
         } => {
-            let already = open_store(&config.data_dir)
-                .and_then(|s| s.has_body(message_id))
+            let already = store
+                .run(move |s| s.has_body(message_id))
+                .await
                 .unwrap_or(false);
             if already {
                 emitter.send(SyncEvent::BodyReady { message_id });
                 return Ok(());
             }
-            let Some(folder) = load_folder(&config.data_dir, folder_id)? else {
+            let Some(folder) = load_folder(store, folder_id).await? else {
                 emitter.send(SyncEvent::BodyFailed {
                     message_id,
                     error: "本地未找到所属文件夹".into(),
@@ -747,19 +1612,36 @@ async fn handle_account_cmd(
             if let Err(err) = client.select_folder(&folder.path).await {
                 emitter.send(SyncEvent::BodyFailed {
                     message_id,
-                    error: err.to_string(),
+                    error: format!("{err:#}"),
                 });
+                if imap::is_command_rejected(&err) {
+                    return Ok(());
+                }
                 return Err(err);
             }
             match client.fetch_body(uid).await {
                 Ok(Some((raw, _flags))) => {
-                    let (_, body, attachments, preview) = mime::parse_message_full(&raw);
-                    let mut store = open_store(&config.data_dir)?;
-                    store.save_body(message_id, &body)?;
-                    store.save_attachments(message_id, &attachments)?;
-                    store.update_preview(message_id, &preview)?;
-                    // 不在此处用 BODY.PEEK 返回的 FLAGS 覆盖本地标记：点击未读邮件时界面会乐观标记已读，
-                    // 标记同步统一由 SetSeen/SetFlagged 回写与文件夹增量同步负责，避免覆盖竞态。
+                    // MIME 解析与完整单事务写库全部在 blocking 线程池完成，不阻塞异步 worker。
+                    let parsed =
+                        tokio::task::spawn_blocking(move || mime::parse_message_full(&raw))
+                            .await
+                            .map_err(|e| anyhow!("解析邮件正文任务异常：{e}"))?;
+                    let (headers, body, attachments, preview) = parsed;
+                    let aligned = headers
+                        .from
+                        .as_ref()
+                        .map(|a| verify_sender_auth(&headers.auth_results, &a.email));
+                    store
+                        .run(move |s| {
+                            s.save_message_content(
+                                message_id,
+                                &body,
+                                &attachments,
+                                &preview,
+                                aligned,
+                            )
+                        })
+                        .await?;
                     emitter.send(SyncEvent::BodyReady { message_id });
                     emitter.send(SyncEvent::MessagesUpdated {
                         account_id: account.id,
@@ -775,89 +1657,23 @@ async fn handle_account_cmd(
                 Err(err) => {
                     emitter.send(SyncEvent::BodyFailed {
                         message_id,
-                        error: err.to_string(),
+                        error: format!("{err:#}"),
                     });
+                    if imap::is_command_rejected(&err) {
+                        return Ok(());
+                    }
                     return Err(err);
                 }
             }
         }
-        AccountCmd::SetSeen {
-            folder_id,
-            uid,
-            seen,
-        } => {
-            if let Some(folder) = load_folder(&config.data_dir, folder_id)? {
-                client.select_folder(&folder.path).await?;
-                client.store_flag(uid, r"\Seen", seen).await?;
-            }
-        }
-        AccountCmd::SetFlagged {
-            folder_id,
-            uid,
-            flagged,
-        } => {
-            if let Some(folder) = load_folder(&config.data_dir, folder_id)? {
-                client.select_folder(&folder.path).await?;
-                client.store_flag(uid, r"\Flagged", flagged).await?;
-            }
-        }
-        AccountCmd::SetAnswered {
-            folder_id,
-            uid,
-            answered,
-        } => {
-            if let Some(folder) = load_folder(&config.data_dir, folder_id)? {
-                client.select_folder(&folder.path).await?;
-                client.store_flag(uid, r"\Answered", answered).await?;
-            }
-        }
-        AccountCmd::AppendSent { raw_rfc5322 } => {
-            if let Some(sent) = find_role(&config.data_dir, account.id, FolderRole::Sent)? {
-                // Gmail 的 SMTP 发信会自动在 [Gmail]/Sent Mail 留档，避免重复 APPEND。
-                let auto_saved_by_provider = account
-                    .imap
-                    .host
-                    .trim()
-                    .to_ascii_lowercase()
-                    .ends_with("gmail.com");
-                if !auto_saved_by_provider
-                    && let Err(err) = client.append(&sent.path, &[r"\Seen"], &raw_rfc5322).await
-                {
-                    log::warn!("IMAP APPEND 保存已发送邮件失败：{err}");
-                    return Ok(());
-                }
-                let _ = sync_single_folder(account, config, client, &sent, emitter, false).await;
-            }
-        }
-        AccountCmd::MoveMessage {
-            from_folder_id,
-            to_folder_id,
-            uid,
-        } => {
-            if let (Some(from), Some(to)) = (
-                load_folder(&config.data_dir, from_folder_id)?,
-                load_folder(&config.data_dir, to_folder_id)?,
-            ) {
-                client.select_folder(&from.path).await?;
-                client.move_uid(uid, &to.path).await?;
-                // 同步目标文件夹以拿回服务器分配的新 UID。
-                sync_single_folder(account, config, client, &to, emitter, false).await?;
-            }
-        }
-        AccountCmd::DeleteMessage { folder_id, uid } => {
-            if let Some(folder) = load_folder(&config.data_dir, folder_id)? {
-                client.select_folder(&folder.path).await?;
-                let trash = find_role(&config.data_dir, account.id, FolderRole::Trash)?;
-                match trash {
-                    Some(t) if t.id != folder.id => {
-                        client.move_uid(uid, &t.path).await?;
-                    }
-                    _ => {
-                        client.delete_uid(uid).await?;
-                    }
-                }
-            }
-        }
+        AccountCmd::Reconnect
+        | AccountCmd::FlushPendingOps
+        | AccountCmd::SetSeen { .. }
+        | AccountCmd::SetFlagged { .. }
+        | AccountCmd::SetAnswered { .. }
+        | AccountCmd::AppendSent { .. }
+        | AccountCmd::MoveMessage { .. }
+        | AccountCmd::DeleteMessage { .. } => {}
     }
     Ok(())
 }
@@ -865,6 +1681,7 @@ async fn handle_account_cmd(
 async fn sync_folders_and_inbox(
     account: &Account,
     config: &SyncConfig,
+    store: &AsyncStore,
     client: &mut ImapClient,
     emitter: &EventEmitter,
     active_folder: Option<FolderId>,
@@ -874,10 +1691,10 @@ async fn sync_folders_and_inbox(
         state: AccountSyncState::Syncing("正在同步文件夹…".into()),
     });
     let remote_folders = client.list_folders().await?;
-    let folders = {
-        let mut store = open_store(&config.data_dir)?;
-        store.reconcile_folders(account.id, &remote_folders)?
-    };
+    let account_id = account.id;
+    let folders = store
+        .run(move |s| s.reconcile_folders(account_id, &remote_folders))
+        .await?;
     emitter.send(SyncEvent::FoldersUpdated {
         account_id: account.id,
     });
@@ -890,7 +1707,7 @@ async fn sync_folders_and_inbox(
             account_id: account.id,
             state: AccountSyncState::Syncing("正在同步收件箱…".into()),
         });
-        sync_single_folder(account, config, client, inbox, emitter, true).await?;
+        sync_single_folder(account, config, store, client, inbox, emitter, true).await?;
     }
 
     if let Some(active_id) = active_folder
@@ -902,35 +1719,99 @@ async fn sync_folders_and_inbox(
             account_id: account.id,
             state: AccountSyncState::Syncing(format!("正在同步 {}…", folder.display_name())),
         });
-        sync_single_folder(account, config, client, folder, emitter, false).await?;
+        sync_single_folder(account, config, store, client, folder, emitter, false).await?;
     }
+
+    check_other_folders_status(account, store, client, emitter, active_folder).await;
     Ok(())
+}
+
+/// 用轻量 IMAP `STATUS` 检查收件箱以外其他文件夹的未读数与总数变化（如自定义过滤文件夹新信）。
+async fn check_other_folders_status(
+    account: &Account,
+    store: &AsyncStore,
+    client: &mut ImapClient,
+    emitter: &EventEmitter,
+    active_folder: Option<FolderId>,
+) {
+    let account_id = account.id;
+    let Ok(folders) = store.run(move |s| s.folders_of(account_id)).await else {
+        return;
+    };
+    let mut any_changed = false;
+    for folder in folders
+        .into_iter()
+        .filter(|f| {
+            f.selectable
+                && f.role != FolderRole::Inbox
+                && f.role != FolderRole::Trash
+                && f.role != FolderRole::Drafts
+                && Some(f.id) != active_folder
+        })
+        .take(20)
+    {
+        match client.folder_status(&folder.path).await {
+            Ok(status) => {
+                let fid = folder.id;
+                let state = store
+                    .run(move |s| s.folder_sync_state(fid))
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                // 仅在文件夹尚未同步过或远端 UIDNEXT 发生变化时刷新远端未读计数。
+                if (state.uidvalidity.is_none() || state.uidnext != status.uidnext)
+                    && let Ok(true) = store
+                        .run(move |s| {
+                            s.update_folder_remote_counts(fid, status.messages, status.unseen)
+                        })
+                        .await
+                {
+                    any_changed = true;
+                }
+            }
+            Err(err) => {
+                log::debug!("查询文件夹 {} STATUS 失败（忽略）：{err:#}", folder.path);
+                if !imap::is_command_rejected(&err) {
+                    break;
+                }
+            }
+        }
+    }
+    if any_changed {
+        emitter.send(SyncEvent::FoldersUpdated {
+            account_id: account.id,
+        });
+    }
 }
 
 async fn sync_single_folder(
     account: &Account,
     config: &SyncConfig,
+    store: &AsyncStore,
     client: &mut ImapClient,
     folder: &Folder,
     emitter: &EventEmitter,
     notify_new: bool,
 ) -> Result<()> {
     let selected = client.select_folder(&folder.path).await?;
-    let prev = open_store(&config.data_dir)?
-        .folder_sync_state(folder.id)?
-        .unwrap_or_default();
-    let invalidated = open_store(&config.data_dir)?.update_folder_sync_state(
-        folder.id,
-        selected.uidvalidity,
-        selected.uidnext,
-    )?;
+    let fid = folder.id;
+    let (prev, invalidated) = store
+        .run(move |s| {
+            let prev = s.folder_sync_state(fid)?.unwrap_or_default();
+            let inv = s.update_folder_sync_state(fid, selected.uidvalidity, selected.uidnext)?;
+            Ok((prev, inv))
+        })
+        .await?;
 
     let is_initial = prev.uidvalidity.is_none() || invalidated;
     let mut updated_any = invalidated;
     let mut new_unseen_ids = Vec::new();
 
     if selected.exists == 0 {
-        let removed = open_store(&config.data_dir)?.prune_missing_uids(folder.id, 1, None, &[])?;
+        let removed = store
+            .run(move |s| s.prune_missing_uids(fid, 1, None, &[]))
+            .await?;
         if removed > 0 || updated_any {
             emitter.send(SyncEvent::MessagesUpdated {
                 account_id: account.id,
@@ -942,54 +1823,84 @@ async fn sync_single_folder(
 
     let local_max_uid = if invalidated { 0 } else { prev.max_uid };
 
-    if local_max_uid == 0 {
-        // 首次同步：取全部 UID 后仅拉最近 N 封，避免超大邮箱首登超时。
-        let all_uids = client.uid_search_all().await?;
-        let slice = if all_uids.len() > config.initial_fetch_limit {
-            &all_uids[all_uids.len() - config.initial_fetch_limit..]
-        } else {
-            &all_uids[..]
-        };
-        if !slice.is_empty() {
-            let uid_set = format!("{}:{}", slice[0], slice[slice.len() - 1]);
-            let headers = client.fetch_headers(&uid_set).await?;
-            let mut store = open_store(&config.data_dir)?;
-            for item in headers {
-                let summary = fetched_to_summary(account.id, folder.id, item);
-                store.upsert_message(&summary, selected.uidvalidity)?;
-                updated_any = true;
+    if is_initial || local_max_uid == 0 {
+        // 首次同步：优先按序列号范围直接 `FETCH <start>:<exists>` 取最近 N 封，避免对 5 万封大邮箱发 `UID SEARCH ALL`；
+        // 若服务器拒绝序列号 FETCH 或无结果，优雅回退 `UID SEARCH ALL`。
+        let limit = config.initial_fetch_limit.max(1) as u32;
+        let seq_start = selected.exists.saturating_sub(limit - 1).max(1);
+        let seq_range = format!("{seq_start}:{}", selected.exists);
+        let headers = match client.fetch_headers_by_seq(&seq_range).await {
+            Ok(list) if !list.is_empty() => list,
+            Ok(_) | Err(_) => {
+                let all_uids = client.uid_search_all().await?;
+                let slice = if all_uids.len() > config.initial_fetch_limit {
+                    &all_uids[all_uids.len() - config.initial_fetch_limit..]
+                } else {
+                    &all_uids[..]
+                };
+                if slice.is_empty() {
+                    Vec::new()
+                } else {
+                    let uid_set = format!("{}:{}", slice[0], slice[slice.len() - 1]);
+                    client.fetch_headers(&uid_set).await?
+                }
             }
+        };
+        if !headers.is_empty() {
+            let summaries: Vec<MessageSummary> = headers
+                .into_iter()
+                .map(|item| fetched_to_summary(account.id, folder.id, item))
+                .collect();
+            let uv = selected.uidvalidity;
+            store
+                .run(move |s| s.upsert_messages_batch(&summaries, uv))
+                .await?;
+            updated_any = true;
         }
     } else {
         // 增量拉取新邮件：UID > local_max_uid。
         let range = format!("{}:*", local_max_uid.saturating_add(1));
         let headers = client.fetch_headers(&range).await?;
-        {
-            let mut store = open_store(&config.data_dir)?;
-            for item in headers {
-                // RFC 3501 `N:*` 在无新邮件时会把最后一封（UID == local_max_uid）回传一次，过滤掉。
-                if item.uid <= local_max_uid {
-                    continue;
-                }
-                let unseen = !item.flags.seen;
-                let summary = fetched_to_summary(account.id, folder.id, item);
-                let id = store.upsert_message(&summary, selected.uidvalidity)?;
-                updated_any = true;
-                if notify_new && !is_initial && unseen {
-                    new_unseen_ids.push(id);
+        let mut new_summaries = Vec::new();
+        let mut unseen_flags = Vec::new();
+        for item in headers {
+            // RFC 3501 `N:*` 在无新邮件时会把最后一封（UID == local_max_uid）回传一次，过滤掉。
+            if item.uid <= local_max_uid {
+                continue;
+            }
+            unseen_flags.push(!item.flags.seen);
+            new_summaries.push(fetched_to_summary(account.id, folder.id, item));
+        }
+        if !new_summaries.is_empty() {
+            let uv = selected.uidvalidity;
+            let saved = store
+                .run(move |s| s.upsert_messages_batch(&new_summaries, uv))
+                .await?;
+            updated_any = true;
+            if notify_new && !is_initial {
+                for ((id, is_new), unseen) in saved.into_iter().zip(unseen_flags) {
+                    if is_new && unseen {
+                        new_unseen_ids.push(id);
+                    }
                 }
             }
         }
 
-        // 同步现有邮件的已读/星标变化以及他端删除。
-        let existing_range = format!("1:{local_max_uid}");
+        // 只同步本地缓存窗口 `[min_uid, local_max_uid]` 的标记与远端删除，
+        // 避免大邮箱每次全量拉取 `1:{max}` 数万条 FLAGS。
+        let window_min = prev.min_uid.max(1);
+        let existing_range = format!("{window_min}:{local_max_uid}");
         if let Ok(flag_list) = client.fetch_flags(&existing_range).await {
             let live_uids: Vec<u32> = flag_list.iter().map(|(u, _)| *u).collect();
-            let mut store = open_store(&config.data_dir)?;
-            if store.sync_flags_batch(folder.id, &flag_list)? {
-                updated_any = true;
-            }
-            if store.prune_missing_uids(folder.id, 1, Some(local_max_uid), &live_uids)? > 0 {
+            let changed = store
+                .run(move |s| {
+                    let f_changed = s.sync_flags_batch(fid, &flag_list)?;
+                    let pruned =
+                        s.prune_missing_uids(fid, window_min, Some(local_max_uid), &live_uids)?;
+                    Ok(f_changed || pruned > 0)
+                })
+                .await?;
+            if changed {
                 updated_any = true;
             }
         }
@@ -1011,6 +1922,85 @@ async fn sync_single_folder(
     Ok(())
 }
 
+/// 分页加载早于当前本地最小 UID 的历史邮件。
+async fn load_older_messages(
+    account: &Account,
+    store: &AsyncStore,
+    client: &mut ImapClient,
+    folder: &Folder,
+    limit: usize,
+) -> Result<(usize, bool)> {
+    let fid = folder.id;
+    let state = store
+        .run(move |s| s.folder_sync_state(fid))
+        .await?
+        .unwrap_or_default();
+    if state.min_uid <= 1 {
+        return Ok((0, false));
+    }
+    let selected = client.select_folder(&folder.path).await?;
+    let older_uids = client.uid_search_older(state.min_uid).await?;
+    if older_uids.is_empty() {
+        return Ok((0, false));
+    }
+    let take_n = limit.max(1).min(older_uids.len());
+    let has_more = older_uids.len() > take_n;
+    let slice = &older_uids[older_uids.len() - take_n..];
+    let uid_set = format!("{}:{}", slice[0], slice[slice.len() - 1]);
+    let headers = client.fetch_headers(&uid_set).await?;
+    let summaries: Vec<MessageSummary> = headers
+        .into_iter()
+        .filter(|h| h.uid < state.min_uid)
+        .map(|item| fetched_to_summary(account.id, folder.id, item))
+        .collect();
+    let added = summaries.len();
+    if !summaries.is_empty() {
+        let uv = selected.uidvalidity;
+        store
+            .run(move |s| s.upsert_messages_batch(&summaries, uv))
+            .await?;
+    }
+    Ok((added, has_more))
+}
+
+/// 在服务端搜索当前文件夹并拉回尚未缓存的匹配邮件信头（最多 50 封），返回命中的本地 `MessageId`。
+async fn search_remote_folder(
+    account: &Account,
+    store: &AsyncStore,
+    client: &mut ImapClient,
+    folder: &Folder,
+    query: &str,
+) -> Result<Vec<MessageId>> {
+    let selected = client.select_folder(&folder.path).await?;
+    let uids = client.uid_search_text(query).await?;
+    if uids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let slice = if uids.len() > 50 {
+        &uids[uids.len() - 50..]
+    } else {
+        &uids[..]
+    };
+    let uid_set: String = slice
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let headers = client.fetch_headers(&uid_set).await?;
+    let summaries: Vec<MessageSummary> = headers
+        .into_iter()
+        .map(|item| fetched_to_summary(account.id, folder.id, item))
+        .collect();
+    if summaries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let uv = selected.uidvalidity;
+    let rows = store
+        .run(move |s| s.upsert_messages_batch(&summaries, uv))
+        .await?;
+    Ok(rows.into_iter().map(|(id, _)| id).collect())
+}
+
 fn fetched_to_summary(
     account_id: AccountId,
     folder_id: FolderId,
@@ -1028,6 +2018,11 @@ fn fetched_to_summary(
         .content_type
         .mime_type
         .eq_ignore_ascii_case("multipart/mixed");
+    let sender_auth_aligned = item
+        .headers
+        .from
+        .as_ref()
+        .is_some_and(|from| verify_sender_auth(&item.headers.auth_results, &from.email));
     MessageSummary {
         id: 0,
         account_id,
@@ -1036,6 +2031,7 @@ fn fetched_to_summary(
         message_id: item.headers.message_id,
         subject: item.headers.subject,
         from: item.headers.from,
+        reply_to: item.headers.reply_to,
         to: item.headers.to,
         cc: item.headers.cc,
         date,
@@ -1043,101 +2039,178 @@ fn fetched_to_summary(
         flags: item.flags,
         has_attachments,
         size: item.size,
+        in_reply_to: item.headers.in_reply_to,
+        references: item.headers.references,
+        sender_auth_aligned,
     }
 }
 
-fn fail_pending_body_cmds(
-    cmd_rx: &mut tokio_mpsc::UnboundedReceiver<AccountCmd>,
-    emitter: &EventEmitter,
-    reason: &str,
-) {
-    while let Ok(cmd) = cmd_rx.try_recv() {
-        if let AccountCmd::FetchBody { message_id, .. } = cmd {
-            emitter.send(SyncEvent::BodyFailed {
-                message_id,
-                error: reason.to_owned(),
-            });
-        }
+/// 给退避等待添加 ±25% 随机抖动，避免多账户或服务端故障恢复时同时惊群重连。
+fn jittered_duration(base: Duration) -> Duration {
+    let base_ms = base.as_millis() as u64;
+    if base_ms < 20 {
+        return base;
     }
+    let mut byte = [0u8; 1];
+    let _ = SystemRandom::new().fill(&mut byte);
+    // 映射到 75% ~ 125%
+    let pct = 75u64 + (u64::from(byte[0]) * 50) / 255;
+    Duration::from_millis((base_ms * pct) / 100)
 }
 
-fn open_store(data_dir: &Path) -> Result<Store> {
-    Store::open(data_dir.join("mail.db"))
+async fn load_folder(store: &AsyncStore, folder_id: FolderId) -> Result<Option<Folder>> {
+    store.run(move |s| s.folder(folder_id)).await
 }
 
-fn load_folder(data_dir: &Path, folder_id: FolderId) -> Result<Option<Folder>> {
-    open_store(data_dir)?.folder(folder_id)
-}
-
-fn inbox_has_remote_changes(
-    data_dir: &Path,
+async fn inbox_has_remote_changes(
+    store: &AsyncStore,
     inbox: &Folder,
     sel: crate::imap::SelectedFolder,
 ) -> Result<bool> {
-    let store = open_store(data_dir)?;
-    let state = store.folder_sync_state(inbox.id)?.unwrap_or_default();
-    let local_total = store.folder(inbox.id)?.map_or(0, |f| f.total);
-    if sel.uidvalidity.is_some() && sel.uidvalidity != state.uidvalidity {
-        return Ok(true);
-    }
-    if let Some(remote_next) = sel.uidnext {
-        if state.uidnext != Some(remote_next) {
-            return Ok(true);
-        }
-        // 大邮箱受 initial_fetch_limit 限制时 sel.exists 可大于 local_total，故只在变少（远端删除）时补同步。
-        return Ok(sel.exists < local_total);
-    }
-    Ok(sel.exists != local_total)
+    let fid = inbox.id;
+    store
+        .run(move |s| {
+            let state = s.folder_sync_state(fid)?.unwrap_or_default();
+            let local_total = s.folder(fid)?.map_or(0, |f| f.total);
+            if sel.uidvalidity.is_some() && sel.uidvalidity != state.uidvalidity {
+                return Ok(true);
+            }
+            if let Some(remote_next) = sel.uidnext {
+                if state.uidnext != Some(remote_next) {
+                    return Ok(true);
+                }
+                return Ok(sel.exists < local_total);
+            }
+            Ok(sel.exists != local_total)
+        })
+        .await
 }
 
-fn find_inbox(data_dir: &Path, account_id: AccountId) -> Result<Option<Folder>> {
-    find_role(data_dir, account_id, FolderRole::Inbox)
+async fn find_inbox(store: &AsyncStore, account_id: AccountId) -> Result<Option<Folder>> {
+    find_role(store, account_id, FolderRole::Inbox).await
 }
 
-fn find_role(data_dir: &Path, account_id: AccountId, role: FolderRole) -> Result<Option<Folder>> {
-    let folders = open_store(data_dir)?.folders_of(account_id)?;
-    Ok(folders.into_iter().find(|f| f.role == role && f.selectable))
+async fn find_role(
+    store: &AsyncStore,
+    account_id: AccountId,
+    role: FolderRole,
+) -> Result<Option<Folder>> {
+    store
+        .run(move |s| {
+            let folders = s.folders_of(account_id)?;
+            Ok(folders.into_iter().find(|f| f.role == role && f.selectable))
+        })
+        .await
 }
 
 async fn load_account_credential(
+    store: &AsyncStore,
     data_dir: &Path,
     account_id: AccountId,
-) -> Option<(Account, Credential)> {
-    let store = Store::open(data_dir.join("mail.db")).ok()?;
-    let account = store.account(account_id).ok()??;
+) -> CredentialLoadOutcome {
+    let account = match store.run(move |s| s.account(account_id)).await {
+        Ok(Some(acc)) => acc,
+        Ok(None) => return CredentialLoadOutcome::AuthFailed("本地未找到该账户配置".into()),
+        Err(err) => {
+            return CredentialLoadOutcome::TransientError(format!("读取账户配置失败：{err:#}"));
+        }
+    };
+
     let vault_path = data_dir.join("vault.bin");
-    let mut vault = Vault::open(&vault_path).ok()?;
-    let cred = vault.get(account_id)?.clone();
+    let vault_path_open = vault_path.clone();
+    let cred_res = tokio::task::spawn_blocking(move || {
+        let vault = Vault::open(&vault_path_open)?;
+        Ok::<Option<Credential>, anyhow::Error>(vault.get(account_id).cloned())
+    })
+    .await;
+
+    let cred = match cred_res {
+        Ok(Ok(Some(c))) => c,
+        Ok(Ok(None)) => {
+            return CredentialLoadOutcome::AuthFailed(
+                "未找到该账户的凭据，请重新输入密码或授权".into(),
+            );
+        }
+        Ok(Err(err)) => {
+            return CredentialLoadOutcome::AuthFailed(format!("读取加密凭据失败：{err:#}"));
+        }
+        Err(err) => {
+            return CredentialLoadOutcome::TransientError(format!("凭据读取任务失败：{err}"));
+        }
+    };
 
     if let Credential::OAuth2 {
         provider,
         client_id,
+        client_secret,
         refresh_token,
         expires_at: Some(exp),
         ..
     } = &cred
         && is_token_expiring(*exp)
-        && !refresh_token.is_empty()
     {
         let cid = if !client_id.trim().is_empty() {
             client_id.clone()
         } else {
             OAuthConfig::env_client_id(*provider)
         };
-        if !cid.is_empty() {
-            let cfg = OAuthConfig::for_provider(*provider, &cid);
-            match refresh_access_token(&cfg, refresh_token).await {
-                Ok(new_tok) => {
-                    let updated = new_tok.into_credential(cid);
-                    let _ = vault.set(account_id, updated.clone());
-                    return Some((account, updated));
+        let cfg = OAuthConfig::for_provider_with_secret(*provider, &cid, client_secret.as_deref());
+        let effective_secret = cfg.client_secret.clone();
+        match refresh_access_token(&cfg, refresh_token).await {
+            Ok(new_tok) => {
+                let updated = new_tok.into_credential_with_secret(cid, effective_secret);
+                let updated_save = updated.clone();
+                let save_res = tokio::task::spawn_blocking(move || {
+                    let mut vault = Vault::open(&vault_path)?;
+                    vault.set(account_id, updated_save)
+                })
+                .await;
+                match save_res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        log::error!("保存刷新后的 OAuth2 令牌到 vault 失败：{err:#}");
+                    }
+                    Err(err) => {
+                        log::error!("保存 OAuth2 令牌任务异常：{err}");
+                    }
                 }
-                Err(err) => {
-                    log::warn!("刷新账户 {} 的 OAuth2 令牌失败：{err}", account.email);
+                return CredentialLoadOutcome::Ready(Box::new((account, updated)));
+            }
+            Err(err) => {
+                let detail = format!("刷新账户 {} 的 OAuth2 令牌失败：{err:#}", account.email);
+                log::warn!("{detail}");
+                if is_oauth_reauth_required(&err) {
+                    return CredentialLoadOutcome::AuthFailed(detail);
                 }
+                return CredentialLoadOutcome::TransientError(detail);
             }
         }
     }
 
-    Some((account, cred))
+    CredentialLoadOutcome::Ready(Box::new((account, cred)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_auto_save_detection_covers_gmail_outlook_and_qq() {
+        assert!(provider_auto_saves_sent("imap.gmail.com"));
+        assert!(provider_auto_saves_sent("outlook.office365.com"));
+        assert!(provider_auto_saves_sent("imap.qq.com"));
+        assert!(provider_auto_saves_sent("imap.exmail.qq.com"));
+        assert!(!provider_auto_saves_sent("imap.163.com"));
+        assert!(!provider_auto_saves_sent("127.0.0.1"));
+    }
+
+    #[test]
+    fn jittered_duration_stays_within_expected_bounds() {
+        let base = Duration::from_secs(10);
+        for _ in 0..32 {
+            let j = jittered_duration(base);
+            assert!(j >= Duration::from_millis(7500));
+            assert!(j <= Duration::from_millis(12500));
+        }
+    }
 }
