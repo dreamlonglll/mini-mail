@@ -294,7 +294,7 @@ jobs:
           }
           if (-not $mk) { throw 'makensis 三级兜底全部失败（镜像自带 / choco / 官方便携包）' }
           Write-Host "makensis: $mk"
-          & $mk /DVERSION=$version /DVERSION_NUM=$versionNum `
+          & $mk /INPUTCHARSET UTF8 /DVERSION=$version /DVERSION_NUM=$versionNum `
             /DSOURCE_DIR=$src /DICON_FILE=$ico /DOUT_FILE=$out `
             scripts/windows-installer.nsi
           if ($LASTEXITCODE -ne 0) { throw "makensis 退出码 $LASTEXITCODE" }

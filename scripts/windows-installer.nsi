@@ -1,4 +1,6 @@
-; Mini-Mail Windows x64 NSIS 安装器（release.yml 的 Windows 线与本地 package-windows.ps1 共用）。
+﻿; Mini-Mail Windows x64 NSIS 安装器（release.yml 的 Windows 线与本地 package-windows.ps1 共用）。
+; 注意：本文件必须保留 UTF-8 BOM（EF BB BF），否则 NSIS 3 的 makensis 在未传 /INPUTCHARSET UTF8 时
+; 会按编译机系统 ANSI 代码页解析脚本，导致自定义中文 LangString 乱码。
 ;
 ; 参考 mini-term 的安装器工程设计，并针对 mini-mail 托盘常驻特性适配：
 ; - 用户级安装（RequestExecutionLevel user，无 UAC），默认目录 $LOCALAPPDATA\Mini-Mail，

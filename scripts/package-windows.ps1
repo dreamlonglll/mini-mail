@@ -103,7 +103,7 @@ try {
     if ($mk -and (Test-Path $nsiPath)) {
         $installerOut = Join-Path $distDir "Mini-Mail_${version}_x64-setup.exe"
         Write-Host "==> 检测到 makensis ($mk)，生成安装包：$installerOut"
-        & $mk "/DVERSION=$version" "/DVERSION_NUM=$versionNum" `
+        & $mk /INPUTCHARSET UTF8 "/DVERSION=$version" "/DVERSION_NUM=$versionNum" `
             "/DSOURCE_DIR=$releaseDir" "/DICON_FILE=$icoPath" "/DOUT_FILE=$installerOut" `
             $nsiPath
         if ($LASTEXITCODE -ne 0) {
