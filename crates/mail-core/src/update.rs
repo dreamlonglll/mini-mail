@@ -1200,6 +1200,8 @@ fn detect_windows_system_proxy(_target: &ParsedUrl) -> Option<HttpProxy> {
 }
 
 /// 解析 Windows `ProxyServer` 字符串（支持 `127.0.0.1:7890` 或 `http=127.0.0.1:7890;https=127.0.0.1:7890`）。
+/// 只有 Windows 的系统代理读取与单元测试用到；其他平台不编译，免得 dead_code 警告在 CI 的 `-D warnings` 下报错。
+#[cfg(any(windows, test))]
 fn parse_windows_proxy_server(server: &str, https: bool) -> Option<HttpProxy> {
     let trimmed = server.trim();
     if trimmed.is_empty() {

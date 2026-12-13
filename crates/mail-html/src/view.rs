@@ -484,8 +484,9 @@ mod tests {
         );
         assert_eq!(view.scheme(), BodyScheme::Native);
         let pixels = view.render(0.0, 60.0);
-        // body 外边距之内是邮件自己的深色背景。
-        let inside = ((30 * 320 + 40) * 4) as usize;
+        // body 外边距之内是邮件自己的深色背景。取文字右侧的空白处：各平台的字体与行高不同，
+        // 靠左的点在 Linux 上会落在字形的抗锯齿边缘上。
+        let inside = ((30 * 320 + 300) * 4) as usize;
         assert_eq!(&pixels.rgba[inside..inside + 3], &[0, 0, 0]);
     }
 

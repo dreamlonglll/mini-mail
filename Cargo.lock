@@ -2310,6 +2310,7 @@ dependencies = [
  "cpui-desktop",
  "cpui-notify",
  "env_logger",
+ "fontique",
  "log",
  "mail-core",
  "mail-html",

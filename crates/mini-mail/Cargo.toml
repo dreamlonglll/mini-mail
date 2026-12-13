@@ -32,6 +32,13 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+# Linux 等 fontconfig 平台：cpui-render 以 dlopen 方式使用 fontconfig，会把
+# yeslogic-fontconfig-sys 的 dlopen 特性合并打开（Fc* 不再以普通函数导出）；
+# fontique（parley / Blitz 的系统字体后端）必须同步打开 fontconfig-dlopen，
+# 否则编译时找不到 FcPatternCreate 等符号。只为对齐特性，不改版本、不加默认特性。
+[target.'cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))'.dependencies]
+fontique = { version = "0.14", default-features = false, features = ["fontconfig-dlopen"] }
+
 # Windows exe 图标与版本信息资源嵌入（见 build.rs）。
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
