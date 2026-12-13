@@ -276,7 +276,7 @@ impl ReauthDialog {
                 let res = authorize_loopback_blocking(
                     &cfg,
                     login_hint.as_deref(),
-                    |url| platform::open_url(&url),
+                    |url| platform::open_oauth_url(&url),
                     cancel_rx,
                 )
                 .map_err(|e| format!("{e:#}"));

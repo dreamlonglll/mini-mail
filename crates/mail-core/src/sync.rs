@@ -112,12 +112,13 @@ pub enum SyncEvent {
         added: usize,
         has_more: bool,
     },
-    /// 服务端搜索完成（已将命中的远端信头写入本地库）。
+    /// 服务端搜索完成（已将命中的远端信头写入本地库，并附上命中的本地 `MessageId` 便于展示尚未下载正文的命中项）。
     RemoteSearchDone {
         account_id: AccountId,
         folder_id: FolderId,
         query: String,
         matched: usize,
+        matched_ids: Vec<MessageId>,
         error: Option<String>,
     },
 }
@@ -1127,6 +1128,7 @@ async fn preserve_or_fail_offline_cmds(
                     folder_id,
                     query,
                     matched: 0,
+                    matched_ids: Vec::new(),
                     error: Some(reason.to_owned()),
                 });
             }
@@ -1546,7 +1548,8 @@ async fn handle_account_cmd(
                 && folder.selectable
             {
                 match search_remote_folder(account, store, client, &folder, &query).await {
-                    Ok(matched) => {
+                    Ok(matched_ids) => {
+                        let matched = matched_ids.len();
                         if matched > 0 {
                             emitter.send(SyncEvent::MessagesUpdated {
                                 account_id: account.id,
@@ -1558,6 +1561,7 @@ async fn handle_account_cmd(
                             folder_id,
                             query,
                             matched,
+                            matched_ids,
                             error: None,
                         });
                     }
@@ -1567,6 +1571,7 @@ async fn handle_account_cmd(
                             folder_id,
                             query,
                             matched: 0,
+                            matched_ids: Vec::new(),
                             error: Some(format!("{err:#}")),
                         });
                     }
@@ -1576,6 +1581,7 @@ async fn handle_account_cmd(
                             folder_id,
                             query,
                             matched: 0,
+                            matched_ids: Vec::new(),
                             error: Some(format!("{err:#}")),
                         });
                         return Err(err);
@@ -1957,18 +1963,18 @@ async fn load_older_messages(
     Ok((added, has_more))
 }
 
-/// 在服务端搜索当前文件夹并拉回尚未缓存的匹配邮件信头（最多 50 封）。
+/// 在服务端搜索当前文件夹并拉回尚未缓存的匹配邮件信头（最多 50 封），返回命中的本地 `MessageId`。
 async fn search_remote_folder(
     account: &Account,
     store: &AsyncStore,
     client: &mut ImapClient,
     folder: &Folder,
     query: &str,
-) -> Result<usize> {
+) -> Result<Vec<MessageId>> {
     let selected = client.select_folder(&folder.path).await?;
     let uids = client.uid_search_text(query).await?;
     if uids.is_empty() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
     let slice = if uids.len() > 50 {
         &uids[uids.len() - 50..]
@@ -1985,14 +1991,14 @@ async fn search_remote_folder(
         .into_iter()
         .map(|item| fetched_to_summary(account.id, folder.id, item))
         .collect();
-    let count = summaries.len();
-    if !summaries.is_empty() {
-        let uv = selected.uidvalidity;
-        store
-            .run(move |s| s.upsert_messages_batch(&summaries, uv))
-            .await?;
+    if summaries.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(count)
+    let uv = selected.uidvalidity;
+    let rows = store
+        .run(move |s| s.upsert_messages_batch(&summaries, uv))
+        .await?;
+    Ok(rows.into_iter().map(|(id, _)| id).collect())
 }
 
 fn fetched_to_summary(

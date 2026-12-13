@@ -177,6 +177,7 @@ pub struct MailApp {
     loading_older: HashSet<FolderId>,
     folder_has_more: HashMap<FolderId, bool>,
     searching_remote: bool,
+    remote_search_hits: Option<(FolderId, String, Vec<MessageId>)>,
 
     /// 内存快照：界面按帧直接读，变更时从 `store` 同步刷新，避免 60fps 动效期间碰磁盘。
     accounts: Vec<Account>,
@@ -277,6 +278,7 @@ impl MailApp {
             loading_older: HashSet::new(),
             folder_has_more: HashMap::new(),
             searching_remote: false,
+            remote_search_hits: None,
             accounts: Vec::new(),
             folders: Vec::new(),
             list: Vec::new(),
@@ -377,6 +379,28 @@ impl MailApp {
                 log::error!("读取邮件列表失败：{e}");
                 Vec::new()
             });
+        let trimmed = self.query.trim();
+        if !trimmed.is_empty()
+            && let Some((hit_folder, hit_query, hit_ids)) = &self.remote_search_hits
+            && *hit_folder == folder
+            && hit_query == trimmed
+        {
+            let mut seen_ids: HashSet<MessageId> = self.list.iter().map(|m| m.id).collect();
+            let mut added = false;
+            for &id in hit_ids {
+                if seen_ids.insert(id)
+                    && let Ok(Some(msg)) = self.store.message(id)
+                    && msg.folder_id == folder
+                {
+                    self.list.push(msg);
+                    added = true;
+                }
+            }
+            if added {
+                self.list
+                    .sort_by(|a, b| b.date.cmp(&a.date).then_with(|| b.id.cmp(&a.id)));
+            }
+        }
     }
 
     fn step_selection(&mut self, delta: isize) {
@@ -511,11 +535,17 @@ impl MailApp {
                 }
                 SyncEvent::RemoteSearchDone {
                     folder_id,
+                    query,
                     matched,
+                    matched_ids,
                     error,
                     ..
                 } => {
                     self.searching_remote = false;
+                    if error.is_none() {
+                        self.remote_search_hits =
+                            Some((folder_id, query.trim().to_owned(), matched_ids));
+                    }
                     need_snapshot = true;
                     if self.folder == Some(folder_id) {
                         need_list = true;
@@ -545,6 +575,7 @@ impl MailApp {
     fn select_folder(&mut self, folder: FolderId) {
         self.folder = Some(folder);
         self.search_all_folders = false;
+        self.remote_search_hits = None;
         self.selected = None;
         self.body = None;
         self.body_rect = None;

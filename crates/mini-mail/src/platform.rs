@@ -16,6 +16,23 @@ pub fn open_url(url: &str) -> Result<(), String> {
     imp::open_url(&normalized)
 }
 
+/// 调起系统浏览器进行 OAuth2 授权；若设置了 `MINI_MAIL_OAUTH_URL_FILE`（供无头 E2E 测试使用），
+/// 则把授权 URL 原子写入该文件而不弹窗干扰用户真实桌面。
+pub fn open_oauth_url(url: &str) -> Result<(), String> {
+    let normalized = validate_open_url(url)?;
+    if let Some(path) = std::env::var_os("MINI_MAIL_OAUTH_URL_FILE")
+        && !path.is_empty()
+    {
+        let target = std::path::PathBuf::from(path);
+        let tmp = target.with_extension("tmp");
+        std::fs::write(&tmp, normalized.as_bytes())
+            .map_err(|e| format!("写入授权链接失败：{e}"))?;
+        std::fs::rename(&tmp, &target).map_err(|e| format!("提交授权链接失败：{e}"))?;
+        return Ok(());
+    }
+    imp::open_url(&normalized)
+}
+
 /// 在系统文件管理器中打开本地目录（用于存储错误恢复页打开数据目录）。
 pub fn open_directory(path: &Path) -> Result<(), String> {
     imp::open_directory(path)
