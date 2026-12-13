@@ -306,6 +306,21 @@ impl SettingsDialog {
                         });
                 },
             );
+            ui.separator();
+            setting_row(
+                ui,
+                "邮件列表密度",
+                "紧凑模式隐藏正文预览，一屏可浏览更多邮件",
+                |ui| {
+                    ui.segmented(&mut next.compact_list)
+                        .small()
+                        .aria_label("邮件列表密度")
+                        .children(|g| {
+                            g.item(false, "舒适");
+                            g.item(true, "紧凑");
+                        });
+                },
+            );
         });
         if next != *settings {
             *action = SettingsAction::UpdateSettings(next);

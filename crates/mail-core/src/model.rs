@@ -300,6 +300,9 @@ pub struct AppSettings {
     pub notifications_enabled: bool,
     /// 阅读区是否默认以纯文本安全视图打开邮件。
     pub default_plain_text: bool,
+    /// 邮件列表是否使用紧凑行高（隐藏预览行）。
+    #[serde(default)]
+    pub compact_list: bool,
 }
 
 impl Default for AppSettings {
@@ -311,6 +314,7 @@ impl Default for AppSettings {
             motion: MotionPreference::System,
             notifications_enabled: true,
             default_plain_text: false,
+            compact_list: false,
         }
     }
 }

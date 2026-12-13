@@ -40,8 +40,12 @@ pub const APP_ID: &str = "io.github.dreamlonglll.minimail";
 
 /// 三栏顶部标题栏的统一高度：侧栏、邮件列表、阅读区的首行底边对齐成一条线。
 const PANE_HEADER_H: f32 = 52.0;
-/// 邮件列表行高（含行与行之间 2px 的留白）。
+/// 邮件列表行高（舒适模式，含行与行之间 2px 的留白）。
 const MESSAGE_ROW_H: f32 = 84.0;
+/// 邮件列表紧凑行高（隐藏预览行）。
+const MESSAGE_ROW_COMPACT_H: f32 = 58.0;
+/// 列表时间分组标题行高。
+const LIST_GROUP_HEADER_H: f32 = 26.0;
 /// 阅读区宽度低于它时，工具栏的回复 / 转发也收成纯图标，避免按钮挤出可视范围。
 const READER_COMPACT_W: f32 = 560.0;
 /// 三栏的最小宽度：窗口变窄时按“列表 → 侧栏”的顺序让出空间，阅读区至少保留 READER_MIN_W。
@@ -141,6 +145,50 @@ enum RowAction {
     Delete,
 }
 
+/// 邮件列表的快速筛选条件。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+enum ListFilter {
+    #[default]
+    All,
+    Unread,
+    Flagged,
+    HasAttachments,
+}
+
+impl ListFilter {
+    fn matches(self, m: &MessageSummary) -> bool {
+        match self {
+            ListFilter::All => true,
+            ListFilter::Unread => !m.flags.seen,
+            ListFilter::Flagged => m.flags.flagged,
+            ListFilter::HasAttachments => m.has_attachments,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            ListFilter::All => "全部",
+            ListFilter::Unread => "未读",
+            ListFilter::Flagged => "星标",
+            ListFilter::HasAttachments => "有附件",
+        }
+    }
+}
+
+/// 虚拟列表中的扁平展示项：时间分组标题或邮件行（指向 `MailApp::list` 下标）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListRowItem {
+    Group(&'static str),
+    Message(usize),
+}
+
+/// 侧栏文件夹树中的一条可见节点。
+struct FolderTreeRow<'a> {
+    folder: &'a Folder,
+    depth: usize,
+    has_children: bool,
+}
+
 /// 可在 5 秒内撤销的移动或软删除操作（到期或退出前才提交给远端 IMAP）。
 struct PendingUndo {
     message_id: MessageId,
@@ -193,6 +241,10 @@ pub struct MailApp {
     reset_reader_scroll: bool,
     query: String,
     search_all_folders: bool,
+    list_filter: ListFilter,
+    collapsed_accounts: HashSet<AccountId>,
+    collapsed_folders: HashSet<FolderId>,
+    demo_card_collapsed: bool,
     sidebar_width: f32,
     list_width: f32,
 
@@ -279,6 +331,10 @@ impl MailApp {
             reset_reader_scroll: false,
             query: String::new(),
             search_all_folders: false,
+            list_filter: ListFilter::All,
+            collapsed_accounts: HashSet::new(),
+            collapsed_folders: HashSet::new(),
+            demo_card_collapsed: false,
             sidebar_width: 228.0,
             list_width: 380.0,
             body: None,
@@ -372,24 +428,33 @@ impl MailApp {
             });
     }
 
+    fn visible_message_ids(&self) -> Vec<MessageId> {
+        self.list
+            .iter()
+            .filter(|m| self.list_filter.matches(m))
+            .map(|m| m.id)
+            .collect()
+    }
+
     fn step_selection(&mut self, delta: isize) {
-        if self.list.is_empty() {
+        let visible = self.visible_message_ids();
+        if visible.is_empty() {
             return;
         }
         let next_idx = match self
             .selected
-            .and_then(|id| self.list.iter().position(|m| m.id == id))
+            .and_then(|id| visible.iter().position(|&vid| vid == id))
         {
-            Some(i) => (i as isize + delta).clamp(0, (self.list.len() - 1) as isize) as usize,
+            Some(i) => (i as isize + delta).clamp(0, (visible.len() - 1) as isize) as usize,
             None => {
                 if delta >= 0 {
                     0
                 } else {
-                    self.list.len() - 1
+                    visible.len() - 1
                 }
             }
         };
-        let target_id = self.list[next_idx].id;
+        let target_id = visible[next_idx];
         if self.selected != Some(target_id) {
             self.select_message(target_id);
         }
@@ -397,12 +462,12 @@ impl MailApp {
     }
 
     fn select_edge(&mut self, first: bool) {
+        let visible = self.visible_message_ids();
         let target = if first {
-            self.list.first()
+            visible.first().copied()
         } else {
-            self.list.last()
-        }
-        .map(|m| m.id);
+            visible.last().copied()
+        };
         if let Some(id) = target {
             if self.selected != Some(id) {
                 self.select_message(id);
@@ -414,8 +479,15 @@ impl MailApp {
     /// 刷新搜索或筛选结果，仅在当前阅读邮件已不在结果中时才清空阅读区。
     fn reload_list_preserving_selection(&mut self) {
         self.reload_list();
+        self.prune_selection_if_filtered_out();
+    }
+
+    fn prune_selection_if_filtered_out(&mut self) {
         if let Some(id) = self.selected
-            && !self.list.iter().any(|m| m.id == id)
+            && !self
+                .list
+                .iter()
+                .any(|m| m.id == id && self.list_filter.matches(m))
         {
             self.selected = None;
             self.body = None;
@@ -524,9 +596,11 @@ impl MailApp {
     fn select_folder(&mut self, folder: FolderId) {
         self.folder = Some(folder);
         self.search_all_folders = false;
+        self.list_filter = ListFilter::All;
         self.selected = None;
         self.body = None;
         self.body_rect = None;
+        self.hovered_link = None;
         self.reset_reader_scroll = true;
         self.reload_list();
         if !self.demo_mode
@@ -1342,7 +1416,7 @@ impl MailApp {
         }
     }
 
-    /// 演示模式提示卡（侧栏底部）：不再占用整行横幅，轻柔淡入上浮，提供一键添加真实账户或退出演示。
+    /// 演示模式提示卡（侧栏底部）：支持一键收起为紧凑单行条，避免在矮窗口占据过多侧栏空间。
     fn demo_card(&mut self, ui: &mut Ui<'_>) {
         let p = motion::enter_on_change(
             ui,
@@ -1359,41 +1433,89 @@ impl MailApp {
             .mix(t.accent, if t.is_dark() { 0.14 } else { 0.07 });
         let mut add_real = false;
         let mut leave = false;
+        let mut toggle_collapse = false;
         ui.row().w_fill().px(10).pb(6).children(|ui| {
-            ui.column()
-                .w_fill()
-                .p(10)
-                .gap(6)
-                .rounded(8)
-                .bg(bg)
-                .border(1, t.accent.alpha(0.22))
-                .opacity(p)
-                .offset(0.0, dy)
-                .children(|ui| {
-                    ui.row().w_fill().gap(6).items_center().children(|ui| {
+            if self.demo_card_collapsed {
+                ui.row()
+                    .w_fill()
+                    .px(8)
+                    .py(4)
+                    .gap(4)
+                    .items_center()
+                    .rounded(8)
+                    .bg(bg)
+                    .border(1, t.accent.alpha(0.22))
+                    .opacity(p)
+                    .children(|ui| {
                         ui.icon(IconName::Info).text_color(t.accent);
-                        ui.text("演示模式").text_sm().font_semibold();
+                        ui.text("演示模式").text_sm().font_semibold().truncate();
+                        ui.spacer();
+                        if ui
+                            .button("展开演示提示")
+                            .icon(IconName::ChevronUp)
+                            .small()
+                            .ghost()
+                            .icon_only()
+                            .tooltip("展开演示模式提示")
+                            .clicked()
+                        {
+                            toggle_collapse = true;
+                        }
+                        if ui.button("退出").small().ghost().clicked() {
+                            leave = true;
+                        }
                     });
-                    ui.text("所有操作仅在内存中运行，不会影响你的真实账户数据。")
-                        .text_sm()
-                        .muted();
-                    // 侧栏被压到最窄时两个按钮自动折成两行，不把卡片撑出侧栏。
-                    ui.flow()
-                        .w_fill()
-                        .gap(6)
-                        .pt(2)
-                        .items_center()
-                        .children(|ui| {
-                            add_real = ui
-                                .button("添加真实账户")
-                                .icon(IconName::Plus)
+            } else {
+                ui.column()
+                    .w_fill()
+                    .p(10)
+                    .gap(6)
+                    .rounded(8)
+                    .bg(bg)
+                    .border(1, t.accent.alpha(0.22))
+                    .opacity(p)
+                    .offset(0.0, dy)
+                    .children(|ui| {
+                        ui.row().w_fill().gap(6).items_center().children(|ui| {
+                            ui.icon(IconName::Info).text_color(t.accent);
+                            ui.text("演示模式").text_sm().font_semibold();
+                            ui.spacer();
+                            if ui
+                                .button("收起演示提示")
+                                .icon(IconName::ChevronDown)
                                 .small()
-                                .primary()
-                                .clicked();
-                            leave = ui.button("退出演示").small().ghost().clicked();
+                                .ghost()
+                                .icon_only()
+                                .tooltip("收起演示模式提示")
+                                .clicked()
+                            {
+                                toggle_collapse = true;
+                            }
                         });
-                });
+                        ui.text("所有操作仅在内存中运行，不会影响你的真实账户数据。")
+                            .text_sm()
+                            .muted();
+                        // 侧栏被压到最窄时两个按钮自动折成两行，不把卡片撑出侧栏。
+                        ui.flow()
+                            .w_fill()
+                            .gap(6)
+                            .pt(2)
+                            .items_center()
+                            .children(|ui| {
+                                add_real = ui
+                                    .button("添加真实账户")
+                                    .icon(IconName::Plus)
+                                    .small()
+                                    .primary()
+                                    .clicked();
+                                leave = ui.button("退出演示").small().ghost().clicked();
+                            });
+                    });
+            }
         });
+        if toggle_collapse {
+            self.demo_card_collapsed = !self.demo_card_collapsed;
+        }
         if add_real {
             self.wizard.open(ui);
         }
@@ -1505,6 +1627,8 @@ impl MailApp {
         let mut folder = self.folder.unwrap_or(0);
         let mut ask_delete: Option<(AccountId, String)> = None;
         let mut sync_account: Option<AccountId> = None;
+        let mut toggle_account: Option<AccountId> = None;
+        let mut toggle_folder: Option<FolderId> = None;
         let mut open_wizard = false;
         let has_accounts = !self.accounts.is_empty();
 
@@ -1512,6 +1636,8 @@ impl MailApp {
         let pane_bg = sidebar_background(&t);
         let mut local = t;
         local.muted = pane_bg.mix(t.accent, if t.is_dark() { 0.24 } else { 0.12 });
+        let mut subdued_badge_theme = local;
+        subdued_badge_theme.muted_foreground = t.muted_foreground.alpha(0.45);
 
         ui.column().fill().bg(pane_bg).children(|ui| {
             ui.row()
@@ -1533,13 +1659,31 @@ impl MailApp {
                 ui.scroll().fill().px(8).pb(8).gap(1).children(|ui| {
                     for account in &self.accounts {
                         let sync_state = self.account_states.get(&account.id).cloned();
+                        let acc_folders = self.folders_of(account.id);
+                        // 账户级未读数排除垃圾邮件与已删除，避免噪音数字掩盖真实未读。
+                        let account_unread: u32 = acc_folders
+                            .iter()
+                            .filter(|f| !matches!(f.role, FolderRole::Junk | FolderRole::Trash))
+                            .map(|f| f.unread)
+                            .sum();
+                        let is_collapsed = self.collapsed_accounts.contains(&account.id);
+                        let tree_rows = if is_collapsed {
+                            Vec::new()
+                        } else {
+                            visible_folder_tree(&acc_folders, &self.collapsed_folders)
+                        };
                         ui.key(account.id, |ui| {
                             let action = account_header(
                                 ui,
                                 account,
                                 (!self.demo_mode).then_some(sync_state.as_ref()).flatten(),
+                                account_unread,
+                                is_collapsed,
                             );
                             match action {
+                                Some(AccountMenu::ToggleCollapse) => {
+                                    toggle_account = Some(account.id);
+                                }
                                 Some(AccountMenu::Sync) => sync_account = Some(account.id),
                                 Some(AccountMenu::Remove) => {
                                     ask_delete = Some((account.id, account.email.clone()));
@@ -1567,15 +1711,114 @@ impl MailApp {
                                         }
                                     });
                             }
-                            for f in self.folders_of(account.id) {
+                            for node in tree_rows {
+                                let f = node.folder;
+                                let folder_collapsed = self.collapsed_folders.contains(&f.id);
                                 ui.key(f.id, |ui| {
                                     ui.row()
                                         .w_fill()
-                                        .pl(f.depth() as f32 * 14.0)
+                                        .pl(node.depth as f32 * 14.0)
+                                        .gap(2)
+                                        .items_center()
                                         .children(|ui| {
-                                            ui.sidebar_item(&mut folder, f.id, f.display_name())
-                                                .icon(folder_icon(f))
-                                                .when(f.unread > 0, |item| item.badge(f.unread));
+                                            if node.depth > 0 {
+                                                let guide = ui.theme().border;
+                                                ui.row()
+                                                    .w(1)
+                                                    .h(18)
+                                                    .mr(4)
+                                                    .bg(guide)
+                                                    .children(|_| {});
+                                            }
+                                            if node.has_children {
+                                                let chev = if folder_collapsed {
+                                                    IconName::ChevronRight
+                                                } else {
+                                                    IconName::ChevronDown
+                                                };
+                                                let tip = if folder_collapsed {
+                                                    "展开子文件夹"
+                                                } else {
+                                                    "收起子文件夹"
+                                                };
+                                                let mut tiny = ui.theme();
+                                                tiny.control_height_sm = 20.0;
+                                                if ui.with_theme(tiny, |ui| {
+                                                    ui.button(format!("{tip} {}", f.display_name()))
+                                                        .icon(chev)
+                                                        .small()
+                                                        .ghost()
+                                                        .icon_only()
+                                                        .tooltip(tip)
+                                                        .clicked()
+                                                }) {
+                                                    toggle_folder = Some(f.id);
+                                                }
+                                            }
+                                            match f.role {
+                                                FolderRole::Inbox if f.unread > 0 => {
+                                                    // 收件箱未读使用高辨识度强调色徽标，与垃圾箱区分。
+                                                    let accent = t.accent;
+                                                    ui.stack().w_fill().items_center().children(
+                                                        |ui| {
+                                                            ui.sidebar_item(
+                                                                &mut folder,
+                                                                f.id,
+                                                                f.display_name(),
+                                                            )
+                                                            .icon(folder_icon(f));
+                                                            ui.row()
+                                                                .justify_self_end()
+                                                                .pr(8)
+                                                                .children(|ui| {
+                                                                    ui.row()
+                                                                        .px(6)
+                                                                        .py(1)
+                                                                        .rounded_full()
+                                                                        .bg(accent.alpha(
+                                                                            if t.is_dark() {
+                                                                                0.26
+                                                                            } else {
+                                                                                0.14
+                                                                            },
+                                                                        ))
+                                                                        .children(|ui| {
+                                                                            ui.text(f.unread)
+                                                                                .text_size(11)
+                                                                                .font_semibold()
+                                                                                .tabular_nums(true)
+                                                                                .text_color(accent);
+                                                                        });
+                                                                });
+                                                        },
+                                                    );
+                                                }
+                                                FolderRole::Junk | FolderRole::Trash
+                                                    if f.unread > 0 =>
+                                                {
+                                                    // 垃圾邮件/已删除未读弱化对比度，不与收件箱争抢注意力。
+                                                    ui.with_theme(subdued_badge_theme, |ui| {
+                                                        ui.sidebar_item(
+                                                            &mut folder,
+                                                            f.id,
+                                                            f.display_name(),
+                                                        )
+                                                        .icon(folder_icon(f))
+                                                        .badge(f.unread);
+                                                    });
+                                                }
+                                                _ => {
+                                                    ui.sidebar_item(
+                                                        &mut folder,
+                                                        f.id,
+                                                        f.display_name(),
+                                                    )
+                                                    .icon(folder_icon(f))
+                                                    .when(f.unread > 0, |item| {
+                                                        item.badge(f.unread)
+                                                    });
+                                                }
+                                            }
                                         });
                                 });
                             }
@@ -1614,6 +1857,16 @@ impl MailApp {
                 });
         });
 
+        if let Some(id) = toggle_account
+            && !self.collapsed_accounts.remove(&id)
+        {
+            self.collapsed_accounts.insert(id);
+        }
+        if let Some(id) = toggle_folder
+            && !self.collapsed_folders.remove(&id)
+        {
+            self.collapsed_folders.insert(id);
+        }
         if Some(folder) != self.folder && folder != 0 {
             self.select_folder(folder);
         }
@@ -1725,6 +1978,73 @@ impl MailApp {
         }
     }
 
+    /// 邮件列表快速筛选条（全部 / 未读 / 星标 / 有附件）与列表密度切换。
+    fn filter_bar(&mut self, ui: &mut Ui<'_>) {
+        let mut next_filter = self.list_filter;
+        let mut toggle_compact = false;
+        let t = ui.theme();
+        let mut chip_theme = t;
+        chip_theme.control_height_sm = 24.0;
+        ui.with_theme(chip_theme, |ui| {
+            ui.row()
+                .w_fill()
+                .px(12)
+                .pb(6)
+                .gap(4)
+                .items_center()
+                .children(|ui| {
+                    for filter in [
+                        ListFilter::All,
+                        ListFilter::Unread,
+                        ListFilter::Flagged,
+                        ListFilter::HasAttachments,
+                    ] {
+                        let active = self.list_filter == filter;
+                        let clicked = if active {
+                            let mut active_th = ui.theme();
+                            active_th.secondary = t
+                                .background
+                                .mix(t.accent, if t.is_dark() { 0.28 } else { 0.14 });
+                            active_th.secondary_foreground = t.accent;
+                            ui.with_theme(active_th, |ui| {
+                                ui.button(filter.label()).small().clicked()
+                            })
+                        } else {
+                            ui.button(filter.label()).small().ghost().clicked()
+                        };
+                        if clicked {
+                            next_filter = filter;
+                        }
+                    }
+                    ui.spacer();
+                    let compact_tip = if self.settings.compact_list {
+                        "当前：紧凑列表（点击切换为舒适模式）"
+                    } else {
+                        "当前：舒适列表（点击切换为紧凑模式）"
+                    };
+                    let mut compact = self.settings.compact_list;
+                    if ui
+                        .toggle(&mut compact, "紧凑列表")
+                        .icon(IconName::List)
+                        .small()
+                        .icon_only()
+                        .tooltip(compact_tip)
+                        .changed()
+                    {
+                        toggle_compact = true;
+                    }
+                });
+        });
+        if next_filter != self.list_filter {
+            self.list_filter = next_filter;
+            self.prune_selection_if_filtered_out();
+        }
+        if toggle_compact {
+            self.settings.compact_list = !self.settings.compact_list;
+            let _ = self.store.save_settings(&self.settings);
+        }
+    }
+
     fn message_list(&mut self, ui: &mut Ui<'_>) {
         let is_searching = !self.query.trim().is_empty();
         let folder_name = self
@@ -1742,12 +2062,23 @@ impl MailApp {
         let reduced = self.reduced_motion;
         let has_accounts = !self.accounts.is_empty();
         let syncing = self.any_syncing();
+        let entries = build_list_entries(&self.list, self.list_filter);
+        let visible_count = entries
+            .iter()
+            .filter(|e| matches!(e, ListRowItem::Message(_)))
+            .count();
         let unread = self.list.iter().filter(|m| !m.flags.seen).count();
         let subtitle = if is_searching {
-            match self.list.len() {
+            match visible_count {
                 0 => "没有匹配的邮件".to_owned(),
                 n => format!("匹配 {n} 封"),
             }
+        } else if self.list_filter != ListFilter::All {
+            format!(
+                "已筛选（{}）· {visible_count} / {} 封",
+                self.list_filter.label(),
+                self.list.len()
+            )
         } else {
             match (self.list.len(), unread) {
                 (0, _) => "没有邮件".to_owned(),
@@ -1757,7 +2088,7 @@ impl MailApp {
         };
 
         // 主窗口无弹窗且无输入控件占用方向键时，支持 ↑ / ↓ / Home / End / Enter 浏览列表。
-        if !self.any_main_dialog_open(ui) && !self.list.is_empty() {
+        if !self.any_main_dialog_open(ui) && visible_count > 0 {
             if ui.key_pressed(Key::Down) {
                 self.step_selection(1);
             } else if ui.key_pressed(Key::Up) {
@@ -1784,8 +2115,10 @@ impl MailApp {
         }
 
         let show_location = self.search_all_folders && is_searching;
+        let compact_list = self.settings.compact_list;
         let mut list_resp = None;
         let mut pending_row_action: Option<(MessageId, RowAction)> = None;
+        let mut clear_filter = false;
 
         ui.column().fill().children(|ui| {
             ui.row()
@@ -1815,11 +2148,12 @@ impl MailApp {
                 });
             ui.separator();
             self.search_bar(ui);
-            if self.list.is_empty() {
+            self.filter_bar(ui);
+            if entries.is_empty() {
                 let p = motion::enter_on_change(
                     ui,
                     "list-empty",
-                    (self.folder, self.query.trim().is_empty()),
+                    (self.folder, self.query.trim().is_empty(), self.list_filter),
                     0.0,
                     motion::fast(),
                     reduced,
@@ -1842,9 +2176,16 @@ impl MailApp {
                             });
                         if let Some(stage) = current_syncing
                             && self.query.trim().is_empty()
+                            && self.list_filter == ListFilter::All
                         {
                             ui.spinner();
                             ui.text(stage).text_sm().muted();
+                        } else if self.list_filter != ListFilter::All && !self.list.is_empty() {
+                            ui.empty(format!("没有「{}」邮件", self.list_filter.label()))
+                                .icon(IconName::Filter);
+                            if ui.button("显示全部").small().outline().clicked() {
+                                clear_filter = true;
+                            }
                         } else if self.query.trim().is_empty() {
                             ui.empty("这个文件夹是空的").icon(IconName::Inbox);
                         } else {
@@ -1862,6 +2203,11 @@ impl MailApp {
             }
             let list = &self.list;
             let selected = self.selected;
+            let row_h = if compact_list {
+                MESSAGE_ROW_COMPACT_H
+            } else {
+                MESSAGE_ROW_H
+            };
             let folder_roles: HashMap<FolderId, FolderRole> =
                 self.folders.iter().map(|f| (f.id, f.role)).collect();
             let account_folders: HashMap<AccountId, Vec<(FolderId, String, IconName, FolderRole)>> =
@@ -1885,120 +2231,146 @@ impl MailApp {
                 Vec::new()
             };
             // 高频邮件列表绝不做逐行 stagger 入场；行内状态切换（选中/悬停/未读/星标）走 150ms 平滑过渡。
-            let mut list_widget = ui.list(list.len()).row_height(MESSAGE_ROW_H).fill();
+            let mut list_widget = ui.list(entries.len()).estimated_row_height(row_h).fill();
             if !reduced {
                 list_widget = list_widget.scroll_smooth();
             }
-            let resp = list_widget.row_key(|i| list[i].id).show(|ui, i| {
-                let m = &list[i];
-                let role = folder_roles.get(&m.folder_id).copied();
-                let loc = locations.get(i).and_then(Option::as_deref);
-                let mut quick_action = None;
-                let row = MessageRow {
-                    message: m,
-                    folder_role: role,
-                    location_badge: loc,
-                    selected: selected == Some(m.id),
-                    reduced_motion: reduced,
-                    quick_action: &mut quick_action,
-                };
-                let row = ui
-                    .add(row)
-                    .aria_role(Role::ListBoxOption)
-                    .aria_label(row_label(m, role))
-                    .response();
-                let is_draft = m.flags.draft || role == Some(FolderRole::Drafts);
-                let is_trash = role == Some(FolderRole::Trash);
-                let targets = account_folders.get(&m.account_id);
-                let has_archive = targets.is_some_and(|fs| {
-                    fs.iter()
-                        .any(|(fid, _, _, r)| *r == FolderRole::Archive && *fid != m.folder_id)
+            let resp = list_widget
+                .row_key(|i| match entries[i] {
+                    ListRowItem::Group(label) => (0u8, label, 0i64),
+                    ListRowItem::Message(idx) => (1u8, "", list[idx].id),
+                })
+                .show(|ui, i| match entries[i] {
+                    ListRowItem::Group(label) => {
+                        ui.row()
+                            .w_fill()
+                            .h(LIST_GROUP_HEADER_H)
+                            .px(14)
+                            .pt(6)
+                            .pb(2)
+                            .items_center()
+                            .children(|ui| {
+                                ui.text(label).text_size(11).font_semibold().muted();
+                            });
+                    }
+                    ListRowItem::Message(idx) => {
+                        let m = &list[idx];
+                        let role = folder_roles.get(&m.folder_id).copied();
+                        let loc = locations.get(idx).and_then(Option::as_deref);
+                        let mut quick_action = None;
+                        let row = MessageRow {
+                            message: m,
+                            folder_role: role,
+                            location_badge: loc,
+                            selected: selected == Some(m.id),
+                            compact: compact_list,
+                            reduced_motion: reduced,
+                            quick_action: &mut quick_action,
+                        };
+                        let row = ui
+                            .add(row)
+                            .aria_role(Role::ListBoxOption)
+                            .aria_label(row_label(m, role))
+                            .response();
+                        let is_draft = m.flags.draft || role == Some(FolderRole::Drafts);
+                        let is_trash = role == Some(FolderRole::Trash);
+                        let targets = account_folders.get(&m.account_id);
+                        let has_archive = targets.is_some_and(|fs| {
+                            fs.iter().any(|(fid, _, _, r)| {
+                                *r == FolderRole::Archive && *fid != m.folder_id
+                            })
+                        });
+                        ui.context_menu(&row).children(|ui| {
+                            if is_draft {
+                                if ui.menu_item("继续编辑草稿").icon(IconName::Edit).clicked()
+                                {
+                                    pending_row_action = Some((m.id, RowAction::EditDraft));
+                                }
+                                if ui
+                                    .menu_item("丢弃草稿")
+                                    .icon(IconName::Trash)
+                                    .danger()
+                                    .clicked()
+                                {
+                                    pending_row_action = Some((m.id, RowAction::DiscardDraft));
+                                }
+                            } else {
+                                if ui.menu_item("回复").icon(IconName::Rollback).clicked() {
+                                    pending_row_action = Some((m.id, RowAction::Reply));
+                                }
+                                if ui.menu_item("全部回复").icon(IconName::Users).clicked() {
+                                    pending_row_action = Some((m.id, RowAction::ReplyAll));
+                                }
+                                if ui.menu_item("转发").icon(IconName::ArrowUpRight).clicked() {
+                                    pending_row_action = Some((m.id, RowAction::Forward));
+                                }
+                            }
+                            ui.menu_separator();
+                            let seen_label = if m.flags.seen {
+                                "标为未读"
+                            } else {
+                                "标为已读"
+                            };
+                            if ui.menu_item(seen_label).icon(IconName::Mail).clicked() {
+                                pending_row_action = Some((m.id, RowAction::ToggleSeen));
+                            }
+                            let star_label = if m.flags.flagged {
+                                "取消星标"
+                            } else {
+                                "加星标"
+                            };
+                            if ui.menu_item(star_label).icon(IconName::Star).clicked() {
+                                pending_row_action = Some((m.id, RowAction::ToggleFlag));
+                            }
+                            if has_archive && ui.menu_item("归档").icon(IconName::Archive).clicked()
+                            {
+                                pending_row_action = Some((m.id, RowAction::Archive));
+                            }
+                            if let Some(fs) = targets {
+                                let move_list: Vec<_> = fs
+                                    .iter()
+                                    .filter(|(fid, _, _, _)| *fid != m.folder_id)
+                                    .collect();
+                                if !move_list.is_empty() {
+                                    ui.submenu("移动到").icon(IconName::FolderOpen).children(
+                                        |ui| {
+                                            for (fid, name, icon, _) in move_list {
+                                                if ui.menu_item(name).icon(*icon).clicked() {
+                                                    pending_row_action =
+                                                        Some((m.id, RowAction::MoveTo(*fid)));
+                                                }
+                                            }
+                                        },
+                                    );
+                                }
+                            }
+                            ui.menu_separator();
+                            let del_label = if is_trash {
+                                "永久删除…"
+                            } else {
+                                "删除"
+                            };
+                            if ui
+                                .menu_item(del_label)
+                                .icon(IconName::Trash)
+                                .danger()
+                                .clicked()
+                            {
+                                pending_row_action = Some((m.id, RowAction::Delete));
+                            }
+                        });
+                        if let Some(act) = quick_action {
+                            pending_row_action = Some((m.id, act));
+                        } else if row.clicked() {
+                            clicked = Some(m.id);
+                        }
+                    }
                 });
-                ui.context_menu(&row).children(|ui| {
-                    if is_draft {
-                        if ui.menu_item("继续编辑草稿").icon(IconName::Edit).clicked() {
-                            pending_row_action = Some((m.id, RowAction::EditDraft));
-                        }
-                        if ui
-                            .menu_item("丢弃草稿")
-                            .icon(IconName::Trash)
-                            .danger()
-                            .clicked()
-                        {
-                            pending_row_action = Some((m.id, RowAction::DiscardDraft));
-                        }
-                    } else {
-                        if ui.menu_item("回复").icon(IconName::Rollback).clicked() {
-                            pending_row_action = Some((m.id, RowAction::Reply));
-                        }
-                        if ui.menu_item("全部回复").icon(IconName::Users).clicked() {
-                            pending_row_action = Some((m.id, RowAction::ReplyAll));
-                        }
-                        if ui.menu_item("转发").icon(IconName::ArrowUpRight).clicked() {
-                            pending_row_action = Some((m.id, RowAction::Forward));
-                        }
-                    }
-                    ui.menu_separator();
-                    let seen_label = if m.flags.seen {
-                        "标为未读"
-                    } else {
-                        "标为已读"
-                    };
-                    if ui.menu_item(seen_label).icon(IconName::Mail).clicked() {
-                        pending_row_action = Some((m.id, RowAction::ToggleSeen));
-                    }
-                    let star_label = if m.flags.flagged {
-                        "取消星标"
-                    } else {
-                        "加星标"
-                    };
-                    if ui.menu_item(star_label).icon(IconName::Star).clicked() {
-                        pending_row_action = Some((m.id, RowAction::ToggleFlag));
-                    }
-                    if has_archive && ui.menu_item("归档").icon(IconName::Archive).clicked() {
-                        pending_row_action = Some((m.id, RowAction::Archive));
-                    }
-                    if let Some(fs) = targets {
-                        let move_list: Vec<_> = fs
-                            .iter()
-                            .filter(|(fid, _, _, _)| *fid != m.folder_id)
-                            .collect();
-                        if !move_list.is_empty() {
-                            ui.submenu("移动到")
-                                .icon(IconName::FolderOpen)
-                                .children(|ui| {
-                                    for (fid, name, icon, _) in move_list {
-                                        if ui.menu_item(name).icon(*icon).clicked() {
-                                            pending_row_action =
-                                                Some((m.id, RowAction::MoveTo(*fid)));
-                                        }
-                                    }
-                                });
-                        }
-                    }
-                    ui.menu_separator();
-                    let del_label = if is_trash {
-                        "永久删除…"
-                    } else {
-                        "删除"
-                    };
-                    if ui
-                        .menu_item(del_label)
-                        .icon(IconName::Trash)
-                        .danger()
-                        .clicked()
-                    {
-                        pending_row_action = Some((m.id, RowAction::Delete));
-                    }
-                });
-                if let Some(act) = quick_action {
-                    pending_row_action = Some((m.id, act));
-                } else if row.clicked() {
-                    clicked = Some(m.id);
-                }
-            });
             list_resp = Some(resp);
         });
+        if clear_filter {
+            self.list_filter = ListFilter::All;
+        }
         if let Some((id, act)) = pending_row_action {
             self.apply_row_action(ui, id, act);
         } else if let Some(id) = clicked {
@@ -2008,7 +2380,9 @@ impl MailApp {
         if self.pending_scroll_to_selected {
             self.pending_scroll_to_selected = false;
             if let (Some(resp), Some(sel_id)) = (list_resp, self.selected)
-                && let Some(row_idx) = self.list.iter().position(|m| m.id == sel_id)
+                && let Some(row_idx) = entries.iter().position(
+                    |e| matches!(*e, ListRowItem::Message(idx) if self.list[idx].id == sel_id),
+                )
             {
                 ui.scroll_to_row(&resp, row_idx);
             }
@@ -3075,13 +3449,16 @@ impl MailApp {
     }
 
     fn next_after_removal(&self, id: MessageId) -> Option<MessageId> {
-        (self.list.iter().position(|m| m.id == id))
+        let visible = self.visible_message_ids();
+        visible
+            .iter()
+            .position(|&vid| vid == id)
             .and_then(|i| {
-                self.list
+                visible
                     .get(i + 1)
-                    .or_else(|| i.checked_sub(1).and_then(|j| self.list.get(j)))
+                    .or_else(|| i.checked_sub(1).and_then(|j| visible.get(j)))
             })
-            .map(|m| m.id)
+            .copied()
     }
 
     fn finish_removal(&mut self, next: Option<MessageId>) {
@@ -3377,6 +3754,7 @@ struct MessageRow<'m> {
     folder_role: Option<FolderRole>,
     location_badge: Option<&'m str>,
     selected: bool,
+    compact: bool,
     reduced_motion: bool,
     quick_action: &'m mut Option<RowAction>,
 }
@@ -3415,11 +3793,18 @@ impl cpui::Widget for MessageRow<'_> {
             .mix(t.foreground, prs * 0.035);
 
         let quick_action = self.quick_action;
+        let row_h = if self.compact {
+            MESSAGE_ROW_COMPACT_H
+        } else {
+            MESSAGE_ROW_H
+        };
+        let bar_slot_h = if self.compact { 38.0 } else { 64.0 };
+        let bar_max_h = if self.compact { 28.0 } else { 44.0 };
         // 外层整行（含行间留白）都可点击；内层是带圆角的卡片，四周留 6px / 2px 让选中态浮起来。
         let (_, response) = ui
             .row()
             .w_fill()
-            .h_fill()
+            .h(row_h)
             .px(6)
             .py(2)
             .children_with_response(|ui| {
@@ -3428,7 +3813,7 @@ impl cpui::Widget for MessageRow<'_> {
                     .h_fill()
                     .pl(4)
                     .pr(12)
-                    .py(8)
+                    .py(if self.compact { 6 } else { 8 })
                     .gap(6)
                     .items_start()
                     .rounded(8)
@@ -3437,10 +3822,14 @@ impl cpui::Widget for MessageRow<'_> {
                         // 左侧 3px 圆角选中指示条：在独立 canvas 中绘制，不触发布局抖动。
                         let accent = t.accent;
                         let reduced = self.reduced_motion;
-                        ui.canvas(3, 64).paint(|p| {
+                        ui.canvas(3, bar_slot_h).paint(|p| {
                             if sel > 0.01 {
-                                let bar_h = if reduced { 44.0 } else { 14.0 + 30.0 * sel };
-                                let y = (64.0 - bar_h) * 0.5;
+                                let bar_h = if reduced {
+                                    bar_max_h
+                                } else {
+                                    10.0 + (bar_max_h - 10.0) * sel
+                                };
+                                let y = (bar_slot_h - bar_h) * 0.5;
                                 p.rounded(Rect::new(0.0, y, 3.0, bar_h), 1.5, accent.alpha(sel));
                             }
                         });
@@ -3450,6 +3839,7 @@ impl cpui::Widget for MessageRow<'_> {
                             self.folder_role,
                             self.location_badge,
                             hov,
+                            self.compact,
                             reduced,
                             quick_action,
                         );
@@ -3511,13 +3901,15 @@ fn row_label(m: &MessageSummary, role: Option<FolderRole>) -> String {
     format!("{unread}{who}，{subject}，{}", format::list_date(m.date))
 }
 
-/// 邮件行的内容：未读圆点 | 头像 | 联系人、时间/悬停快捷操作 / 主题 / 预览（全库搜索时附带归属）。
+/// 邮件行的内容：未读圆点 | 头像 | 联系人、时间/悬停快捷操作 / 主题 / 预览（紧凑模式下隐藏预览）。
+#[allow(clippy::too_many_arguments)]
 fn message_row(
     ui: &mut Ui<'_>,
     m: &MessageSummary,
     folder_role: Option<FolderRole>,
     location_badge: Option<&str>,
     hover_t: f32,
+    compact: bool,
     reduced_motion: bool,
     quick_action: &mut Option<RowAction>,
 ) {
@@ -3535,19 +3927,27 @@ fn message_row(
         motion::fast(),
     );
 
-    ui.column().w(8).pt(7).children(|ui| {
-        if unread_t > 0.01 {
-            ui.canvas(8, 8).paint(|p| {
-                let r = if reduced_motion { 4.0 } else { 4.0 * unread_t };
-                let d = r * 2.0;
-                let o = 4.0 - r;
-                p.rounded(Rect::new(o, o, d, d), r, accent.alpha(unread_t));
-            });
-        }
-    });
+    ui.column()
+        .w(8)
+        .pt(if compact { 5 } else { 7 })
+        .children(|ui| {
+            if unread_t > 0.01 {
+                ui.canvas(8, 8).paint(|p| {
+                    let r = if reduced_motion { 4.0 } else { 4.0 * unread_t };
+                    let d = r * 2.0;
+                    let o = 4.0 - r;
+                    p.rounded(Rect::new(o, o, d, d), r, accent.alpha(unread_t));
+                });
+            }
+        });
     let (who_display, avatar_name, avatar_key) = row_correspondent(m, folder_role);
     ui.column().pt(2).children(|ui| {
-        sender_avatar(ui, &avatar_name, &avatar_key, 32.0);
+        sender_avatar(
+            ui,
+            &avatar_name,
+            &avatar_key,
+            if compact { 26.0 } else { 32.0 },
+        );
     });
     ui.column().w_fill().gap(2).pl(4).children(|ui| {
         ui.row()
@@ -3658,26 +4058,113 @@ fn message_row(
         } else {
             &m.subject
         };
-        ui.text(subject)
-            .truncate()
-            .when(unread, |t| t.font_semibold());
-        if let Some(loc) = location_badge {
+        if compact {
             ui.row().w_fill().gap(6).items_center().children(|ui| {
-                ui.row()
-                    .px(5)
-                    .py(1)
-                    .rounded_sm()
-                    .bg(theme.muted)
-                    .border(1, theme.border)
-                    .children(|ui| {
-                        ui.text(loc).text_size(11).muted();
-                    });
-                ui.text(&m.preview).text_sm().muted().truncate();
+                ui.text(subject)
+                    .text_sm()
+                    .truncate()
+                    .when(unread, |t| t.font_semibold());
+                if let Some(loc) = location_badge {
+                    ui.spacer();
+                    ui.row()
+                        .px(5)
+                        .py(1)
+                        .rounded_sm()
+                        .bg(theme.muted)
+                        .border(1, theme.border)
+                        .children(|ui| {
+                            ui.text(loc).text_size(11).muted();
+                        });
+                }
             });
         } else {
-            ui.text(&m.preview).text_sm().muted().truncate();
+            ui.text(subject)
+                .truncate()
+                .when(unread, |t| t.font_semibold());
+            if let Some(loc) = location_badge {
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    ui.row()
+                        .px(5)
+                        .py(1)
+                        .rounded_sm()
+                        .bg(theme.muted)
+                        .border(1, theme.border)
+                        .children(|ui| {
+                            ui.text(loc).text_size(11).muted();
+                        });
+                    ui.text(&m.preview).text_sm().muted().truncate();
+                });
+            } else {
+                ui.text(&m.preview).text_sm().muted().truncate();
+            }
         }
     });
+}
+
+/// 按筛选条件过滤邮件并插入时间分组标题（今天 / 昨天 / 本周 / 更早）。
+fn build_list_entries(list: &[MessageSummary], filter: ListFilter) -> Vec<ListRowItem> {
+    let mut entries = Vec::new();
+    let mut current_group: Option<&'static str> = None;
+    for (idx, msg) in list.iter().enumerate() {
+        if !filter.matches(msg) {
+            continue;
+        }
+        let group = format::date_group(msg.date);
+        if current_group != Some(group) {
+            current_group = Some(group);
+            entries.push(ListRowItem::Group(group));
+        }
+        entries.push(ListRowItem::Message(idx));
+    }
+    entries
+}
+
+/// 计算侧栏账户下可见的文件夹树节点，支持按分隔符折叠自定义子文件夹。
+fn visible_folder_tree<'a>(
+    folders: &[&'a Folder],
+    collapsed: &HashSet<FolderId>,
+) -> Vec<FolderTreeRow<'a>> {
+    let path_to_id: HashMap<&str, FolderId> =
+        folders.iter().map(|f| (f.path.as_str(), f.id)).collect();
+    let parent_of = |f: &Folder| -> Option<FolderId> {
+        if f.role != FolderRole::Other {
+            return None;
+        }
+        let delim = f.delimiter?;
+        let (parent_path, _) = f.path.rsplit_once(delim)?;
+        path_to_id.get(parent_path).copied()
+    };
+
+    let mut parents_with_children: HashSet<FolderId> = HashSet::new();
+    for f in folders {
+        if let Some(pid) = parent_of(f) {
+            parents_with_children.insert(pid);
+        }
+    }
+
+    let id_map: HashMap<FolderId, &Folder> = folders.iter().map(|&f| (f.id, f)).collect();
+    let mut out = Vec::with_capacity(folders.len());
+    for &f in folders {
+        let mut hidden = false;
+        let mut cur = parent_of(f);
+        let mut depth = 0usize;
+        while let Some(pid) = cur {
+            depth += 1;
+            if collapsed.contains(&pid) {
+                hidden = true;
+                break;
+            }
+            cur = id_map.get(&pid).and_then(|pf| parent_of(pf));
+        }
+        if !hidden {
+            out.push(FolderTreeRow {
+                folder: f,
+                depth: depth.max(f.depth()),
+                has_children: parents_with_children.contains(&f.id),
+            });
+        }
+    }
+    out
 }
 
 /// 把 URL 拆成 `(协议前缀, 加粗域名/目标, 路径后缀)`，供阅读区左下角防钓鱼链接状态栏渲染。
@@ -3782,19 +4269,20 @@ fn fit_panes(window_w: f32, sidebar: f32, list: f32) -> (f32, f32) {
     (sidebar - from_sidebar, list - from_list)
 }
 
-/// 侧栏账户分组标题上“更多”菜单里的操作。
+/// 侧栏账户分组标题上的操作。
 enum AccountMenu {
+    ToggleCollapse,
     Sync,
     Remove,
 }
 
-/// 侧栏账户分组标题：彩色首字母头像 + 邮箱 + 同步状态点 + “更多”菜单（立即收取 / 移除账户）。
-///
-/// 移除账户收进菜单，不再在每个账户旁常驻一个垃圾桶图标，侧栏更安静，也不容易误点。
+/// 侧栏账户分组标题：折叠按钮 + 彩色首字母头像 + 邮箱 + 账户级未读数 + 同步状态点 + “更多”菜单。
 fn account_header(
     ui: &mut Ui<'_>,
     account: &Account,
     state: Option<&AccountSyncState>,
+    unread: u32,
+    collapsed: bool,
 ) -> Option<AccountMenu> {
     let mut action = None;
     let name = if account.display_name.trim().is_empty() {
@@ -3802,15 +4290,39 @@ fn account_header(
     } else {
         account.display_name.as_str()
     };
+    let t = ui.theme();
     ui.row()
         .w_fill()
         .items_center()
-        .pl(6)
+        .pl(2)
         .pr(2)
         .pt(12)
         .pb(4)
-        .gap(8)
+        .gap(5)
         .children(|ui| {
+            let mut tiny = t;
+            tiny.control_height_sm = 20.0;
+            let chev = if collapsed {
+                IconName::ChevronRight
+            } else {
+                IconName::ChevronDown
+            };
+            let chev_tip = if collapsed {
+                "展开账户文件夹"
+            } else {
+                "收起账户文件夹"
+            };
+            if ui.with_theme(tiny, |ui| {
+                ui.button(format!("{chev_tip} {}", account.email))
+                    .icon(chev)
+                    .small()
+                    .ghost()
+                    .icon_only()
+                    .tooltip(chev_tip)
+                    .clicked()
+            }) {
+                action = Some(AccountMenu::ToggleCollapse);
+            }
             sender_avatar(ui, name, &account.email, 22.0);
             ui.column().w_fill().children(|ui| {
                 ui.text(&account.email)
@@ -3819,6 +4331,20 @@ fn account_header(
                     .muted()
                     .truncate();
             });
+            if unread > 0 {
+                ui.row()
+                    .px(5)
+                    .py(1)
+                    .rounded_full()
+                    .bg(t.accent.alpha(if t.is_dark() { 0.22 } else { 0.12 }))
+                    .children(|ui| {
+                        ui.text(unread)
+                            .text_size(11)
+                            .font_semibold()
+                            .tabular_nums(true)
+                            .text_color(t.accent);
+                    });
+            }
             if let Some(state) = state {
                 account_status_dot(ui, account.id, state);
             }
@@ -4246,5 +4772,114 @@ mod tests {
         let second = unique_path_in_dir(&dir, "report.pdf");
         assert_eq!(second, dir.join("report (1).pdf"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_entries_filter_and_group_by_date() {
+        use mail_core::model::Flags;
+        let now = chrono::Utc::now().timestamp();
+        let make = |id: i64, date: i64, seen: bool, flagged: bool, has_att: bool| MessageSummary {
+            id,
+            account_id: 1,
+            folder_id: 1,
+            uid: id as u32,
+            message_id: None,
+            subject: format!("m{id}"),
+            from: None,
+            to: vec![],
+            cc: vec![],
+            date,
+            preview: String::new(),
+            flags: Flags {
+                seen,
+                flagged,
+                ..Flags::default()
+            },
+            has_attachments: has_att,
+            size: 0,
+        };
+        let list = vec![
+            make(1, now - 60, false, false, true),
+            make(2, now - 36 * 3600, true, true, false),
+            make(3, now - 20 * 86400, false, false, false),
+        ];
+        let all = build_list_entries(&list, ListFilter::All);
+        assert!(all.contains(&ListRowItem::Group("今天")));
+        assert!(all.contains(&ListRowItem::Group("更早")));
+        assert_eq!(
+            all.iter()
+                .filter(|e| matches!(e, ListRowItem::Message(_)))
+                .count(),
+            3
+        );
+        let unread = build_list_entries(&list, ListFilter::Unread);
+        assert_eq!(
+            unread
+                .iter()
+                .filter(|e| matches!(e, ListRowItem::Message(_)))
+                .count(),
+            2
+        );
+        let flagged = build_list_entries(&list, ListFilter::Flagged);
+        assert_eq!(
+            flagged
+                .iter()
+                .filter(|e| matches!(e, ListRowItem::Message(_)))
+                .count(),
+            1
+        );
+        let att = build_list_entries(&list, ListFilter::HasAttachments);
+        assert_eq!(
+            att.iter()
+                .filter(|e| matches!(e, ListRowItem::Message(_)))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn visible_folder_tree_collapses_subfolders() {
+        let f1 = Folder {
+            id: 1,
+            account_id: 1,
+            path: "INBOX".into(),
+            delimiter: Some('/'),
+            role: FolderRole::Inbox,
+            selectable: true,
+            unread: 2,
+            total: 5,
+        };
+        let f2 = Folder {
+            id: 2,
+            account_id: 1,
+            path: "工作".into(),
+            delimiter: Some('/'),
+            role: FolderRole::Other,
+            selectable: true,
+            unread: 0,
+            total: 1,
+        };
+        let f3 = Folder {
+            id: 3,
+            account_id: 1,
+            path: "工作/项目A".into(),
+            delimiter: Some('/'),
+            role: FolderRole::Other,
+            selectable: true,
+            unread: 1,
+            total: 2,
+        };
+        let list = [&f1, &f2, &f3];
+        let expanded = visible_folder_tree(&list, &HashSet::new());
+        assert_eq!(expanded.len(), 3);
+        assert!(expanded[1].has_children);
+        assert_eq!(expanded[2].depth, 1);
+
+        let mut collapsed = HashSet::new();
+        collapsed.insert(2);
+        let hidden = visible_folder_tree(&list, &collapsed);
+        assert_eq!(hidden.len(), 2);
+        assert_eq!(hidden[0].folder.id, 1);
+        assert_eq!(hidden[1].folder.id, 2);
     }
 }
