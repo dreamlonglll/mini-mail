@@ -755,6 +755,7 @@ fn setup_account(dir: &std::path::Path, port: u16) -> Account {
             },
             auth: AuthMethod::Password,
             signature: String::new(),
+            note: String::new(),
         })
         .unwrap();
     let mut vault = Vault::open(dir.join("vault.bin")).unwrap();

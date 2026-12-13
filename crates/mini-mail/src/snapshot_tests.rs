@@ -20,6 +20,7 @@ enum Scene {
     Compose,
     Settings(SettingsTab),
     Wizard,
+    EditNote,
 }
 
 struct Harness {
@@ -47,6 +48,15 @@ impl App for Harness {
                 if !self.opened {
                     self.opened = true;
                     self.app.wizard.open(ui);
+                }
+                self.app.main_window(ui);
+            }
+            Scene::EditNote => {
+                if !self.opened {
+                    self.opened = true;
+                    if let Some(acc) = self.app.accounts.first().cloned() {
+                        self.app.open_edit_account_note(ui, &acc);
+                    }
                 }
                 self.app.main_window(ui);
             }
@@ -200,6 +210,10 @@ fn ui_snapshots() {
     let mut tree_dark = demo_app(ThemeMode::Dark);
     add_tree_folders(&mut tree_dark);
     render("15-folder-tree-dark", tree_dark, Scene::Main, full);
+
+    let mut edit_note = demo_app(ThemeMode::Light);
+    select_first(&mut edit_note);
+    render("16-edit-account-note", edit_note, Scene::EditNote, full);
 }
 
 #[test]

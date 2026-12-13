@@ -64,6 +64,7 @@ pub enum SettingsAction {
     UntrustSender(String),
     SaveAccountProfile {
         account_id: AccountId,
+        note: String,
         display_name: String,
         signature: String,
     },
@@ -82,6 +83,7 @@ pub struct SettingsDialog {
     tab: SettingsTab,
     tab_direction: i8,
     selected_account: Option<AccountId>,
+    edit_note: String,
     edit_display_name: String,
     edit_signature: String,
     profile_dirty: bool,
@@ -123,10 +125,12 @@ impl SettingsDialog {
         if force || valid != self.selected_account {
             self.selected_account = valid;
             if let Some(acc) = valid.and_then(|id| accounts.iter().find(|a| a.id == id)) {
+                self.edit_note = acc.note.clone();
                 self.edit_display_name = acc.display_name.clone();
                 self.edit_signature = acc.signature.clone();
                 self.profile_dirty = false;
             } else {
+                self.edit_note.clear();
                 self.edit_display_name.clear();
                 self.edit_signature.clear();
                 self.profile_dirty = false;
@@ -506,7 +510,7 @@ impl SettingsDialog {
         }
         let options: Vec<(AccountId, String)> = accounts
             .iter()
-            .map(|a| (a.id, format!("{} <{}>", a.display_name, a.email)))
+            .map(|a| (a.id, a.selector_label()))
             .collect();
         let mut active_id = self.selected_account.unwrap_or_else(|| accounts[0].id);
         let prev_id = active_id;
@@ -537,14 +541,28 @@ impl SettingsDialog {
             .rounded_md()
             .children(|ui| {
                 ui.icon(IconName::Mail).text_color(theme.accent);
-                ui.text(&acc.email).font_bold();
+                if let Some(note) = acc.normalized_note() {
+                    ui.text(note).font_bold().truncate();
+                    ui.text(&acc.email).text_sm().muted().truncate();
+                } else {
+                    ui.text(&acc.email).font_bold().truncate();
+                }
                 ui.spacer();
                 ui.badge(auth_badge_label(acc.auth)).primary();
             });
 
+        let mut note_changed = false;
         let mut name_changed = false;
         let mut sig_changed = false;
         ui.form().children(|ui| {
+            ui.field("账户备注").children(|ui| {
+                let res = ui
+                    .text_input(&mut self.edit_note)
+                    .placeholder("仅本地界面展示，例如：工作邮箱、个人主号")
+                    .w_fill()
+                    .response();
+                note_changed = res.changed();
+            });
             ui.field("发件人名称").children(|ui| {
                 let res = ui
                     .text_input(&mut self.edit_display_name)
@@ -557,14 +575,14 @@ impl SettingsDialog {
                 let res = ui
                     .text_input(&mut self.edit_signature)
                     .placeholder("新建、回复或转发邮件时自动附带的纯文本签名")
-                    .multiline(4)
+                    .multiline(3)
                     .w_fill()
                     .response();
                 sig_changed = res.changed();
             });
         });
 
-        if name_changed || sig_changed {
+        if note_changed || name_changed || sig_changed {
             self.profile_dirty = true;
         }
 
@@ -583,7 +601,7 @@ impl SettingsDialog {
             }
             ui.spacer();
             if ui
-                .button("保存签名与名称")
+                .button("保存账户设置")
                 .icon(IconName::Check)
                 .primary()
                 .disabled(!self.profile_dirty)
@@ -592,6 +610,7 @@ impl SettingsDialog {
                 self.profile_dirty = false;
                 *action = SettingsAction::SaveAccountProfile {
                     account_id: acc.id,
+                    note: self.edit_note.clone(),
                     display_name: self.edit_display_name.clone(),
                     signature: self.edit_signature.clone(),
                 };
@@ -1068,6 +1087,7 @@ mod tests {
                 smtp: server("smtp.qq.com", 465),
                 auth: AuthMethod::Password,
                 signature: "-- \n李雷".into(),
+                note: "工作邮箱".into(),
             },
             Account {
                 id: 2,
@@ -1078,6 +1098,7 @@ mod tests {
                 smtp: server("smtp.gmail.com", 465),
                 auth: AuthMethod::OAuth2(OAuthProvider::Google),
                 signature: String::new(),
+                note: String::new(),
             },
         ]
     }

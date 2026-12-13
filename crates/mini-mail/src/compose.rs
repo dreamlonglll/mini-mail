@@ -590,7 +590,7 @@ impl ComposeState {
 
         let options: Vec<(AccountId, String)> = accounts
             .iter()
-            .map(|a| (a.id, format!("{} <{}>", a.display_name, a.email)))
+            .map(|a| (a.id, a.selector_label()))
             .collect();
         let mut from_id = self
             .account_id

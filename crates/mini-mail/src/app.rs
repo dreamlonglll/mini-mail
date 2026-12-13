@@ -81,6 +81,7 @@ const BODY_GUTTER: f32 = 8.0;
 /// 白底正文“信纸”的圆角半径。
 const BODY_RADIUS: f32 = 8.0;
 
+const EDIT_ACCOUNT_NOTE_DIALOG: &str = "edit-account-note";
 const DELETE_ACCOUNT_DIALOG: &str = "delete-account";
 const PERMANENT_DELETE_DIALOG: &str = "permanent-delete-message";
 const SAVE_ATTACHMENT_DIALOG: &str = "save-attachment";
@@ -274,6 +275,16 @@ struct OpenedMessageCache {
     thumbs: HashMap<usize, Bitmap>,
 }
 
+/// 修改账户备注弹窗的编辑草稿。
+#[derive(Clone, Debug)]
+struct EditAccountNoteState {
+    account_id: AccountId,
+    email: String,
+    note: String,
+    had_note: bool,
+    focus_requested: bool,
+}
+
 /// 可在 5 秒内撤销的移动或软删除操作（到期或退出前才提交给远端 IMAP）。
 struct PendingUndo {
     message_id: MessageId,
@@ -374,7 +385,9 @@ pub struct MailApp {
 
     wizard: AccountWizard,
     reauth_dialog: ReauthDialog,
-    /// 等待二次确认删除的账户 `(id, email)`。
+    /// 修改账户备注弹窗状态。
+    pending_edit_note: Option<EditAccountNoteState>,
+    /// 等待二次确认删除的账户 `(id, label)`。
     pending_delete_account: Option<(AccountId, String)>,
     /// 等待二次确认永久删除的邮件 `(id, subject)`。
     pending_permanent_delete: Option<(MessageId, String)>,
@@ -480,6 +493,7 @@ impl MailApp {
             reader_background: Color::hex(0xffffff),
             wizard: AccountWizard::default(),
             reauth_dialog: ReauthDialog::default(),
+            pending_edit_note: None,
             pending_delete_account: None,
             pending_permanent_delete: None,
             pending_undo: None,
@@ -1654,7 +1668,7 @@ impl MailApp {
             }
         });
 
-        // 模态弹窗：添加账户向导 + 更新凭据 + 设置弹窗 + 移除账户确认 + 危险附件确认 + 可疑链接确认。
+        // 模态弹窗：添加账户向导 + 更新凭据 + 修改账户备注 + 设置弹窗 + 移除账户确认 + 危险附件确认 + 可疑链接确认。
         if let Some(submission) = self.wizard.show(ui, self.reduced_motion) {
             match self.save_wizard_account(submission) {
                 Ok(saved) => {
@@ -1702,6 +1716,7 @@ impl MailApp {
             update_dialog::show(ui, self.update_dialog_release.as_ref(), &update_stage);
         self.handle_update_dialog_action(ui, update_action);
         self.drain_updater_events(ui);
+        self.edit_account_note_dialog(ui);
         self.delete_account_dialog(ui);
         self.permanent_delete_dialog(ui);
         self.confirm_dangerous_attachment_dialog(ui);
@@ -2157,17 +2172,19 @@ impl MailApp {
             }
             SettingsAction::SaveAccountProfile {
                 account_id,
+                note,
                 display_name,
                 signature,
             } => {
-                if let Err(err) =
-                    self.store
-                        .update_account_profile(account_id, &display_name, &signature)
-                {
+                let saved = self
+                    .store
+                    .update_account_profile(account_id, &display_name, &signature)
+                    .and_then(|()| self.store.update_account_note(account_id, &note));
+                if let Err(err) = saved {
                     ui.toast(format!("保存账户信息失败：{err}")).danger();
                 } else {
                     self.refresh_snapshot();
-                    ui.toast("已保存发件人名称与邮件签名").success();
+                    ui.toast("已保存账户备注、发件人名称与签名").success();
                 }
             }
             SettingsAction::CheckUpdate => {
@@ -2598,6 +2615,7 @@ impl MailApp {
     fn sidebar(&mut self, ui: &mut Ui<'_>) {
         let mut folder = self.folder.unwrap_or(0);
         let mut ask_delete: Option<(AccountId, String)> = None;
+        let mut edit_note_account: Option<Account> = None;
         let mut sync_account: Option<AccountId> = None;
         let mut toggle_account: Option<AccountId> = None;
         let mut toggle_folder: Option<FolderId> = None;
@@ -2682,9 +2700,12 @@ impl MailApp {
                                     toggle_account = Some(account.id);
                                 }
                                 Some(AccountMenu::Sync) => sync_account = Some(account.id),
+                                Some(AccountMenu::EditNote) => {
+                                    edit_note_account = Some(account.clone());
+                                }
                                 Some(AccountMenu::Reauth) => reauth_account = Some(account.clone()),
                                 Some(AccountMenu::Remove) => {
-                                    ask_delete = Some((account.id, account.email.clone()));
+                                    ask_delete = Some((account.id, account.title_label()));
                                 }
                                 None => {}
                             }
@@ -2833,6 +2854,9 @@ impl MailApp {
                 Err(err) => ui.toast(format!("重置凭据文件失败：{err:#}")).danger(),
             };
         }
+        if let Some(acc) = edit_note_account {
+            self.open_edit_account_note(ui, &acc);
+        }
         if let Some(acc) = reauth_account {
             let (cid, csec) = match self.vault.get(acc.id) {
                 Some(Credential::OAuth2 {
@@ -2850,6 +2874,106 @@ impl MailApp {
         }
         if open_wizard {
             self.wizard.open(ui);
+        }
+    }
+
+    pub(crate) fn open_edit_account_note(&mut self, ui: &mut Ui<'_>, account: &Account) {
+        let current = account.normalized_note().unwrap_or("").to_owned();
+        self.pending_edit_note = Some(EditAccountNoteState {
+            account_id: account.id,
+            email: account.email.clone(),
+            had_note: !current.is_empty(),
+            note: current,
+            focus_requested: false,
+        });
+        ui.open_dialog(EDIT_ACCOUNT_NOTE_DIALOG);
+    }
+
+    fn edit_account_note_dialog(&mut self, ui: &mut Ui<'_>) {
+        let Some(mut state) = self.pending_edit_note.take() else {
+            return;
+        };
+        let mut save = false;
+        let mut clear_note = false;
+        let mut close_now = false;
+
+        ui.dialog(EDIT_ACCOUNT_NOTE_DIALOG)
+            .title("修改账户备注")
+            .children(|ui| {
+                let t = ui.theme();
+                ui.column().w(400).gap(12).children(|ui| {
+                    ui.row()
+                        .w_fill()
+                        .px(10)
+                        .py(8)
+                        .gap(8)
+                        .items_center()
+                        .bg(t.muted)
+                        .rounded_md()
+                        .children(|ui| {
+                            ui.icon(IconName::Mail).text_color(t.accent);
+                            ui.text(&state.email).font_semibold().truncate();
+                        });
+                    ui.field("备注").children(|ui| {
+                        let resp = ui
+                            .text_input(&mut state.note)
+                            .placeholder("例如：工作邮箱、个人主号（留空则清除备注）")
+                            .w_fill()
+                            .response();
+                        if !state.focus_requested {
+                            state.focus_requested = true;
+                            ui.focus(&resp);
+                        }
+                        if resp.submitted() {
+                            save = true;
+                        }
+                    });
+                    ui.text("备注仅在本地界面展示，不会影响发信时的发件人名称。")
+                        .text_sm()
+                        .muted();
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        if state.had_note && ui.button("清除备注").ghost().clicked() {
+                            clear_note = true;
+                        }
+                        ui.spacer();
+                        if ui.button("取消").ghost().clicked() {
+                            close_now = true;
+                        }
+                        if ui.button("保存").icon(IconName::Check).primary().clicked() {
+                            save = true;
+                        }
+                    });
+                });
+            });
+
+        if clear_note {
+            state.note.clear();
+            save = true;
+        }
+        if save {
+            match self
+                .store
+                .update_account_note(state.account_id, &state.note)
+            {
+                Ok(cleaned) => {
+                    self.refresh_snapshot();
+                    if cleaned.is_empty() {
+                        ui.toast("已清除账户备注").success();
+                    } else {
+                        ui.toast(format!("已更新账户备注为「{cleaned}」")).success();
+                    }
+                    ui.close_dialog(EDIT_ACCOUNT_NOTE_DIALOG);
+                    return;
+                }
+                Err(err) => {
+                    ui.toast(format!("保存账户备注失败：{err}")).danger();
+                }
+            }
+        }
+        if close_now {
+            ui.close_dialog(EDIT_ACCOUNT_NOTE_DIALOG);
+        } else if !ui.dialog_dismissed(EDIT_ACCOUNT_NOTE_DIALOG) {
+            self.pending_edit_note = Some(state);
         }
     }
 
@@ -2909,6 +3033,7 @@ impl MailApp {
         ui.is_dialog_open(crate::settings::DIALOG_KEY)
             || ui.is_dialog_open(crate::wizard::DIALOG_KEY)
             || ui.is_dialog_open(crate::reauth::DIALOG_KEY)
+            || ui.is_dialog_open(EDIT_ACCOUNT_NOTE_DIALOG)
             || ui.is_dialog_open(DELETE_ACCOUNT_DIALOG)
             || ui.is_dialog_open(PERMANENT_DELETE_DIALOG)
             || ui.is_dialog_open(DANGEROUS_ATTACHMENT_DIALOG)
@@ -2936,8 +3061,7 @@ impl MailApp {
         if self.accounts.len() > 1
             && let Some(acc) = self.accounts.iter().find(|a| a.id == msg.account_id)
         {
-            let acc_short = acc.email.split('@').next().unwrap_or(&acc.email);
-            Some(format!("{acc_short} · {folder_name}"))
+            Some(format!("{} · {folder_name}", acc.short_label()))
         } else {
             Some(folder_name)
         }
@@ -6124,11 +6248,12 @@ fn fit_panes(window_w: f32, sidebar: f32, list: f32) -> (f32, f32) {
 enum AccountMenu {
     ToggleCollapse,
     Sync,
+    EditNote,
     Reauth,
     Remove,
 }
 
-/// 侧栏账户分组标题：折叠按钮 + 彩色首字母头像 + 邮箱 + 账户级未读数 + 同步状态点 + “更多”菜单。
+/// 侧栏账户分组标题：折叠按钮 + 彩色首字母头像 + 备注/邮箱 + 账户级未读数 + 同步状态点 + “更多”菜单。
 fn account_header(
     ui: &mut Ui<'_>,
     account: &Account,
@@ -6137,11 +6262,7 @@ fn account_header(
     collapsed: bool,
 ) -> Option<AccountMenu> {
     let mut action = None;
-    let name = if account.display_name.trim().is_empty() {
-        account.email.as_str()
-    } else {
-        account.display_name.as_str()
-    };
+    let note = account.normalized_note();
     let t = ui.theme();
     ui.row()
         .w_fill()
@@ -6175,14 +6296,24 @@ fn account_header(
             }) {
                 action = Some(AccountMenu::ToggleCollapse);
             }
-            sender_avatar(ui, name, &account.email, 22.0);
-            ui.column().w_fill().children(|ui| {
-                ui.text(&account.email)
-                    .text_sm()
-                    .font_semibold()
-                    .muted()
-                    .truncate();
+            sender_avatar(ui, account.avatar_name(), &account.email, 22.0);
+            let (_, title_resp) = ui.column().w_fill().gap(1).children_with_response(|ui| {
+                if let Some(note) = note {
+                    ui.text(note).text_sm().font_semibold().truncate();
+                    ui.text(&account.email).text_size(11).muted().truncate();
+                } else {
+                    ui.text(&account.email)
+                        .text_sm()
+                        .font_semibold()
+                        .muted()
+                        .truncate();
+                }
             });
+            let title_tip = match note {
+                Some(note) => format!("{note} · {}", account.email),
+                None => account.email.clone(),
+            };
+            ui.tooltip(&title_resp, title_tip);
             if unread > 0 {
                 ui.row()
                     .px(5)
@@ -6211,6 +6342,9 @@ fn account_header(
             ui.dropdown_menu(&trigger).children(|ui| {
                 if ui.menu_item("立即收取").icon(IconName::Refresh).clicked() {
                     action = Some(AccountMenu::Sync);
+                }
+                if ui.menu_item("修改备注…").icon(IconName::Edit).clicked() {
+                    action = Some(AccountMenu::EditNote);
                 }
                 if ui
                     .menu_item("更新密码 / 重新授权…")
@@ -7030,6 +7164,129 @@ mod tests {
         assert!(
             st.pending + st.loaded + st.failed >= 3,
             "放行后应为极客周刊的 3 张远程图片发起异步下载，实际：{st:?}"
+        );
+    }
+
+    #[test]
+    fn edit_account_note_dialog_updates_and_clears_note() {
+        let app = MailApp::new(None, false, true);
+        let target_acc = app.accounts[1].clone();
+        assert!(target_acc.note.is_empty(), "第二个演示账户默认无备注");
+
+        struct OpenNoteOnce {
+            app: MailApp,
+            account: Option<Account>,
+        }
+        impl App for OpenNoteOnce {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                if let Some(acc) = self.account.take() {
+                    self.app.open_edit_account_note(ui, &acc);
+                }
+                self.app.main_window(ui);
+            }
+            fn paint(&mut self, tag: u32, frame: &mut Frame<'_>, rect: Rect) {
+                self.app.paint(tag, frame, rect);
+            }
+        }
+
+        let mut harness = OpenNoteOnce {
+            app,
+            account: Some(target_acc.clone()),
+        };
+        let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).expect("创建离屏画布失败");
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        ctx.set_keymap(keymap());
+
+        // 首帧打开弹窗并自动聚焦备注输入框。
+        ctx.frame(&mut target, &mut harness);
+        ctx.frame(&mut target, &mut harness);
+        assert!(
+            harness.app.pending_edit_note.is_some(),
+            "打开修改备注弹窗后应持有编辑状态"
+        );
+
+        // 输入备注并按 Enter 提交保存。
+        ctx.input.text = "  海外主力  ".into();
+        ctx.frame(&mut target, &mut harness);
+        ctx.input.keys.push(Key::Enter);
+        ctx.frame(&mut target, &mut harness);
+
+        assert!(
+            harness.app.pending_edit_note.is_none(),
+            "提交保存后应关闭修改备注弹窗"
+        );
+        let updated = harness
+            .app
+            .accounts
+            .iter()
+            .find(|a| a.id == target_acc.id)
+            .expect("账户应仍存在");
+        assert_eq!(updated.note, "海外主力");
+        assert_eq!(
+            harness
+                .app
+                .store
+                .account(target_acc.id)
+                .unwrap()
+                .unwrap()
+                .note,
+            "海外主力"
+        );
+        // 多账户位置徽章应立即展示新备注。
+        let gmail_folder = harness
+            .app
+            .folders
+            .iter()
+            .find(|f| f.account_id == target_acc.id && f.role == FolderRole::Inbox)
+            .expect("应有收件箱")
+            .id;
+        let fake_msg = MessageSummary {
+            id: 9999,
+            account_id: target_acc.id,
+            folder_id: gmail_folder,
+            uid: 1,
+            message_id: None,
+            subject: String::new(),
+            from: None,
+            reply_to: vec![],
+            to: vec![],
+            cc: vec![],
+            date: 0,
+            preview: String::new(),
+            flags: mail_core::model::Flags::default(),
+            has_attachments: false,
+            size: 0,
+            in_reply_to: None,
+            references: None,
+            sender_auth_aligned: false,
+        };
+        assert_eq!(
+            harness.app.message_location_badge(&fake_msg).as_deref(),
+            Some("海外主力 · 收件箱")
+        );
+
+        // 再次打开弹窗并将草稿清空后按 Enter，应清除备注并回退为邮箱前缀。
+        harness.account = Some(updated.clone());
+        ctx.frame(&mut target, &mut harness);
+        if let Some(state) = harness.app.pending_edit_note.as_mut() {
+            assert!(state.had_note);
+            state.note.clear();
+        }
+        ctx.frame(&mut target, &mut harness);
+        ctx.input.keys.push(Key::Enter);
+        ctx.frame(&mut target, &mut harness);
+
+        assert!(harness.app.pending_edit_note.is_none());
+        let cleared = harness
+            .app
+            .accounts
+            .iter()
+            .find(|a| a.id == target_acc.id)
+            .unwrap();
+        assert_eq!(cleared.note, "");
+        assert_eq!(
+            harness.app.message_location_badge(&fake_msg).as_deref(),
+            Some("lilei.dev · 收件箱")
         );
     }
 }

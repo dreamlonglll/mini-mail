@@ -16,13 +16,13 @@ use crate::mime::build_preview;
 use crate::model::{
     Account, AccountId, Address, AppSettings, Attachment, AttachmentData, AuthMethod, Flags,
     Folder, FolderId, FolderRole, MessageBody, MessageId, MessageSummary, OAuthProvider,
-    SavedDraft, Security, ServerConfig,
+    SavedDraft, Security, ServerConfig, sanitize_account_note,
 };
 use crate::search::{SearchHit, body_snippet, query_terms};
 use crate::security::extract_angle_ids;
 use crate::smtp::{OutgoingMessage, parse_recipient_input};
 
-const SCHEMA_VERSION: i32 = 5;
+const SCHEMA_VERSION: i32 = 6;
 /// 本地暂存记录（未同步草稿、发信乐观写入的已发送、乐观移动/删除占位行）使用的临时 UID 起点，避免与 IMAP 服务器 UID 冲突。
 const LOCAL_UID_BASE: u32 = 2_000_000_000;
 /// 写入 FTS5 索引的正文最大字节数，防止超大 HTML 撑爆全文索引与写事务。
@@ -345,6 +345,10 @@ impl Store {
             )
             .context("迁移数据库至 v5 失败")?;
         }
+        if version < 6 {
+            ensure_column_tx(&tx, "accounts", "note", "TEXT NOT NULL DEFAULT ''")
+                .context("迁移数据库至 v6 失败")?;
+        }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)
             .context("更新数据库版本号失败")?;
         tx.commit().context("提交迁移事务失败")?;
@@ -374,7 +378,7 @@ impl Store {
             "SELECT id, display_name, email, login,
                     imap_host, imap_port, imap_security,
                     smtp_host, smtp_port, smtp_security,
-                    auth_method, signature
+                    auth_method, signature, note
                FROM accounts
               ORDER BY id ASC",
         )?;
@@ -390,7 +394,7 @@ impl Store {
                 "SELECT id, display_name, email, login,
                         imap_host, imap_port, imap_security,
                         smtp_host, smtp_port, smtp_security,
-                        auth_method, signature
+                        auth_method, signature, note
                    FROM accounts
                   WHERE id = ?1",
                 [id],
@@ -406,6 +410,7 @@ impl Store {
         if email.is_empty() {
             return Err(anyhow!("邮箱地址不能为空"));
         }
+        let note = sanitize_account_note(&account.note);
         let tx = self.write_tx()?;
         let exists: Option<i64> = tx
             .query_row(
@@ -423,8 +428,8 @@ impl Store {
                 display_name, email, login,
                 imap_host, imap_port, imap_security,
                 smtp_host, smtp_port, smtp_security,
-                auth_method, signature, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                auth_method, signature, note, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 account.display_name.trim(),
                 email,
@@ -437,6 +442,7 @@ impl Store {
                 security_to_str(account.smtp.security),
                 auth_to_str(account.auth),
                 account.signature,
+                &note,
                 now,
             ],
         )
@@ -464,11 +470,13 @@ impl Store {
         saved.email = email.to_owned();
         saved.display_name = account.display_name.trim().to_owned();
         saved.login = account.login.trim().to_owned();
+        saved.note = note;
         Ok(saved)
     }
 
     /// 更新已有账户的配置。
     pub fn update_account(&mut self, account: &Account) -> Result<()> {
+        let note = sanitize_account_note(&account.note);
         let affected = self.conn.execute(
             "UPDATE accounts
                 SET display_name = ?1,
@@ -481,8 +489,9 @@ impl Store {
                     smtp_port = ?8,
                     smtp_security = ?9,
                     auth_method = ?10,
-                    signature = ?11
-              WHERE id = ?12",
+                    signature = ?11,
+                    note = ?12
+              WHERE id = ?13",
             params![
                 account.display_name.trim(),
                 account.email.trim(),
@@ -495,6 +504,7 @@ impl Store {
                 security_to_str(account.smtp.security),
                 auth_to_str(account.auth),
                 account.signature,
+                note,
                 account.id,
             ],
         )?;
@@ -519,6 +529,19 @@ impl Store {
             return Err(anyhow!("未找到账户 id={id}"));
         }
         Ok(())
+    }
+
+    /// 更新账户的本地备注（留空即清除），返回规整后的备注文本。
+    pub fn update_account_note(&mut self, id: AccountId, note: &str) -> Result<String> {
+        let cleaned = sanitize_account_note(note);
+        let affected = self.conn.execute(
+            "UPDATE accounts SET note = ?1 WHERE id = ?2",
+            params![&cleaned, id],
+        )?;
+        if affected == 0 {
+            return Err(anyhow!("未找到账户 id={id}"));
+        }
+        Ok(cleaned)
     }
 
     /// 删除账户及其全部本地缓存文件夹、邮件、附件与待办操作（同步清理 FTS5 并回收空闲页与 WAL）。
@@ -3303,6 +3326,7 @@ fn map_account(row: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
         },
         auth: str_to_auth(&auth),
         signature: row.get(11)?,
+        note: row.get(12)?,
     })
 }
 
@@ -3441,6 +3465,7 @@ mod tests {
             },
             auth: AuthMethod::Password,
             signature: String::new(),
+            note: String::new(),
         }
     }
 
@@ -3824,6 +3849,19 @@ mod tests {
         assert_eq!(updated_acc.display_name, "林小满");
         assert_eq!(updated_acc.signature, "--\n来自 mini-mail");
 
+        // 账户备注更新、规整与清空（不影响发件人名称与签名）。
+        let saved_note = store.update_account_note(acc.id, "  工作\n主号  ").unwrap();
+        assert_eq!(saved_note, "工作 主号");
+        let noted_acc = store.account(acc.id).unwrap().unwrap();
+        assert_eq!(noted_acc.note, "工作 主号");
+        assert_eq!(noted_acc.display_name, "林小满");
+        assert_eq!(noted_acc.signature, "--\n来自 mini-mail");
+
+        let cleared_note = store.update_account_note(acc.id, "   ").unwrap();
+        assert!(cleared_note.is_empty());
+        assert_eq!(store.account(acc.id).unwrap().unwrap().note, "");
+        assert!(store.update_account_note(999_999, "不存在").is_err());
+
         // 应用设置读写往返。
         let mut settings = store.load_settings().unwrap();
         assert!(settings.close_to_tray);
@@ -3990,10 +4028,19 @@ mod tests {
         let hits = store.search_messages(None, "legacyok").unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].subject, "老邮件主题");
-        // 再次打开验证幂等。
+        // 再次打开验证幂等，并验证迁移后可正常更新备注。
         drop(store);
-        let reopened = Store::open(&db).unwrap();
-        assert_eq!(reopened.list_accounts().unwrap().len(), 1);
+        let mut reopened = Store::open(&db).unwrap();
+        let accounts = reopened.list_accounts().unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].note, "");
+        reopened
+            .update_account_note(accounts[0].id, "老邮箱")
+            .unwrap();
+        assert_eq!(
+            reopened.account(accounts[0].id).unwrap().unwrap().note,
+            "老邮箱"
+        );
     }
 
     #[test]

@@ -65,6 +65,68 @@ pub struct Account {
     /// 签名，纯文本。
     #[serde(default)]
     pub signature: String,
+    /// 账户备注（仅本地界面展示，不影响发信时的发件人名称）。
+    #[serde(default)]
+    pub note: String,
+}
+
+/// 规整用户输入的账户备注：去除控制字符与换行并收敛多余首尾空白。
+pub fn sanitize_account_note(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+impl Account {
+    /// 返回去除首尾空白后的非空备注。
+    pub fn normalized_note(&self) -> Option<&str> {
+        let note = self.note.trim();
+        (!note.is_empty()).then_some(note)
+    }
+
+    /// 账户短名称：优先使用备注，未设置时取邮箱 `@` 前的部分。
+    pub fn short_label(&self) -> &str {
+        if let Some(note) = self.normalized_note() {
+            return note;
+        }
+        self.email.split('@').next().unwrap_or(&self.email)
+    }
+
+    /// 账户头像首字来源：优先备注，其次发件人名称，最后邮箱地址。
+    pub fn avatar_name(&self) -> &str {
+        if let Some(note) = self.normalized_note() {
+            return note;
+        }
+        let display = self.display_name.trim();
+        if !display.is_empty() {
+            return display;
+        }
+        self.email.as_str()
+    }
+
+    /// 供下拉选择器使用的完整标识；有备注时把备注放在最前，窄宽度下也能快速区分。
+    pub fn selector_label(&self) -> String {
+        let display = self.display_name.trim();
+        let addr = if display.is_empty() {
+            self.email.clone()
+        } else {
+            format!("{display} <{}>", self.email)
+        };
+        match self.normalized_note() {
+            Some(note) => format!("{note} · {addr}"),
+            None => addr,
+        }
+    }
+
+    /// 供弹窗标题或确认提示使用的账户标识：有备注时展示 `备注（email）`，否则仅展示邮箱地址。
+    pub fn title_label(&self) -> String {
+        match self.normalized_note() {
+            Some(note) => format!("{note}（{}）", self.email),
+            None => self.email.clone(),
+        }
+    }
 }
 
 /// 文件夹的用途，来自 IMAP SPECIAL-USE（RFC 6154）或按名字猜测。
@@ -342,5 +404,59 @@ impl Default for AppSettings {
             ignored_update_version: None,
             update_download_url: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn account_with_note(display_name: &str, email: &str, note: &str) -> Account {
+        let server = ServerConfig {
+            host: "mail.example.com".into(),
+            port: 993,
+            security: Security::Tls,
+        };
+        Account {
+            id: 1,
+            display_name: display_name.into(),
+            email: email.into(),
+            login: email.into(),
+            imap: server.clone(),
+            smtp: server,
+            auth: AuthMethod::Password,
+            signature: String::new(),
+            note: note.into(),
+        }
+    }
+
+    #[test]
+    fn sanitize_account_note_strips_controls_and_collapses_whitespace() {
+        assert_eq!(
+            sanitize_account_note("  工作\t邮箱\r\n主号  "),
+            "工作 邮箱 主号"
+        );
+        assert_eq!(sanitize_account_note("   \n\t  "), "");
+        assert_eq!(sanitize_account_note("公司\x00邮箱"), "公司 邮箱");
+    }
+
+    #[test]
+    fn account_labels_reflect_note_when_present() {
+        let plain = account_with_note("李雷", "lilei@qq.com", "");
+        assert_eq!(plain.normalized_note(), None);
+        assert_eq!(plain.short_label(), "lilei");
+        assert_eq!(plain.avatar_name(), "李雷");
+        assert_eq!(plain.selector_label(), "李雷 <lilei@qq.com>");
+        assert_eq!(plain.title_label(), "lilei@qq.com");
+
+        let noted = account_with_note("李雷", "lilei@qq.com", " 工作邮箱 ");
+        assert_eq!(noted.normalized_note(), Some("工作邮箱"));
+        assert_eq!(noted.short_label(), "工作邮箱");
+        assert_eq!(noted.avatar_name(), "工作邮箱");
+        assert_eq!(noted.selector_label(), "工作邮箱 · 李雷 <lilei@qq.com>");
+        assert_eq!(noted.title_label(), "工作邮箱（lilei@qq.com）");
+
+        let empty_display = account_with_note("", "ops@example.com", "告警");
+        assert_eq!(empty_display.selector_label(), "告警 · ops@example.com");
     }
 }

@@ -143,7 +143,7 @@ impl ReauthDialog {
         let mut cancel_oauth = false;
 
         ui.dialog(REAUTH_DIALOG_KEY)
-            .title(format!("更新账户凭据 · {}", account.email))
+            .title(format!("更新账户凭据 · {}", account.title_label()))
             .children(|ui| {
                 ui.column().w(420).gap(12).children(|ui| {
                     if let Some(err) = &self.error {

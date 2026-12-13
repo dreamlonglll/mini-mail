@@ -923,6 +923,7 @@ impl AccountWizard {
                 AuthMethod::Password
             },
             signature: String::new(),
+            note: String::new(),
         }
     }
 
