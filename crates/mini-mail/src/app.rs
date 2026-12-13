@@ -8,14 +8,15 @@
 //! - `--demo` 参数或欢迎页“体验演示邮箱”使用内存 SQLite 与内存凭据，不碰磁盘上的真实数据。
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cpui::accesskit::Role;
 use cpui::{
-    App, AppControl, Appearance, Color, FileDialog, FileDialogOutcome, Frame, IconName, Keymap,
-    Options, Rect, Sizing, Ui, Waker, Window,
+    App, AppControl, Appearance, Color, FileDialog, FileDialogOutcome, FontWeight, Frame, IconName,
+    Keymap, Options, Rect, Sizing, Ui, Waker, Window,
 };
 use cpui_desktop::{SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
 use cpui_notify::{Notification, Notifications};
@@ -24,10 +25,12 @@ use mail_core::model::{
     MotionPreference, ThemeMode,
 };
 use mail_core::remote_fetch::RemoteImageLoader;
+use mail_core::search::{match_ranges, query_terms};
 use mail_core::smtp::{OutgoingAttachment, build_mime_message};
 use mail_core::store::{Store, default_data_dir};
 use mail_core::sync::{AccountSyncState, SyncConfig, SyncEngine, SyncEvent};
 use mail_core::vault::Vault;
+use mail_html::{Appearance as BodyAppearance, BodyScheme};
 
 use crate::body::{BODY_TAG, BodyView, render_fallback_body};
 use crate::compose::{ComposeAction, ComposeState, SendOutcome};
@@ -110,6 +113,8 @@ enum ReaderAction {
     ReplyAll,
     Forward,
     TogglePlainText,
+    /// 深色主题下在“深色呈现”与“邮件原样”之间切换。
+    ToggleOriginalColors,
     CopyBody,
     MoveTo(FolderId),
     ToggleFlag,
@@ -150,6 +155,8 @@ pub struct MailApp {
     folders: Vec<Folder>,
     /// 当前文件夹（或全局 FTS5 搜索）的邮件摘要，新的在前。
     list: Vec<MessageSummary>,
+    /// 搜索结果里关键词只出现在正文中的邮件 → 正文命中处的片段（列表预览行显示它）。
+    search_snippets: HashMap<MessageId, String>,
     inbox_unread: u32,
 
     folder: Option<FolderId>,
@@ -167,6 +174,8 @@ pub struct MailApp {
     allowed_remote_messages: HashSet<MessageId>,
     /// 阅读区是否优先以 CPUI 原生纯文本/富文本后备视图显示。
     prefer_plain_text: bool,
+    /// 深色主题下用户选择按邮件原样（白纸）显示的邮件。
+    original_colors_messages: HashSet<MessageId>,
     /// 等待系统保存对话框确认的单个附件 `(message_id, attachment_index, filename)`。
     pending_save_attachment: Option<(MessageId, usize, String)>,
     /// 等待系统目录选择对话框确认的“保存全部附件”邮件 id。
@@ -229,6 +238,7 @@ impl MailApp {
             accounts: Vec::new(),
             folders: Vec::new(),
             list: Vec::new(),
+            search_snippets: HashMap::new(),
             inbox_unread: 0,
             folder: None,
             selected: None,
@@ -241,6 +251,7 @@ impl MailApp {
             remote_loader: None,
             allowed_remote_messages: HashSet::new(),
             prefer_plain_text,
+            original_colors_messages: HashSet::new(),
             pending_save_attachment: None,
             pending_save_all: None,
             reader_viewport: None,
@@ -301,14 +312,31 @@ impl MailApp {
     }
 
     fn reload_list(&mut self) {
-        if self.search_all_folders && !self.query.trim().is_empty() {
-            self.list = self
+        self.search_snippets.clear();
+        let scope = if self.search_all_folders {
+            Some(None)
+        } else {
+            self.folder.map(Some)
+        };
+        if let Some(scope) = scope
+            && !self.query.trim().is_empty()
+        {
+            let hits = self
                 .store
-                .search_messages(None, &self.query)
+                .search_hits(scope, &self.query)
                 .unwrap_or_else(|e| {
-                    log::error!("全库搜索失败：{e}");
+                    log::error!("搜索邮件失败：{e}");
                     Vec::new()
                 });
+            self.list = hits
+                .into_iter()
+                .map(|hit| {
+                    if let Some(snippet) = hit.snippet {
+                        self.search_snippets.insert(hit.message.id, snippet);
+                    }
+                    hit.message
+                })
+                .collect();
             return;
         }
         let Some(folder) = self.folder else {
@@ -854,7 +882,8 @@ impl App for MailApp {
             && let Some(body) = &mut self.body
         {
             body.paint(frame, rect, self.reader_viewport);
-            // HTML 正文总是白底排版；修圆四角，深色主题下像一张浮在面板上的信纸，而不是生硬的白块。
+            // 原样呈现的正文是白纸：修圆四角，深色主题下像一张浮在面板上的信纸，而不是生硬的白块。
+            // 转成深色的正文纸色就是阅读区底色，修圆角看不出来，也无妨。
             frame.round_corners(rect, BODY_RADIUS, self.reader_background);
         }
     }
@@ -1568,10 +1597,15 @@ impl MailApp {
         let has_accounts = !self.accounts.is_empty();
         let syncing = self.any_syncing();
         let unread = self.list.iter().filter(|m| !m.flags.seen).count();
-        let subtitle = match (self.list.len(), unread) {
-            (0, _) => "没有邮件".to_owned(),
-            (n, 0) => format!("{n} 封"),
-            (n, u) => format!("{n} 封 · {u} 封未读"),
+        // 搜索时关键词用于列表高亮，副标题也说明这是搜索结果。
+        let terms = query_terms(&self.query);
+        let subtitle = match (terms.is_empty(), self.list.len(), unread) {
+            (true, 0, _) => "没有邮件".to_owned(),
+            (true, n, 0) => format!("{n} 封"),
+            (true, n, u) => format!("{n} 封 · {u} 封未读"),
+            (false, 0, _) => "没有找到匹配的邮件".to_owned(),
+            (false, n, 0) => format!("找到 {n} 封"),
+            (false, n, u) => format!("找到 {n} 封 · {u} 封未读"),
         };
 
         ui.column().fill().children(|ui| {
@@ -1648,6 +1682,7 @@ impl MailApp {
                 return;
             }
             let list = &self.list;
+            let snippets = &self.search_snippets;
             let selected = self.selected;
             // 高频邮件列表绝不做逐行 stagger 入场；行内状态切换（选中/悬停/未读/星标）走 150ms 平滑过渡。
             ui.list(list.len())
@@ -1660,6 +1695,8 @@ impl MailApp {
                         message: m,
                         selected: selected == Some(m.id),
                         reduced_motion: reduced,
+                        terms: &terms,
+                        snippet: snippets.get(&m.id).map(String::as_str),
                     };
                     let row = ui
                         .add(row)
@@ -1721,6 +1758,16 @@ impl MailApp {
             .is_some_and(|r| r.w > 0.0 && r.w < READER_COMPACT_W);
         let flagged = message.flags.flagged;
 
+        // 深色主题下正文被转成深色（或邮件自带深色样式）时，给一个切回原样的开关；判定不准时一键还原。
+        let forced_original = self.original_colors_messages.contains(&message.id);
+        let dark_rendered = self
+            .body
+            .as_ref()
+            .filter(|b| b.message == message.id)
+            .is_some_and(|b| matches!(b.scheme(), BodyScheme::Adapted | BodyScheme::Native));
+        let show_color_toggle =
+            ui.theme().is_dark() && !self.prefer_plain_text && (forced_original || dark_rendered);
+
         ui.column().fill().children(|ui| {
             ui.row()
                 .w_fill()
@@ -1778,6 +1825,16 @@ impl MailApp {
                     };
                     if tool(ui, view_label, IconName::FileText, view_tip) {
                         action = Some(ReaderAction::TogglePlainText);
+                    }
+                    if show_color_toggle {
+                        let (label, icon, tip) = if forced_original {
+                            ("深色显示", IconName::Moon, "把正文转换为深色阅读")
+                        } else {
+                            ("原样显示", IconName::Sun, "按邮件原本的浅色样式显示正文")
+                        };
+                        if tool(ui, label, icon, tip) {
+                            action = Some(ReaderAction::ToggleOriginalColors);
+                        }
                     }
                     if tool(ui, "复制全文", IconName::Copy, "复制正文纯文本") {
                         action = Some(ReaderAction::CopyBody);
@@ -1907,6 +1964,13 @@ impl MailApp {
             }
             Some(ReaderAction::TogglePlainText) => {
                 self.prefer_plain_text = !self.prefer_plain_text;
+                self.body_rect = None;
+            }
+            Some(ReaderAction::ToggleOriginalColors) => {
+                // 正文按新的外观在下一帧重建（`reader_body` 比对外观）。
+                if !self.original_colors_messages.remove(&message.id) {
+                    self.original_colors_messages.insert(message.id);
+                }
                 self.body_rect = None;
             }
             Some(ReaderAction::CopyBody) => {
@@ -2140,12 +2204,22 @@ impl MailApp {
         let sender_trusted = !sender_email.is_empty()
             && self.store.is_sender_trusted(&sender_email).unwrap_or(false);
         let allow_remote = sender_trusted || self.allowed_remote_messages.contains(&message.id);
-
-        if self
-            .body
-            .as_ref()
-            .is_none_or(|b| b.message != message.id || b.allow_remote() != allow_remote)
+        // 深色主题下正文以阅读区底色为纸色转深色；用户选了“原样显示”的仍按浅色排。
+        let theme = ui.theme();
+        let appearance = if theme.is_dark() && !self.original_colors_messages.contains(&message.id)
         {
+            BodyAppearance::Dark {
+                canvas: rgb8(theme.background),
+            }
+        } else {
+            BodyAppearance::Light
+        };
+
+        if self.body.as_ref().is_none_or(|b| {
+            b.message != message.id
+                || b.allow_remote() != allow_remote
+                || b.appearance() != appearance
+        }) {
             let body = self
                 .store
                 .body(message.id)
@@ -2167,6 +2241,7 @@ impl MailApp {
                 waker,
                 width,
                 scale,
+                appearance,
             ));
             self.body_rect = None;
         }
@@ -2669,6 +2744,10 @@ struct MessageRow<'m> {
     message: &'m MessageSummary,
     selected: bool,
     reduced_motion: bool,
+    /// 搜索关键词（已拆分、转小写）；非空时高亮发件人、主题、预览里的命中处。
+    terms: &'m [String],
+    /// 关键词只出现在正文里时，正文命中处的片段，代替预览显示。
+    snippet: Option<&'m str>,
 }
 
 impl cpui::Widget for MessageRow<'_> {
@@ -2733,7 +2812,7 @@ impl cpui::Widget for MessageRow<'_> {
                                 p.rounded(Rect::new(0.0, y, 3.0, bar_h), 1.5, accent.alpha(sel));
                             }
                         });
-                        message_row(ui, self.message, reduced);
+                        message_row(ui, self.message, reduced, self.terms, self.snippet);
                     });
             });
 
@@ -2768,10 +2847,20 @@ fn row_label(m: &MessageSummary) -> String {
 }
 
 /// 邮件行的内容：未读圆点 | 发件人头像 | 发件人、时间 / 主题 / 预览。
-fn message_row(ui: &mut Ui<'_>, m: &MessageSummary, reduced_motion: bool) {
+///
+/// 搜索时 `terms` 命中的文字加底色高亮；关键词只出现在正文里时，预览行换成正文命中处的片段。
+fn message_row(
+    ui: &mut Ui<'_>,
+    m: &MessageSummary,
+    reduced_motion: bool,
+    terms: &[String],
+    snippet: Option<&str>,
+) {
     let unread = !m.flags.seen;
     let theme = ui.theme();
     let accent = theme.accent;
+    let mark = search_mark_color(&theme);
+    let weight = unread.then_some(FontWeight::SEMIBOLD);
     let unread_t = ui.animate_with(
         ("row-unread", m.id),
         if unread { 1.0 } else { 0.0 },
@@ -2800,7 +2889,7 @@ fn message_row(ui: &mut Ui<'_>, m: &MessageSummary, reduced_motion: bool) {
     });
     ui.column().w_fill().gap(3).pl(4).children(|ui| {
         ui.row().w_fill().gap(6).items_center().children(|ui| {
-            ui.text(from).truncate().when(unread, |t| t.font_semibold());
+            match_line(ui, from, terms, mark, weight, false);
             ui.spacer();
             if m.has_attachments {
                 ui.icon(IconName::Paperclip)
@@ -2822,11 +2911,71 @@ fn message_row(ui: &mut Ui<'_>, m: &MessageSummary, reduced_motion: bool) {
         } else {
             &m.subject
         };
-        ui.text(subject)
-            .truncate()
-            .when(unread, |t| t.font_semibold());
-        ui.text(&m.preview).text_sm().muted().truncate();
+        match_line(ui, subject, terms, mark, weight, false);
+        match_line(ui, snippet.unwrap_or(&m.preview), terms, mark, None, true);
     });
+}
+
+/// 搜索命中处的底色：琥珀色半透明，浅色、深色主题下都和选中行的强调色区分得开。
+fn search_mark_color(theme: &cpui::Theme) -> Color {
+    theme
+        .warning
+        .alpha(if theme.is_dark() { 0.38 } else { 0.28 })
+}
+
+/// 单行截断显示的文字；`terms` 命中的部分加 `mark` 底色。
+///
+/// 没有命中时走普通 `ui.text`，外观与不搜索时完全一致。`secondary` 是小号次要文字（预览行）。
+fn match_line(
+    ui: &mut Ui<'_>,
+    text: &str,
+    terms: &[String],
+    mark: Color,
+    weight: Option<FontWeight>,
+    secondary: bool,
+) {
+    let ranges: Vec<Range<usize>> = if terms.is_empty() {
+        Vec::new()
+    } else {
+        match_ranges(text, terms)
+    };
+    if ranges.is_empty() {
+        ui.text(text)
+            .truncate()
+            .when(secondary, |t| t.text_sm().muted())
+            .when(weight.is_some(), |t| t.font_semibold());
+        return;
+    }
+    ui.rich_text::<()>(|t| {
+        let mut at = 0;
+        for range in &ranges {
+            if range.start > at {
+                let run = t.text(&text[at..range.start]);
+                if let Some(w) = weight {
+                    run.font_weight(w);
+                }
+            }
+            let run = t.text(&text[range.clone()]).bg(mark);
+            if let Some(w) = weight {
+                run.font_weight(w);
+            }
+            at = range.end;
+        }
+        if at < text.len() {
+            let run = t.text(&text[at..]);
+            if let Some(w) = weight {
+                run.font_weight(w);
+            }
+        }
+    })
+    .truncate()
+    .when(secondary, |t| t.text_sm().muted());
+}
+
+/// CPUI 颜色转 8 位 sRGB（忽略透明度）。
+fn rgb8(color: Color) -> [u8; 3] {
+    let c = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    [c(color.r), c(color.g), c(color.b)]
 }
 
 /// 侧栏账户标题右侧的同步状态指示点（绿 = IDLE 在线，蓝 = 同步中，红 = 同步异常）。

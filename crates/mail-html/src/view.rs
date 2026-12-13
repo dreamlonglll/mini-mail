@@ -11,6 +11,7 @@ use blitz_traits::shell::{ColorScheme, Viewport};
 use peniko::kurbo::{Affine, Rect};
 use peniko::{Color, Fill};
 
+use crate::dark::{self, Appearance, BodyScheme, Palette};
 use crate::resources::{MailNetProvider, Resources};
 
 /// 叠在 Blitz 默认 UA 样式表之后的邮件默认样式。作者样式（邮件自己的 CSS）仍然优先。
@@ -59,19 +60,33 @@ pub struct HtmlView {
     fit_scale: f32,
     /// 每个逻辑像素对应的物理像素数。
     scale: f32,
+    /// 实际采用的配色（深色主题下按邮件内容判定）。
+    scheme: BodyScheme,
+    /// 排版时告诉邮件的配色偏好（`prefers-color-scheme`）。
+    color_scheme: ColorScheme,
+    /// 纸色：渲染前铺的底色，也是还没渲染出来的区域该显示的颜色。
+    paper: [u8; 3],
     renderer: Option<VelloCpuImageRenderer>,
 }
 
 impl HtmlView {
     /// 解析 `html` 并按 `width`（逻辑像素）排版；超宽固定模板自动缩小以适应宽度。
-    pub fn new(html: &str, resources: Arc<Resources>, width: f32, scale: f32) -> HtmlView {
+    ///
+    /// `appearance` 为深色时按邮件内容决定配色，见 [`BodyScheme`]。
+    pub fn new(
+        html: &str,
+        resources: Arc<Resources>,
+        width: f32,
+        scale: f32,
+        appearance: Appearance,
+    ) -> HtmlView {
         let width = width.max(1.0);
         let scale = scale.max(0.1);
         let net = Arc::new(MailNetProvider {
             resources: Arc::clone(&resources),
         });
         let config = DocumentConfig {
-            viewport: Some(viewport(width, scale)),
+            viewport: Some(viewport(width, scale, ColorScheme::Light)),
             ua_stylesheets: vec![
                 UserAgentStylesheet::default_sheet(),
                 UserAgentStylesheet::parse(MAIL_CSS),
@@ -79,7 +94,27 @@ impl HtmlView {
             net_provider: Some(net),
             ..DocumentConfig::default()
         };
-        let doc = HtmlDocument::from_html(html, config);
+        let mut doc = HtmlDocument::from_html(html, config);
+
+        let mut scheme = BodyScheme::Original;
+        let mut color_scheme = ColorScheme::Light;
+        let mut paper = [0xff, 0xff, 0xff];
+        if let Appearance::Dark { canvas } = appearance {
+            scheme = dark::classify(&doc);
+            if scheme != BodyScheme::Original {
+                let palette = Palette::new(canvas);
+                doc.add_user_agent_stylesheet(UserAgentStylesheet::parse(
+                    &dark::dark_user_agent_css(&palette),
+                ));
+                if scheme == BodyScheme::Adapted {
+                    dark::adapt(&mut doc, &palette);
+                } else {
+                    color_scheme = ColorScheme::Dark;
+                }
+                paper = palette.canvas();
+            }
+        }
+
         let mut view = HtmlView {
             doc,
             resources,
@@ -87,6 +122,9 @@ impl HtmlView {
             doc_width: width,
             fit_scale: 1.0,
             scale,
+            scheme,
+            color_scheme,
+            paper,
             renderer: None,
         };
         view.settle_and_fit();
@@ -109,7 +147,8 @@ impl HtmlView {
     fn settle_and_fit(&mut self) {
         self.doc_width = self.width;
         self.fit_scale = 1.0;
-        self.doc.set_viewport(viewport(self.width, self.scale));
+        self.doc
+            .set_viewport(viewport(self.width, self.scale, self.color_scheme));
         self.settle();
 
         let natural_width = self.measure_doc_width();
@@ -119,8 +158,11 @@ impl HtmlView {
             let fit = (self.width / target_doc).clamp(MIN_FIT_SCALE, 1.0);
             self.doc_width = target_doc;
             self.fit_scale = fit;
-            self.doc
-                .set_viewport(viewport(self.doc_width, self.scale * self.fit_scale));
+            self.doc.set_viewport(viewport(
+                self.doc_width,
+                self.scale * self.fit_scale,
+                self.color_scheme,
+            ));
             self.settle();
         }
     }
@@ -184,6 +226,16 @@ impl HtmlView {
         self.resources.blocked_remote()
     }
 
+    /// 实际采用的配色。
+    pub fn scheme(&self) -> BodyScheme {
+        self.scheme
+    }
+
+    /// 纸色（sRGB）：正文区域还没渲染出来的部分应当显示的底色。
+    pub fn paper(&self) -> [u8; 3] {
+        self.paper
+    }
+
     /// 渲染内容中 `[top, top + height)`（展示坐标逻辑像素）这一段，宽度是阅读区展示宽度。
     pub fn render(&mut self, top: f32, height: f32) -> Pixels {
         let width_px = physical(self.width, self.scale);
@@ -200,14 +252,15 @@ impl HtmlView {
         renderer.resize(width_px, height_px);
 
         let doc = &mut self.doc;
+        let [r, g, b] = self.paper;
         let mut rgba = Vec::new();
         renderer.render_to_vec(
             |scene| {
-                // 白底：邮件按浅色背景设计，深色主题下也当作一张白纸显示。
+                // 先铺纸色：原样呈现时是白纸，深色呈现时是阅读区底色。
                 scene.fill(
                     Fill::NonZero,
                     Affine::IDENTITY,
-                    Color::WHITE,
+                    Color::from_rgb8(r, g, b),
                     None,
                     &Rect::new(0.0, 0.0, width_px as f64, height_px as f64),
                     AntiAliasing::Enabled,
@@ -254,12 +307,12 @@ fn physical(logical: f32, scale: f32) -> u32 {
     ((logical * scale).round() as u32).max(1)
 }
 
-fn viewport(width: f32, scale: f32) -> Viewport {
+fn viewport(width: f32, scale: f32, color_scheme: ColorScheme) -> Viewport {
     Viewport::new(
         physical(width, scale),
         physical(LAYOUT_VIEWPORT_HEIGHT, scale),
         scale,
-        ColorScheme::Light,
+        color_scheme,
     )
 }
 
@@ -279,7 +332,13 @@ mod tests {
             </table>
         </body></html>"#;
 
-        let mut narrow = HtmlView::new(html, Arc::new(Resources::new()), 400.0, 1.0);
+        let mut narrow = HtmlView::new(
+            html,
+            Arc::new(Resources::new()),
+            400.0,
+            1.0,
+            Appearance::Light,
+        );
         assert!(narrow.is_shrunk(), "fit_scale={}", narrow.fit_scale());
         assert!(narrow.fit_scale() < 0.7 && narrow.fit_scale() > 0.5);
         let pixels = narrow.render(0.0, 60.0);
@@ -292,5 +351,78 @@ mod tests {
         // 窗口变宽后自动恢复 100% 原比例。
         narrow.resize(800.0, 1.0);
         assert!(!narrow.is_shrunk(), "fit_scale={}", narrow.fit_scale());
+    }
+
+    const CANVAS: [u8; 3] = [0x1b, 0x1b, 0x1f];
+
+    fn dark_view(html: &str) -> HtmlView {
+        HtmlView::new(
+            html,
+            Arc::new(Resources::new()),
+            320.0,
+            1.0,
+            Appearance::Dark { canvas: CANVAS },
+        )
+    }
+
+    /// 渲染结果里最亮的像素的平均通道值（找文字的颜色）。
+    fn brightest(pixels: &Pixels) -> u8 {
+        let (rgba, _) = pixels.rgba.as_chunks::<4>();
+        rgba.iter()
+            .map(|p| ((p[0] as u32 + p[1] as u32 + p[2] as u32) / 3) as u8)
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn plain_mail_turns_dark_with_light_text() {
+        let mut view = dark_view(
+            r#"<p style="color:#222">正文文字 Body text</p><blockquote>引用</blockquote>"#,
+        );
+        assert_eq!(view.scheme(), BodyScheme::Adapted);
+        assert_eq!(view.paper(), CANVAS);
+        let pixels = view.render(0.0, 60.0);
+        assert_eq!(&pixels.rgba[..3], &CANVAS, "左上角应是纸色");
+        assert!(brightest(&pixels) > 170, "文字应被反转成浅色");
+    }
+
+    #[test]
+    fn designed_mail_keeps_white_paper() {
+        let mut view = dark_view(
+            r##"<table><tr><td bgcolor="#0055ff" style="color:#fff">促销</td></tr></table>"##,
+        );
+        assert_eq!(view.scheme(), BodyScheme::Original);
+        assert_eq!(view.paper(), [0xff, 0xff, 0xff]);
+        let pixels = view.render(0.0, 40.0);
+        assert_eq!(&pixels.rgba[..3], &[0xff, 0xff, 0xff]);
+    }
+
+    #[test]
+    fn mail_with_dark_media_query_uses_its_own_styles() {
+        let mut view = dark_view(
+            r#"<style>
+                body { background: #ffffff; color: #111111; }
+                @media (prefers-color-scheme: dark) { body { background: #000000; color: #eeeeee; } }
+            </style><p>自带深色适配</p>"#,
+        );
+        assert_eq!(view.scheme(), BodyScheme::Native);
+        let pixels = view.render(0.0, 60.0);
+        // body 外边距之内是邮件自己的深色背景。
+        let inside = ((30 * 320 + 40) * 4) as usize;
+        assert_eq!(&pixels.rgba[inside..inside + 3], &[0, 0, 0]);
+    }
+
+    #[test]
+    fn light_appearance_is_untouched() {
+        let mut view = HtmlView::new(
+            r#"<p style="color:#222">正文</p>"#,
+            Arc::new(Resources::new()),
+            320.0,
+            1.0,
+            Appearance::Light,
+        );
+        assert_eq!(view.scheme(), BodyScheme::Original);
+        let pixels = view.render(0.0, 40.0);
+        assert_eq!(&pixels.rgba[..3], &[0xff, 0xff, 0xff]);
     }
 }

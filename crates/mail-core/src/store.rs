@@ -16,6 +16,7 @@ use crate::model::{
     Folder, FolderId, FolderRole, MessageBody, MessageId, MessageSummary, OAuthProvider,
     SavedDraft, Security, ServerConfig,
 };
+use crate::search::{SearchHit, body_snippet, query_terms};
 use crate::smtp::{OutgoingMessage, parse_recipient_input};
 
 const SCHEMA_VERSION: i32 = 4;
@@ -721,16 +722,28 @@ impl Store {
         folder: Option<FolderId>,
         query: &str,
     ) -> Result<Vec<MessageSummary>> {
-        let terms: Vec<String> = query
-            .split_whitespace()
-            .map(|t| t.trim().to_lowercase())
-            .filter(|t| !t.is_empty())
-            .collect();
+        Ok(self
+            .search_hits(folder, query)?
+            .into_iter()
+            .map(|hit| hit.message)
+            .collect())
+    }
+
+    /// 与 [`Store::search_messages`] 相同，另外给出正文命中处的片段（关键词只出现在正文里时）。
+    pub fn search_hits(&self, folder: Option<FolderId>, query: &str) -> Result<Vec<SearchHit>> {
+        let terms = query_terms(query);
         if terms.is_empty() {
-            return match folder {
-                Some(fid) => self.list_messages(fid, ""),
-                None => Ok(Vec::new()),
+            let messages = match folder {
+                Some(fid) => self.list_messages(fid, "")?,
+                None => Vec::new(),
             };
+            return Ok(messages
+                .into_iter()
+                .map(|message| SearchHit {
+                    message,
+                    snippet: None,
+                })
+                .collect());
         }
 
         // 先尝试通过 FTS5 倒排索引拿到候选 rowid（所有词均为纯 ASCII 词时直接走前缀索引）。
@@ -768,25 +781,25 @@ impl Store {
                LEFT JOIN messages_fts f ON f.rowid = m.id",
         );
         let mut results = Vec::new();
+        let mut collect = |row: rusqlite::Result<(MessageSummary, String)>| -> Result<()> {
+            let (message, body_text) = row?;
+            if fts_ids.contains(&message.id) || matches_all_terms(&message, &body_text, &terms) {
+                let snippet = body_snippet(&message, &body_text, &terms);
+                results.push(SearchHit { message, snippet });
+            }
+            Ok(())
+        };
         if let Some(fid) = folder {
             sql.push_str(" WHERE m.folder_id = ?1 ORDER BY m.date DESC, m.id DESC");
             let mut stmt = self.conn.prepare(&sql)?;
-            let rows = stmt.query_map([fid], map_message_with_body)?;
-            for row in rows {
-                let (msg, body_text) = row?;
-                if fts_ids.contains(&msg.id) || matches_all_terms(&msg, &body_text, &terms) {
-                    results.push(msg);
-                }
+            for row in stmt.query_map([fid], map_message_with_body)? {
+                collect(row)?;
             }
         } else {
             sql.push_str(" ORDER BY m.date DESC, m.id DESC");
             let mut stmt = self.conn.prepare(&sql)?;
-            let rows = stmt.query_map([], map_message_with_body)?;
-            for row in rows {
-                let (msg, body_text) = row?;
-                if fts_ids.contains(&msg.id) || matches_all_terms(&msg, &body_text, &terms) {
-                    results.push(msg);
-                }
+            for row in stmt.query_map([], map_message_with_body)? {
+                collect(row)?;
             }
         }
         Ok(results)

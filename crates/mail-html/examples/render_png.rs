@@ -3,12 +3,14 @@
 //! ```text
 //! cargo run --release -p mail-html --example render_png -- <输出目录> <宽度> <缩放> <文件.html>...
 //! ```
+//!
+//! 设置环境变量 `MAIL_HTML_DARK=1` 按深色主题渲染（纸色 #1b1b1f），并打印每封邮件判定出的配色。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use mail_html::{HtmlView, Pixels, Resources};
+use mail_html::{Appearance, HtmlView, Pixels, Resources};
 
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
@@ -16,6 +18,12 @@ fn main() -> anyhow::Result<()> {
     let width: f32 = args.next().and_then(|a| a.parse().ok()).unwrap_or(720.0);
     let scale: f32 = args.next().and_then(|a| a.parse().ok()).unwrap_or(1.5);
     std::fs::create_dir_all(&out_dir)?;
+    let appearance = match std::env::var_os("MAIL_HTML_DARK") {
+        Some(v) if !v.is_empty() => Appearance::Dark {
+            canvas: [0x1b, 0x1b, 0x1f],
+        },
+        _ => Appearance::Light,
+    };
 
     for path in args {
         let path = PathBuf::from(path);
@@ -23,8 +31,11 @@ fn main() -> anyhow::Result<()> {
         let resources = Arc::new(Resources::new().with_inline("logo@mini-mail", logo_png()));
 
         let t = Instant::now();
-        let mut view = HtmlView::new(&html, resources, width, scale);
+        let mut view = HtmlView::new(&html, resources, width, scale, appearance);
         let parse_layout = t.elapsed();
+        if appearance != Appearance::Light {
+            println!("{}: 深色主题下配色 {:?}", path.display(), view.scheme());
+        }
 
         let height = view.content_height();
         let t = Instant::now();

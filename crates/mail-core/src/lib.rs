@@ -6,6 +6,7 @@ pub mod oauth;
 pub mod preset;
 pub mod probe;
 pub mod remote_fetch;
+pub mod search;
 pub mod smtp;
 pub mod store;
 pub mod sync;

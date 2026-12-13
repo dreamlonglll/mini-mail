@@ -67,6 +67,16 @@ fn select_first(app: &mut MailApp) {
     }
 }
 
+fn select_by_sender(app: &mut MailApp, sender: &str) {
+    let id = app
+        .list
+        .iter()
+        .find(|m| m.from.as_ref().is_some_and(|a| a.short() == sender))
+        .map(|m| m.id)
+        .expect("演示邮箱里应有这位发件人的邮件");
+    app.select_message(id);
+}
+
 fn render(name: &str, app: MailApp, scene: Scene, size: (f32, f32)) {
     let mut harness = Harness {
         app,
@@ -147,6 +157,23 @@ fn ui_snapshots() {
         Scene::Compose,
         (720.0, 600.0),
     );
+
+    // 关键词只在正文里：预览行换成正文命中处的片段并高亮；阅读区是转成深色的正文。
+    let mut search_dark = demo_app(ThemeMode::Dark);
+    search_dark.query = "设计稿".into();
+    search_dark.reload_list();
+    select_first(&mut search_dark);
+    render("11-search-body-dark", search_dark, Scene::Main, full);
+
+    // 普通 HTML 回执：转成深底浅字。
+    let mut receipt_dark = demo_app(ThemeMode::Dark);
+    select_by_sender(&mut receipt_dark, "云购商城");
+    render("12-receipt-dark", receipt_dark, Scene::Main, full);
+
+    // 设计型营销邮件：保持白纸原样。
+    let mut newsletter_dark = demo_app(ThemeMode::Dark);
+    select_by_sender(&mut newsletter_dark, "极客周刊");
+    render("13-newsletter-dark", newsletter_dark, Scene::Main, full);
 }
 
 // ---------------------------------------------------------------------------

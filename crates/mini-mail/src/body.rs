@@ -3,6 +3,7 @@
 //! - HTML 正文由 Blitz 在 CPU 上排版并按 512px 分块按需渲染成像素，离开视野的块自动释放；
 //! - 超宽固定模板（如 600px 营销邮件）在窄阅读区自动等比缩小以适应宽度；
 //! - `cid:` 内嵌图片直接从本地缓存喂入 Blitz；远程图片仅在用户放行或发件人受信任时异步加载；
+//! - 深色主题下按邮件内容选配色（见 [`mail_html::BodyScheme`]），普通邮件转成深底浅字；
 //! - Blitz 若对异常 HTML 发生 panic，自动捕获并回落到 CPUI `rich_text` 后备视图。
 
 use std::collections::HashMap;
@@ -14,7 +15,9 @@ use cpui::{Color, Frame, IconName, Rect, Ui, Waker};
 use mail_core::content::{Block, BlockKind, Document, Span};
 use mail_core::model::{MessageBody, MessageId};
 use mail_core::remote_fetch::RemoteImageLoader;
-use mail_html::{HtmlView, Pixels, RemoteFetcher, Resources, plain_text_to_html};
+use mail_html::{
+    Appearance, BodyScheme, HtmlView, Pixels, RemoteFetcher, Resources, plain_text_to_html,
+};
 
 /// `custom_area` 的标签。
 pub const BODY_TAG: u32 = 1;
@@ -54,6 +57,8 @@ pub struct BodyView {
     revision: u64,
     /// 是否放行了远程图片。
     allow_remote: bool,
+    /// 排版时的外观；界面主题或“原样显示”切换后与之不符，就要重建。
+    appearance: Appearance,
     /// 后台远程图片到达时由工作线程置位，下一帧触发 `poll_remote`。
     remote_dirty: Arc<AtomicBool>,
     /// 后备结构化块文档（纯文本模式、Blitz 异常回落与“复制全文”共用）。
@@ -70,6 +75,7 @@ impl BodyView {
         waker: Option<Waker>,
         width: f32,
         scale: f32,
+        appearance: Appearance,
     ) -> BodyView {
         let html = match (&body.html, &body.text) {
             (Some(html), _) if !html.trim().is_empty() => html.clone(),
@@ -96,7 +102,7 @@ impl BodyView {
 
         let fallback = Document::from_body(body);
         let view = match std::panic::catch_unwind(AssertUnwindSafe(|| {
-            HtmlView::new(&html, Arc::new(resources), width, scale)
+            HtmlView::new(&html, Arc::new(resources), width, scale, appearance)
         })) {
             Ok(v) => Some(v),
             Err(_) => {
@@ -111,6 +117,7 @@ impl BodyView {
             tiles: HashMap::new(),
             revision: 1,
             allow_remote,
+            appearance,
             remote_dirty,
             fallback,
         }
@@ -118,6 +125,17 @@ impl BodyView {
 
     pub fn allow_remote(&self) -> bool {
         self.allow_remote
+    }
+
+    pub fn appearance(&self) -> Appearance {
+        self.appearance
+    }
+
+    /// 实际采用的配色；Blitz 失败回落后备视图时按原样算。
+    pub fn scheme(&self) -> BodyScheme {
+        self.view
+            .as_ref()
+            .map_or(BodyScheme::Original, HtmlView::scheme)
     }
 
     pub fn is_blitz_failed(&self) -> bool {
@@ -247,15 +265,19 @@ impl BodyView {
         rendered
     }
 
-    /// 在 `rect`（正文区域在窗口里的位置）里贴出 tile，没渲染的地方画白底。
+    /// 在 `rect`（正文区域在窗口里的位置）里贴出 tile，没渲染的地方画纸色。
     ///
     /// 界面阶段只知道上一帧的位置：一次滚动（翻页、滚轮）露出的新内容要到绘制时才知道。
-    /// 有视口时在这里按这一帧的真实位置补齐缺的 tile，否则滚动后会先白一块，直到下一帧。
+    /// 有视口时在这里按这一帧的真实位置补齐缺的 tile，否则滚动后会先空一块，直到下一帧。
     pub fn paint(&mut self, frame: &mut Frame<'_>, rect: Rect, viewport: Option<Rect>) {
         if let Some(view) = viewport {
             self.render_range(view.y - rect.y, view.y + view.h - rect.y);
         }
-        frame.rect(rect, Color::hex(0xffffff));
+        let [r, g, b] = self.view.as_ref().map_or([0xff; 3], HtmlView::paper);
+        frame.rect(
+            rect,
+            Color::hex(((r as u32) << 16) | ((g as u32) << 8) | b as u32),
+        );
         for (index, pixels) in &self.tiles {
             let y = rect.y + *index as f32 * TILE;
             frame.pixels((rect.x, y), pixels.width, pixels.height, &pixels.rgba, rect);

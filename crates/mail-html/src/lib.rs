@@ -4,13 +4,17 @@
 //! - 光栅化用 `anyrender_vello_cpu`，不建 GPU 上下文，输出 RGBA 像素，界面层
 //!   （CPUI 的 `Frame::pixels`）直接贴图。
 //! - 子资源只走 [`Resources`]：`cid:` 与 `data:` 直接给，远程资源默认拦截。
+//! - 深色主题下按邮件内容选配色（[`BodyScheme`]）：自带深色样式的交给它，普通邮件反转成深底浅字，
+//!   设计型邮件保持白纸。
 //!
 //! 本 crate 不依赖任何界面库。
 
+mod dark;
 mod resources;
 mod text;
 mod view;
 
+pub use dark::{Appearance, BodyScheme};
 pub use resources::{RemoteFetcher, Resources};
 pub use text::plain_text_to_html;
 pub use view::{HtmlView, Pixels};
