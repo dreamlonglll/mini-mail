@@ -60,6 +60,11 @@ const READER_COMPACT_W: f32 = 560.0;
 const SIDEBAR_MIN_W: f32 = 196.0;
 const LIST_MIN_W: f32 = 300.0;
 const READER_MIN_W: f32 = 360.0;
+/// 侧栏账户 / 文件夹树的网格：行左距、折叠箭头槽宽、每级子文件夹缩进。
+/// 文件夹项紧贴箭头槽，图标中心正好落在账户头像中心，文件夹名与邮箱文字对齐。
+const TREE_ROW_PL: f32 = 2.0;
+const TREE_CHEVRON_W: f32 = 20.0;
+const TREE_INDENT: f32 = 16.0;
 /// 阅读区正文（Blitz 区域）左右留白；Blitz 自带 16px 页边距，合起来与标题区的 24px 左缘对齐。
 const BODY_GUTTER: f32 = 8.0;
 /// 白底正文“信纸”的圆角半径。
@@ -2431,22 +2436,34 @@ impl MailApp {
                                 let f = node.folder;
                                 let folder_collapsed = self.collapsed_folders.contains(&f.id);
                                 ui.key(f.id, |ui| {
+                                    // 与账户标题行同一套网格：箭头槽和账户折叠箭头同列，
+                                    // 文件夹图标对齐头像，文件夹名对齐邮箱；没有子文件夹也留空槽。
+                                    let depth = node.depth as f32;
                                     ui.row()
                                         .w_fill()
-                                        .pl(node.depth as f32 * 14.0)
-                                        .gap(2)
+                                        .pl(TREE_ROW_PL + (depth - 1.0).max(0.0) * TREE_INDENT)
                                         .items_center()
                                         .children(|ui| {
                                             if node.depth > 0 {
+                                                // 引导线落在父文件夹箭头的正下方。
                                                 let guide = ui.theme().border;
-                                                ui.row()
-                                                    .w(1)
-                                                    .h(18)
-                                                    .mr(4)
-                                                    .bg(guide)
-                                                    .children(|_| {});
+                                                ui.row().w(TREE_INDENT).self_stretch().children(
+                                                    |ui| {
+                                                        ui.row()
+                                                            .ml(TREE_CHEVRON_W / 2.0 - 0.5)
+                                                            .w(1)
+                                                            .h_fill()
+                                                            .bg(guide)
+                                                            .children(|_| {});
+                                                    },
+                                                );
                                             }
-                                            if node.has_children {
+                                            if !node.has_children {
+                                                ui.row()
+                                                    .w(TREE_CHEVRON_W)
+                                                    .h(TREE_CHEVRON_W)
+                                                    .children(|_| {});
+                                            } else {
                                                 let chev = if folder_collapsed {
                                                     IconName::ChevronRight
                                                 } else {
@@ -2458,7 +2475,7 @@ impl MailApp {
                                                     "收起子文件夹"
                                                 };
                                                 let mut tiny = ui.theme();
-                                                tiny.control_height_sm = 20.0;
+                                                tiny.control_height_sm = TREE_CHEVRON_W;
                                                 if ui.with_theme(tiny, |ui| {
                                                     ui.button(format!("{tip} {}", f.display_name()))
                                                         .icon(chev)
@@ -5641,14 +5658,14 @@ fn account_header(
     ui.row()
         .w_fill()
         .items_center()
-        .pl(2)
+        .pl(TREE_ROW_PL)
         .pr(2)
         .pt(12)
         .pb(4)
         .gap(5)
         .children(|ui| {
             let mut tiny = t;
-            tiny.control_height_sm = 20.0;
+            tiny.control_height_sm = TREE_CHEVRON_W;
             let chev = if collapsed {
                 IconName::ChevronRight
             } else {
