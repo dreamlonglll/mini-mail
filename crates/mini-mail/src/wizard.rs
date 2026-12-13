@@ -66,6 +66,7 @@ pub struct AccountWizard {
     login_edited: bool,
     secret: String,
     oauth_client_id: String,
+    oauth_client_secret: String,
     oauth_state: OAuthFlowState,
     oauth_seq: u64,
     imap_host: String,
@@ -94,6 +95,7 @@ impl Default for AccountWizard {
             login_edited: false,
             secret: String::new(),
             oauth_client_id: String::new(),
+            oauth_client_secret: String::new(),
             oauth_state: OAuthFlowState::Idle,
             oauth_seq: 0,
             imap_host: String::new(),
@@ -112,6 +114,18 @@ impl Default for AccountWizard {
     }
 }
 
+impl Drop for AccountWizard {
+    fn drop(&mut self) {
+        self.cancel_oauth();
+        clear_secret(&mut self.secret);
+        clear_secret(&mut self.oauth_client_secret);
+        if let OAuthFlowState::Done(tok) = &mut self.oauth_state {
+            tok.access_token.zeroize();
+            tok.refresh_token.zeroize();
+        }
+    }
+}
+
 impl AccountWizard {
     /// 重置向导状态（并清空内存中的明文密码）后打开弹窗。
     pub fn open(&mut self, ui: &mut Ui<'_>) {
@@ -122,6 +136,7 @@ impl AccountWizard {
     pub fn reset(&mut self) {
         self.cancel_oauth();
         clear_secret(&mut self.secret);
+        clear_secret(&mut self.oauth_client_secret);
         if let OAuthFlowState::Done(tok) = &mut self.oauth_state {
             tok.access_token.zeroize();
             tok.refresh_token.zeroize();
@@ -222,10 +237,13 @@ impl AccountWizard {
             AuthMethod::OAuth2(p) => {
                 self.auth_mode = WizardAuthMode::OAuth2;
                 self.oauth_client_id = OAuthConfig::env_client_id(p);
+                clear_secret(&mut self.oauth_client_secret);
+                self.oauth_client_secret = OAuthConfig::env_client_secret(p);
             }
             AuthMethod::Password => {
                 self.auth_mode = WizardAuthMode::Password;
                 self.oauth_client_id.clear();
+                clear_secret(&mut self.oauth_client_secret);
             }
         }
         self.oauth_state = OAuthFlowState::Idle;
@@ -335,6 +353,22 @@ impl AccountWizard {
                 ui.field("OAuth2 Client ID").children(|ui| {
                     ui.text_input(&mut self.oauth_client_id)
                         .placeholder("填写桌面应用 Client ID（或通过环境变量预设）")
+                        .w_fill();
+                });
+                let (secret_label, secret_placeholder) = match oauth_provider {
+                    Some(OAuthProvider::Google) => (
+                        "OAuth2 Client Secret",
+                        "Google 桌面应用必填（或通过环境变量预设）",
+                    ),
+                    _ => (
+                        "OAuth2 Client Secret（选填）",
+                        "公共桌面应用可留空（或通过环境变量预设）",
+                    ),
+                };
+                ui.field(secret_label).children(|ui| {
+                    ui.text_input(&mut self.oauth_client_secret)
+                        .placeholder(secret_placeholder)
+                        .password()
                         .w_fill();
                 });
             } else {
@@ -710,7 +744,17 @@ impl AccountWizard {
             self.error = Some("请先填写 OAuth2 Client ID，或切换为「应用密码」".into());
             return;
         }
-        let cfg = OAuthConfig::for_provider(provider, client_id);
+        let cfg = OAuthConfig::for_provider_with_secret(
+            provider,
+            client_id,
+            Some(self.oauth_client_secret.as_str()),
+        );
+        if provider == OAuthProvider::Google && cfg.client_secret.is_none() {
+            self.error = Some(
+                "Google 桌面应用 OAuth2 需要同时填写 Client Secret，或切换为「应用密码」".into(),
+            );
+            return;
+        }
         let hint = {
             let trimmed = self.email.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
@@ -727,7 +771,7 @@ impl AccountWizard {
                     |url| platform::open_oauth_url(&url),
                     cancel_rx,
                 )
-                .map_err(|e| e.to_string());
+                .map_err(|e| format!("{e:#}"));
                 let _ = tx.send(res);
                 waker.wake();
             })
@@ -886,7 +930,15 @@ impl AccountWizard {
         if self.is_oauth_active()
             && let OAuthFlowState::Done(tok) = &self.oauth_state
         {
-            return tok.clone().into_credential(self.oauth_client_id.trim());
+            let provider = self.oauth_provider().unwrap_or(tok.provider);
+            let cfg = OAuthConfig::for_provider_with_secret(
+                provider,
+                self.oauth_client_id.trim(),
+                Some(self.oauth_client_secret.as_str()),
+            );
+            return tok
+                .clone()
+                .into_credential_with_secret(self.oauth_client_id.trim(), cfg.client_secret);
         }
         Credential::Password {
             secret: self.secret.clone(),

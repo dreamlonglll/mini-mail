@@ -15,11 +15,12 @@ use ring::digest::{SHA256, digest};
 use ring::rand::{SecureRandom, SystemRandom};
 use rustls::pki_types::ServerName;
 use serde::Deserialize;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
 use crate::model::OAuthProvider;
+use crate::proxy::{detect_http_proxy, establish_connect_tunnel};
 use crate::tls::tls_connector;
 use crate::vault::Credential;
 
@@ -36,6 +37,9 @@ pub fn is_oauth_reauth_required(err: &anyhow::Error) -> bool {
 
 const TOKEN_TIMEOUT: Duration = Duration::from_secs(20);
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(180);
+const MAX_TOKEN_HEADER_BYTES: usize = 64 * 1024;
+const MAX_TOKEN_BODY_BYTES: usize = 1024 * 1024;
+const OAUTH_USER_AGENT: &str = concat!("mini-mail/", env!("CARGO_PKG_VERSION"));
 
 /// OAuth2 流程所需的端点与客户端配置。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,6 +109,18 @@ impl OAuthConfig {
             }
             OAuthProvider::Microsoft => {
                 env_non_empty("MINI_MAIL_MICROSOFT_CLIENT_ID").unwrap_or_default()
+            }
+        }
+    }
+
+    /// 读取环境变量里预设的默认 Client Secret（未配置返回空串）。
+    pub fn env_client_secret(provider: OAuthProvider) -> String {
+        match provider {
+            OAuthProvider::Google => {
+                env_non_empty("MINI_MAIL_GOOGLE_CLIENT_SECRET").unwrap_or_default()
+            }
+            OAuthProvider::Microsoft => {
+                env_non_empty("MINI_MAIL_MICROSOFT_CLIENT_SECRET").unwrap_or_default()
             }
         }
     }
@@ -480,102 +496,238 @@ async fn post_form_once(raw_url: &str, form_body: &str) -> Result<Vec<u8>> {
         None => (rest, "/"),
     };
     let default_port = if https { 443 } else { 80 };
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) => (h, p.parse::<u16>().context("令牌端点端口无效")?),
-        None => (authority, default_port),
+    let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
+        let Some((h, tail)) = inner.split_once(']') else {
+            bail!("令牌端点 IPv6 主机格式无效：{authority}");
+        };
+        let p = if let Some(ps) = tail.strip_prefix(':') {
+            ps.parse::<u16>().context("令牌端点端口无效")?
+        } else {
+            default_port
+        };
+        (h, p)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        (h, p.parse::<u16>().context("令牌端点端口无效")?)
+    } else {
+        (authority, default_port)
+    };
+    let host_for_header = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
     };
     let host_header = if port == default_port {
-        host.to_owned()
+        host_for_header
     } else {
-        format!("{host}:{port}")
+        format!("{host_for_header}:{port}")
     };
 
-    let tcp = TcpStream::connect((host, port))
-        .await
-        .with_context(|| format!("无法连接 OAuth2 令牌端点 {host}:{port}"))?;
-
-    if https {
-        let sni = ServerName::try_from(host.to_owned())
-            .map_err(|_| anyhow!("无效的令牌端点主机名：{host}"))?;
-        let connector = tls_connector()?;
-        let mut tls = connector
-            .connect(sni, tcp)
+    let proxy = detect_http_proxy(host, https);
+    match (&proxy, https) {
+        (Some(p), true) => {
+            let mut tcp = TcpStream::connect((p.host.as_str(), p.port))
+                .await
+                .with_context(|| format!("无法连接 HTTP 代理 {}:{}", p.host, p.port))?;
+            establish_connect_tunnel(&mut tcp, host, port, p, OAUTH_USER_AGENT)
+                .await
+                .context("通过 HTTP 代理连接 OAuth2 令牌端点失败")?;
+            let sni = ServerName::try_from(host.to_owned())
+                .map_err(|_| anyhow!("无效的令牌端点主机名：{host}"))?;
+            let connector = tls_connector()?;
+            let mut tls = connector
+                .connect(sni, tcp)
+                .await
+                .context("OAuth2 令牌端点 TLS 握手失败")?;
+            exchange_post(&mut tls, &host_header, path, None, form_body).await
+        }
+        (Some(p), false) => {
+            let mut tcp = TcpStream::connect((p.host.as_str(), p.port))
+                .await
+                .with_context(|| format!("无法连接 HTTP 代理 {}:{}", p.host, p.port))?;
+            exchange_post(
+                &mut tcp,
+                &host_header,
+                raw_url,
+                p.basic_auth.as_deref(),
+                form_body,
+            )
             .await
-            .context("OAuth2 令牌端点 TLS 握手失败")?;
-        exchange_post(&mut tls, &host_header, path, form_body).await
-    } else {
-        let mut plain = tcp;
-        exchange_post(&mut plain, &host_header, path, form_body).await
+        }
+        (None, true) => {
+            let tcp = TcpStream::connect((host, port))
+                .await
+                .with_context(|| format!("无法连接 OAuth2 令牌端点 {host}:{port}"))?;
+            let sni = ServerName::try_from(host.to_owned())
+                .map_err(|_| anyhow!("无效的令牌端点主机名：{host}"))?;
+            let connector = tls_connector()?;
+            let mut tls = connector
+                .connect(sni, tcp)
+                .await
+                .context("OAuth2 令牌端点 TLS 握手失败")?;
+            exchange_post(&mut tls, &host_header, path, None, form_body).await
+        }
+        (None, false) => {
+            let mut plain = TcpStream::connect((host, port))
+                .await
+                .with_context(|| format!("无法连接 OAuth2 令牌端点 {host}:{port}"))?;
+            exchange_post(&mut plain, &host_header, path, None, form_body).await
+        }
     }
 }
 
 async fn exchange_post<S>(
     stream: &mut S,
     host_header: &str,
-    path: &str,
+    request_target: &str,
+    proxy_auth: Option<&str>,
     form_body: &str,
 ) -> Result<Vec<u8>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let req = format!(
-        "POST {path} HTTP/1.1\r\n\
+    // 使用 HTTP/1.1 默认长连接，按 Content-Length 或 Transfer-Encoding: chunked 精确读完正文即返回并由客户端关闭，
+    // 避免服务端立即关连接时在某些 TLS 1.3 代理（如 XTLS-Vision）下混入外层 close_notify 触发 DecryptError，
+    // 同时也避免不发 close_notify 的服务端导致 rustls 报 UnexpectedEof。
+    let mut req = format!(
+        "POST {request_target} HTTP/1.1\r\n\
          Host: {host_header}\r\n\
-         User-Agent: mini-mail/0.1\r\n\
+         User-Agent: {OAUTH_USER_AGENT}\r\n\
          Content-Type: application/x-www-form-urlencoded\r\n\
          Accept: application/json\r\n\
-         Content-Length: {}\r\n\
-         Connection: close\r\n\r\n{form_body}",
+         Accept-Encoding: identity\r\n\
+         Content-Length: {}\r\n",
         form_body.len()
     );
-    stream.write_all(req.as_bytes()).await?;
-    stream.flush().await?;
+    if let Some(auth) = proxy_auth {
+        req.push_str(&format!("Proxy-Authorization: Basic {auth}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.push_str(form_body);
 
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).await?;
-    let Some(header_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-        bail!("OAuth2 令牌端点返回了不完整的 HTTP 响应");
-    };
-    let header_str = String::from_utf8_lossy(&raw[..header_end]);
-    let chunked = header_str.lines().any(|l| {
-        l.to_ascii_lowercase()
-            .contains("transfer-encoding: chunked")
-    });
-    let body = &raw[header_end + 4..];
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .context("发送 OAuth2 令牌请求失败")?;
+    stream.flush().await.context("刷新 OAuth2 令牌请求失败")?;
+
+    let mut reader = BufReader::new(stream);
+    let mut header_bytes = 0usize;
+    let mut status_seen = false;
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+
+    loop {
+        let mut line = String::new();
+        let n = reader
+            .read_line(&mut line)
+            .await
+            .context("读取 OAuth2 令牌响应头失败")?;
+        if n == 0 {
+            bail!("OAuth2 令牌端点返回了不完整的 HTTP 响应");
+        }
+        header_bytes += n;
+        if header_bytes > MAX_TOKEN_HEADER_BYTES {
+            bail!("OAuth2 令牌响应头过大");
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if !status_seen {
+            if !trimmed.starts_with("HTTP/") {
+                bail!("OAuth2 令牌端点返回了无效的 HTTP 响应");
+            }
+            status_seen = true;
+            continue;
+        }
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("content-length") {
+                content_length = val.parse::<usize>().ok();
+            } else if key.eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+            {
+                chunked = true;
+            }
+        }
+    }
+
     if chunked {
-        decode_chunked(body)
+        let mut out = Vec::new();
+        loop {
+            let mut size_line = String::new();
+            let n = reader
+                .read_line(&mut size_line)
+                .await
+                .context("读取 OAuth2 chunk 长度失败")?;
+            if n == 0 {
+                bail!("OAuth2 chunked 响应截断");
+            }
+            let size_hex = size_line.split(';').next().unwrap_or("").trim();
+            let size = usize::from_str_radix(size_hex, 16)
+                .with_context(|| format!("OAuth2 chunk 长度无效：{size_hex}"))?;
+            if size == 0 {
+                // 跳过可能存在的 trailer 头直到空行即刻停止，绝不向底层多读连接关闭字节。
+                loop {
+                    let mut trailer = String::new();
+                    let tn = reader
+                        .read_line(&mut trailer)
+                        .await
+                        .context("读取 OAuth2 chunk 尾部失败")?;
+                    if tn == 0 || trailer.trim_end_matches(['\r', '\n']).is_empty() {
+                        break;
+                    }
+                }
+                break;
+            }
+            if out.len().saturating_add(size) > MAX_TOKEN_BODY_BYTES {
+                bail!("OAuth2 令牌响应过大");
+            }
+            let start = out.len();
+            out.resize(start + size, 0);
+            reader
+                .read_exact(&mut out[start..])
+                .await
+                .context("读取 OAuth2 chunk 正文失败")?;
+            let mut crlf = [0u8; 2];
+            reader
+                .read_exact(&mut crlf)
+                .await
+                .context("读取 OAuth2 chunk 结束符失败")?;
+        }
+        Ok(out)
+    } else if let Some(len) = content_length {
+        if len > MAX_TOKEN_BODY_BYTES {
+            bail!("OAuth2 令牌响应过大");
+        }
+        let mut out = vec![0u8; len];
+        reader
+            .read_exact(&mut out)
+            .await
+            .context("读取 OAuth2 令牌响应体失败")?;
+        Ok(out)
     } else {
-        Ok(body.to_vec())
+        // 极少数未声明 Content-Length 也非 chunked 的端点，读至 EOF；若服务端未发 TLS close_notify，保留已收到的正文。
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if out.len().saturating_add(n) > MAX_TOKEN_BODY_BYTES {
+                        bail!("OAuth2 令牌响应过大");
+                    }
+                    out.extend_from_slice(&buf[..n]);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof && !out.is_empty() => {
+                    break;
+                }
+                Err(err) => return Err(err).context("读取 OAuth2 令牌响应体失败"),
+            }
+        }
+        Ok(out)
     }
-}
-
-fn decode_chunked(input: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos < input.len() {
-        let Some(crlf) = input[pos..].windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
-        let len_str = std::str::from_utf8(&input[pos..pos + crlf])?
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
-        let len = usize::from_str_radix(len_str, 16)?;
-        pos += crlf + 2;
-        if len == 0 {
-            break;
-        }
-        if pos + len > input.len() {
-            bail!("OAuth2 chunked 响应截断");
-        }
-        out.extend_from_slice(&input[pos..pos + len]);
-        pos += len;
-        if input[pos..].starts_with(b"\r\n") {
-            pos += 2;
-        }
-    }
-    Ok(out)
 }
 
 fn encode_form(pairs: &[(&str, String)]) -> String {
@@ -782,5 +934,75 @@ mod tests {
             .unwrap();
         assert_eq!(refreshed.access_token, "tok-refreshed");
         assert_eq!(refreshed.refresh_token, "ref-1");
+    }
+
+    #[tokio::test]
+    async fn exchange_post_stops_at_chunked_end_without_waiting_or_reading_trailing_bytes() {
+        // 模拟服务端使用 HTTP/1.1 keep-alive + Transfer-Encoding: chunked，
+        // 并在 0\r\n\r\n 之后紧跟无关字节且不主动关闭连接：客户端必须在 0\r\n\r\n 处立即返回，
+        // 不阻塞且不触碰后续字节（对应 Google token 端点与 XTLS-Vision 场景）。
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let n = sock.read(&mut req_buf).await.unwrap();
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            assert!(!req.to_ascii_lowercase().contains("connection: close"));
+            let json = r#"{"access_token":"tok-chunk","refresh_token":"ref-c","expires_in":3600}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{json}\r\n0\r\n\r\n",
+                json.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+            // 故意保持连接打开，验证不会等待 EOF。
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        let body = tokio::time::timeout(
+            Duration::from_secs(2),
+            exchange_post(&mut tcp, "127.0.0.1", "/token", None, "grant_type=test"),
+        )
+        .await
+        .expect("不应等待 keep-alive 连接关闭")
+        .unwrap();
+        let tok = parse_token_response(OAuthProvider::Google, body, None).unwrap();
+        assert_eq!(tok.access_token, "tok-chunk");
+        assert_eq!(tok.refresh_token, "ref-c");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn exchange_post_stops_at_content_length_on_keep_alive() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await.unwrap();
+            let json = r#"{"access_token":"tok-len","refresh_token":"ref-l","expires_in":3600}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{json}",
+                json.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        let body = tokio::time::timeout(
+            Duration::from_secs(2),
+            exchange_post(&mut tcp, "127.0.0.1", "/token", None, "grant_type=test"),
+        )
+        .await
+        .expect("Content-Length 读完后应立即返回")
+        .unwrap();
+        let tok = parse_token_response(OAuthProvider::Google, body, None).unwrap();
+        assert_eq!(tok.access_token, "tok-len");
+        assert_eq!(tok.refresh_token, "ref-l");
+        server.abort();
     }
 }

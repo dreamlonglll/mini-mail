@@ -5,6 +5,7 @@ pub mod model;
 pub mod oauth;
 pub mod preset;
 pub mod probe;
+pub(crate) mod proxy;
 pub mod remote_fetch;
 pub mod search;
 pub mod security;

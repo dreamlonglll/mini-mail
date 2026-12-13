@@ -23,6 +23,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 
+use crate::proxy::{detect_http_proxy, establish_connect_tunnel};
 use crate::tls::tls_connector;
 
 /// GitHub 仓库路径（`<owner>/<repo>`）。
@@ -990,242 +991,6 @@ fn resolve_redirect(base: &ParsedUrl, location: &str) -> Result<String, UpdateEr
     Ok(format!("{origin}{dir}/{loc}"))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct HttpProxy {
-    host: String,
-    port: u16,
-    basic_auth: Option<String>,
-}
-
-/// 解析目标 URL 应当使用的 HTTP 代理（环境变量优先，Windows 上回退读取系统代理设置）。
-fn detect_http_proxy(target: &ParsedUrl) -> Option<HttpProxy> {
-    if is_loopback_host(&target.host) {
-        return None;
-    }
-    let env_no_proxy = std::env::var("NO_PROXY")
-        .or_else(|_| std::env::var("no_proxy"))
-        .ok();
-    if let Some(no_proxy) = env_no_proxy.as_deref()
-        && host_matches_bypass_list(&target.host, no_proxy)
-    {
-        return None;
-    }
-    let env_vars: &[&str] = if target.https {
-        &["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
-    } else {
-        &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
-    };
-    for key in env_vars {
-        if let Ok(raw) = std::env::var(key)
-            && !raw.trim().is_empty()
-        {
-            return parse_proxy_spec(&raw);
-        }
-    }
-    detect_windows_system_proxy(target)
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
-}
-
-fn host_matches_bypass_list(host: &str, bypass: &str) -> bool {
-    let host_lc = host.to_ascii_lowercase();
-    for raw in bypass.split([',', ';']) {
-        let pat = raw.trim().to_ascii_lowercase();
-        if pat.is_empty() {
-            continue;
-        }
-        if pat == "*" {
-            return true;
-        }
-        if pat == "<local>" && !host_lc.contains('.') {
-            return true;
-        }
-        let pat = pat.split(':').next().unwrap_or(&pat);
-        if let Some(suffix) = pat.strip_prefix("*.") {
-            if host_lc == suffix || host_lc.ends_with(&format!(".{suffix}")) {
-                return true;
-            }
-        } else if let Some(suffix) = pat.strip_prefix('.') {
-            if host_lc == suffix || host_lc.ends_with(pat) {
-                return true;
-            }
-        } else if host_lc == pat {
-            return true;
-        }
-    }
-    false
-}
-
-fn parse_proxy_spec(raw: &str) -> Option<HttpProxy> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    // 跳过 socks 代理（本轻量客户端仅支持 HTTP CONNECT 代理；socks 回退直连）。
-    let rest = if let Some(r) = trimmed.strip_prefix("http://") {
-        r
-    } else if let Some(r) = trimmed.strip_prefix("https://") {
-        r
-    } else if trimmed.contains("://") {
-        return None;
-    } else {
-        trimmed
-    };
-    let authority = rest.split('/').next().unwrap_or(rest);
-    let (basic_auth, host_port) = match authority.rsplit_once('@') {
-        Some((user_info, hp)) if !user_info.is_empty() => {
-            use base64::Engine as _;
-            let encoded = base64::engine::general_purpose::STANDARD.encode(user_info.as_bytes());
-            (Some(encoded), hp)
-        }
-        _ => (None, authority),
-    };
-    let (host, port) = if let Some(inner) = host_port.strip_prefix('[') {
-        let (h, tail) = inner.split_once(']')?;
-        let p = tail.strip_prefix(':')?.parse::<u16>().ok()?;
-        (h.to_owned(), p)
-    } else {
-        let (h, p) = host_port.rsplit_once(':')?;
-        (h.to_owned(), p.parse::<u16>().ok()?)
-    };
-    if host.is_empty() {
-        return None;
-    }
-    Some(HttpProxy {
-        host,
-        port,
-        basic_auth,
-    })
-}
-
-#[cfg(windows)]
-fn detect_windows_system_proxy(target: &ParsedUrl) -> Option<HttpProxy> {
-    use std::ffi::{OsStr, OsString};
-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    use std::ptr::{null, null_mut};
-
-    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
-    use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, REG_DWORD, REG_SZ, RegCloseKey, RegOpenKeyExW,
-        RegQueryValueExW,
-    };
-
-    fn wide(s: &str) -> Vec<u16> {
-        OsStr::new(s).encode_wide().chain(Some(0)).collect()
-    }
-
-    let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
-    let mut key: HKEY = null_mut();
-    let status = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            subkey.as_ptr(),
-            0,
-            KEY_QUERY_VALUE,
-            &mut key,
-        )
-    };
-    if status != ERROR_SUCCESS {
-        return None;
-    }
-
-    let read_dword = |name: &str| -> Option<u32> {
-        let w = wide(name);
-        let mut ty = 0u32;
-        let mut val = 0u32;
-        let mut len = std::mem::size_of::<u32>() as u32;
-        let st = unsafe {
-            RegQueryValueExW(
-                key,
-                w.as_ptr(),
-                null(),
-                &mut ty,
-                (&mut val as *mut u32).cast(),
-                &mut len,
-            )
-        };
-        (st == ERROR_SUCCESS && ty == REG_DWORD).then_some(val)
-    };
-
-    let read_sz = |name: &str| -> Option<String> {
-        let w = wide(name);
-        let mut ty = 0u32;
-        let mut bytes = 0u32;
-        let q1 =
-            unsafe { RegQueryValueExW(key, w.as_ptr(), null(), &mut ty, null_mut(), &mut bytes) };
-        if q1 != ERROR_SUCCESS || ty != REG_SZ || bytes < 2 {
-            return None;
-        }
-        let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
-        let q2 = unsafe {
-            RegQueryValueExW(
-                key,
-                w.as_ptr(),
-                null(),
-                &mut ty,
-                buf.as_mut_ptr().cast(),
-                &mut bytes,
-            )
-        };
-        if q2 != ERROR_SUCCESS {
-            return None;
-        }
-        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        Some(
-            OsString::from_wide(&buf[..len])
-                .to_string_lossy()
-                .into_owned(),
-        )
-    };
-
-    let enabled = read_dword("ProxyEnable").unwrap_or(0) != 0;
-    let server = enabled.then(|| read_sz("ProxyServer")).flatten();
-    let override_list = enabled.then(|| read_sz("ProxyOverride")).flatten();
-    unsafe { RegCloseKey(key) };
-
-    let server = server?;
-    if let Some(bypass) = override_list.as_deref()
-        && host_matches_bypass_list(&target.host, bypass)
-    {
-        return None;
-    }
-    parse_windows_proxy_server(&server, target.https)
-}
-
-#[cfg(not(windows))]
-fn detect_windows_system_proxy(_target: &ParsedUrl) -> Option<HttpProxy> {
-    None
-}
-
-/// 解析 Windows `ProxyServer` 字符串（支持 `127.0.0.1:7890` 或 `http=127.0.0.1:7890;https=127.0.0.1:7890`）。
-/// 只有 Windows 的系统代理读取与单元测试用到；其他平台不编译，免得 dead_code 警告在 CI 的 `-D warnings` 下报错。
-#[cfg(any(windows, test))]
-fn parse_windows_proxy_server(server: &str, https: bool) -> Option<HttpProxy> {
-    let trimmed = server.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if !trimmed.contains('=') {
-        return parse_proxy_spec(trimmed);
-    }
-    let want = if https { "https" } else { "http" };
-    let mut fallback = None;
-    for part in trimmed.split(';') {
-        if let Some((proto, addr)) = part.trim().split_once('=') {
-            let p = proto.trim().to_ascii_lowercase();
-            if p == want {
-                return parse_proxy_spec(addr);
-            }
-            if p == "http" && fallback.is_none() {
-                fallback = parse_proxy_spec(addr);
-            }
-        }
-    }
-    fallback
-}
-
 trait AsyncByteStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncByteStream for T {}
 
@@ -1240,13 +1005,15 @@ async fn connect_and_send(
     url: &ParsedUrl,
     accept: &str,
 ) -> Result<(BufReader<Box<dyn AsyncByteStream>>, ResponseHead), UpdateError> {
-    let proxy = detect_http_proxy(url);
+    let proxy = detect_http_proxy(&url.host, url.https);
     let mut stream: Box<dyn AsyncByteStream> = match (&proxy, url.https) {
         (Some(p), true) => {
             let mut tcp = TcpStream::connect((p.host.as_str(), p.port))
                 .await
                 .map_err(|e| UpdateError::Connect(e.to_string()))?;
-            establish_connect_tunnel(&mut tcp, url, p).await?;
+            establish_connect_tunnel(&mut tcp, &url.host, url.port, p, USER_AGENT)
+                .await
+                .map_err(|e| UpdateError::Connect(format!("{e:#}")))?;
             let sni = ServerName::try_from(url.host.clone())
                 .map_err(|_| UpdateError::Connect("无效的 TLS 主机名".into()))?;
             let connector = tls_connector().map_err(|e| UpdateError::Connect(e.to_string()))?;
@@ -1288,13 +1055,14 @@ async fn connect_and_send(
     } else {
         url.path_and_query.clone()
     };
+    // 使用 HTTP/1.1 默认长连接并在读完 Content-Length / chunked 正文后由客户端关闭，
+    // 避免服务端立即关连接时在某些 TLS 1.3 代理（如 XTLS-Vision）下混入外层 close_notify。
     let mut req = format!(
         "GET {request_target} HTTP/1.1\r\n\
          Host: {}\r\n\
          User-Agent: {USER_AGENT}\r\n\
          Accept: {accept}\r\n\
-         Accept-Encoding: identity\r\n\
-         Connection: close\r\n",
+         Accept-Encoding: identity\r\n",
         url.host_header()
     );
     if !url.https
@@ -1316,71 +1084,6 @@ async fn connect_and_send(
     let mut reader = BufReader::with_capacity(64 * 1024, stream);
     let head = read_response_head(&mut reader).await?;
     Ok((reader, head))
-}
-
-async fn establish_connect_tunnel(
-    tcp: &mut TcpStream,
-    target: &ParsedUrl,
-    proxy: &HttpProxy,
-) -> Result<(), UpdateError> {
-    let authority = format!(
-        "{}:{}",
-        if target.host.contains(':') {
-            format!("[{}]", target.host)
-        } else {
-            target.host.clone()
-        },
-        target.port
-    );
-    let mut req = format!(
-        "CONNECT {authority} HTTP/1.1\r\n\
-         Host: {authority}\r\n\
-         User-Agent: {USER_AGENT}\r\n\
-         Proxy-Connection: Keep-Alive\r\n"
-    );
-    if let Some(auth) = proxy.basic_auth.as_deref() {
-        req.push_str(&format!("Proxy-Authorization: Basic {auth}\r\n"));
-    }
-    req.push_str("\r\n");
-    tcp.write_all(req.as_bytes())
-        .await
-        .map_err(|e| UpdateError::Connect(e.to_string()))?;
-    tcp.flush()
-        .await
-        .map_err(|e| UpdateError::Connect(e.to_string()))?;
-
-    // 逐字节读取代理响应头，避免预读到 TLS ServerHello 字节。
-    let mut header = Vec::with_capacity(256);
-    let mut byte = [0u8; 1];
-    loop {
-        if header.len() >= MAX_HEADER_BYTES {
-            return Err(UpdateError::Connect("代理响应头过大".into()));
-        }
-        let n = tcp
-            .read(&mut byte)
-            .await
-            .map_err(|e| UpdateError::Connect(e.to_string()))?;
-        if n == 0 {
-            return Err(UpdateError::Connect("代理服务器提前关闭连接".into()));
-        }
-        header.push(byte[0]);
-        if header.ends_with(b"\r\n\r\n") {
-            break;
-        }
-    }
-    let text = String::from_utf8_lossy(&header);
-    let status_line = text.lines().next().unwrap_or("");
-    let status: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| UpdateError::Connect(format!("代理响应无效：{status_line}")))?;
-    if !(200..300).contains(&status) {
-        return Err(UpdateError::Connect(format!(
-            "代理隧道建立失败（HTTP {status}）"
-        )));
-    }
-    Ok(())
 }
 
 async fn read_response_head<R: AsyncRead + Unpin>(
@@ -1911,35 +1614,6 @@ mod tests {
             normalize_windows_dir(Path::new(r"\\?\C:\Users\Alice\AppData\Local\Mini-Mail\")),
             r"c:\users\alice\appdata\local\mini-mail"
         );
-    }
-
-    #[test]
-    fn proxy_spec_and_bypass_parsing() {
-        assert_eq!(
-            parse_windows_proxy_server("127.0.0.1:7890", true),
-            Some(HttpProxy {
-                host: "127.0.0.1".into(),
-                port: 7890,
-                basic_auth: None,
-            })
-        );
-        assert_eq!(
-            parse_windows_proxy_server("http=127.0.0.1:8080;https=127.0.0.1:8443", true),
-            Some(HttpProxy {
-                host: "127.0.0.1".into(),
-                port: 8443,
-                basic_auth: None,
-            })
-        );
-        assert!(host_matches_bypass_list(
-            "api.github.com",
-            "*.github.com;localhost"
-        ));
-        assert!(!host_matches_bypass_list(
-            "example.com",
-            "*.github.com;localhost"
-        ));
-        assert!(host_matches_bypass_list("intranet", "<local>"));
     }
 
     #[tokio::test]

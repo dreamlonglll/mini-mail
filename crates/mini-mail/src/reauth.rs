@@ -4,7 +4,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use cpui::{IconName, Ui};
-use mail_core::model::{Account, AccountId, AuthMethod};
+use mail_core::model::{Account, AccountId, AuthMethod, OAuthProvider};
 use mail_core::oauth::{
     OAuthCancel, OAuthConfig, OAuthToken, authorize_loopback_blocking, cancel_pair,
 };
@@ -22,7 +22,7 @@ pub struct ReauthDialog {
     account: Option<Account>,
     secret: String,
     oauth_client_id: String,
-    oauth_secret_cache: Option<String>,
+    oauth_client_secret: String,
     error: Option<String>,
     probing: bool,
     probe_rx: Option<mpsc::Receiver<ProbeReport>>,
@@ -34,9 +34,7 @@ pub struct ReauthDialog {
 impl Drop for ReauthDialog {
     fn drop(&mut self) {
         self.secret.zeroize();
-        if let Some(s) = &mut self.oauth_secret_cache {
-            s.zeroize();
-        }
+        self.oauth_client_secret.zeroize();
         if let Some(cancel) = self.oauth_cancel.take() {
             cancel.cancel();
         }
@@ -52,24 +50,26 @@ impl ReauthDialog {
         existing_client_secret: Option<String>,
     ) {
         self.reset();
-        let default_cid = match account.auth {
-            AuthMethod::OAuth2(p) => existing_client_id
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| OAuthConfig::env_client_id(p)),
-            AuthMethod::Password => String::new(),
+        let (default_cid, default_csec) = match account.auth {
+            AuthMethod::OAuth2(p) => (
+                existing_client_id
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| OAuthConfig::env_client_id(p)),
+                existing_client_secret
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| OAuthConfig::env_client_secret(p)),
+            ),
+            AuthMethod::Password => (String::new(), String::new()),
         };
         self.account = Some(account);
         self.oauth_client_id = default_cid;
-        self.oauth_secret_cache = existing_client_secret;
+        self.oauth_client_secret = default_csec;
         ui.open_dialog(REAUTH_DIALOG_KEY);
     }
 
     fn reset(&mut self) {
         self.secret.zeroize();
-        if let Some(s) = &mut self.oauth_secret_cache {
-            s.zeroize();
-        }
-        self.oauth_secret_cache = None;
+        self.oauth_client_secret.zeroize();
         if let Some(cancel) = self.oauth_cancel.take() {
             cancel.cancel();
         }
@@ -121,7 +121,7 @@ impl ReauthDialog {
                         AuthMethod::OAuth2(p) => OAuthConfig::for_provider_with_secret(
                             p,
                             &cid,
-                            self.oauth_secret_cache.as_deref(),
+                            Some(self.oauth_client_secret.as_str()),
                         ),
                         AuthMethod::Password => unreachable!(),
                     };
@@ -189,13 +189,29 @@ impl ReauthDialog {
                                 }
                             });
                         }
-                        AuthMethod::OAuth2(_) => {
+                        AuthMethod::OAuth2(provider) => {
                             ui.text("OAuth2 授权已失效或需要重新登录，请在浏览器中完成授权：")
                                 .text_sm()
                                 .muted();
                             ui.field("OAuth2 Client ID").children(|ui| {
                                 ui.text_input(&mut self.oauth_client_id)
                                     .placeholder("填写桌面应用 Client ID（或环境变量预设）")
+                                    .w_fill();
+                            });
+                            let (secret_label, secret_placeholder) = match provider {
+                                OAuthProvider::Google => (
+                                    "OAuth2 Client Secret",
+                                    "Google 桌面应用必填（或环境变量预设）",
+                                ),
+                                OAuthProvider::Microsoft => (
+                                    "OAuth2 Client Secret（选填）",
+                                    "公共桌面应用可留空（或环境变量预设）",
+                                ),
+                            };
+                            ui.field(secret_label).children(|ui| {
+                                ui.text_input(&mut self.oauth_client_secret)
+                                    .placeholder(secret_placeholder)
+                                    .password()
                                     .w_fill();
                             });
                             ui.row().w_fill().gap(8).items_center().children(|ui| {
@@ -261,30 +277,34 @@ impl ReauthDialog {
         }
 
         if start_oauth && let AuthMethod::OAuth2(provider) = account.auth {
-            self.error = None;
-            self.oauth_busy = true;
             let cfg = OAuthConfig::for_provider_with_secret(
                 provider,
                 self.oauth_client_id.trim(),
-                self.oauth_secret_cache.as_deref(),
+                Some(self.oauth_client_secret.as_str()),
             );
-            let login_hint = Some(account.email.clone());
-            let (cancel, cancel_rx) = cancel_pair();
-            self.oauth_cancel = Some(cancel);
-            let (tx, rx) = mpsc::channel();
-            let waker = ui.waker();
-            std::thread::spawn(move || {
-                let res = authorize_loopback_blocking(
-                    &cfg,
-                    login_hint.as_deref(),
-                    |url| platform::open_oauth_url(&url),
-                    cancel_rx,
-                )
-                .map_err(|e| format!("{e:#}"));
-                let _ = tx.send(res);
-                waker.wake();
-            });
-            self.oauth_rx = Some(rx);
+            if provider == OAuthProvider::Google && cfg.client_secret.is_none() {
+                self.error = Some("Google 桌面应用 OAuth2 需要同时填写 Client Secret".into());
+            } else {
+                self.error = None;
+                self.oauth_busy = true;
+                let login_hint = Some(account.email.clone());
+                let (cancel, cancel_rx) = cancel_pair();
+                self.oauth_cancel = Some(cancel);
+                let (tx, rx) = mpsc::channel();
+                let waker = ui.waker();
+                std::thread::spawn(move || {
+                    let res = authorize_loopback_blocking(
+                        &cfg,
+                        login_hint.as_deref(),
+                        |url| platform::open_oauth_url(&url),
+                        cancel_rx,
+                    )
+                    .map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(res);
+                    waker.wake();
+                });
+                self.oauth_rx = Some(rx);
+            }
         }
 
         if cancel_oauth {

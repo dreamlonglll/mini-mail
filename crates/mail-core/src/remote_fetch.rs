@@ -9,18 +9,27 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use rustls::pki_types::ServerName;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::runtime::Runtime;
 use tokio::sync::Semaphore;
 
+use crate::proxy::{HttpProxy, detect_http_proxy, establish_connect_tunnel};
 use crate::tls::tls_connector;
 
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(12);
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
+const PER_ADDR_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const DEFAULT_MAX_BYTES: usize = 10 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 /// 远程图片并发下载上限，防止单封邮件数十张图片同时起任务撑爆连接与带宽。
 const MAX_CONCURRENT_FETCHES: usize = 6;
+const USER_AGENT: &str = concat!(
+    "Mozilla/5.0 (compatible; mini-mail/",
+    env!("CARGO_PKG_VERSION"),
+    ")"
+);
+/// 明确声明 Blitz 支持的图片格式，避免图床/CDN 按 `image/*` 自动下发无法解码的 AVIF/HEIC。
+const ACCEPT_HEADER: &str = "image/png,image/jpeg,image/webp,image/gif,image/svg+xml,*/*;q=0.5";
 
 /// 后台共享的远程图片下载器（无界面依赖，可安全跨线程共享）。
 pub struct RemoteImageLoader {
@@ -142,50 +151,31 @@ struct ParsedUrl {
 
 impl ParsedUrl {
     fn parse(raw: &str) -> Result<ParsedUrl> {
-        let (https, rest) = if let Some(r) = raw.strip_prefix("https://") {
-            (true, r)
-        } else if let Some(r) = raw.strip_prefix("http://") {
-            (false, r)
-        } else {
-            bail!("仅支持 http:// 与 https:// 远程资源");
+        let parsed = url::Url::parse(raw.trim()).context("无效的远程资源 URL")?;
+        let https = match parsed.scheme() {
+            "https" => true,
+            "http" => false,
+            _ => bail!("仅支持 http:// 与 https:// 远程资源"),
         };
-        let without_frag = rest.split('#').next().unwrap_or(rest);
-        let (authority, path_and_query) = match without_frag.find(['/', '?']) {
-            Some(idx) => {
-                let tail = &without_frag[idx..];
-                let pq = if tail.starts_with('/') {
-                    tail.to_owned()
-                } else {
-                    format!("/{tail}")
-                };
-                (&without_frag[..idx], pq)
-            }
-            None => (without_frag, "/".to_owned()),
-        };
-        let authority = authority
-            .rsplit_once('@')
-            .map_or(authority, |(_, host_port)| host_port);
-        if authority.is_empty() {
-            bail!("URL 缺少主机名");
-        }
-        let default_port = if https { 443 } else { 80 };
-        let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
-            let Some((h, tail)) = rest.split_once(']') else {
-                bail!("IPv6 主机格式无效");
-            };
-            let port = if let Some(p) = tail.strip_prefix(':') {
-                p.parse::<u16>().context("URL 端口无效")?
-            } else {
-                default_port
-            };
-            (h.to_owned(), port)
-        } else if let Some((h, p)) = authority.rsplit_once(':') {
-            (h.to_owned(), p.parse::<u16>().context("URL 端口无效")?)
-        } else {
-            (authority.to_owned(), default_port)
-        };
+        let host_raw = parsed.host_str().ok_or_else(|| anyhow!("URL 缺少主机名"))?;
+        let host = host_raw
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host_raw)
+            .to_owned();
         if host.is_empty() {
             bail!("URL 主机名为空");
+        }
+        let port = parsed
+            .port_or_known_default()
+            .ok_or_else(|| anyhow!("URL 端口无效"))?;
+        let mut path_and_query = parsed.path().to_owned();
+        if path_and_query.is_empty() {
+            path_and_query.push('/');
+        }
+        if let Some(q) = parsed.query() {
+            path_and_query.push('?');
+            path_and_query.push_str(q);
         }
         Ok(ParsedUrl {
             https,
@@ -212,28 +202,23 @@ impl ParsedUrl {
     fn scheme(&self) -> &'static str {
         if self.https { "https" } else { "http" }
     }
+
+    fn absolute_uri(&self) -> String {
+        format!(
+            "{}://{}{}",
+            self.scheme(),
+            self.host_header(),
+            self.path_and_query
+        )
+    }
 }
 
 fn resolve_redirect(base: &ParsedUrl, location: &str) -> Result<String> {
-    let loc = location.trim();
-    if loc.starts_with("http://") || loc.starts_with("https://") {
-        return Ok(loc.to_owned());
-    }
-    if let Some(rest) = loc.strip_prefix("//") {
-        return Ok(format!("{}://{rest}", base.scheme()));
-    }
-    let origin = format!("{}://{}", base.scheme(), base.host_header());
-    if loc.starts_with('/') {
-        return Ok(format!("{origin}{loc}"));
-    }
-    let dir = base
-        .path_and_query
-        .split('?')
-        .next()
-        .unwrap_or("/")
-        .rsplit_once('/')
-        .map_or("/", |(d, _)| d);
-    Ok(format!("{origin}{dir}/{loc}"))
+    let base_url = url::Url::parse(&base.absolute_uri()).context("构造重定向基准 URL 失败")?;
+    let next = base_url
+        .join(location.trim())
+        .with_context(|| format!("无效的重定向地址：{location}"))?;
+    Ok(next.to_string())
 }
 
 /// 判断 IP 地址是否属于禁止远程图片访问的非公网地址（回环、私网、链路本地/云元数据、CGNAT、未指定、保留段等）。
@@ -274,32 +259,87 @@ fn is_forbidden_ipv6(v6: Ipv6Addr) -> bool {
         || (segs[0] == 0x2001 && segs[1] == 0x0db8) // 文档段 2001:db8::/32
 }
 
+/// FlClash / Clash / Mihomo / Sing-box / Surge 等常见 TUN 代理在 Fake-IP 模式下
+/// 会把所有外网域名解析到 RFC 2544 的 `198.18.0.0/15` 网段，并非本机或内网地址。
+fn is_tun_fake_ip(ip: IpAddr) -> bool {
+    let v4 = match ip {
+        IpAddr::V4(v4) => v4,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4,
+            None => return false,
+        },
+    };
+    let o = v4.octets();
+    o[0] == 198 && (o[1] == 18 || o[1] == 19)
+}
+
+fn is_forbidden_hostname(host: &str) -> bool {
+    let trimmed = host.trim().trim_end_matches('.');
+    trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed.to_ascii_lowercase().ends_with(".localhost")
+}
+
+fn parse_literal_ip(host: &str) -> Option<IpAddr> {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    trimmed.parse::<IpAddr>().ok()
+}
+
+fn validate_host_before_connect(host: &str, allow_private_net: bool) -> Result<()> {
+    if allow_private_net {
+        return Ok(());
+    }
+    if is_forbidden_hostname(host) {
+        bail!("安全策略拒绝远程图片访问本机地址：{host}");
+    }
+    if let Some(ip) = parse_literal_ip(host)
+        && is_forbidden_ip(ip)
+    {
+        bail!("安全策略拒绝远程图片访问本机或内网地址：{host} ({ip})");
+    }
+    Ok(())
+}
+
+fn filter_safe_addrs(
+    host: &str,
+    addrs: Vec<SocketAddr>,
+    allow_private_net: bool,
+) -> Result<Vec<SocketAddr>> {
+    if addrs.is_empty() {
+        bail!("无法解析远程主机 {host}");
+    }
+    let mut safe = if allow_private_net {
+        addrs
+    } else {
+        let is_domain = parse_literal_ip(host).is_none();
+        let first_ip = addrs[0].ip();
+        let kept: Vec<SocketAddr> = addrs
+            .into_iter()
+            .filter(|addr| {
+                let ip = addr.ip();
+                !is_forbidden_ip(ip) || (is_domain && is_tun_fake_ip(ip))
+            })
+            .collect();
+        if kept.is_empty() {
+            bail!("安全策略拒绝远程图片访问本机或内网地址：{host} ({first_ip})");
+        }
+        kept
+    };
+    // IPv4 优先，避免宽带或代理环境下失效 IPv6 路由卡死连接超时。
+    safe.sort_by_key(|a| a.is_ipv6());
+    Ok(safe)
+}
+
 async fn resolve_safe_addrs(
     host: &str,
     port: u16,
     allow_private_net: bool,
 ) -> Result<Vec<SocketAddr>> {
-    if !allow_private_net && host.eq_ignore_ascii_case("localhost") {
-        bail!("安全策略拒绝远程图片访问本机地址：{host}");
-    }
+    validate_host_before_connect(host, allow_private_net)?;
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
         .await
         .with_context(|| format!("解析远程主机 {host}:{port} 失败"))?
         .collect();
-    if addrs.is_empty() {
-        bail!("无法解析远程主机 {host}");
-    }
-    if !allow_private_net {
-        for addr in &addrs {
-            if is_forbidden_ip(addr.ip()) {
-                bail!(
-                    "安全策略拒绝远程图片访问本机或内网地址：{host} ({})",
-                    addr.ip()
-                );
-            }
-        }
-    }
-    Ok(addrs)
+    filter_safe_addrs(host, addrs, allow_private_net)
 }
 
 async fn fetch_once(
@@ -307,12 +347,55 @@ async fn fetch_once(
     max_bytes: usize,
     allow_private_net: bool,
 ) -> Result<HttpResponse> {
+    validate_host_before_connect(&url.host, allow_private_net)?;
+    let proxy = if allow_private_net {
+        None
+    } else {
+        detect_http_proxy(&url.host, url.https)
+    };
+    fetch_once_with_proxy(url, max_bytes, allow_private_net, proxy.as_ref()).await
+}
+
+async fn fetch_once_with_proxy(
+    url: &ParsedUrl,
+    max_bytes: usize,
+    allow_private_net: bool,
+    proxy: Option<&HttpProxy>,
+) -> Result<HttpResponse> {
+    validate_host_before_connect(&url.host, allow_private_net)?;
+    if let Some(proxy) = proxy {
+        let mut tcp = TcpStream::connect((proxy.host.as_str(), proxy.port))
+            .await
+            .with_context(|| format!("连接 HTTP 代理 {}:{} 失败", proxy.host, proxy.port))?;
+        if url.https {
+            establish_connect_tunnel(&mut tcp, &url.host, url.port, proxy, USER_AGENT).await?;
+            let server_name =
+                ServerName::try_from(url.host.clone()).map_err(|_| anyhow!("无效的 TLS 主机名"))?;
+            let connector = tls_connector()?;
+            let mut tls = connector
+                .connect(server_name, tcp)
+                .await
+                .with_context(|| format!("与 {} 建立 TLS 失败", url.host))?;
+            return exchange_http(&mut tls, url, None, max_bytes).await;
+        }
+        return exchange_http(&mut tcp, url, Some(proxy), max_bytes).await;
+    }
+
     // 先解析并校验 DNS 结果，然后直接连接已校验的 SocketAddr，防止 DNS Rebinding 绕过。
     let addrs = resolve_safe_addrs(&url.host, url.port, allow_private_net).await?;
-    let mut last_err = None;
+    let multi = addrs.len() > 1;
+    let mut last_err: Option<String> = None;
     let mut connected = None;
     for addr in addrs {
-        match TcpStream::connect(addr).await {
+        let attempt = if multi {
+            match tokio::time::timeout(PER_ADDR_CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+                Ok(res) => res.map_err(|e| e.to_string()),
+                Err(_) => Err(format!("连接 {addr} 超时")),
+            }
+        } else {
+            TcpStream::connect(addr).await.map_err(|e| e.to_string())
+        };
+        match attempt {
             Ok(s) => {
                 connected = Some(s);
                 break;
@@ -325,9 +408,7 @@ async fn fetch_once(
             "连接 {}:{} 失败：{}",
             url.host,
             url.port,
-            last_err
-                .map(|e| e.to_string())
-                .unwrap_or_else(|| "无可用地址".into())
+            last_err.unwrap_or_else(|| "无可用地址".into())
         )
     })?;
     if url.https {
@@ -338,76 +419,103 @@ async fn fetch_once(
             .connect(server_name, tcp)
             .await
             .with_context(|| format!("与 {} 建立 TLS 失败", url.host))?;
-        exchange_http(&mut tls, url, max_bytes).await
+        exchange_http(&mut tls, url, None, max_bytes).await
     } else {
         let mut plain = tcp;
-        exchange_http(&mut plain, url, max_bytes).await
+        exchange_http(&mut plain, url, None, max_bytes).await
     }
 }
 
-async fn exchange_http<S>(stream: &mut S, url: &ParsedUrl, max_bytes: usize) -> Result<HttpResponse>
+async fn exchange_http<S>(
+    stream: &mut S,
+    url: &ParsedUrl,
+    http_proxy: Option<&HttpProxy>,
+    max_bytes: usize,
+) -> Result<HttpResponse>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let req = format!(
-        "GET {} HTTP/1.1\r\n\
+    // 使用 HTTP/1.1 默认长连接，按 Content-Length / chunked 读完即停并由客户端关闭，
+    // 避免服务端立即关连接时在某些 TLS 1.3 代理下混入外层 close_notify，或无 close_notify 时报 UnexpectedEof。
+    let request_target = if http_proxy.is_some() && !url.https {
+        url.absolute_uri()
+    } else {
+        url.path_and_query.clone()
+    };
+    let mut req = format!(
+        "GET {request_target} HTTP/1.1\r\n\
          Host: {}\r\n\
-         User-Agent: mini-mail/0.1\r\n\
-         Accept: image/*,*/*;q=0.8\r\n\
-         Accept-Encoding: identity\r\n\
-         Connection: close\r\n\r\n",
-        url.path_and_query,
+         User-Agent: {USER_AGENT}\r\n\
+         Accept: {ACCEPT_HEADER}\r\n\
+         Accept-Encoding: identity\r\n",
         url.host_header()
     );
+    if !url.https
+        && let Some(auth) = http_proxy.and_then(|p| p.basic_auth.as_deref())
+    {
+        req.push_str(&format!("Proxy-Authorization: Basic {auth}\r\n"));
+    }
+    req.push_str("\r\n");
     stream.write_all(req.as_bytes()).await?;
     stream.flush().await?;
 
-    // 先读出响应头（上限 64 KiB）。
-    let mut raw = Vec::with_capacity(4096);
-    let mut buf = [0u8; 4096];
-    let header_end = loop {
-        if let Some(pos) = find_header_end(&raw) {
-            break pos;
-        }
-        if raw.len() > 64 * 1024 {
-            bail!("HTTP 响应头过大");
-        }
-        let n = stream.read(&mut buf).await?;
-        if n == 0 {
-            bail!("服务器提前关闭连接");
-        }
-        raw.extend_from_slice(&buf[..n]);
-    };
+    // 先逐行读出响应头（上限 64 KiB），自动跳过 1xx 临时响应（如 100 Continue）。
+    let mut reader = BufReader::new(stream);
+    let mut header_bytes = 0usize;
+    let (status, location, content_length, chunked) = loop {
+        let mut status: Option<u16> = None;
+        let mut location = None;
+        let mut content_length: Option<usize> = None;
+        let mut chunked = false;
 
-    let header_text = String::from_utf8_lossy(&raw[..header_end]);
-    let mut lines = header_text.split("\r\n");
-    let status_line = lines.next().ok_or_else(|| anyhow!("缺少 HTTP 状态行"))?;
-    let status: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| anyhow!("无效的 HTTP 状态行：{status_line}"))?;
-
-    let mut location = None;
-    let mut content_length: Option<usize> = None;
-    let mut chunked = false;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim();
-            let val = v.trim();
-            if key.eq_ignore_ascii_case("location") {
-                location = Some(val.to_owned());
-            } else if key.eq_ignore_ascii_case("content-length") {
-                content_length = val.parse::<usize>().ok();
-            } else if key.eq_ignore_ascii_case("transfer-encoding")
-                && val.to_ascii_lowercase().contains("chunked")
-            {
-                chunked = true;
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).await?;
+            if n == 0 {
+                bail!("服务器提前关闭连接");
+            }
+            header_bytes += n;
+            if header_bytes > 64 * 1024 {
+                bail!("HTTP 响应头过大");
+            }
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if status.is_none() {
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let parsed_status: u16 = trimmed
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| anyhow!("无效的 HTTP 状态行：{trimmed}"))?;
+                status = Some(parsed_status);
+                continue;
+            }
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = trimmed.split_once(':') {
+                let key = k.trim();
+                let val = v.trim();
+                if key.eq_ignore_ascii_case("location") {
+                    location = Some(val.to_owned());
+                } else if key.eq_ignore_ascii_case("content-length") {
+                    content_length = val.parse::<usize>().ok();
+                } else if key.eq_ignore_ascii_case("transfer-encoding")
+                    && val.to_ascii_lowercase().contains("chunked")
+                {
+                    chunked = true;
+                }
             }
         }
-    }
 
-    let mut tail = raw.split_off(header_end + 4);
+        let status = status.ok_or_else(|| anyhow!("缺少 HTTP 状态行"))?;
+        if (100..200).contains(&status) {
+            continue;
+        }
+        break (status, location, content_length, chunked);
+    };
+
     if matches!(status, 301 | 302 | 303 | 307 | 308) {
         return Ok(HttpResponse {
             status,
@@ -422,70 +530,71 @@ where
         bail!("远程资源体积超过限制（{len} > {max_bytes}）");
     }
 
-    while tail.len() <= max_bytes {
-        if let Some(len) = content_length
-            && tail.len() >= len
-        {
-            tail.truncate(len);
-            break;
-        }
-        let n = stream.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        tail.extend_from_slice(&buf[..n]);
-    }
-    if tail.len() > max_bytes {
-        bail!("远程资源体积超过限制（>{max_bytes} 字节）");
-    }
-
     let body = if chunked {
-        decode_chunked(&tail, max_bytes)?
+        let mut out = Vec::new();
+        loop {
+            let mut size_line = String::new();
+            let n = reader.read_line(&mut size_line).await?;
+            if n == 0 {
+                bail!("chunked 响应被截断");
+            }
+            let size_hex = size_line.split(';').next().unwrap_or("").trim();
+            let size = usize::from_str_radix(size_hex, 16).context("chunk 十六进制长度无效")?;
+            if size == 0 {
+                loop {
+                    let mut trailer = String::new();
+                    match reader.read_line(&mut trailer).await {
+                        Ok(0) => break,
+                        Ok(_) if trailer.trim_end_matches(['\r', '\n']).is_empty() => break,
+                        Ok(_) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+                break;
+            }
+            if out.len().saturating_add(size) > max_bytes {
+                bail!("chunked 远程资源超过体积上限");
+            }
+            let start = out.len();
+            out.resize(start + size, 0);
+            reader.read_exact(&mut out[start..]).await?;
+            let mut crlf = String::new();
+            let _ = reader.read_line(&mut crlf).await?;
+        }
+        out
+    } else if let Some(len) = content_length {
+        let mut out = vec![0u8; len];
+        if len > 0 {
+            reader.read_exact(&mut out).await?;
+        }
+        out
     } else {
-        tail
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if out.len().saturating_add(n) > max_bytes {
+                        bail!("远程资源体积超过限制（>{max_bytes} 字节）");
+                    }
+                    out.extend_from_slice(&buf[..n]);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof && !out.is_empty() => {
+                    break;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        out
     };
+
     Ok(HttpResponse {
         status,
         location,
         body,
     })
-}
-
-fn find_header_end(bytes: &[u8]) -> Option<usize> {
-    bytes.windows(4).position(|w| w == b"\r\n\r\n")
-}
-
-fn decode_chunked(input: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos < input.len() {
-        let Some(rel_crlf) = input[pos..].windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
-        let size_line = std::str::from_utf8(&input[pos..pos + rel_crlf])
-            .context("chunk 大小行编码无效")?
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
-        let size = usize::from_str_radix(size_line, 16).context("chunk 十六进制长度无效")?;
-        pos += rel_crlf + 2;
-        if size == 0 {
-            break;
-        }
-        if out.len().saturating_add(size) > max_bytes {
-            bail!("chunked 远程资源超过体积上限");
-        }
-        if pos + size > input.len() {
-            bail!("chunked 响应被截断");
-        }
-        out.extend_from_slice(&input[pos..pos + size]);
-        pos += size;
-        if input[pos..].starts_with(b"\r\n") {
-            pos += 2;
-        }
-    }
-    Ok(out)
 }
 
 #[cfg(test)]
