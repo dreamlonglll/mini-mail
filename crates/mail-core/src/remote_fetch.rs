@@ -3,24 +3,29 @@
 //! 直接复用 workspace 已有的 `tokio` + `tokio-rustls` + `webpki-roots`，不额外引入 HTTP 客户端依赖；
 //! 限制协议仅限 `http://`/`https://`、单文件上限 10 MiB、最多 5 次重定向与固定超时，防挂死与内存膨胀。
 
-use std::sync::{Arc, OnceLock};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::runtime::Runtime;
-use tokio_rustls::TlsConnector;
+use tokio::sync::Semaphore;
+
+use crate::tls::tls_connector;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(12);
 const DEFAULT_MAX_BYTES: usize = 10 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
+/// 远程图片并发下载上限，防止单封邮件数十张图片同时起任务撑爆连接与带宽。
+const MAX_CONCURRENT_FETCHES: usize = 6;
 
 /// 后台共享的远程图片下载器（无界面依赖，可安全跨线程共享）。
 pub struct RemoteImageLoader {
     runtime: Runtime,
+    semaphore: Arc<Semaphore>,
     timeout: Duration,
     max_bytes: usize,
 }
@@ -36,12 +41,13 @@ impl RemoteImageLoader {
             .context("创建远程图片下载运行时失败")?;
         Ok(Arc::new(RemoteImageLoader {
             runtime,
+            semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_FETCHES)),
             timeout: DEFAULT_TIMEOUT,
             max_bytes: DEFAULT_MAX_BYTES,
         }))
     }
 
-    /// 异步下载指定 URL，完成后在工作线程调用 `done`。
+    /// 异步下载指定 URL（受并发上限信号量约束），完成后在工作线程调用 `done`。
     pub fn fetch(
         self: &Arc<Self>,
         url: String,
@@ -49,32 +55,67 @@ impl RemoteImageLoader {
     ) {
         let timeout = self.timeout;
         let max_bytes = self.max_bytes;
+        let sem = Arc::clone(&self.semaphore);
         self.runtime.spawn(async move {
+            let _permit = match sem.acquire_owned().await {
+                Ok(p) => p,
+                Err(_) => {
+                    done(Err("下载器已关闭".into()));
+                    return;
+                }
+            };
             let result = fetch_url(&url, timeout, max_bytes)
                 .await
-                .map_err(|e| e.to_string());
+                .map_err(|e| format!("{e:#}"));
             done(result);
         });
     }
 }
 
-/// 下载一个 `http://` 或 `https://` 资源（支持重定向与 chunked 传输）。
+/// 下载一个 `http://` 或 `https://` 远程公网资源（拒绝本机/私网/链路本地/云元数据地址，禁止 HTTPS 降级 HTTP）。
 pub async fn fetch_url(url: &str, timeout: Duration, max_bytes: usize) -> Result<Vec<u8>> {
-    tokio::time::timeout(timeout, fetch_with_redirects(url, max_bytes))
-        .await
-        .map_err(|_| anyhow!("下载远程资源超时"))?
+    fetch_url_with_policy(url, timeout, max_bytes, false).await
 }
 
-async fn fetch_with_redirects(start_url: &str, max_bytes: usize) -> Result<Vec<u8>> {
+async fn fetch_url_with_policy(
+    url: &str,
+    timeout: Duration,
+    max_bytes: usize,
+    allow_private_net: bool,
+) -> Result<Vec<u8>> {
+    tokio::time::timeout(
+        timeout,
+        fetch_with_redirects(url, max_bytes, allow_private_net),
+    )
+    .await
+    .map_err(|_| anyhow!("下载远程资源超时"))?
+}
+
+async fn fetch_with_redirects(
+    start_url: &str,
+    max_bytes: usize,
+    allow_private_net: bool,
+) -> Result<Vec<u8>> {
     let mut current = start_url.trim().to_owned();
+    let mut ever_https = false;
     for _ in 0..=MAX_REDIRECTS {
         let parsed = ParsedUrl::parse(&current)?;
-        let response = fetch_once(&parsed, max_bytes).await?;
+        if ever_https && !parsed.https {
+            bail!("安全策略拒绝从 HTTPS 降级重定向到 HTTP：{current}");
+        }
+        if parsed.https {
+            ever_https = true;
+        }
+        let response = fetch_once(&parsed, max_bytes, allow_private_net).await?;
         if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
             let Some(location) = response.location else {
                 bail!("服务器返回重定向（{}）但缺少 Location 头", response.status);
             };
-            current = resolve_redirect(&parsed, &location)?;
+            let next_url = resolve_redirect(&parsed, &location)?;
+            if parsed.https && next_url.to_ascii_lowercase().starts_with("http://") {
+                bail!("安全策略拒绝从 HTTPS 降级重定向到 HTTP");
+            }
+            current = next_url;
             continue;
         }
         if !(200..300).contains(&response.status) {
@@ -195,14 +236,104 @@ fn resolve_redirect(base: &ParsedUrl, location: &str) -> Result<String> {
     Ok(format!("{origin}{dir}/{loc}"))
 }
 
-async fn fetch_once(url: &ParsedUrl, max_bytes: usize) -> Result<HttpResponse> {
-    let tcp = TcpStream::connect((url.host.as_str(), url.port))
+/// 判断 IP 地址是否属于禁止远程图片访问的非公网地址（回环、私网、链路本地/云元数据、CGNAT、未指定、保留段等）。
+pub fn is_forbidden_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_ipv4(v4),
+        IpAddr::V6(v6) => is_forbidden_ipv6(v6),
+    }
+}
+
+fn is_forbidden_ipv4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local() // 覆盖 169.254.0.0/16（含云元数据 169.254.169.254）
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || v4.is_documentation()
+        || o[0] == 0 // 0.0.0.0/8
+        || (o[0] == 100 && (64..=127).contains(&o[1])) // CGNAT 100.64.0.0/10
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0) // IETF 协议保留 192.0.0.0/24
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // 基准测试 198.18.0.0/15
+        || o[0] >= 240 // 保留段 240.0.0.0/4
+}
+
+fn is_forbidden_ipv6(v6: Ipv6Addr) -> bool {
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return is_forbidden_ipv4(v4);
+    }
+    let segs = v6.segments();
+    v6.is_loopback()
+        || v6.is_unspecified()
+        || v6.is_multicast()
+        || (segs[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
+        || (segs[0] & 0xffc0) == 0xfe80 // 链路本地 fe80::/10
+        || (segs[0] & 0xffc0) == 0xfec0 // 站点本地 fec0::/10
+        || (segs[0] == 0x2001 && segs[1] == 0x0db8) // 文档段 2001:db8::/32
+}
+
+async fn resolve_safe_addrs(
+    host: &str,
+    port: u16,
+    allow_private_net: bool,
+) -> Result<Vec<SocketAddr>> {
+    if !allow_private_net && host.eq_ignore_ascii_case("localhost") {
+        bail!("安全策略拒绝远程图片访问本机地址：{host}");
+    }
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
         .await
-        .with_context(|| format!("连接 {}:{} 失败", url.host, url.port))?;
+        .with_context(|| format!("解析远程主机 {host}:{port} 失败"))?
+        .collect();
+    if addrs.is_empty() {
+        bail!("无法解析远程主机 {host}");
+    }
+    if !allow_private_net {
+        for addr in &addrs {
+            if is_forbidden_ip(addr.ip()) {
+                bail!(
+                    "安全策略拒绝远程图片访问本机或内网地址：{host} ({})",
+                    addr.ip()
+                );
+            }
+        }
+    }
+    Ok(addrs)
+}
+
+async fn fetch_once(
+    url: &ParsedUrl,
+    max_bytes: usize,
+    allow_private_net: bool,
+) -> Result<HttpResponse> {
+    // 先解析并校验 DNS 结果，然后直接连接已校验的 SocketAddr，防止 DNS Rebinding 绕过。
+    let addrs = resolve_safe_addrs(&url.host, url.port, allow_private_net).await?;
+    let mut last_err = None;
+    let mut connected = None;
+    for addr in addrs {
+        match TcpStream::connect(addr).await {
+            Ok(s) => {
+                connected = Some(s);
+                break;
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+    let tcp = connected.ok_or_else(|| {
+        anyhow!(
+            "连接 {}:{} 失败：{}",
+            url.host,
+            url.port,
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "无可用地址".into())
+        )
+    })?;
     if url.https {
         let server_name =
             ServerName::try_from(url.host.clone()).map_err(|_| anyhow!("无效的 TLS 主机名"))?;
-        let connector = TlsConnector::from(tls_client_config());
+        let connector = tls_connector()?;
         let mut tls = connector
             .connect(server_name, tcp)
             .await
@@ -357,19 +488,6 @@ fn decode_chunked(input: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn tls_client_config() -> Arc<ClientConfig> {
-    static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
-    Arc::clone(CONFIG.get_or_init(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let mut roots = RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let cfg = ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        Arc::new(cfg)
-    }))
-}
-
 #[cfg(test)]
 mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -405,19 +523,21 @@ mod tests {
             }
         });
 
-        let bytes = fetch_url(
+        let bytes = fetch_url_with_policy(
             &format!("http://127.0.0.1:{port}/old"),
             Duration::from_secs(5),
             1024,
+            true,
         )
         .await
         .unwrap();
         assert_eq!(bytes, b"\x89PNGDATA");
 
-        let err = fetch_url(
+        let err = fetch_url_with_policy(
             &format!("http://127.0.0.1:{port}/huge"),
             Duration::from_secs(5),
             1024,
+            true,
         )
         .await
         .unwrap_err();
@@ -430,5 +550,39 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn blocks_ssrf_loopback_private_metadata_and_https_downgrade() {
+        for blocked in [
+            "http://127.0.0.1:8080/a.png",
+            "http://[::1]:8080/a.png",
+            "http://localhost/a.png",
+            "http://10.0.0.1/a.png",
+            "http://172.16.0.1/a.png",
+            "http://192.168.1.1/a.png",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::ffff:127.0.0.1]/a.png",
+        ] {
+            let err = fetch_url(blocked, Duration::from_secs(2), 1024)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("拒绝"),
+                "URL {blocked} 应被拒绝，实际错误：{err:#}"
+            );
+        }
+
+        // 公网 IP 判定放行，内网/元数据判定拦截。
+        assert!(!is_forbidden_ip("93.184.216.34".parse().unwrap()));
+        assert!(is_forbidden_ip("169.254.169.254".parse().unwrap()));
+        assert!(is_forbidden_ip("100.64.0.1".parse().unwrap()));
+        assert!(is_forbidden_ip("fc00::1".parse().unwrap()));
+        assert!(is_forbidden_ip("fe80::1".parse().unwrap()));
+
+        // HTTPS 降级 HTTP 拦截。
+        let parsed = ParsedUrl::parse("https://example.com/a").unwrap();
+        let next = resolve_redirect(&parsed, "http://example.com/b").unwrap();
+        assert!(parsed.https && next.starts_with("http://"));
     }
 }

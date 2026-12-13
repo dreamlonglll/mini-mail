@@ -16,7 +16,7 @@ use mail_core::content::{Block, BlockKind, Document, Span};
 use mail_core::model::{MessageBody, MessageId};
 use mail_core::remote_fetch::RemoteImageLoader;
 use mail_html::{
-    Appearance, BodyScheme, HtmlView, Pixels, RemoteFetcher, Resources, plain_text_to_html,
+    Appearance, BodyScheme, HtmlView, LinkHit, Pixels, RemoteFetcher, Resources, plain_text_to_html,
 };
 
 /// `custom_area` 的标签。
@@ -284,9 +284,9 @@ impl BodyView {
         }
     }
 
-    /// 正文坐标处的链接。
-    pub fn link_at(&self, x: f32, y: f32) -> Option<String> {
-        self.view.as_ref()?.link_at(x, y)
+    /// 正文坐标处的链接（含真实 href 与显示文字）。
+    pub fn link_hit_at(&self, x: f32, y: f32) -> Option<LinkHit> {
+        self.view.as_ref()?.link_hit_at(x, y)
     }
 
     /// 结构化纯文本（“复制全文”与转发引用用）。
@@ -304,9 +304,9 @@ impl BodyView {
 
 /// 用 CPUI 原生 `rich_text` 渲染结构化后备正文（纯文本模式或 Blitz 异常回落）。
 ///
-/// 返回本帧被点击的链接地址。
-pub fn render_fallback_body(ui: &mut Ui<'_>, doc: &Document) -> Option<String> {
-    let mut clicked_link: Option<String> = None;
+/// 返回本帧被点击的链接（含显示文字与目标 href）。
+pub fn render_fallback_body(ui: &mut Ui<'_>, doc: &Document) -> Option<LinkHit> {
+    let mut clicked_link: Option<LinkHit> = None;
     ui.column().w_fill().px(24).py(12).gap(10).children(|ui| {
         if doc.blocks.is_empty() {
             ui.text("（没有正文）").muted();
@@ -314,8 +314,8 @@ pub fn render_fallback_body(ui: &mut Ui<'_>, doc: &Document) -> Option<String> {
         }
         for (idx, block) in doc.blocks.iter().enumerate() {
             ui.key(idx, |ui| {
-                if let Some(href) = render_block(ui, block) {
-                    clicked_link.get_or_insert(href);
+                if let Some(hit) = render_block(ui, block) {
+                    clicked_link.get_or_insert(hit);
                 }
             });
         }
@@ -323,7 +323,7 @@ pub fn render_fallback_body(ui: &mut Ui<'_>, doc: &Document) -> Option<String> {
     clicked_link
 }
 
-fn render_block(ui: &mut Ui<'_>, block: &Block) -> Option<String> {
+fn render_block(ui: &mut Ui<'_>, block: &Block) -> Option<LinkHit> {
     if block.quote == 0 {
         return render_block_kind(ui, &block.kind);
     }
@@ -352,7 +352,7 @@ fn render_block(ui: &mut Ui<'_>, block: &Block) -> Option<String> {
     clicked
 }
 
-fn render_block_kind(ui: &mut Ui<'_>, kind: &BlockKind) -> Option<String> {
+fn render_block_kind(ui: &mut Ui<'_>, kind: &BlockKind) -> Option<LinkHit> {
     let theme = ui.theme();
     match kind {
         BlockKind::Paragraph(spans) => render_spans(ui, spans, false),
@@ -471,14 +471,20 @@ fn render_block_kind(ui: &mut Ui<'_>, kind: &BlockKind) -> Option<String> {
     }
 }
 
-fn render_spans(ui: &mut Ui<'_>, spans: &[Span], force_bold: bool) -> Option<String> {
+fn render_spans(ui: &mut Ui<'_>, spans: &[Span], force_bold: bool) -> Option<LinkHit> {
     if spans.is_empty() {
         return None;
     }
-    ui.rich_text::<String>(|t| {
+    ui.rich_text::<LinkHit>(|t| {
         for span in spans {
             let mut run = if let Some(href) = &span.link {
-                t.link(&span.text, href.clone())
+                t.link(
+                    &span.text,
+                    LinkHit {
+                        href: href.clone(),
+                        text: span.text.clone(),
+                    },
+                )
             } else if span.code {
                 t.code(&span.text)
             } else {

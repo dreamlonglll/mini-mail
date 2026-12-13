@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use cpui::accesskit::Role;
 use cpui::{
-    App, AppControl, Appearance, Color, FileDialog, FileDialogOutcome, FontWeight, Frame, IconName,
-    Keymap, Options, Rect, Sizing, Ui, Waker, Window,
+    App, AppControl, Appearance, Color, CursorIcon, FileDialog, FileDialogOutcome, FontWeight,
+    Frame, IconName, Keymap, Options, Rect, Sizing, Ui, Waker, Window,
 };
 use cpui_desktop::{SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
 use cpui_notify::{Notification, Notifications};
@@ -26,14 +26,19 @@ use mail_core::model::{
 };
 use mail_core::remote_fetch::RemoteImageLoader;
 use mail_core::search::{match_ranges, query_terms};
+use mail_core::security::{
+    InspectedLink, build_references_chain, inspect_link, is_dangerous_attachment_ext,
+    sanitize_attachment_filename,
+};
 use mail_core::smtp::{OutgoingAttachment, build_mime_message};
 use mail_core::store::{Store, default_data_dir};
 use mail_core::sync::{AccountSyncState, SyncConfig, SyncEngine, SyncEvent};
-use mail_core::vault::Vault;
-use mail_html::{Appearance as BodyAppearance, BodyScheme};
+use mail_core::vault::{Credential, Vault};
+use mail_html::{Appearance as BodyAppearance, BodyScheme, LinkHit};
 
 use crate::body::{BODY_TAG, BodyView, render_fallback_body};
 use crate::compose::{ComposeAction, ComposeState, SendOutcome};
+use crate::reauth::ReauthDialog;
 use crate::settings::{SettingsAction, SettingsDialog};
 use crate::wizard::{AccountWizard, WizardSubmission};
 use crate::{demo, format, icon, motion, platform};
@@ -59,6 +64,28 @@ const BODY_RADIUS: f32 = 8.0;
 const DELETE_ACCOUNT_DIALOG: &str = "delete-account";
 const SAVE_ATTACHMENT_DIALOG: &str = "save-attachment";
 const SAVE_ALL_ATTACHMENTS_DIALOG: &str = "save-all-attachments";
+const DANGEROUS_ATTACHMENT_DIALOG: &str = "confirm-dangerous-attachment";
+const CONFIRM_LINK_DIALOG: &str = "confirm-suspicious-link";
+
+#[derive(Clone, Debug)]
+struct StorageErrorInfo {
+    data_dir: PathBuf,
+    db_path: PathBuf,
+    error: String,
+}
+
+#[derive(Clone, Debug)]
+enum PendingDangerousSave {
+    Single {
+        message_id: MessageId,
+        index: usize,
+        safe_name: String,
+    },
+    All {
+        message_id: MessageId,
+        dangerous_names: Vec<String>,
+    },
+}
 
 cpui::actions! {
     /// 主窗口的命令。
@@ -143,12 +170,18 @@ pub struct MailApp {
 
     data_dir: PathBuf,
     demo_mode: bool,
+    storage_error: Option<StorageErrorInfo>,
+    vault_error: Option<String>,
     store: Store,
     vault: Vault,
     sync_engine: Option<SyncEngine>,
     account_states: HashMap<AccountId, AccountSyncState>,
     loading_bodies: HashSet<MessageId>,
     body_errors: HashMap<MessageId, String>,
+    loading_older: HashSet<FolderId>,
+    folder_has_more: HashMap<FolderId, bool>,
+    searching_remote: bool,
+    remote_search_hits: Option<(FolderId, String, Vec<MessageId>)>,
 
     /// 内存快照：界面按帧直接读，变更时从 `store` 同步刷新，避免 60fps 动效期间碰磁盘。
     accounts: Vec<Account>,
@@ -180,6 +213,12 @@ pub struct MailApp {
     pending_save_attachment: Option<(MessageId, usize, String)>,
     /// 等待系统目录选择对话框确认的“保存全部附件”邮件 id。
     pending_save_all: Option<MessageId>,
+    /// 危险扩展名附件保存前的二次确认。
+    pending_dangerous_attachment: Option<PendingDangerousSave>,
+    /// 可疑钓鱼链接打开前的二次确认。
+    pending_confirm_link: Option<InspectedLink>,
+    /// 鼠标当前悬停在正文链接上的规范化信息（用于在阅读区底部预览真实域名与地址）。
+    hovered_link: Option<InspectedLink>,
     /// 上一帧阅读区滚动视口与正文区域在窗口里的位置，用来算该渲染哪几块。
     reader_viewport: Option<Rect>,
     body_rect: Option<Rect>,
@@ -187,6 +226,7 @@ pub struct MailApp {
     reader_background: Color,
 
     wizard: AccountWizard,
+    reauth_dialog: ReauthDialog,
     /// 等待二次确认删除的账户 `(id, email)`。
     pending_delete_account: Option<(AccountId, String)>,
 
@@ -200,14 +240,20 @@ pub struct MailApp {
 impl MailApp {
     pub fn new(instance: Option<SingleInstance>, start_hidden: bool, demo_mode: bool) -> MailApp {
         let data_dir = default_data_dir();
-        let (store, vault, actual_demo) = if demo_mode {
+        let backend = if demo_mode {
             let store = demo::store().expect("初始化内存演示库失败");
-            (store, Vault::in_memory(), true)
+            BackendInit {
+                store,
+                vault: Vault::in_memory(),
+                demo_mode: true,
+                storage_error: None,
+                vault_error: None,
+            }
         } else {
             open_real_backend(&data_dir)
         };
 
-        let settings = store.load_settings().unwrap_or_default();
+        let settings = backend.store.load_settings().unwrap_or_default();
         let reduced_motion = effective_reduced_motion(settings.motion);
         let prefer_plain_text = settings.default_plain_text;
 
@@ -228,13 +274,19 @@ impl MailApp {
             settings_dialog: SettingsDialog::default(),
             trusted_senders_cache: Vec::new(),
             data_dir,
-            demo_mode: actual_demo,
-            store,
-            vault,
+            demo_mode: backend.demo_mode,
+            storage_error: backend.storage_error,
+            vault_error: backend.vault_error,
+            store: backend.store,
+            vault: backend.vault,
             sync_engine: None,
             account_states: HashMap::new(),
             loading_bodies: HashSet::new(),
             body_errors: HashMap::new(),
+            loading_older: HashSet::new(),
+            folder_has_more: HashMap::new(),
+            searching_remote: false,
+            remote_search_hits: None,
             accounts: Vec::new(),
             folders: Vec::new(),
             list: Vec::new(),
@@ -254,10 +306,14 @@ impl MailApp {
             original_colors_messages: HashSet::new(),
             pending_save_attachment: None,
             pending_save_all: None,
+            pending_dangerous_attachment: None,
+            pending_confirm_link: None,
+            hovered_link: None,
             reader_viewport: None,
             body_rect: None,
             reader_background: Color::hex(0xffffff),
             wizard: AccountWizard::default(),
+            reauth_dialog: ReauthDialog::default(),
             pending_delete_account: None,
             compose: ComposeState::default(),
             close_compose_requested: false,
@@ -337,6 +393,28 @@ impl MailApp {
                     hit.message
                 })
                 .collect();
+            let trimmed = self.query.trim();
+            if let Some(folder) = scope
+                && let Some((hit_folder, hit_query, hit_ids)) = &self.remote_search_hits
+                && *hit_folder == folder
+                && hit_query == trimmed
+            {
+                let mut seen_ids: HashSet<MessageId> = self.list.iter().map(|m| m.id).collect();
+                let mut added = false;
+                for &id in hit_ids {
+                    if seen_ids.insert(id)
+                        && let Ok(Some(msg)) = self.store.message(id)
+                        && msg.folder_id == folder
+                    {
+                        self.list.push(msg);
+                        added = true;
+                    }
+                }
+                if added {
+                    self.list
+                        .sort_by(|a, b| b.date.cmp(&a.date).then_with(|| b.id.cmp(&a.id)));
+                }
+            }
             return;
         }
         let Some(folder) = self.folder else {
@@ -398,7 +476,7 @@ impl MailApp {
     }
 
     fn ensure_sync_engine(&mut self) {
-        if self.demo_mode || self.sync_engine.is_some() {
+        if self.demo_mode || self.storage_error.is_some() || self.sync_engine.is_some() {
             return;
         }
         let Some(waker) = self.waker.clone() else {
@@ -409,7 +487,7 @@ impl MailApp {
             Duration::from_secs(u64::from(self.settings.poll_interval_mins.max(1)) * 60);
         match SyncEngine::start_with_config(cfg, Arc::new(move || waker.wake())) {
             Ok(engine) => self.sync_engine = Some(engine),
-            Err(error) => log::error!("启动 IMAP 后台同步引擎失败：{error}"),
+            Err(error) => log::error!("启动 IMAP 后台同步引擎失败：{error:#}"),
         }
     }
 
@@ -457,6 +535,55 @@ impl MailApp {
                     need_list = true;
                     new_mail_ids.extend(message_ids);
                 }
+                SyncEvent::OperationFailed { message, .. } => {
+                    need_snapshot = true;
+                    need_list = true;
+                    self.pending_main_toast =
+                        Some((format!("服务器拒绝操作，已恢复：{message}"), false));
+                }
+                SyncEvent::OlderLoaded {
+                    folder_id,
+                    added,
+                    has_more,
+                    ..
+                } => {
+                    self.loading_older.remove(&folder_id);
+                    self.folder_has_more.insert(folder_id, has_more);
+                    need_snapshot = true;
+                    if self.folder == Some(folder_id) {
+                        need_list = true;
+                    }
+                    if added > 0 {
+                        self.pending_main_toast =
+                            Some((format!("已加载 {added} 封更早邮件"), true));
+                    } else if !has_more {
+                        self.pending_main_toast = Some(("没有更多更早的邮件了".into(), false));
+                    }
+                }
+                SyncEvent::RemoteSearchDone {
+                    folder_id,
+                    query,
+                    matched,
+                    matched_ids,
+                    error,
+                    ..
+                } => {
+                    self.searching_remote = false;
+                    if error.is_none() {
+                        self.remote_search_hits =
+                            Some((folder_id, query.trim().to_owned(), matched_ids));
+                    }
+                    need_snapshot = true;
+                    if self.folder == Some(folder_id) {
+                        need_list = true;
+                    }
+                    if let Some(err) = error {
+                        self.pending_main_toast = Some((format!("服务端搜索失败：{err}"), false));
+                    } else {
+                        self.pending_main_toast =
+                            Some((format!("服务端搜索完成，找到 {matched} 封"), true));
+                    }
+                }
             }
         }
 
@@ -475,6 +602,7 @@ impl MailApp {
     fn select_folder(&mut self, folder: FolderId) {
         self.folder = Some(folder);
         self.search_all_folders = false;
+        self.remote_search_hits = None;
         self.selected = None;
         self.body = None;
         self.body_rect = None;
@@ -496,17 +624,31 @@ impl MailApp {
             self.selected = Some(id);
             self.body = None;
             self.body_rect = None;
+            self.hovered_link = None;
             self.reset_reader_scroll = true;
         }
-        if let Err(e) = self.store.set_seen(id, true) {
-            log::warn!("标记已读失败：{e}");
-        }
+        let seen_queued = if self.demo_mode {
+            if let Err(e) = self.store.set_seen(id, true) {
+                log::warn!("标记已读失败：{e:#}");
+            }
+            false
+        } else if was_unseen {
+            match self.store.queue_set_seen(id, true) {
+                Ok(queued) => queued,
+                Err(e) => {
+                    log::warn!("本地标记已读失败，已取消远端回写：{e:#}");
+                    false
+                }
+            }
+        } else {
+            false
+        };
         if !self.demo_mode
             && let Some(msg) = info
             && let Some(engine) = &self.sync_engine
         {
-            if was_unseen {
-                engine.set_seen(msg.account_id, msg.folder_id, msg.uid, true);
+            if seen_queued {
+                engine.flush_pending_ops(msg.account_id);
             }
             if !self.store.has_body(msg.id).unwrap_or(false)
                 && !self.loading_bodies.contains(&msg.id)
@@ -528,6 +670,8 @@ impl MailApp {
                 self.loading_bodies.clear();
                 self.body_errors.clear();
                 self.allowed_remote_messages.clear();
+                self.storage_error = None;
+                self.vault_error = None;
                 self.store = store;
                 self.vault = Vault::in_memory();
                 self.demo_mode = true;
@@ -535,20 +679,23 @@ impl MailApp {
                 self.selected = None;
                 self.body = None;
                 self.body_rect = None;
+                self.hovered_link = None;
                 self.query.clear();
                 self.refresh_snapshot();
                 self.pick_default_folder();
                 self.reload_list();
             }
-            Err(error) => log::error!("启动演示邮箱失败：{error}"),
+            Err(error) => log::error!("启动演示邮箱失败：{error:#}"),
         }
     }
 
     fn leave_demo_mode(&mut self) {
-        let (store, vault, still_demo) = open_real_backend(&self.data_dir);
-        self.store = store;
-        self.vault = vault;
-        self.demo_mode = still_demo;
+        let backend = open_real_backend(&self.data_dir);
+        self.store = backend.store;
+        self.vault = backend.vault;
+        self.demo_mode = backend.demo_mode;
+        self.storage_error = backend.storage_error;
+        self.vault_error = backend.vault_error;
         self.account_states.clear();
         self.loading_bodies.clear();
         self.body_errors.clear();
@@ -557,6 +704,7 @@ impl MailApp {
         self.selected = None;
         self.body = None;
         self.body_rect = None;
+        self.hovered_link = None;
         self.query.clear();
         self.search_all_folders = false;
         self.reload_settings_from_store();
@@ -569,16 +717,66 @@ impl MailApp {
         }
     }
 
+    fn backup_and_rebuild_storage(&mut self) -> anyhow::Result<()> {
+        self.sync_engine = None;
+        let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        for filename in ["mail.db", "mail.db-wal", "mail.db-shm"] {
+            let src = self.data_dir.join(filename);
+            if src.exists() {
+                let dst = self.data_dir.join(format!("{filename}.bak-{ts}"));
+                let _ = std::fs::rename(&src, &dst);
+            }
+        }
+        let backend = open_real_backend(&self.data_dir);
+        if let Some(err) = backend.storage_error {
+            anyhow::bail!("{}", err.error);
+        }
+        self.store = backend.store;
+        self.vault = backend.vault;
+        self.demo_mode = backend.demo_mode;
+        self.storage_error = None;
+        self.vault_error = backend.vault_error;
+        self.reload_settings_from_store();
+        self.refresh_snapshot();
+        self.pick_default_folder();
+        self.reload_list();
+        self.ensure_sync_engine();
+        if let Some(engine) = &self.sync_engine {
+            engine.reload_accounts();
+        }
+        Ok(())
+    }
+
+    fn backup_and_reset_vault(&mut self) -> anyhow::Result<()> {
+        let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let vault_path = self.data_dir.join("vault.bin");
+        if vault_path.exists() {
+            let dst = self.data_dir.join(format!("vault.bin.bak-{ts}"));
+            std::fs::rename(&vault_path, &dst)?;
+        }
+        self.vault = Vault::open(&vault_path)?;
+        self.vault_error = None;
+        Ok(())
+    }
+
     fn save_wizard_account(&mut self, submission: WizardSubmission) -> anyhow::Result<Account> {
         if self.demo_mode {
-            let (store, vault, still_demo) = open_real_backend(&self.data_dir);
-            if still_demo {
-                anyhow::bail!("无法打开本地数据库，无法保存真实账户");
+            let backend = open_real_backend(&self.data_dir);
+            if let Some(err) = backend.storage_error {
+                anyhow::bail!("无法打开本地数据库：{}", err.error);
             }
-            self.store = store;
-            self.vault = vault;
+            if let Some(err) = backend.vault_error {
+                anyhow::bail!("无法打开本地凭据文件：{err}");
+            }
+            self.store = backend.store;
+            self.vault = backend.vault;
             self.demo_mode = false;
+            self.storage_error = None;
+            self.vault_error = None;
             self.reload_settings_from_store();
+        }
+        if self.vault_error.is_some() {
+            anyhow::bail!("加密凭据文件已损坏，请先在侧栏备份并重置凭据文件");
         }
         let saved = self.store.add_account(&submission.account)?;
         if let Err(err) = self.vault.set(saved.id, submission.credential) {
@@ -731,18 +929,64 @@ impl MailApp {
     }
 }
 
-fn open_real_backend(data_dir: &std::path::Path) -> (Store, Vault, bool) {
+struct BackendInit {
+    store: Store,
+    vault: Vault,
+    demo_mode: bool,
+    storage_error: Option<StorageErrorInfo>,
+    vault_error: Option<String>,
+}
+
+/// 打开真实本地数据库与加密凭据文件：
+/// - 数据库打不开时绝不静默进入演示模式，而是记录错误供界面展示恢复页；
+/// - 凭据文件（vault.bin）损坏时照常打开邮件库供离线阅读，并单独标记凭据异常。
+fn open_real_backend(data_dir: &std::path::Path) -> BackendInit {
     let db_path = data_dir.join("mail.db");
     let vault_path = data_dir.join("vault.bin");
-    match (Store::open(&db_path), Vault::open(&vault_path)) {
-        (Ok(store), Ok(vault)) => {
-            log::info!("已打开本地数据目录：{}", data_dir.display());
-            (store, vault, false)
+    let store = match Store::open(&db_path) {
+        Ok(s) => s,
+        Err(err) => {
+            let detail = format!("{err:#}");
+            log::error!("打开本地数据库失败（{}）：{detail}", db_path.display());
+            let empty = Store::open_in_memory().expect("初始化占位内存库失败");
+            return BackendInit {
+                store: empty,
+                vault: Vault::in_memory(),
+                demo_mode: false,
+                storage_error: Some(StorageErrorInfo {
+                    data_dir: data_dir.to_path_buf(),
+                    db_path,
+                    error: detail,
+                }),
+                vault_error: None,
+            };
         }
-        (Err(err), _) | (_, Err(err)) => {
-            log::error!("打开本地存储失败，回退至内存演示模式：{err}");
-            let store = demo::store().expect("初始化内存演示库失败");
-            (store, Vault::in_memory(), true)
+    };
+
+    match Vault::open(&vault_path) {
+        Ok(vault) => {
+            log::info!("已打开本地数据目录：{}", data_dir.display());
+            BackendInit {
+                store,
+                vault,
+                demo_mode: false,
+                storage_error: None,
+                vault_error: None,
+            }
+        }
+        Err(err) => {
+            let detail = format!("{err:#}");
+            log::error!(
+                "打开加密凭据文件失败（{}），邮件库仍可离线阅读：{detail}",
+                vault_path.display()
+            );
+            BackendInit {
+                store,
+                vault: Vault::in_memory(),
+                demo_mode: false,
+                storage_error: None,
+                vault_error: Some(detail),
+            }
         }
     }
 }
@@ -959,7 +1203,9 @@ impl MailApp {
         // 不再有横跨整窗的工具栏：三栏各自带一条等高（PANE_HEADER_H）的标题栏，底边对齐成一条线；
         // 写邮件 / 添加账户 / 设置在侧栏，收取与搜索在邮件列表，邮件操作在阅读区。
         ui.column().fill().children(|ui| {
-            if self.accounts.is_empty() {
+            if self.storage_error.is_some() {
+                self.storage_error_screen(ui);
+            } else if self.accounts.is_empty() {
                 self.welcome_empty_state(ui);
             } else {
                 // 窗口变窄时先收邮件列表、再收侧栏，保证阅读区至少 READER_MIN_W；
@@ -990,14 +1236,31 @@ impl MailApp {
             }
         });
 
-        // 模态弹窗：添加账户向导 + 设置弹窗 + 移除账户确认。
+        // 模态弹窗：添加账户向导 + 更新凭据 + 设置弹窗 + 移除账户确认 + 危险附件确认 + 可疑链接确认。
         if let Some(submission) = self.wizard.show(ui, self.reduced_motion) {
             match self.save_wizard_account(submission) {
                 Ok(saved) => {
                     ui.toast(format!("已添加账户 {}", saved.email)).success();
                 }
                 Err(error) => {
-                    ui.toast(format!("保存账户失败：{error}")).danger();
+                    ui.toast(format!("保存账户失败：{error:#}")).danger();
+                }
+            }
+        }
+        if let Some((acc_id, cred)) = self.reauth_dialog.show(ui) {
+            match self.vault.set(acc_id, cred) {
+                Ok(()) => {
+                    self.vault_error = None;
+                    self.account_states.remove(&acc_id);
+                    self.ensure_sync_engine();
+                    if let Some(engine) = &self.sync_engine {
+                        engine.reload_accounts();
+                        engine.sync_now(Some(acc_id));
+                    }
+                    ui.toast("凭据已更新，正在重新连接…").success();
+                }
+                Err(err) => {
+                    ui.toast(format!("保存新凭据失败：{err:#}")).danger();
                 }
             }
         }
@@ -1012,6 +1275,8 @@ impl MailApp {
         );
         self.handle_settings_action(ui, settings_action);
         self.delete_account_dialog(ui);
+        self.confirm_dangerous_attachment_dialog(ui);
+        self.confirm_link_dialog(ui);
         self.poll_attachment_dialogs(ui);
         if let Some((text, ok)) = self.pending_main_toast.take() {
             if ok {
@@ -1019,6 +1284,166 @@ impl MailApp {
             } else {
                 ui.toast(text);
             }
+        }
+    }
+
+    fn storage_error_screen(&mut self, ui: &mut Ui<'_>) {
+        let Some(info) = self.storage_error.clone() else {
+            return;
+        };
+        let mut open_dir = false;
+        let mut rebuild = false;
+        let mut try_demo = false;
+
+        ui.column().fill().center().px(32).children(|ui| {
+            let t = ui.theme();
+            ui.column()
+                .w(560)
+                .p(24)
+                .gap(14)
+                .bg(t.surface)
+                .border(1, t.danger.alpha(0.4))
+                .rounded_lg()
+                .children(|ui| {
+                    ui.row().gap(10).items_center().children(|ui| {
+                        ui.icon(IconName::Shield).text_color(t.danger);
+                        ui.text("无法打开本地邮件数据库")
+                            .text_size(18)
+                            .font_semibold();
+                    });
+                    ui.text("为保护原有数据，程序没有自动切换到演示模式。请检查文件权限、磁盘空间或数据库完整性：")
+                        .text_sm()
+                        .muted();
+                    ui.column()
+                        .w_fill()
+                        .p(12)
+                        .gap(6)
+                        .bg(t.muted)
+                        .rounded_md()
+                        .children(|ui| {
+                            ui.text(format!("数据目录：{}", info.data_dir.display()))
+                                .text_sm()
+                                .mono()
+                                .selectable();
+                            ui.text(format!("数据库路径：{}", info.db_path.display()))
+                                .text_sm()
+                                .mono()
+                                .selectable();
+                            ui.text(format!("错误详情：{}", info.error))
+                                .text_sm()
+                                .text_color(t.danger)
+                                .selectable();
+                        });
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        if ui
+                            .button("打开数据目录")
+                            .icon(IconName::Folder)
+                            .outline()
+                            .clicked()
+                        {
+                            open_dir = true;
+                        }
+                        if ui
+                            .button("备份旧文件并重建数据库")
+                            .icon(IconName::Refresh)
+                            .primary()
+                            .clicked()
+                        {
+                            rebuild = true;
+                        }
+                        ui.spacer();
+                        if ui.button("临时体验演示模式").ghost().clicked() {
+                            try_demo = true;
+                        }
+                    });
+                });
+        });
+
+        if open_dir && let Err(err) = platform::open_directory(&info.data_dir) {
+            ui.toast(format!("打开数据目录失败：{err}")).danger();
+        }
+        if rebuild {
+            match self.backup_and_rebuild_storage() {
+                Ok(()) => ui.toast("已备份旧数据库并新建本地库").success(),
+                Err(err) => ui.toast(format!("重建数据库失败：{err:#}")).danger(),
+            };
+        }
+        if try_demo {
+            self.enter_demo_mode();
+        }
+    }
+
+    fn confirm_dangerous_attachment_dialog(&mut self, ui: &mut Ui<'_>) {
+        let Some(pending) = self.pending_dangerous_attachment.clone() else {
+            return;
+        };
+        let (title, desc) = match &pending {
+            PendingDangerousSave::Single { safe_name, .. } => (
+                format!("确认保存高风险附件「{safe_name}」？"),
+                "此附件扩展名属于可执行程序、脚本或含宏文档，来自邮件的此类文件可能包含恶意代码。保存后将附加系统互联网来源标记（MOTW），请仅在完全确认发件人可信时保存。".to_owned(),
+            ),
+            PendingDangerousSave::All { dangerous_names, .. } => (
+                "附件中包含高风险文件，确定全部保存？".to_owned(),
+                format!(
+                    "检测到以下可执行程序或脚本类附件：{}。请仅在确认发件人可信时保存。",
+                    dangerous_names.join("、")
+                ),
+            ),
+        };
+        let confirmed = ui
+            .alert_dialog(DANGEROUS_ATTACHMENT_DIALOG, title)
+            .description(desc)
+            .cancel("取消")
+            .confirm("仍然保存")
+            .danger()
+            .confirmed();
+        if confirmed {
+            self.pending_dangerous_attachment = None;
+            match pending {
+                PendingDangerousSave::Single {
+                    message_id,
+                    index,
+                    safe_name,
+                } => {
+                    self.pending_save_attachment = Some((message_id, index, safe_name.clone()));
+                    let dialog = FileDialog::save_file()
+                        .title("保存附件")
+                        .file_name(safe_name);
+                    ui.show_file_dialog(SAVE_ATTACHMENT_DIALOG, dialog);
+                }
+                PendingDangerousSave::All { message_id, .. } => {
+                    self.pending_save_all = Some(message_id);
+                    let dialog = FileDialog::open_folder().title("选择附件保存目录");
+                    ui.show_file_dialog(SAVE_ALL_ATTACHMENTS_DIALOG, dialog);
+                }
+            }
+        } else if ui.dialog_dismissed(DANGEROUS_ATTACHMENT_DIALOG) {
+            self.pending_dangerous_attachment = None;
+        }
+    }
+
+    fn confirm_link_dialog(&mut self, ui: &mut Ui<'_>) {
+        let Some(link) = self.pending_confirm_link.clone() else {
+            return;
+        };
+        let warning = link
+            .warning_reason()
+            .unwrap_or_else(|| "请确认是否打开该外部链接。".into());
+        let desc = format!("{warning}\n\n实际将打开的地址：\n{}", link.normalized_url);
+        let confirmed = ui
+            .alert_dialog(CONFIRM_LINK_DIALOG, "确认打开外部链接？")
+            .description(desc)
+            .cancel("取消")
+            .confirm("仍然打开")
+            .danger()
+            .confirmed();
+        if confirmed {
+            self.pending_confirm_link = None;
+            if let Err(err) = platform::open_url(&link.normalized_url) {
+                ui.toast(err).danger();
+            }
+        } else if ui.dialog_dismissed(CONFIRM_LINK_DIALOG) {
+            self.pending_confirm_link = None;
         }
     }
 
@@ -1037,7 +1462,7 @@ impl MailApp {
             Some(FileDialogOutcome::Chosen([path])) => {
                 if let Some((msg_id, idx, fallback_name)) = self.pending_save_attachment.take() {
                     match self.store.attachment_data(msg_id, idx) {
-                        Ok(Some(data)) => match std::fs::write(path, &data.data) {
+                        Ok(Some(data)) => match platform::write_file_with_motw(path, &data.data) {
                             Ok(()) => {
                                 ui.toast(format!("已保存附件：{}", data.filename)).success();
                             }
@@ -1050,7 +1475,7 @@ impl MailApp {
                                 .danger();
                         }
                         Err(err) => {
-                            ui.toast(format!("读取附件失败：{err}")).danger();
+                            ui.toast(format!("读取附件失败：{err:#}")).danger();
                         }
                     }
                 }
@@ -1084,7 +1509,7 @@ impl MailApp {
                         match self.store.attachment_data(msg_id, a.index) {
                             Ok(Some(data)) => {
                                 let target = unique_path_in_dir(dir, &data.filename);
-                                if std::fs::write(&target, &data.data).is_ok() {
+                                if platform::write_file_with_motw(&target, &data.data).is_ok() {
                                     saved += 1;
                                 } else {
                                     failed += 1;
@@ -1425,6 +1850,8 @@ impl MailApp {
         let mut folder = self.folder.unwrap_or(0);
         let mut ask_delete: Option<(AccountId, String)> = None;
         let mut sync_account: Option<AccountId> = None;
+        let mut reauth_account: Option<Account> = None;
+        let mut reset_vault = false;
         let mut open_wizard = false;
         let has_accounts = !self.accounts.is_empty();
 
@@ -1451,6 +1878,28 @@ impl MailApp {
 
             ui.with_theme(local, |ui| {
                 ui.scroll().fill().px(8).pb(8).gap(1).children(|ui| {
+                    if let Some(vault_err) = &self.vault_error {
+                        let t = ui.theme();
+                        ui.column()
+                            .w_fill()
+                            .p(8)
+                            .mb(6)
+                            .gap(4)
+                            .bg(t.warning.alpha(0.12))
+                            .border(1, t.warning.alpha(0.35))
+                            .rounded_md()
+                            .children(|ui| {
+                                ui.text("凭据文件无法解密，离线邮件仍可阅读")
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(t.warning);
+                                ui.text(vault_err).text_sm().muted().truncate();
+                                if ui.button("备份并重置凭据文件").small().outline().clicked()
+                                {
+                                    reset_vault = true;
+                                }
+                            });
+                    }
                     for account in &self.accounts {
                         let sync_state = self.account_states.get(&account.id).cloned();
                         ui.key(account.id, |ui| {
@@ -1461,31 +1910,61 @@ impl MailApp {
                             );
                             match action {
                                 Some(AccountMenu::Sync) => sync_account = Some(account.id),
+                                Some(AccountMenu::Reauth) => reauth_account = Some(account.clone()),
                                 Some(AccountMenu::Remove) => {
                                     ask_delete = Some((account.id, account.email.clone()));
                                 }
                                 None => {}
                             }
-                            if !self.demo_mode
-                                && let Some(AccountSyncState::Error(msg)) = &sync_state
-                            {
-                                let t = ui.theme();
-                                ui.row()
-                                    .w_fill()
-                                    .px(8)
-                                    .py(4)
-                                    .mb(2)
-                                    .gap(6)
-                                    .items_center()
-                                    .bg(t.danger.alpha(0.10))
-                                    .rounded_sm()
-                                    .children(|ui| {
-                                        ui.text(msg).text_sm().text_color(t.danger).truncate();
-                                        ui.spacer();
-                                        if ui.button("重试").small().link().clicked() {
-                                            sync_account = Some(account.id);
-                                        }
-                                    });
+                            if !self.demo_mode {
+                                match &sync_state {
+                                    Some(AccountSyncState::AuthFailed(msg)) => {
+                                        let t = ui.theme();
+                                        ui.row()
+                                            .w_fill()
+                                            .px(8)
+                                            .py(4)
+                                            .mb(2)
+                                            .gap(6)
+                                            .items_center()
+                                            .bg(t.warning.alpha(0.14))
+                                            .rounded_sm()
+                                            .children(|ui| {
+                                                ui.text(msg)
+                                                    .text_sm()
+                                                    .text_color(t.warning)
+                                                    .truncate();
+                                                ui.spacer();
+                                                if ui.button("重新授权").small().link().clicked()
+                                                {
+                                                    reauth_account = Some(account.clone());
+                                                }
+                                            });
+                                    }
+                                    Some(AccountSyncState::Error(msg)) => {
+                                        let t = ui.theme();
+                                        ui.row()
+                                            .w_fill()
+                                            .px(8)
+                                            .py(4)
+                                            .mb(2)
+                                            .gap(6)
+                                            .items_center()
+                                            .bg(t.danger.alpha(0.10))
+                                            .rounded_sm()
+                                            .children(|ui| {
+                                                ui.text(msg)
+                                                    .text_sm()
+                                                    .text_color(t.danger)
+                                                    .truncate();
+                                                ui.spacer();
+                                                if ui.button("重试").small().link().clicked() {
+                                                    sync_account = Some(account.id);
+                                                }
+                                            });
+                                    }
+                                    _ => {}
+                                }
                             }
                             for f in self.folders_of(account.id) {
                                 ui.key(f.id, |ui| {
@@ -1549,6 +2028,25 @@ impl MailApp {
                 }
             }
         }
+        if reset_vault {
+            match self.backup_and_reset_vault() {
+                Ok(()) => ui
+                    .toast("已备份旧凭据并重置，请为账户重新输入密码或授权")
+                    .success(),
+                Err(err) => ui.toast(format!("重置凭据文件失败：{err:#}")).danger(),
+            };
+        }
+        if let Some(acc) = reauth_account {
+            let (cid, csec) = match self.vault.get(acc.id) {
+                Some(Credential::OAuth2 {
+                    client_id,
+                    client_secret,
+                    ..
+                }) => (Some(client_id.clone()), client_secret.clone()),
+                _ => (None, None),
+            };
+            self.reauth_dialog.open(ui, acc, cid, csec);
+        }
         if let Some(target) = ask_delete {
             self.pending_delete_account = Some(target);
             ui.open_dialog(DELETE_ACCOUNT_DIALOG);
@@ -1593,6 +2091,19 @@ impl MailApp {
                 .map_or_else(String::new, |f| f.display_name().to_owned())
         };
         let mut clicked = None;
+        let mut trigger_load_older: Option<(AccountId, FolderId)> = None;
+        let mut trigger_remote_search: Option<(AccountId, FolderId, String)> = None;
+        let current_folder_meta = self.folder.and_then(|id| self.folder_by_id(id)).cloned();
+        let can_load_older = !self.demo_mode
+            && self.query.trim().is_empty()
+            && !self.list.is_empty()
+            && current_folder_meta
+                .as_ref()
+                .is_some_and(|f| f.selectable && *self.folder_has_more.get(&f.id).unwrap_or(&true));
+        let can_remote_search = !self.demo_mode
+            && !self.query.trim().is_empty()
+            && !self.search_all_folders
+            && current_folder_meta.as_ref().is_some_and(|f| f.selectable);
         let reduced = self.reduced_motion;
         let has_accounts = !self.accounts.is_empty();
         let syncing = self.any_syncing();
@@ -1677,8 +2188,32 @@ impl MailApp {
                             ui.empty("没有匹配的邮件")
                                 .icon(IconName::Search)
                                 .description(hint);
+                            if can_remote_search
+                                && let Some(f) = &current_folder_meta
+                                && ui
+                                    .button(if self.searching_remote {
+                                        "正在服务端搜索…"
+                                    } else {
+                                        "在服务器搜索"
+                                    })
+                                    .icon(IconName::Search)
+                                    .outline()
+                                    .loading(self.searching_remote)
+                                    .disabled(self.searching_remote)
+                                    .clicked()
+                            {
+                                trigger_remote_search =
+                                    Some((f.account_id, f.id, self.query.trim().to_owned()));
+                            }
                         }
                     });
+                if let Some((acc_id, fid, q)) = trigger_remote_search.take() {
+                    self.searching_remote = true;
+                    self.ensure_sync_engine();
+                    if let Some(engine) = &self.sync_engine {
+                        engine.search_remote(acc_id, fid, q);
+                    }
+                }
                 return;
             }
             let list = &self.list;
@@ -1706,9 +2241,64 @@ impl MailApp {
                         clicked = Some(m.id);
                     }
                 });
+            if can_remote_search && let Some(f) = &current_folder_meta {
+                ui.separator();
+                ui.row().w_fill().px(12).py(6).center().children(|ui| {
+                    if ui
+                        .button(if self.searching_remote {
+                            "正在服务器搜索…"
+                        } else {
+                            "在服务器搜索更多匹配邮件"
+                        })
+                        .icon(IconName::Search)
+                        .small()
+                        .ghost()
+                        .loading(self.searching_remote)
+                        .disabled(self.searching_remote)
+                        .clicked()
+                    {
+                        trigger_remote_search =
+                            Some((f.account_id, f.id, self.query.trim().to_owned()));
+                    }
+                });
+            } else if can_load_older && let Some(f) = &current_folder_meta {
+                let loading = self.loading_older.contains(&f.id);
+                ui.separator();
+                ui.row().w_fill().px(12).py(6).center().children(|ui| {
+                    if ui
+                        .button(if loading {
+                            "正在加载更早邮件…"
+                        } else {
+                            "加载更早邮件"
+                        })
+                        .icon(IconName::Download)
+                        .small()
+                        .ghost()
+                        .loading(loading)
+                        .disabled(loading)
+                        .clicked()
+                    {
+                        trigger_load_older = Some((f.account_id, f.id));
+                    }
+                });
+            }
         });
         if let Some(id) = clicked {
             self.select_message(id);
+        }
+        if let Some((acc_id, fid)) = trigger_load_older {
+            self.loading_older.insert(fid);
+            self.ensure_sync_engine();
+            if let Some(engine) = &self.sync_engine {
+                engine.load_older(acc_id, fid, 100);
+            }
+        }
+        if let Some((acc_id, fid, q)) = trigger_remote_search {
+            self.searching_remote = true;
+            self.ensure_sync_engine();
+            if let Some(engine) = &self.sync_engine {
+                engine.search_remote(acc_id, fid, q);
+            }
         }
     }
 
@@ -1923,10 +2513,38 @@ impl MailApp {
             if ui.action(Command::PageUp) {
                 ui.set_scroll_offset(&scroll, (offset - page).max(0.0));
             }
+            if let Some(hovered) = &self.hovered_link {
+                let t = ui.theme();
+                ui.separator();
+                ui.row()
+                    .w_fill()
+                    .px(16)
+                    .py(4)
+                    .gap(6)
+                    .items_center()
+                    .bg(t.muted)
+                    .children(|ui| {
+                        ui.icon(IconName::ExternalLink).text_color(
+                            if hovered.needs_confirmation() {
+                                t.warning
+                            } else {
+                                t.muted_foreground
+                            },
+                        );
+                        if let Some(host) = &hovered.host {
+                            ui.text(host).text_sm().font_semibold();
+                            ui.text("·").text_sm().muted();
+                        }
+                        ui.text(&hovered.normalized_url)
+                            .text_sm()
+                            .muted()
+                            .truncate();
+                    });
+            }
         });
 
-        if let Some(href) = link {
-            self.follow_link(ui, &href);
+        if let Some(hit) = link {
+            self.follow_link(ui, &hit);
         }
         match action {
             Some(ReaderAction::EditDraft) => match self.store.load_draft(message.id) {
@@ -1991,43 +2609,64 @@ impl MailApp {
                     .folder_by_id(dest_id)
                     .map(|f| f.display_name().to_owned())
                     .unwrap_or_else(|| "目标文件夹".into());
-                self.move_message(message.id, dest_id);
-                ui.toast(format!("已移动到 {dest_name}"));
+                if self.move_message(message.id, dest_id) {
+                    ui.toast(format!("已移动到 {dest_name}"));
+                } else {
+                    ui.toast("移动邮件失败").danger();
+                }
             }
             Some(ReaderAction::ToggleFlag) => {
-                match self.store.toggle_flagged(message.id) {
-                    Ok(flagged) => {
-                        if !self.demo_mode
-                            && let Some(engine) = &self.sync_engine
-                        {
-                            engine.set_flagged(
-                                message.account_id,
-                                message.folder_id,
-                                message.uid,
-                                flagged,
-                            );
+                if self.demo_mode {
+                    if let Err(e) = self.store.toggle_flagged(message.id) {
+                        log::warn!("切换星标失败：{e:#}");
+                        ui.toast(format!("切换星标失败：{e:#}")).danger();
+                    }
+                } else {
+                    match self.store.queue_toggle_flagged(message.id) {
+                        Ok(Some((_, queued))) => {
+                            if queued && let Some(engine) = &self.sync_engine {
+                                engine.flush_pending_ops(message.account_id);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            log::warn!("本地切换星标失败，未下发远端指令：{e:#}");
+                            ui.toast(format!("切换星标失败：{e:#}")).danger();
                         }
                     }
-                    Err(e) => log::warn!("切换星标失败：{e}"),
                 }
                 self.reload_list();
             }
             Some(ReaderAction::MarkUnread) => {
-                if let Err(e) = self.store.set_seen(message.id, false) {
-                    log::warn!("标为未读失败：{e}");
+                let ok = if self.demo_mode {
+                    self.store.set_seen(message.id, false).is_ok()
+                } else {
+                    match self.store.queue_set_seen(message.id, false) {
+                        Ok(queued) => {
+                            if queued && let Some(engine) = &self.sync_engine {
+                                engine.flush_pending_ops(message.account_id);
+                            }
+                            true
+                        }
+                        Err(e) => {
+                            log::warn!("本地标为未读失败，未下发远端指令：{e:#}");
+                            ui.toast(format!("标为未读失败：{e:#}")).danger();
+                            false
+                        }
+                    }
+                };
+                if ok {
+                    self.selected = None;
+                    self.body = None;
+                    self.hovered_link = None;
+                    self.refresh_snapshot();
+                    self.reload_list();
                 }
-                if !self.demo_mode
-                    && let Some(engine) = &self.sync_engine
-                {
-                    engine.set_seen(message.account_id, message.folder_id, message.uid, false);
-                }
-                self.selected = None;
-                self.body = None;
-                self.refresh_snapshot();
-                self.reload_list();
             }
-            Some(ReaderAction::Delete) => self.delete(message.id),
-            None => {}
+            Some(ReaderAction::Delete) if !self.delete(message.id) => {
+                ui.toast("删除邮件失败").danger();
+            }
+            Some(ReaderAction::Delete) | None => {}
         }
     }
 
@@ -2131,18 +2770,40 @@ impl MailApp {
             .children(|ui| ui.separator());
         if let Some((idx, filename)) = save_one {
             let safe = sanitize_filename(&filename);
-            self.pending_save_attachment = Some((message.id, idx, safe.clone()));
-            let dialog = FileDialog::save_file().title("保存附件").file_name(safe);
-            ui.show_file_dialog(SAVE_ATTACHMENT_DIALOG, dialog);
+            if is_dangerous_attachment_ext(&safe) {
+                self.pending_dangerous_attachment = Some(PendingDangerousSave::Single {
+                    message_id: message.id,
+                    index: idx,
+                    safe_name: safe,
+                });
+                ui.open_dialog(DANGEROUS_ATTACHMENT_DIALOG);
+            } else {
+                self.pending_save_attachment = Some((message.id, idx, safe.clone()));
+                let dialog = FileDialog::save_file().title("保存附件").file_name(safe);
+                ui.show_file_dialog(SAVE_ATTACHMENT_DIALOG, dialog);
+            }
         } else if save_all {
-            self.pending_save_all = Some(message.id);
-            let dialog = FileDialog::open_folder().title("选择附件保存目录");
-            ui.show_file_dialog(SAVE_ALL_ATTACHMENTS_DIALOG, dialog);
+            let dangerous: Vec<String> = attachments
+                .iter()
+                .map(|a| sanitize_filename(&a.filename))
+                .filter(|name| is_dangerous_attachment_ext(name))
+                .collect();
+            if !dangerous.is_empty() {
+                self.pending_dangerous_attachment = Some(PendingDangerousSave::All {
+                    message_id: message.id,
+                    dangerous_names: dangerous,
+                });
+                ui.open_dialog(DANGEROUS_ATTACHMENT_DIALOG);
+            } else {
+                self.pending_save_all = Some(message.id);
+                let dialog = FileDialog::open_folder().title("选择附件保存目录");
+                ui.show_file_dialog(SAVE_ALL_ATTACHMENTS_DIALOG, dialog);
+            }
         }
     }
 
-    /// 正文。返回本帧被点击的链接。
-    fn reader_body(&mut self, ui: &mut Ui<'_>, message: &MessageSummary) -> Option<String> {
+    /// 正文。返回本帧被点击的链接（含显示文字与目标 href）。
+    fn reader_body(&mut self, ui: &mut Ui<'_>, message: &MessageSummary) -> Option<LinkHit> {
         let has_cached_body = self.demo_mode || self.store.has_body(message.id).unwrap_or(false);
         if !has_cached_body {
             let mut retry = false;
@@ -2201,8 +2862,11 @@ impl MailApp {
             .as_ref()
             .map(|a| a.email.trim().to_owned())
             .unwrap_or_default();
-        let sender_trusted = !sender_email.is_empty()
+        let sender_in_trust_list = !sender_email.is_empty()
             && self.store.is_sender_trusted(&sender_email).unwrap_or(false);
+        // 仅当发件人在信任列表且本封邮件通过 DMARC 或与 From 域名对齐的 DKIM 认证时自动放行远程图片，防 From 伪造。
+        let sender_trusted = sender_in_trust_list && message.sender_auth_aligned;
+        let auth_unverified_trusted = sender_in_trust_list && !message.sender_auth_aligned;
         let allow_remote = sender_trusted || self.allowed_remote_messages.contains(&message.id);
         // 深色主题下正文以阅读区底色为纸色转深色；用户选了“原样显示”的仍按浅色排。
         let theme = ui.theme();
@@ -2283,7 +2947,7 @@ impl MailApp {
         let mut allow_once = false;
         let mut trust_sender = false;
         let mut untrust_sender = false;
-        let mut fallback_link: Option<String> = None;
+        let mut fallback_link: Option<LinkHit> = None;
 
         let area = ui
             .column()
@@ -2305,8 +2969,15 @@ impl MailApp {
                             .rounded_md()
                             .children(|ui| {
                                 ui.icon(IconName::Shield).text_color(theme.warning);
-                                ui.text(format_args!("已拦截 {blocked} 张远程图片，保护你的隐私"))
+                                if auth_unverified_trusted {
+                                    ui.text(format_args!(
+                                        "已拦截 {blocked} 张远程图片（此邮件未通过发件人 DMARC/DKIM 身份认证，暂不自动放行）"
+                                    ))
                                     .text_sm();
+                                } else {
+                                    ui.text(format_args!("已拦截 {blocked} 张远程图片，保护你的隐私"))
+                                        .text_sm();
+                                }
                                 ui.spacer();
                                 if ui
                                     .button("显示远程图片")
@@ -2318,6 +2989,7 @@ impl MailApp {
                                     allow_once = true;
                                 }
                                 if !sender_email.is_empty()
+                                    && !sender_in_trust_list
                                     && ui
                                         .button("始终信任此发件人")
                                         .icon(IconName::ShieldCheck)
@@ -2419,67 +3091,136 @@ impl MailApp {
             }
         }
 
-        if let Some(href) = fallback_link {
-            return Some(href);
+        if let Some(hit) = fallback_link {
+            self.hovered_link = None;
+            return Some(hit);
         }
 
         if let Some(area) = area {
-            self.body_rect = Some(area.rect());
+            let rect = area.rect();
+            self.body_rect = Some(rect);
+            let hovered = if area.hovered()
+                && let Some((x, y)) = ui.input().pointer
+                && let Some(body) = &self.body
+            {
+                body.link_hit_at(x - rect.x, y - rect.y)
+            } else {
+                None
+            };
+            if let Some(hit) = &hovered {
+                ui.set_cursor(CursorIcon::Pointer);
+                self.hovered_link = inspect_link(&hit.href, Some(&hit.text)).ok();
+            } else {
+                self.hovered_link = None;
+            }
             if area.clicked()
                 && let Some((x, y)) = ui.input().pointer
+                && let Some(body) = &self.body
             {
-                let rect = area.rect();
-                if let Some(body) = &self.body {
-                    return body.link_at(x - rect.x, y - rect.y);
-                }
+                return body.link_hit_at(x - rect.x, y - rect.y);
             }
         } else {
             self.body_rect = None;
+            self.hovered_link = None;
         }
         None
     }
 
-    fn follow_link(&mut self, ui: &mut Ui<'_>, href: &str) {
-        if let Some(address) = href.strip_prefix("mailto:") {
+    fn follow_link(&mut self, ui: &mut Ui<'_>, hit: &LinkHit) {
+        let inspected = match inspect_link(&hit.href, Some(&hit.text)) {
+            Ok(info) => info,
+            Err(err) => {
+                ui.toast(err).danger();
+                return;
+            }
+        };
+        if inspected.is_mailto {
+            let address = inspected
+                .normalized_url
+                .strip_prefix("mailto:")
+                .unwrap_or_default();
             let to = address.split('?').next().unwrap_or_default().to_owned();
             let mut draft = self.new_draft();
             draft.to = to;
             self.open_compose(ui, draft);
             return;
         }
-        if let Err(error) = platform::open_url(href) {
-            ui.toast(error);
+        if inspected.needs_confirmation() {
+            self.pending_confirm_link = Some(inspected);
+            ui.open_dialog(CONFIRM_LINK_DIALOG);
+            return;
+        }
+        if let Err(error) = platform::open_url(&inspected.normalized_url) {
+            ui.toast(error).danger();
         }
     }
 
-    fn move_message(&mut self, id: MessageId, dest_folder: FolderId) {
+    fn move_message(&mut self, id: MessageId, dest_folder: FolderId) -> bool {
         let info = self.message_by_id(id);
         let next = self.next_after_removal(id);
-        if let Err(e) = self.store.move_message(id, dest_folder) {
-            log::warn!("移动邮件失败：{e}");
+        let ok = if self.demo_mode {
+            match self.store.move_message(id, dest_folder) {
+                Ok(()) => true,
+                Err(e) => {
+                    log::warn!("移动邮件失败：{e:#}");
+                    false
+                }
+            }
+        } else {
+            match self.store.queue_move_message(id, dest_folder) {
+                Ok(queued) => {
+                    if queued
+                        && let Some(msg) = info
+                        && let Some(engine) = &self.sync_engine
+                    {
+                        engine.flush_pending_ops(msg.account_id);
+                    }
+                    true
+                }
+                Err(e) => {
+                    log::warn!("本地移动邮件失败，已取消远端回写：{e:#}");
+                    false
+                }
+            }
+        };
+        if ok {
+            self.finish_removal(next);
         }
-        if !self.demo_mode
-            && let Some(msg) = info
-            && let Some(engine) = &self.sync_engine
-        {
-            engine.move_message(msg.account_id, msg.folder_id, dest_folder, msg.uid);
-        }
-        self.finish_removal(next);
+        ok
     }
 
-    fn delete(&mut self, id: MessageId) {
+    fn delete(&mut self, id: MessageId) -> bool {
         let info = self.message_by_id(id);
         let next = self.next_after_removal(id);
-        if let Err(e) = self.store.delete_message(id) {
-            log::warn!("删除邮件失败：{e}");
+        let ok = if self.demo_mode {
+            match self.store.delete_message(id) {
+                Ok(()) => true,
+                Err(e) => {
+                    log::warn!("删除邮件失败：{e:#}");
+                    false
+                }
+            }
+        } else {
+            match self.store.queue_delete_message(id) {
+                Ok(queued) => {
+                    if queued
+                        && let Some(msg) = info
+                        && let Some(engine) = &self.sync_engine
+                    {
+                        engine.flush_pending_ops(msg.account_id);
+                    }
+                    true
+                }
+                Err(e) => {
+                    log::warn!("本地删除邮件失败，已取消远端回写：{e:#}");
+                    false
+                }
+            }
+        };
+        if ok {
+            self.finish_removal(next);
         }
-        if !self.demo_mode
-            && let Some(msg) = info
-            && let Some(engine) = &self.sync_engine
-        {
-            engine.delete_message(msg.account_id, msg.folder_id, msg.uid);
-        }
-        self.finish_removal(next);
+        ok
     }
 
     fn next_after_removal(&self, id: MessageId) -> Option<MessageId> {
@@ -2581,32 +3322,51 @@ impl MailApp {
     }
 
     fn finish_sent_mail(&mut self, outcome: SendOutcome, demo: bool) {
-        if let Err(err) = self.store.record_sent_message(
+        let local_sent_id = match self.store.record_sent_message(
             outcome.account_id,
             &outcome.outgoing,
             &outcome.message_id_hdr,
         ) {
-            log::warn!("写入本地已发送失败：{err}");
-        }
+            Ok(id) => Some(id),
+            Err(err) => {
+                log::warn!("写入本地已发送失败：{err:#}");
+                None
+            }
+        };
         if let Some(draft_id) = outcome.draft_id {
             let _ = self.store.delete_draft(draft_id);
             if self.selected == Some(draft_id) {
                 self.selected = None;
                 self.body = None;
                 self.body_rect = None;
+                self.hovered_link = None;
             }
         }
         if let Some(orig_id) = outcome.reply_to_message {
-            let _ = self.store.set_answered(orig_id, true);
-            if !demo
-                && let Some(orig) = self.message_by_id(orig_id)
+            if demo {
+                let _ = self.store.set_answered(orig_id, true);
+            } else if let Ok(true) = self.store.queue_set_answered(orig_id, true)
                 && let Some(engine) = &self.sync_engine
             {
-                engine.set_answered(orig.account_id, orig.folder_id, orig.uid, true);
+                engine.flush_pending_ops(outcome.account_id);
             }
         }
-        if !demo && let Some(engine) = &self.sync_engine {
-            engine.append_sent(outcome.account_id, outcome.raw_rfc5322);
+        if !demo {
+            match self.store.queue_append_sent(
+                outcome.account_id,
+                local_sent_id,
+                Some(&outcome.message_id_hdr),
+                &outcome.raw_rfc5322,
+            ) {
+                Ok(_) => {
+                    if let Some(engine) = &self.sync_engine {
+                        engine.flush_pending_ops(outcome.account_id);
+                    }
+                }
+                Err(err) => {
+                    log::error!("持久化已发送 APPEND 任务失败：{err:#}");
+                }
+            }
         }
         self.refresh_snapshot();
         self.reload_list();
@@ -2986,6 +3746,7 @@ fn account_status_dot(ui: &mut Ui<'_>, account_id: AccountId, state: &AccountSyn
         AccountSyncState::Idle => (0.0, 0.0, 0.0, String::new()),
         AccountSyncState::Listening => (1.0, 0.0, 0.0, "实时推送已连接（IMAP IDLE）".to_owned()),
         AccountSyncState::Syncing(msg) => (0.0, 1.0, 0.0, msg.clone()),
+        AccountSyncState::AuthFailed(msg) => (0.0, 0.0, 1.0, format!("需要重新授权：{msg}")),
         AccountSyncState::Error(msg) => (0.0, 0.0, 1.0, format!("同步异常：{msg}")),
     };
     let ok = ui.animate_with(("sync-dot-ok", account_id), target_ok, motion::fast());
@@ -3028,6 +3789,7 @@ fn fit_panes(window_w: f32, sidebar: f32, list: f32) -> (f32, f32) {
 /// 侧栏账户分组标题上“更多”菜单里的操作。
 enum AccountMenu {
     Sync,
+    Reauth,
     Remove,
 }
 
@@ -3076,6 +3838,13 @@ fn account_header(
             ui.dropdown_menu(&trigger).children(|ui| {
                 if ui.menu_item("立即收取").icon(IconName::Refresh).clicked() {
                     action = Some(AccountMenu::Sync);
+                }
+                if ui
+                    .menu_item("更新密码 / 重新授权…")
+                    .icon(IconName::Shield)
+                    .clicked()
+                {
+                    action = Some(AccountMenu::Reauth);
                 }
                 ui.menu_separator();
                 if ui
@@ -3224,7 +3993,12 @@ fn reply_draft(
     signature: &str,
     all: bool,
 ) -> ComposeState {
-    let to_list: Vec<String> = message.from.iter().map(|a| a.email.clone()).collect();
+    // 遵循 RFC 5322：存在 Reply-To 时优先回复 Reply-To，否则回复 From。
+    let to_list: Vec<String> = if !message.reply_to.is_empty() {
+        message.reply_to.iter().map(|a| a.email.clone()).collect()
+    } else {
+        message.from.iter().map(|a| a.email.clone()).collect()
+    };
     let self_lower = self_email.trim().to_ascii_lowercase();
     let mut seen: HashSet<String> = to_list
         .iter()
@@ -3255,7 +4029,8 @@ fn reply_draft(
     } else {
         format!("\n\n{}", signature.trim())
     };
-    let references = message.message_id.as_ref().map(|id| format!("<{id}>"));
+    let references =
+        build_references_chain(message.references.as_deref(), message.message_id.as_deref());
 
     let mut state = ComposeState::default();
     state.account_id = Some(message.account_id);
@@ -3319,30 +4094,9 @@ fn theme_to_appearance(mode: ThemeMode) -> Appearance {
     }
 }
 
-/// 清理附件文件名里的路径穿越与 Windows 非法字符，确保写入安全。
+/// 清理附件文件名里的路径穿越、Bidi/RLO 控制字符、Windows 保留设备名、非法字符及尾部点空格，确保写入安全。
 fn sanitize_filename(name: &str) -> String {
-    let base = name
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(name)
-        .trim()
-        .trim_start_matches('.');
-    let cleaned: String = base
-        .chars()
-        .map(|c| {
-            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
-    let cleaned = cleaned.trim().to_owned();
-    if cleaned.is_empty() {
-        "attachment".to_owned()
-    } else {
-        cleaned
-    }
+    sanitize_attachment_filename(name)
 }
 
 /// 在目标目录下为附件分配不覆盖已有文件的路径（重名时依次加 ` (1)`、` (2)`）。
@@ -3417,6 +4171,48 @@ mod tests {
         assert_eq!(sanitize_filename("../../evil:file?.pdf"), "evil_file_.pdf");
         assert_eq!(sanitize_filename(".."), "attachment");
         assert_eq!(sanitize_filename("电子发票-2026.pdf"), "电子发票-2026.pdf");
+        assert_eq!(
+            sanitize_filename("invoice\u{202E}fdp.exe"),
+            "invoicefdp.exe"
+        );
+        assert_eq!(sanitize_filename("CON.txt"), "_CON.txt");
+        assert_eq!(sanitize_filename("doc.pdf. ."), "doc.pdf");
+    }
+
+    #[test]
+    fn reply_draft_honors_reply_to_and_preserves_references_chain() {
+        use mail_core::model::{Address, Flags};
+        let msg = MessageSummary {
+            id: 42,
+            account_id: 1,
+            folder_id: 2,
+            uid: 10,
+            message_id: Some("leaf@example.com".into()),
+            subject: "周报".into(),
+            from: Some(Address::new("通知", "noreply@example.com")),
+            reply_to: vec![Address::new("客服", "support@example.com")],
+            to: vec![
+                Address::new("我", "me@example.com"),
+                Address::new("同事", "peer@example.com"),
+            ],
+            cc: vec![Address::new("抄送", "cc@example.com")],
+            date: 1_700_000_000,
+            preview: String::new(),
+            flags: Flags::default(),
+            has_attachments: false,
+            size: 128,
+            in_reply_to: Some("mid@example.com".into()),
+            references: Some("<root@example.com> <mid@example.com>".into()),
+            sender_auth_aligned: true,
+        };
+        let draft = reply_draft(&msg, "正文", "me@example.com", "", true);
+        assert_eq!(draft.to, "support@example.com");
+        assert_eq!(draft.cc, "peer@example.com, cc@example.com");
+        assert_eq!(draft.in_reply_to.as_deref(), Some("leaf@example.com"));
+        assert_eq!(
+            draft.references.as_deref(),
+            Some("<root@example.com> <mid@example.com> <leaf@example.com>")
+        );
     }
 
     #[test]

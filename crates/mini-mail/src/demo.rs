@@ -435,6 +435,7 @@ fn push(
             message_id: Some(format!("{folder_id}-{uid}@demo.mini-mail")),
             subject: subject.to_owned(),
             from: Some(from),
+            reply_to: Vec::new(),
             to: vec![Address::new("", me_email)],
             cc: Vec::new(),
             date,
@@ -442,6 +443,9 @@ fn push(
             flags,
             has_attachments: body.attachments.iter().any(|a| !a.inline),
             size,
+            in_reply_to: None,
+            references: None,
+            sender_auth_aligned: true,
         },
         Some(1),
     )?;

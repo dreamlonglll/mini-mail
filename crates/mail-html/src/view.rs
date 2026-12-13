@@ -48,6 +48,13 @@ pub struct Pixels {
     pub rgba: Vec<u8>,
 }
 
+/// 命中正文中的一个链接：包含真实 `href` 与元素可见文字（供悬停预览与钓鱼域名比对）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkHit {
+    pub href: String,
+    pub text: String,
+}
+
 /// 一封 HTML 正文。
 pub struct HtmlView {
     doc: HtmlDocument,
@@ -278,6 +285,11 @@ impl HtmlView {
 
     /// 内容坐标 `(x, y)`（展示坐标逻辑像素）处的链接地址。
     pub fn link_at(&self, x: f32, y: f32) -> Option<String> {
+        self.link_hit_at(x, y).map(|hit| hit.href)
+    }
+
+    /// 内容坐标 `(x, y)`（展示坐标逻辑像素）处的链接目标与显示文字。
+    pub fn link_hit_at(&self, x: f32, y: f32) -> Option<LinkHit> {
         let doc_x = x / self.fit_scale;
         let doc_y = y / self.fit_scale;
         // `hit` 取的是页面坐标（含滚动），与视口滚到哪里无关。
@@ -287,7 +299,10 @@ impl HtmlView {
             if current.data.is_element_with_tag_name(&local_name!("a"))
                 && let Some(href) = current.attr(local_name!("href"))
             {
-                return Some(href.trim().to_owned());
+                return Some(LinkHit {
+                    href: href.trim().to_owned(),
+                    text: current.text_content().trim().to_owned(),
+                });
             }
             node = current.parent.and_then(|parent| self.doc.get_node(parent));
         }
@@ -424,5 +439,41 @@ mod tests {
         assert_eq!(view.scheme(), BodyScheme::Original);
         let pixels = view.render(0.0, 40.0);
         assert_eq!(&pixels.rgba[..3], &[0xff, 0xff, 0xff]);
+    }
+
+    #[test]
+    fn blocks_and_counts_remote_resources_while_allowing_cid_and_data() {
+        let html = r#"<!DOCTYPE html><html><head>
+            <link rel="stylesheet" href="https://tracker.example/a.css">
+            <style>
+                @import url("https://tracker.example/b.css");
+                .hero { background-image: url("https://tracker.example/bg.png"); }
+            </style>
+        </head><body>
+            <div class="hero">
+                <img src="https://tracker.example/pixel.gif" width="10" height="10">
+                <img src="cid:inline@mini-mail" width="10" height="10">
+                <img src="data:image/png;base64,iVBORw0KGgo=" width="10" height="10">
+                <a href="https://real.example/go">https://fake.example/go</a>
+            </div>
+        </body></html>"#;
+
+        let resources = Arc::new(Resources::new().with_inline("inline@mini-mail", b"PNG".to_vec()));
+        let mut view = HtmlView::new(html, resources, 600.0, 1.0, Appearance::Light);
+        let _ = view.render(0.0, 120.0);
+        assert!(
+            view.blocked_remote() >= 2,
+            "远程图片/样式表必须全部被拦截并计数，实际 blocked_remote={}",
+            view.blocked_remote()
+        );
+        // 仅 cid/data 不应被计入远程拦截。
+        let safe_only = HtmlView::new(
+            r#"<img src="cid:inline@mini-mail"><img src="data:text/plain;base64,SGk=">"#,
+            Arc::new(Resources::new().with_inline("inline@mini-mail", b"PNG".to_vec())),
+            400.0,
+            1.0,
+            Appearance::Light,
+        );
+        assert_eq!(safe_only.blocked_remote(), 0);
     }
 }

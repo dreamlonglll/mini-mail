@@ -6,7 +6,6 @@
 //! - 支持取消通道随时中断等待中的浏览器授权。
 
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -15,15 +14,25 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use ring::digest::{SHA256, digest};
 use ring::rand::{SecureRandom, SystemRandom};
 use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, RootCertStore};
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
-use tokio_rustls::TlsConnector;
 
 use crate::model::OAuthProvider;
+use crate::tls::tls_connector;
 use crate::vault::Credential;
+
+/// 需要用户重新授权的 OAuth2 永久性错误（不应无限自动重试）。
+#[derive(Debug, thiserror::Error)]
+#[error("OAuth2 授权已失效，需要重新登录：{0}")]
+pub struct OAuthReauthRequired(pub String);
+
+/// 判断错误链是否属于「需要重新授权」类错误。
+pub fn is_oauth_reauth_required(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.downcast_ref::<OAuthReauthRequired>().is_some())
+}
 
 const TOKEN_TIMEOUT: Duration = Duration::from_secs(20);
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(180);
@@ -75,6 +84,19 @@ impl OAuthConfig {
         }
     }
 
+    /// 构建指定服务商的 OAuth2 配置，优先使用已保存在加密凭据里的 `client_secret`，为空时再回退读取环境变量。
+    pub fn for_provider_with_secret(
+        provider: OAuthProvider,
+        client_id: impl Into<String>,
+        saved_secret: Option<&str>,
+    ) -> OAuthConfig {
+        let mut cfg = Self::for_provider(provider, client_id);
+        if let Some(sec) = saved_secret.map(str::trim).filter(|s| !s.is_empty()) {
+            cfg.client_secret = Some(sec.to_owned());
+        }
+        cfg
+    }
+
     /// 读取环境变量里预设的默认 Client ID（未配置返回空串）。
     pub fn env_client_id(provider: OAuthProvider) -> String {
         match provider {
@@ -100,9 +122,22 @@ pub struct OAuthToken {
 
 impl OAuthToken {
     pub fn into_credential(self, client_id: impl Into<String>) -> Credential {
+        let provider = self.provider;
+        let default_secret = OAuthConfig::for_provider(provider, "").client_secret;
+        self.into_credential_with_secret(client_id, default_secret)
+    }
+
+    pub fn into_credential_with_secret(
+        self,
+        client_id: impl Into<String>,
+        client_secret: Option<String>,
+    ) -> Credential {
         Credential::OAuth2 {
             provider: self.provider,
             client_id: client_id.into(),
+            client_secret: client_secret
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
             access_token: self.access_token,
             refresh_token: self.refresh_token,
             expires_at: Some(self.expires_at),
@@ -214,10 +249,12 @@ pub async fn authorize_loopback(
 /// 用 `refresh_token` 刷新过期的 `access_token`。
 pub async fn refresh_access_token(config: &OAuthConfig, refresh_token: &str) -> Result<OAuthToken> {
     if refresh_token.trim().is_empty() {
-        bail!("缺少 refresh_token，请重新进行浏览器 OAuth2 授权");
+        return Err(
+            OAuthReauthRequired("缺少 refresh_token，请重新进行浏览器 OAuth2 授权".into()).into(),
+        );
     }
     if config.client_id.trim().is_empty() {
-        bail!("刷新 OAuth2 令牌需要配置对应的 Client ID");
+        return Err(OAuthReauthRequired("刷新 OAuth2 令牌需要配置对应的 Client ID".into()).into());
     }
     let mut form = vec![
         ("grant_type", "refresh_token".to_owned()),
@@ -329,6 +366,7 @@ async fn wait_for_callback(listener: TcpListener, expected_state: &str) -> Resul
 
 async fn write_html_response(stream: &mut TcpStream, status: u16, message: &str) -> Result<()> {
     let reason = if status == 200 { "OK" } else { "Bad Request" };
+    let escaped = escape_html(message);
     let body = format!(
         "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\
          <title>mini-mail OAuth2</title>\
@@ -338,7 +376,7 @@ async fn write_html_response(stream: &mut TcpStream, status: u16, message: &str)
          .card{{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:28px 36px;\
          max-width:440px;box-shadow:0 8px 24px rgba(15,23,42,.06);text-align:center;}}\
          h2{{margin:0 0 10px;font-size:18px;}}p{{margin:0;color:#475569;line-height:1.6;}}</style>\
-         </head><body><div class=\"card\"><h2>mini-mail 邮箱授权</h2><p>{message}</p></div></body></html>"
+         </head><body><div class=\"card\"><h2>mini-mail 邮箱授权</h2><p>{escaped}</p></div></body></html>"
     );
     let resp = format!(
         "HTTP/1.1 {status} {reason}\r\n\
@@ -394,7 +432,14 @@ fn parse_token_response(
         )
     })?;
     if let Some(err) = parsed.error {
+        let code = err.trim().to_ascii_lowercase();
         let detail = parsed.error_description.unwrap_or(err);
+        if matches!(
+            code.as_str(),
+            "invalid_grant" | "unauthorized_client" | "invalid_client" | "access_denied"
+        ) {
+            return Err(OAuthReauthRequired(detail).into());
+        }
         bail!("OAuth2 令牌服务报错：{detail}");
     }
     let access_token = parsed
@@ -452,7 +497,7 @@ async fn post_form_once(raw_url: &str, form_body: &str) -> Result<Vec<u8>> {
     if https {
         let sni = ServerName::try_from(host.to_owned())
             .map_err(|_| anyhow!("无效的令牌端点主机名：{host}"))?;
-        let connector = TlsConnector::from(tls_client_config());
+        let connector = tls_connector()?;
         let mut tls = connector
             .connect(sni, tcp)
             .await
@@ -603,6 +648,15 @@ fn random_hex(bytes_len: usize) -> String {
     out
 }
 
+fn escape_html(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
 fn env_non_empty(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
@@ -610,21 +664,10 @@ fn env_non_empty(name: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn tls_client_config() -> Arc<ClientConfig> {
-    static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
-    Arc::clone(CONFIG.get_or_init(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let mut roots = RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let cfg = ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        Arc::new(cfg)
-    }))
-}
-
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 

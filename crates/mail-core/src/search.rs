@@ -176,6 +176,7 @@ mod tests {
             message_id: None,
             subject: subject.to_owned(),
             from: Some(Address::new("张伟", "zhang@example.com")),
+            reply_to: Vec::new(),
             to: Vec::new(),
             cc: Vec::new(),
             date: 0,
@@ -183,6 +184,9 @@ mod tests {
             flags: Flags::default(),
             has_attachments: false,
             size: 0,
+            in_reply_to: None,
+            references: None,
+            sender_auth_aligned: false,
         }
     }
 

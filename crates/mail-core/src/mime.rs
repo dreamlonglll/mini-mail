@@ -12,6 +12,7 @@ pub struct ParsedHeaders {
     pub message_id: Option<String>,
     pub subject: String,
     pub from: Option<Address>,
+    pub reply_to: Vec<Address>,
     pub to: Vec<Address>,
     pub cc: Vec<Address>,
     /// Unix 秒（UTC），无法解析时为 0。
@@ -21,6 +22,9 @@ pub struct ParsedHeaders {
     pub disposition: Option<String>,
     pub filename: Option<String>,
     pub content_id: Option<String>,
+    pub in_reply_to: Option<String>,
+    pub references: Option<String>,
+    pub auth_results: Vec<String>,
 }
 
 /// 解析后的 Content-Type。
@@ -69,11 +73,40 @@ pub fn parse_headers(raw: &[u8]) -> ParsedHeaders {
                     out.from = Some(first);
                 }
             }
+            "reply-to" => {
+                out.reply_to.extend(parse_address_list(&raw_val));
+            }
             "to" => {
                 out.to.extend(parse_address_list(&raw_val));
             }
             "cc" => {
                 out.cc.extend(parse_address_list(&raw_val));
+            }
+            "in-reply-to" => {
+                let s = decode_bytes_utf8_fallback(&raw_val);
+                if let Some(first_id) = crate::security::extract_angle_ids(&s).into_iter().next() {
+                    out.in_reply_to = Some(first_id);
+                }
+            }
+            "references" => {
+                let s = decode_bytes_utf8_fallback(&raw_val);
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    match &mut out.references {
+                        Some(existing) => {
+                            existing.push(' ');
+                            existing.push_str(trimmed);
+                        }
+                        None => out.references = Some(trimmed.to_owned()),
+                    }
+                }
+            }
+            "authentication-results" => {
+                let s = decode_bytes_utf8_fallback(&raw_val);
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    out.auth_results.push(trimmed.to_owned());
+                }
             }
             "date" => {
                 let s = decode_bytes_utf8_fallback(&raw_val);
@@ -307,33 +340,70 @@ pub fn decode_header_text(raw: &[u8]) -> String {
     decode_rfc2047(&base).trim().to_owned()
 }
 
-/// 解码 RFC 2047 编码词；相邻编码词之间的空白按规范忽略。
+/// 解码 RFC 2047 编码词；相邻编码词之间的空白按规范忽略，且相邻同字符集编码词先拼接字节再解码，
+/// 避免多字节 UTF-8 / GBK 字符被拆在相邻编码词边界时出现乱码。
 pub fn decode_rfc2047(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
-    let mut prev_encoded = false;
+    let mut pending: Option<(String, Vec<u8>)> = None;
+
+    let flush_pending = |out: &mut String, pending: &mut Option<(String, Vec<u8>)>| {
+        if let Some((charset, bytes)) = pending.take() {
+            out.push_str(&decode_charset(&bytes, Some(&charset)));
+        }
+    };
 
     while let Some(start) = rest.find("=?") {
         let before = &rest[..start];
-        if !(prev_encoded && before.chars().all(char::is_whitespace)) {
-            out.push_str(before);
-        }
         let after_start = &rest[start + 2..];
-        if let Some((decoded, consumed)) = parse_encoded_word(after_start) {
-            out.push_str(&decoded);
+        if let Some((charset, bytes, consumed)) = parse_encoded_word(after_start) {
+            let only_ws = before.chars().all(char::is_whitespace);
+            if let Some((prev_cs, prev_bytes)) = &mut pending {
+                if only_ws {
+                    if same_charset_family(prev_cs, &charset) {
+                        prev_bytes.extend_from_slice(&bytes);
+                    } else {
+                        flush_pending(&mut out, &mut pending);
+                        pending = Some((charset, bytes));
+                    }
+                } else {
+                    flush_pending(&mut out, &mut pending);
+                    out.push_str(before);
+                    pending = Some((charset, bytes));
+                }
+            } else {
+                out.push_str(before);
+                pending = Some((charset, bytes));
+            }
             rest = &after_start[consumed..];
-            prev_encoded = true;
         } else {
+            flush_pending(&mut out, &mut pending);
+            out.push_str(before);
             out.push_str("=?");
             rest = after_start;
-            prev_encoded = false;
         }
     }
+    flush_pending(&mut out, &mut pending);
     out.push_str(rest);
     out
 }
 
-fn parse_encoded_word(s: &str) -> Option<(String, usize)> {
+fn same_charset_family(a: &str, b: &str) -> bool {
+    let na = a.split('*').next().unwrap_or(a).trim();
+    let nb = b.split('*').next().unwrap_or(b).trim();
+    if na.eq_ignore_ascii_case(nb) {
+        return true;
+    }
+    match (
+        Encoding::for_label(na.as_bytes()),
+        Encoding::for_label(nb.as_bytes()),
+    ) {
+        (Some(ea), Some(eb)) => ea == eb,
+        _ => false,
+    }
+}
+
+fn parse_encoded_word(s: &str) -> Option<(String, Vec<u8>, usize)> {
     let q1 = s.find('?')?;
     let charset = &s[..q1];
     if charset.is_empty() || charset.contains(char::is_whitespace) {
@@ -354,9 +424,8 @@ fn parse_encoded_word(s: &str) -> Option<(String, usize)> {
         b'Q' => decode_q_encoding(payload.as_bytes()),
         _ => return None,
     };
-    let text = decode_charset(&bytes, Some(charset));
     let consumed = q1 + 1 + q2 + 1 + end + 2;
-    Some((text, consumed))
+    Some((charset.to_owned(), bytes, consumed))
 }
 
 fn decode_q_encoding(bytes: &[u8]) -> Vec<u8> {
@@ -583,19 +652,15 @@ fn parse_content_type(val: &str) -> ContentType {
         mime_type,
         ..ContentType::default()
     };
-    for param in parts.into_iter().skip(1) {
-        if let Some((k, v)) = param.split_once('=') {
-            let key = k.trim().to_ascii_lowercase();
-            let v = v.trim().trim_matches('"');
-            match key.as_str() {
-                "charset" => ct.charset = Some(v.to_owned()),
-                "boundary" => ct.boundary = Some(v.to_owned()),
-                "name" => ct.name = Some(decode_rfc2047(v)),
-                "name*" => ct.name = Some(decode_rfc2231(v)),
-                _ => {}
-            }
+    let params = parse_header_params(&parts[1..]);
+    for (key, value) in &params {
+        match key.as_str() {
+            "charset" => ct.charset = Some(value.clone()),
+            "boundary" => ct.boundary = Some(value.clone()),
+            _ => {}
         }
     }
+    ct.name = extract_rfc2231_or_plain_param(&params, "name");
     ct
 }
 
@@ -605,19 +670,99 @@ fn parse_content_disposition(val: &str) -> (String, Option<String>) {
         .first()
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
-    let mut filename = None;
-    for param in parts.into_iter().skip(1) {
+    let params = parse_header_params(&parts[1..]);
+    let filename = extract_rfc2231_or_plain_param(&params, "filename");
+    (disp, filename)
+}
+
+fn parse_header_params(parts: &[&str]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for param in parts {
         if let Some((k, v)) = param.split_once('=') {
             let key = k.trim().to_ascii_lowercase();
-            let v = v.trim().trim_matches('"');
-            match key.as_str() {
-                "filename*" => filename = Some(decode_rfc2231(v)),
-                "filename" if filename.is_none() => filename = Some(decode_rfc2047(v)),
-                _ => {}
-            }
+            let val = unquote_param_value(v.trim());
+            out.push((key, val));
         }
     }
-    (disp, filename)
+    out
+}
+
+fn unquote_param_value(v: &str) -> String {
+    if let Some(inner) = v.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let mut out = String::with_capacity(inner.len());
+        let mut escaped = false;
+        for ch in inner.chars() {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else {
+                out.push(ch);
+            }
+        }
+        return out;
+    }
+    v.to_owned()
+}
+
+/// 按 RFC 2231 优先级提取参数值：`<name>*` → 续行 `<name>*0*`/`<name>*1*`/`<name>*0` → 普通 `<name>`。
+fn extract_rfc2231_or_plain_param(params: &[(String, String)], base: &str) -> Option<String> {
+    let star_key = format!("{base}*");
+    if let Some((_, val)) = params.iter().find(|(k, _)| k == &star_key) {
+        return Some(decode_rfc2231(val));
+    }
+
+    // 收集 RFC 2231 续行分段，如 `filename*0*=UTF-8''%E5%8F%91; filename*1*=%E7%A5%A8.pdf`。
+    let prefix = format!("{base}*");
+    let mut segments: Vec<(usize, bool, &str)> = Vec::new();
+    for (k, v) in params {
+        let Some(rest) = k.strip_prefix(&prefix) else {
+            continue;
+        };
+        if rest.is_empty() {
+            continue;
+        }
+        let (num_str, encoded) = match rest.strip_suffix('*') {
+            Some(n) => (n, true),
+            None => (rest, false),
+        };
+        if let Ok(idx) = num_str.parse::<usize>() {
+            segments.push((idx, encoded, v.as_str()));
+        }
+    }
+    if !segments.is_empty() {
+        segments.sort_by_key(|(idx, _, _)| *idx);
+        let any_encoded = segments.iter().any(|(_, enc, _)| *enc);
+        if any_encoded {
+            let mut charset: Option<String> = None;
+            let mut raw_bytes: Vec<u8> = Vec::new();
+            for (pos, (_, encoded, val)) in segments.into_iter().enumerate() {
+                if pos == 0
+                    && encoded
+                    && let Some((cs, rest)) = val.split_once('\'')
+                    && let Some((_, tail)) = rest.split_once('\'')
+                {
+                    charset = Some(cs.to_owned());
+                    raw_bytes.extend_from_slice(&percent_decode(tail.as_bytes()));
+                    continue;
+                }
+                if encoded {
+                    raw_bytes.extend_from_slice(&percent_decode(val.as_bytes()));
+                } else {
+                    raw_bytes.extend_from_slice(val.as_bytes());
+                }
+            }
+            return Some(decode_charset(&raw_bytes, charset.as_deref()));
+        }
+        let joined: String = segments.into_iter().map(|(_, _, v)| v).collect();
+        return Some(decode_rfc2047(&joined));
+    }
+
+    params
+        .iter()
+        .find(|(k, _)| k == base)
+        .map(|(_, v)| decode_rfc2047(v))
 }
 
 /// 解码 RFC 2231 参数值，如 `UTF-8''%E5%8F%91%E7%A5%A8.pdf`。
@@ -690,6 +835,25 @@ fn split_multipart<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
             end -= 1;
         }
         if start <= end {
+            parts.push(&body[start..end]);
+        }
+    }
+
+    // 畸形邮件缺少结束边界 `--boundary--` 时，保留最后一条普通边界之后的剩余内容，避免丢掉正文或附件。
+    if let Some(&(_, mut start, is_end)) = positions.last()
+        && !is_end
+    {
+        while start < body.len() && body[start] != b'\n' {
+            start += 1;
+        }
+        if start < body.len() && body[start] == b'\n' {
+            start += 1;
+        }
+        let mut end = body.len();
+        while end > start && matches!(body[end - 1], b'\r' | b'\n') {
+            end -= 1;
+        }
+        if start < end {
             parts.push(&body[start..end]);
         }
     }
@@ -888,5 +1052,89 @@ mod tests {
         assert_eq!(body.attachments[0].content_id.as_deref(), Some("logo@test"));
         assert_eq!(parts.len(), 1);
         assert_eq!(parts[0].data, b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn handles_missing_closing_boundary_rfc2231_continuations_and_split_multibyte_rfc2047() {
+        // 1. 相邻 UTF-8 编码词把一个 3 字节汉字“中”(E4 B8 AD) 拆开在两个编码词中，合并字节解码不应乱码。
+        let split_utf8 = format!(
+            "=?UTF-8?B?{}?= =?UTF-8?B?{}?=",
+            STANDARD.encode([0xE4u8, 0xB8]),
+            STANDARD.encode([0xADu8, 0xE6, 0x96, 0x87])
+        );
+        assert_eq!(decode_rfc2047(&split_utf8), "中文");
+
+        // 2. 缺结束边界的 multipart 仍保留最后一段，且解析 RFC 2231 续行 filename*0* / filename*1*，以及 Reply-To/In-Reply-To/References/Auth。
+        let raw = b"From: alice@example.com\r\n\
+            Reply-To: support@example.com\r\n\
+            In-Reply-To: <parent-1@example.com>\r\n\
+            References: <root@example.com> <parent-1@example.com>\r\n\
+            Authentication-Results: mx.local; dmarc=pass header.from=example.com\r\n\
+            Subject: Test\r\n\
+            Content-Type: multipart/mixed; boundary=\"cut\"\r\n\
+            \r\n\
+            --cut\r\n\
+            Content-Type: text/plain; charset=utf-8\r\n\
+            \r\n\
+            First part\r\n\
+            --cut\r\n\
+            Content-Type: application/pdf\r\n\
+            Content-Disposition: attachment; filename*0*=UTF-8''%E5%AD%A3%E5%BA%A6; filename*1*=%E6%8A%A5%E5%91%8A.pdf\r\n\
+            Content-Transfer-Encoding: base64\r\n\
+            \r\n\
+            JVBERi0xLjQK\r\n";
+
+        let (headers, body, parts, _) = parse_message_full(raw);
+        assert_eq!(headers.reply_to.len(), 1);
+        assert_eq!(headers.reply_to[0].email, "support@example.com");
+        assert_eq!(headers.in_reply_to.as_deref(), Some("parent-1@example.com"));
+        assert!(
+            headers
+                .references
+                .as_deref()
+                .unwrap()
+                .contains("<root@example.com>")
+        );
+        assert_eq!(headers.auth_results.len(), 1);
+        assert_eq!(body.text.as_deref(), Some("First part"));
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].filename, "季度报告.pdf");
+        assert_eq!(parts[0].data, b"%PDF-1.4\n");
+    }
+
+    #[test]
+    fn fuzz_malformed_mime_bytes_never_panics_or_hangs() {
+        let fragments: &[&[u8]] = &[
+            b"From: ",
+            b"Subject: =?UTF-8?B?==?=",
+            b"=?GBK?Q?=A1?=",
+            b"Content-Type: multipart/mixed; boundary=\"b\"\r\n",
+            b"Content-Disposition: attachment; filename*0*=UTF-8''%ZZ; filename*1=x\r\n",
+            b"\r\n--b\r\n",
+            b"--b--\r\n",
+            b"Content-Transfer-Encoding: quoted-printable\r\n\r\n=E4=\r\n=B8",
+            b"Content-Transfer-Encoding: base64\r\n\r\n@@@===",
+            b"\xFF\xFE\x80\x00\xC0\xAF",
+            b"<style>body{</style><p>a < b",
+            b"Date: invalid (comment (nested))\r\n",
+        ];
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        let start = std::time::Instant::now();
+        for case in 0..1000 {
+            let count = (case % 24) + 1;
+            let mut raw = Vec::with_capacity(count * 32);
+            for _ in 0..count {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                raw.extend_from_slice(fragments[(seed as usize) % fragments.len()]);
+            }
+            let _ = parse_message_full(&raw);
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "1000 组畸形 MIME 解析耗时过长：{:?}",
+            start.elapsed()
+        );
     }
 }

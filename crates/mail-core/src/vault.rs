@@ -12,9 +12,10 @@
 //! 每次写盘生成全新的 32 字节主密钥与 12 字节 nonce，并通过临时文件 + 原子重命名落盘。
 
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result, anyhow};
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
@@ -33,6 +34,12 @@ const MODE_FILE_KEY: u8 = 2;
 const KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 12;
 
+/// 进程内串行化所有 vault 读写操作，再配合磁盘排他文件锁防止多写入方交错覆盖。
+fn process_vault_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
 /// 账户的敏感凭据（密码 / 授权码，或 M5 的 OAuth2 token）。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Credential {
@@ -43,6 +50,9 @@ pub enum Credential {
         provider: OAuthProvider,
         #[serde(default)]
         client_id: String,
+        /// 可选的 OAuth2 Client Secret（随令牌加密持久化，避免开机自启缺少环境变量导致刷新失败）。
+        #[serde(default)]
+        client_secret: Option<String>,
         access_token: String,
         refresh_token: String,
         expires_at: Option<i64>,
@@ -54,10 +64,14 @@ impl Drop for Credential {
         match self {
             Credential::Password { secret } => secret.zeroize(),
             Credential::OAuth2 {
+                client_secret,
                 access_token,
                 refresh_token,
                 ..
             } => {
+                if let Some(s) = client_secret {
+                    s.zeroize();
+                }
                 access_token.zeroize();
                 refresh_token.zeroize();
             }
@@ -80,19 +94,8 @@ impl Vault {
     /// 打开凭据文件；文件不存在时以空仓库启动（首次写入时再创建文件）。
     pub fn open(path: impl AsRef<Path>) -> Result<Vault> {
         let path = path.as_ref().to_path_buf();
-        if !path.exists() {
-            return Ok(Vault {
-                path,
-                credentials: HashMap::new(),
-            });
-        }
-        let raw =
-            fs::read(&path).with_context(|| format!("读取凭据文件失败：{}", path.display()))?;
-        let payload = decrypt_vault(&raw, &path)?;
-        Ok(Vault {
-            path,
-            credentials: payload.credentials,
-        })
+        let credentials = with_vault_lock(&path, || read_disk_credentials(&path))?;
+        Ok(Vault { path, credentials })
     }
 
     /// 内存模式凭据仓库（仅用于演示或测试，不写盘）。
@@ -103,6 +106,16 @@ impl Vault {
         }
     }
 
+    /// 从磁盘重新加载最新凭据（用于读取后台同步线程刷新的令牌）。
+    pub fn reload(&mut self) -> Result<()> {
+        if self.path.as_os_str().is_empty() {
+            return Ok(());
+        }
+        let path = self.path.clone();
+        self.credentials = with_vault_lock(&path, || read_disk_credentials(&path))?;
+        Ok(())
+    }
+
     pub fn get(&self, account_id: AccountId) -> Option<&Credential> {
         self.credentials.get(&account_id)
     }
@@ -111,37 +124,98 @@ impl Vault {
         self.credentials.contains_key(&account_id)
     }
 
-    /// 写入或更新某账户的凭据并加密落盘。
+    /// 在排他锁保护下执行「读取磁盘最新内容 → 合并更新 → 加密落盘」，避免旧副本覆盖其他线程刚刷新的令牌。
     pub fn set(&mut self, account_id: AccountId, credential: Credential) -> Result<()> {
-        self.credentials.insert(account_id, credential);
-        self.save()
-    }
-
-    /// 删除某账户的凭据并更新磁盘文件。
-    pub fn remove(&mut self, account_id: AccountId) -> Result<()> {
-        if self.credentials.remove(&account_id).is_some() {
-            self.save()?;
+        if self.path.as_os_str().is_empty() {
+            self.credentials.insert(account_id, credential);
+            return Ok(());
         }
+        let path = self.path.clone();
+        let updated = with_vault_lock(&path, || {
+            let mut latest = read_disk_credentials(&path)?;
+            latest.insert(account_id, credential);
+            write_disk_credentials(&path, &latest)?;
+            Ok(latest)
+        })?;
+        self.credentials = updated;
         Ok(())
     }
 
-    fn save(&self) -> Result<()> {
+    /// 在排他锁保护下删除某账户的凭据并更新磁盘文件。
+    pub fn remove(&mut self, account_id: AccountId) -> Result<()> {
         if self.path.as_os_str().is_empty() {
+            self.credentials.remove(&account_id);
             return Ok(());
         }
-        if let Some(parent) = self.path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("创建凭据目录失败：{}", parent.display()))?;
-        }
-        let payload = VaultPayload {
-            credentials: self.credentials.clone(),
-        };
-        let encoded = encrypt_vault(&payload, &self.path)?;
-        atomic_write(&self.path, &encoded)
-            .with_context(|| format!("写入凭据文件失败：{}", self.path.display()))
+        let path = self.path.clone();
+        let updated = with_vault_lock(&path, || {
+            let mut latest = read_disk_credentials(&path)?;
+            if latest.remove(&account_id).is_some() {
+                write_disk_credentials(&path, &latest)?;
+            }
+            Ok(latest)
+        })?;
+        self.credentials = updated;
+        Ok(())
     }
+}
+
+fn with_vault_lock<T>(path: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let _guard = process_vault_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if path.as_os_str().is_empty() {
+        return f();
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("创建凭据目录失败：{}", parent.display()))?;
+    }
+    let lock_path = lock_file_path(path);
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("打开凭据锁文件失败：{}", lock_path.display()))?;
+    lock_file
+        .lock()
+        .with_context(|| format!("获取凭据排他锁失败：{}", lock_path.display()))?;
+    let res = f();
+    let _ = lock_file.unlock();
+    res
+}
+
+fn lock_file_path(vault_path: &Path) -> PathBuf {
+    let mut os = vault_path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+fn read_disk_credentials(path: &Path) -> Result<HashMap<AccountId, Credential>> {
+    if !path.exists() {
+        return Ok(HashMap::new());
+    }
+    let raw = fs::read(path).with_context(|| format!("读取凭据文件失败：{}", path.display()))?;
+    let payload = decrypt_vault(&raw, path)?;
+    Ok(payload.credentials)
+}
+
+fn write_disk_credentials(path: &Path, credentials: &HashMap<AccountId, Credential>) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("创建凭据目录失败：{}", parent.display()))?;
+    }
+    let payload = VaultPayload {
+        credentials: credentials.clone(),
+    };
+    let encoded = encrypt_vault(&payload, path)?;
+    atomic_write(path, &encoded).with_context(|| format!("写入凭据文件失败：{}", path.display()))
 }
 
 fn encrypt_vault(payload: &VaultPayload, vault_path: &Path) -> Result<Vec<u8>> {
@@ -229,7 +303,16 @@ fn decrypt_vault(raw: &[u8], vault_path: &Path) -> Result<VaultPayload> {
 }
 
 fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("bin.tmp");
+    let mut rand_bytes = [0u8; 8];
+    let rng = SystemRandom::new();
+    let _ = rng.fill(&mut rand_bytes);
+    let mut suffix = String::with_capacity(16);
+    for b in rand_bytes {
+        suffix.push_str(&format!("{b:02x}"));
+    }
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".{suffix}.tmp"));
+    let tmp = PathBuf::from(tmp_os);
     {
         let mut file = fs::File::create(&tmp)?;
         file.write_all(data)?;
@@ -406,6 +489,7 @@ mod tests {
                 Credential::OAuth2 {
                     provider: OAuthProvider::Google,
                     client_id: String::new(),
+                    client_secret: Some("client-sec".into()),
                     access_token: "ya29.access".into(),
                     refresh_token: "1//refresh".into(),
                     expires_at: Some(1_800_000_000),
@@ -471,5 +555,50 @@ mod tests {
         vault.remove(1).unwrap();
         let reopened = Vault::open(&path).unwrap();
         assert!(!reopened.has(1));
+    }
+
+    #[test]
+    fn vault_concurrent_writers_merge_without_data_loss_or_temp_leaks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.bin");
+        let handles: Vec<_> = (1i64..=8)
+            .map(|id| {
+                let p = path.clone();
+                std::thread::spawn(move || {
+                    // 故意先各自打开旧副本，模拟界面线程 + 同步线程 + 发信线程并发写入。
+                    let mut v = Vault::open(&p).unwrap();
+                    v.set(
+                        id,
+                        Credential::Password {
+                            secret: format!("secret-{id}"),
+                        },
+                    )
+                    .unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let reopened = Vault::open(&path).unwrap();
+        for id in 1i64..=8 {
+            assert_eq!(
+                reopened.get(id),
+                Some(&Credential::Password {
+                    secret: format!("secret-{id}"),
+                }),
+                "并发写入不应丢失账户 {id} 的凭据"
+            );
+        }
+        // 不应残留任何 .tmp 临时文件。
+        let leftover_tmp: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftover_tmp.is_empty(),
+            "不应残留临时文件：{leftover_tmp:?}"
+        );
     }
 }
