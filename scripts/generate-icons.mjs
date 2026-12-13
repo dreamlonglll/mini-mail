@@ -1,19 +1,19 @@
 #!/usr/bin/env node
-// 生成 mini-mail 应用品牌图标：
-//   - resources/icon.png  (512x512 RGBA PNG，给 macOS .icns 与 Linux .deb 桌面图标用)
-//   - resources/icon.ico  (16/32/48/64/128/256 多尺寸 PNG-in-ICO，给 Windows exe 资源与 NSIS 安装器用)
+// 从主品牌图标 resources/icon.png 生成 Windows 多尺寸图标 resources/icon.ico：
+//   - 输入：resources/icon.png  (512x512 8-bit RGBA PNG，同步供 macOS .icns 与 Linux .deb 桌面图标用)
+//   - 输出：resources/icon.ico  (16/32/48/64/128/256 多尺寸 PNG-in-ICO，供 Windows exe 资源、NSIS 安装器与运行时托盘/窗口图标共用)
 //
-// 像素公式与 crates/mini-mail/src/icon.rs 保持一致（蓝底圆角方块 + 白色信封 + 蓝线 V 字封口），
-// 采用 4x4 超采样抗锯齿，让大尺寸 PNG/ICO 与小尺寸任务栏图标都清晰锐利。
+// 纯 Node.js 零外部依赖实现：使用全代数 IEEE-754 预乘 Alpha Catmull-Rom 双三次降采样与小尺寸轻度锐化，
+// 不依赖任何可能随平台 libm 波动的超越函数，保证 Windows / macOS / Linux 下输出逐字节一致。
 //
 // 用法：
-//   node scripts/generate-icons.mjs          # 生成/覆盖 resources/icon.png 与 resources/icon.ico
-//   node scripts/generate-icons.mjs --check  # CI 校验：检查磁盘文件与生成结果逐字节一致
+//   node scripts/generate-icons.mjs          # 从 resources/icon.png 生成/覆盖 resources/icon.ico
+//   node scripts/generate-icons.mjs --check  # CI 校验：检查 resources/icon.png 规格与 resources/icon.ico 逐字节一致
 
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { deflateSync } from 'node:zlib';
+import { deflateSync, inflateSync } from 'node:zlib';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -21,95 +21,310 @@ const OUT_DIR = path.join(ROOT, 'resources');
 const PNG_PATH = path.join(OUT_DIR, 'icon.png');
 const ICO_PATH = path.join(OUT_DIR, 'icon.ico');
 
-const BLUE = [37, 99, 235, 255];
-const WHITE = [255, 255, 255, 255];
+const MASTER_SIZE = 512;
+const ICO_SIZES = [16, 32, 48, 64, 128, 256];
+const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 
-function inRoundedSquare(x, y, s, r) {
-  const cx = Math.max(r, Math.min(s - r, x));
-  const cy = Math.max(r, Math.min(s - r, y));
-  const dx = x - cx;
-  const dy = y - cy;
-  return dx * dx + dy * dy <= r * r;
+// ── 极简 PNG 解码器（支持 8-bit RGBA、全部 5 种滤波类型、非交错） ──
+
+function paethPredictor(a, b, c) {
+  const p = a + b - c;
+  const pa = Math.abs(p - a);
+  const pb = Math.abs(p - b);
+  const pc = Math.abs(p - c);
+  if (pa <= pb && pa <= pc) return a;
+  if (pb <= pc) return b;
+  return c;
 }
 
-function distanceToSegment(px, py, ax, ay, bx, by) {
-  const abx = bx - ax;
-  const aby = by - ay;
-  const lenSq = abx * abx + aby * aby;
-  const t = Math.max(0, Math.min(1, ((px - ax) * abx + (py - ay) * aby) / lenSq));
-  const qx = ax + t * abx;
-  const qy = ay + t * aby;
-  return Math.hypot(px - qx, py - qy);
-}
-
-function samplePixel(x, y, s) {
-  if (!inRoundedSquare(x, y, s, 0.22 * s)) {
-    return [0, 0, 0, 0];
+function decodePngRgba(buf) {
+  if (buf.length < 33 || !buf.subarray(0, 8).equals(PNG_SIGNATURE)) {
+    throw new Error('无效的 PNG 文件头');
   }
-  const left = 0.2 * s;
-  const top = 0.3 * s;
-  const right = 0.8 * s;
-  const bottom = 0.7 * s;
-  if (x < left || x > right || y < top || y > bottom) {
-    return BLUE;
-  }
-  const tipX = 0.5 * s;
-  const tipY = 0.54 * s;
-  const width = 0.05 * s;
-  if (
-    distanceToSegment(x, y, left, top, tipX, tipY) < width ||
-    distanceToSegment(x, y, right, top, tipX, tipY) < width
-  ) {
-    return BLUE;
-  }
-  return WHITE;
-}
 
-function renderRgba(size) {
-  const samples = 4;
-  const invSamples = 1 / samples;
-  const total = samples * samples;
-  const out = Buffer.alloc(size * size * 4);
-  let offset = 0;
+  let offset = 8;
+  let width = 0;
+  let height = 0;
+  let sawIhdr = false;
+  let sawIend = false;
+  const idatChunks = [];
 
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      let rSum = 0;
-      let gSum = 0;
-      let bSum = 0;
-      let aSum = 0;
-      for (let sy = 0; sy < samples; sy++) {
-        const py = y + (sy + 0.5) * invSamples;
-        for (let sx = 0; sx < samples; sx++) {
-          const px = x + (sx + 0.5) * invSamples;
-          const [r, g, b, a] = samplePixel(px, py, size);
-          // 预乘 alpha 混合，避免透明边缘出现黑边
-          const af = a / 255;
-          rSum += r * af;
-          gSum += g * af;
-          bSum += b * af;
-          aSum += a;
-        }
+  while (offset + 12 <= buf.length) {
+    const length = buf.readUInt32BE(offset);
+    const type = buf.subarray(offset + 4, offset + 8).toString('ascii');
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + length;
+    if (dataEnd + 4 > buf.length) {
+      throw new Error(`PNG chunk ${type} 长度越界`);
+    }
+    const data = buf.subarray(dataStart, dataEnd);
+    const expectedCrc = buf.readUInt32BE(dataEnd);
+    const actualCrc = crc32(buf.subarray(offset + 4, dataEnd));
+    if (expectedCrc !== actualCrc) {
+      throw new Error(`PNG chunk ${type} CRC 校验失败`);
+    }
+
+    if (type === 'IHDR') {
+      if (length !== 13) throw new Error('IHDR 长度无效');
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      const bitDepth = data[8];
+      const colorType = data[9];
+      const compression = data[10];
+      const filter = data[11];
+      const interlace = data[12];
+      if (
+        bitDepth !== 8 ||
+        colorType !== 6 ||
+        compression !== 0 ||
+        filter !== 0 ||
+        interlace !== 0
+      ) {
+        throw new Error(
+          `仅支持 8-bit 非交错 RGBA PNG（实际 bitDepth=${bitDepth}, colorType=${colorType}, interlace=${interlace}）`,
+        );
       }
-      const alpha = Math.round(aSum / total);
-      if (alpha === 0) {
-        out[offset++] = 0;
-        out[offset++] = 0;
-        out[offset++] = 0;
-        out[offset++] = 0;
+      sawIhdr = true;
+    } else if (type === 'IDAT') {
+      idatChunks.push(data);
+    } else if (type === 'IEND') {
+      sawIend = true;
+      break;
+    }
+
+    offset = dataEnd + 4;
+  }
+
+  if (!sawIhdr || !sawIend || idatChunks.length === 0) {
+    throw new Error('PNG 缺少必要块（IHDR / IDAT / IEND）');
+  }
+
+  const raw = inflateSync(Buffer.concat(idatChunks));
+  const bpp = 4;
+  const stride = width * bpp;
+  if (raw.length !== (stride + 1) * height) {
+    throw new Error(`PNG 解压像素长度不匹配（期望 ${(stride + 1) * height}，实际 ${raw.length}）`);
+  }
+
+  const rgba = new Uint8Array(width * height * bpp);
+  for (let y = 0; y < height; y++) {
+    const filterType = raw[y * (stride + 1)];
+    const srcRow = y * (stride + 1) + 1;
+    const dstRow = y * stride;
+    const prevRow = (y - 1) * stride;
+
+    for (let x = 0; x < stride; x++) {
+      const xByte = raw[srcRow + x];
+      const a = x >= bpp ? rgba[dstRow + x - bpp] : 0;
+      const b = y > 0 ? rgba[prevRow + x] : 0;
+      const c = y > 0 && x >= bpp ? rgba[prevRow + x - bpp] : 0;
+
+      let recon;
+      switch (filterType) {
+        case 0:
+          recon = xByte;
+          break;
+        case 1:
+          recon = (xByte + a) & 0xff;
+          break;
+        case 2:
+          recon = (xByte + b) & 0xff;
+          break;
+        case 3:
+          recon = (xByte + ((a + b) >>> 1)) & 0xff;
+          break;
+        case 4:
+          recon = (xByte + paethPredictor(a, b, c)) & 0xff;
+          break;
+        default:
+          throw new Error(`未知的 PNG 滤波类型: ${filterType}`);
+      }
+      rgba[dstRow + x] = recon;
+    }
+  }
+
+  return { width, height, rgba };
+}
+
+// ── 确定性高质量降采样（预乘 Alpha Catmull-Rom 双三次 + 小尺寸轻度锐化） ──
+
+function catmullRomWeight(x) {
+  const ax = x < 0 ? -x : x;
+  if (ax < 1) {
+    return (1.5 * ax - 2.5) * ax * ax + 1.0;
+  }
+  if (ax < 2) {
+    return ((-0.5 * ax + 2.5) * ax - 4.0) * ax + 2.0;
+  }
+  return 0.0;
+}
+
+function clampByte(v) {
+  if (v <= 0) return 0;
+  if (v >= 255) return 255;
+  return Math.round(v);
+}
+
+function downsampleRgba(srcRgba, srcSize, dstSize) {
+  // 1. 转预乘浮点（R, G, B 范围 [0, 255*a]，A 范围 [0, 1]）
+  const premul = new Float64Array(srcSize * srcSize * 4);
+  for (let i = 0; i < srcSize * srcSize; i++) {
+    const o = i * 4;
+    const a = srcRgba[o + 3] / 255.0;
+    premul[o] = srcRgba[o] * a;
+    premul[o + 1] = srcRgba[o + 1] * a;
+    premul[o + 2] = srcRgba[o + 2] * a;
+    premul[o + 3] = a;
+  }
+
+  const scale = srcSize / dstSize;
+  const support = 2.0 * scale;
+
+  // 预计算一维采样权重表（横向与纵向完全相同）
+  const taps = new Array(dstSize);
+  for (let d = 0; d < dstSize; d++) {
+    const center = (d + 0.5) * scale - 0.5;
+    const start = Math.max(0, Math.floor(center - support));
+    const end = Math.min(srcSize - 1, Math.ceil(center + support));
+    const indices = [];
+    const weights = [];
+    let wSum = 0.0;
+    for (let s = start; s <= end; s++) {
+      const w = catmullRomWeight((s - center) / scale);
+      if (w !== 0.0) {
+        indices.push(s);
+        weights.push(w);
+        wSum += w;
+      }
+    }
+    const invSum = 1.0 / wSum;
+    for (let k = 0; k < weights.length; k++) {
+      weights[k] *= invSum;
+    }
+    taps[d] = { indices, weights };
+  }
+
+  // 2. 横向降采样：srcSize x srcSize -> dstSize x srcSize
+  const horiz = new Float64Array(dstSize * srcSize * 4);
+  for (let y = 0; y < srcSize; y++) {
+    const srcRow = y * srcSize;
+    const dstRow = y * dstSize;
+    for (let dx = 0; dx < dstSize; dx++) {
+      const { indices, weights } = taps[dx];
+      let r = 0.0;
+      let g = 0.0;
+      let b = 0.0;
+      let a = 0.0;
+      for (let k = 0; k < indices.length; k++) {
+        const so = (srcRow + indices[k]) * 4;
+        const w = weights[k];
+        r += premul[so] * w;
+        g += premul[so + 1] * w;
+        b += premul[so + 2] * w;
+        a += premul[so + 3] * w;
+      }
+      const doff = (dstRow + dx) * 4;
+      const ca = a < 0.0 ? 0.0 : a > 1.0 ? 1.0 : a;
+      const maxRgb = 255.0 * ca;
+      horiz[doff] = r < 0.0 ? 0.0 : r > maxRgb ? maxRgb : r;
+      horiz[doff + 1] = g < 0.0 ? 0.0 : g > maxRgb ? maxRgb : g;
+      horiz[doff + 2] = b < 0.0 ? 0.0 : b > maxRgb ? maxRgb : b;
+      horiz[doff + 3] = ca;
+    }
+  }
+
+  // 3. 纵向降采样并反预乘：dstSize x srcSize -> dstSize x dstSize
+  const out = Buffer.alloc(dstSize * dstSize * 4);
+  for (let dy = 0; dy < dstSize; dy++) {
+    const { indices, weights } = taps[dy];
+    const outRow = dy * dstSize;
+    for (let x = 0; x < dstSize; x++) {
+      let r = 0.0;
+      let g = 0.0;
+      let b = 0.0;
+      let a = 0.0;
+      for (let k = 0; k < indices.length; k++) {
+        const ho = (indices[k] * dstSize + x) * 4;
+        const w = weights[k];
+        r += horiz[ho] * w;
+        g += horiz[ho + 1] * w;
+        b += horiz[ho + 2] * w;
+        a += horiz[ho + 3] * w;
+      }
+      const oo = (outRow + x) * 4;
+      const ca = a < 0.0 ? 0.0 : a > 1.0 ? 1.0 : a;
+      const alphaByte = clampByte(ca * 255.0);
+      if (alphaByte === 0) {
+        out[oo] = 0;
+        out[oo + 1] = 0;
+        out[oo + 2] = 0;
+        out[oo + 3] = 0;
       } else {
-        const alphaSumNorm = aSum / 255;
-        out[offset++] = Math.min(255, Math.round(rSum / alphaSumNorm));
-        out[offset++] = Math.min(255, Math.round(gSum / alphaSumNorm));
-        out[offset++] = Math.min(255, Math.round(bSum / alphaSumNorm));
-        out[offset++] = alpha;
+        out[oo] = clampByte(r / ca);
+        out[oo + 1] = clampByte(g / ca);
+        out[oo + 2] = clampByte(b / ca);
+        out[oo + 3] = alphaByte;
+      }
+    }
+  }
+
+  return out;
+}
+
+// 小尺寸（<=64）仅对不透明内部区域做轻度 3x3 锐化，保持信封与纸飞机边缘清晰且不在透明圆角边产生白边
+function sharpenSmallIcon(rgba, size, amount) {
+  if (amount <= 0) return rgba;
+  const out = Buffer.from(rgba);
+  for (let y = 0; y < size; y++) {
+    const ym = y > 0 ? y - 1 : 0;
+    const yp = y + 1 < size ? y + 1 : size - 1;
+    for (let x = 0; x < size; x++) {
+      const o = (y * size + x) * 4;
+      const alpha = rgba[o + 3];
+      if (alpha <= 200) continue;
+      const interior = (alpha - 200) / 55.0;
+      const gain = amount * interior;
+      const xm = x > 0 ? x - 1 : 0;
+      const xp = x + 1 < size ? x + 1 : size - 1;
+
+      const o00 = (ym * size + xm) * 4;
+      const o01 = (ym * size + x) * 4;
+      const o02 = (ym * size + xp) * 4;
+      const o10 = (y * size + xm) * 4;
+      const o12 = (y * size + xp) * 4;
+      const o20 = (yp * size + xm) * 4;
+      const o21 = (yp * size + x) * 4;
+      const o22 = (yp * size + xp) * 4;
+
+      for (let c = 0; c < 3; c++) {
+        const orig = rgba[o + c];
+        const blur =
+          (rgba[o00 + c] +
+            2 * rgba[o01 + c] +
+            rgba[o02 + c] +
+            2 * rgba[o10 + c] +
+            4 * orig +
+            2 * rgba[o12 + c] +
+            rgba[o20 + c] +
+            2 * rgba[o21 + c] +
+            rgba[o22 + c]) /
+          16.0;
+        out[o + c] = clampByte(orig + gain * (orig - blur));
       }
     }
   }
   return out;
 }
 
-// ── 极简确定性 PNG 编码器（无外部依赖，zlib 级别固定以保证输出字节稳定） ──
+function sharpenAmountForSize(size) {
+  if (size <= 16) return 0.55;
+  if (size <= 32) return 0.45;
+  if (size <= 48) return 0.35;
+  if (size <= 64) return 0.25;
+  return 0.0;
+}
+
+// ── 极简确定性 PNG 编码器（Paeth 滤波 + 固定 zlib 级别 9，体积紧凑且字节稳定） ──
 
 const CRC_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -142,12 +357,21 @@ function pngChunk(type, data) {
 }
 
 function encodePng(width, height, rgba) {
-  const stride = width * 4;
+  const bpp = 4;
+  const stride = width * bpp;
   const raw = Buffer.alloc((stride + 1) * height);
   for (let y = 0; y < height; y++) {
     const rowStart = y * (stride + 1);
-    raw[rowStart] = 0; // Filter type 0 (None)
-    rgba.copy(raw, rowStart + 1, y * stride, (y + 1) * stride);
+    const srcRow = y * stride;
+    const prevRow = (y - 1) * stride;
+    raw[rowStart] = 4; // Filter type 4 (Paeth)
+    for (let x = 0; x < stride; x++) {
+      const cur = rgba[srcRow + x];
+      const a = x >= bpp ? rgba[srcRow + x - bpp] : 0;
+      const b = y > 0 ? rgba[prevRow + x] : 0;
+      const c = y > 0 && x >= bpp ? rgba[prevRow + x - bpp] : 0;
+      raw[rowStart + 1 + x] = (cur - paethPredictor(a, b, c)) & 0xff;
+    }
   }
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(width, 0);
@@ -160,7 +384,7 @@ function encodePng(width, height, rgba) {
 
   const idat = deflateSync(raw, { level: 9 });
   return Buffer.concat([
-    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    PNG_SIGNATURE,
     pngChunk('IHDR', ihdr),
     pngChunk('IDAT', idat),
     pngChunk('IEND', Buffer.alloc(0)),
@@ -192,38 +416,60 @@ function encodeIco(entries) {
   return Buffer.concat([header, ...dirEntries, ...entries.map((e) => e.png)]);
 }
 
+// ── 主流程 ──
+
 const checkMode = process.argv.includes('--check');
-const png512 = encodePng(512, 512, renderRgba(512));
-const icoSizes = [16, 32, 48, 64, 128, 256];
+
+let masterPngBuf;
+try {
+  masterPngBuf = readFileSync(PNG_PATH);
+} catch {
+  console.error('缺少主图标文件：resources/icon.png');
+  process.exit(1);
+}
+
+let master;
+try {
+  master = decodePngRgba(masterPngBuf);
+} catch (err) {
+  console.error(`解析 resources/icon.png 失败：${err.message}`);
+  process.exit(1);
+}
+
+if (master.width !== MASTER_SIZE || master.height !== MASTER_SIZE) {
+  console.error(
+    `resources/icon.png 尺寸必须为 ${MASTER_SIZE}x${MASTER_SIZE}（实际 ${master.width}x${master.height}）`,
+  );
+  process.exit(1);
+}
+
 const icoBuf = encodeIco(
-  icoSizes.map((size) => ({ size, png: encodePng(size, size, renderRgba(size)) })),
+  ICO_SIZES.map((size) => {
+    const resized = downsampleRgba(master.rgba, MASTER_SIZE, size);
+    const sharpened = sharpenSmallIcon(resized, size, sharpenAmountForSize(size));
+    return { size, png: encodePng(size, size, sharpened) };
+  }),
 );
 
 if (checkMode) {
-  const mismatches = [];
-  for (const [label, filePath, expected] of [
-    ['resources/icon.png', PNG_PATH, png512],
-    ['resources/icon.ico', ICO_PATH, icoBuf],
-  ]) {
-    let actual;
-    try {
-      actual = readFileSync(filePath);
-    } catch {
-      mismatches.push(`${label} 缺失`);
-      continue;
-    }
-    if (!actual.equals(expected)) {
-      mismatches.push(`${label} 与脚本生成结果不一致`);
-    }
-  }
-  if (mismatches.length > 0) {
-    console.error(`图标校验失败：\n- ${mismatches.join('\n- ')}\n请运行: node scripts/generate-icons.mjs`);
+  let actual;
+  try {
+    actual = readFileSync(ICO_PATH);
+  } catch {
+    console.error('图标校验失败：\n- resources/icon.ico 缺失\n请运行: node scripts/generate-icons.mjs');
     process.exit(1);
   }
-  console.log('图标资源校验通过（resources/icon.png, resources/icon.ico）');
+  if (!actual.equals(icoBuf)) {
+    console.error(
+      '图标校验失败：\n- resources/icon.ico 与 resources/icon.png 生成结果不一致\n请运行: node scripts/generate-icons.mjs',
+    );
+    process.exit(1);
+  }
+  console.log('图标资源校验通过（resources/icon.png 512x512 RGBA, resources/icon.ico）');
 } else {
   mkdirSync(OUT_DIR, { recursive: true });
-  writeFileSync(PNG_PATH, png512);
   writeFileSync(ICO_PATH, icoBuf);
-  console.log(`已生成 resources/icon.png (${png512.length} bytes) 与 resources/icon.ico (${icoBuf.length} bytes)`);
+  console.log(
+    `已从 resources/icon.png (${masterPngBuf.length} bytes) 生成 resources/icon.ico (${icoBuf.length} bytes)`,
+  );
 }
