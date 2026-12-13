@@ -38,6 +38,9 @@ blockquote {
 const LAYOUT_VIEWPORT_HEIGHT: f32 = 900.0;
 /// 窄阅读区自动缩小的最小比例（低于该比例文字过小难以辨认）。
 const MIN_FIT_SCALE: f32 = 0.35;
+/// 用户手动正文缩放的上下限。
+pub const MIN_USER_ZOOM: f32 = 0.5;
+pub const MAX_USER_ZOOM: f32 = 2.5;
 /// 超过阅读区宽度多少逻辑像素以上才触发“缩小到适应宽度”。
 const OVERFLOW_TOLERANCE: f32 = 2.0;
 
@@ -65,6 +68,8 @@ pub struct HtmlView {
     doc_width: f32,
     /// 为适应窄阅读区而应用的缩小比例，范围 `[MIN_FIT_SCALE, 1.0]`。
     fit_scale: f32,
+    /// 用户主动设置的阅读缩放倍率，范围 `[MIN_USER_ZOOM, MAX_USER_ZOOM]`。
+    zoom: f32,
     /// 每个逻辑像素对应的物理像素数。
     scale: f32,
     /// 实际采用的配色（深色主题下按邮件内容判定）。
@@ -128,6 +133,7 @@ impl HtmlView {
             width,
             doc_width: width,
             fit_scale: 1.0,
+            zoom: 1.0,
             scale,
             scheme,
             color_scheme,
@@ -149,29 +155,37 @@ impl HtmlView {
         }
     }
 
-    /// 排版完成后检测文档自然宽度：若固定宽模板（如 600px 邮件表格）超出当前阅读区宽度，
+    /// 排版完成后检测文档自然宽度：若固定宽模板（如 600px 邮件表格）超出当前阅读区逻辑宽度，
     /// 按自然宽度重新排版并等比缩小渲染，既不截断右侧内容，也避免触发窄屏响应式的列折叠缺陷。
     fn settle_and_fit(&mut self) {
-        self.doc_width = self.width;
+        let target_logical = (self.width / self.zoom).max(120.0);
+        self.doc_width = target_logical;
         self.fit_scale = 1.0;
-        self.doc
-            .set_viewport(viewport(self.width, self.scale, self.color_scheme));
+        self.doc.set_viewport(viewport(
+            target_logical,
+            self.scale * self.zoom,
+            self.color_scheme,
+        ));
         self.settle();
 
         let natural_width = self.measure_doc_width();
-        if natural_width > self.width + OVERFLOW_TOLERANCE {
-            let max_doc = self.width / MIN_FIT_SCALE;
+        if natural_width > target_logical + OVERFLOW_TOLERANCE {
+            let max_doc = target_logical / MIN_FIT_SCALE;
             let target_doc = natural_width.min(max_doc);
-            let fit = (self.width / target_doc).clamp(MIN_FIT_SCALE, 1.0);
+            let fit = (target_logical / target_doc).clamp(MIN_FIT_SCALE, 1.0);
             self.doc_width = target_doc;
             self.fit_scale = fit;
             self.doc.set_viewport(viewport(
                 self.doc_width,
-                self.scale * self.fit_scale,
+                self.scale * self.zoom * self.fit_scale,
                 self.color_scheme,
             ));
             self.settle();
         }
+    }
+
+    fn effective_zoom(&self) -> f32 {
+        self.zoom * self.fit_scale
     }
 
     fn measure_doc_width(&self) -> f32 {
@@ -201,6 +215,24 @@ impl HtmlView {
         self.settle_and_fit();
     }
 
+    /// 改变用户阅读缩放倍率（`1.0` 为原始大小）。
+    pub fn set_zoom(&mut self, zoom: f32) {
+        let zoom = if zoom.is_finite() {
+            zoom.clamp(MIN_USER_ZOOM, MAX_USER_ZOOM)
+        } else {
+            1.0
+        };
+        if (zoom - self.zoom).abs() < 0.001 {
+            return;
+        }
+        self.zoom = zoom;
+        self.settle_and_fit();
+    }
+
+    pub fn zoom(&self) -> f32 {
+        self.zoom
+    }
+
     pub fn width(&self) -> f32 {
         self.width
     }
@@ -225,7 +257,7 @@ impl HtmlView {
             return 0.0;
         };
         let raw = root.final_layout().size.height.max(root.scroll_height());
-        (raw * self.fit_scale).max(1.0)
+        (raw * self.effective_zoom()).max(1.0)
     }
 
     /// 被拦截的远程资源数。
@@ -247,8 +279,9 @@ impl HtmlView {
     pub fn render(&mut self, top: f32, height: f32) -> Pixels {
         let width_px = physical(self.width, self.scale);
         let height_px = physical(height.max(1.0), self.scale);
-        let paint_scale = (self.scale * self.fit_scale) as f64;
-        let doc_top = (top.max(0.0) / self.fit_scale) as f64;
+        let eff = self.effective_zoom();
+        let paint_scale = (self.scale * eff) as f64;
+        let doc_top = (top.max(0.0) / eff) as f64;
 
         self.doc
             .set_viewport_scroll(blitz_dom::Point { x: 0.0, y: doc_top });
@@ -290,8 +323,9 @@ impl HtmlView {
 
     /// 内容坐标 `(x, y)`（展示坐标逻辑像素）处的链接目标与显示文字。
     pub fn link_hit_at(&self, x: f32, y: f32) -> Option<LinkHit> {
-        let doc_x = x / self.fit_scale;
-        let doc_y = y / self.fit_scale;
+        let eff = self.effective_zoom();
+        let doc_x = x / eff;
+        let doc_y = y / eff;
         // `hit` 取的是页面坐标（含滚动），与视口滚到哪里无关。
         let hit = self.doc.hit(doc_x, doc_y)?;
         let mut node = self.doc.get_node(hit.node_id);
@@ -366,6 +400,34 @@ mod tests {
         // 窗口变宽后自动恢复 100% 原比例。
         narrow.resize(800.0, 1.0);
         assert!(!narrow.is_shrunk(), "fit_scale={}", narrow.fit_scale());
+    }
+
+    #[test]
+    fn user_zoom_scales_content_height_and_maps_links() {
+        let html = r#"<!DOCTYPE html><html><body style="margin:0;padding:0;">
+            <a href="https://example.com/zoom" style="display:block;width:120px;height:40px;">缩放测试链接</a>
+        </body></html>"#;
+
+        let mut view = HtmlView::new(
+            html,
+            Arc::new(Resources::new()),
+            480.0,
+            1.0,
+            Appearance::Light,
+        );
+        let base_h = view.content_height();
+        assert_eq!(
+            view.link_at(60.0, 20.0).as_deref(),
+            Some("https://example.com/zoom")
+        );
+
+        view.set_zoom(1.5);
+        assert!((view.zoom() - 1.5).abs() < 1e-4);
+        assert!(view.content_height() > base_h * 1.3);
+        assert_eq!(
+            view.link_at(90.0, 45.0).as_deref(),
+            Some("https://example.com/zoom")
+        );
     }
 
     const CANVAS: [u8; 3] = [0x1b, 0x1b, 0x1f];

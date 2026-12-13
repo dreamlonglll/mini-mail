@@ -164,15 +164,28 @@ impl BodyView {
         false
     }
 
-    /// 按新的宽度或缩放比重新排版；没变化时什么也不做。
-    pub fn layout(&mut self, width: f32, scale: f32) {
+    /// 按新的宽度、DPI 缩放比或用户阅读缩放倍率重新排版；没变化时什么也不做。
+    pub fn layout(&mut self, width: f32, scale: f32, zoom: f32) {
         let Some(view) = &mut self.view else {
             return;
         };
-        if (view.width() - width).abs() < 0.5 && (view.scale() - scale).abs() < f32::EPSILON {
+        let zoom = if zoom.is_finite() {
+            zoom.clamp(0.5, 2.5)
+        } else {
+            1.0
+        };
+        if (view.width() - width).abs() < 0.5
+            && (view.scale() - scale).abs() < f32::EPSILON
+            && (view.zoom() - zoom).abs() < 0.001
+        {
             return;
         }
-        if std::panic::catch_unwind(AssertUnwindSafe(|| view.resize(width, scale))).is_err() {
+        if std::panic::catch_unwind(AssertUnwindSafe(|| {
+            view.resize(width, scale);
+            view.set_zoom(zoom);
+        }))
+        .is_err()
+        {
             log::error!(
                 "Blitz 重排正文失败（message_id={}），切换后备视图",
                 self.message

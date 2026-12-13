@@ -14,7 +14,8 @@ use zeroize::Zeroize;
 
 use crate::platform;
 
-const REAUTH_DIALOG_KEY: &str = "reauth-account";
+pub const DIALOG_KEY: &str = "reauth-account";
+const REAUTH_DIALOG_KEY: &str = DIALOG_KEY;
 
 #[derive(Default)]
 pub struct ReauthDialog {

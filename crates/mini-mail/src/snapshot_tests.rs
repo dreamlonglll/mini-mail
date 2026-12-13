@@ -121,7 +121,16 @@ fn ui_snapshots() {
     render("02-main-light", main, Scene::Main, full);
 
     let mut dark = demo_app(ThemeMode::Dark);
-    select_first(&mut dark);
+    if let Some(id) = dark
+        .list
+        .iter()
+        .find(|m| m.has_attachments && m.subject.contains("订单"))
+        .map(|m| m.id)
+    {
+        dark.select_message(id);
+    } else {
+        select_first(&mut dark);
+    }
     render("03-main-dark", dark, Scene::Main, full);
 
     let empty = demo_app(ThemeMode::Light);
@@ -138,6 +147,10 @@ fn ui_snapshots() {
 
     let mut compose = demo_app(ThemeMode::Light);
     compose.compose = compose.new_draft();
+    compose
+        .compose
+        .to
+        .set_raw("韩梅梅 <han@example.com>, team@example.com");
     compose.compose.subject = "周会纪要".into();
     render("07-compose", compose, Scene::Compose, (720.0, 600.0));
 

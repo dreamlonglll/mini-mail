@@ -2189,6 +2189,76 @@ impl Store {
         Ok(rows)
     }
 
+    /// 聚合历史往来联系人（按邮箱去重，优先保留有姓名的记录，最近往来排前），用于写信自动补全。
+    pub fn known_contacts(&self, limit: usize) -> Result<Vec<Address>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT from_name, from_email, to_json, cc_json
+               FROM messages
+              ORDER BY date DESC, id DESC
+              LIMIT 500",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, Option<String>>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+
+        let mut out: Vec<Address> = Vec::new();
+        let mut index_by_email: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let push = |out: &mut Vec<Address>,
+                    index_by_email: &mut std::collections::HashMap<String, usize>,
+                    name: Option<String>,
+                    email: String| {
+            let trimmed = email.trim();
+            if trimmed.is_empty() || !trimmed.contains('@') {
+                return;
+            }
+            let key = trimmed.to_ascii_lowercase();
+            let clean_name = name
+                .map(|n| n.trim().to_owned())
+                .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case(trimmed));
+            if let Some(&idx) = index_by_email.get(&key) {
+                if out[idx].name.is_none() && clean_name.is_some() {
+                    out[idx].name = clean_name;
+                }
+                return;
+            }
+            if out.len() >= limit {
+                return;
+            }
+            index_by_email.insert(key, out.len());
+            out.push(Address {
+                name: clean_name,
+                email: trimmed.to_owned(),
+            });
+        };
+
+        for row in rows {
+            let (from_name, from_email, to_json, cc_json) = row?;
+            if let Some(email) = from_email {
+                push(&mut out, &mut index_by_email, from_name, email);
+            }
+            if let Ok(to_addrs) = serde_json::from_str::<Vec<Address>>(&to_json) {
+                for a in to_addrs {
+                    push(&mut out, &mut index_by_email, a.name, a.email);
+                }
+            }
+            if let Ok(cc_addrs) = serde_json::from_str::<Vec<Address>>(&cc_json) {
+                for a in cc_addrs {
+                    push(&mut out, &mut index_by_email, a.name, a.email);
+                }
+            }
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
     // -----------------------------------------------------------------------
     // 草稿保存 / 加载与已发送落盘
     // -----------------------------------------------------------------------
@@ -3769,6 +3839,75 @@ mod tests {
         // 删除账户后 FTS5 索引也同步清空，不留孤儿行。
         store.delete_account(acc.id).unwrap();
         assert!(store.search_messages(None, "Quarterly").unwrap().is_empty());
+    }
+
+    #[test]
+    fn known_contacts_deduplicates_and_prefers_named_entries() {
+        let mut store = Store::open_in_memory().unwrap();
+        let acc = store
+            .add_account(&sample_account("me@example.com"))
+            .unwrap();
+        let inbox = store.folders_of(acc.id).unwrap()[0].id;
+
+        // 较新的邮件只有邮箱没有姓名。
+        store
+            .upsert_message(
+                &MessageSummary {
+                    id: 0,
+                    account_id: acc.id,
+                    folder_id: inbox,
+                    uid: 2,
+                    message_id: None,
+                    subject: "new".into(),
+                    from: Some(Address::new("", "HAN@Example.com")),
+                    reply_to: vec![],
+                    to: vec![Address::new("张伟", "zw@example.com")],
+                    cc: vec![],
+                    date: 200,
+                    preview: String::new(),
+                    flags: Flags::default(),
+                    has_attachments: false,
+                    size: 10,
+                    in_reply_to: None,
+                    references: None,
+                    sender_auth_aligned: true,
+                },
+                Some(1),
+            )
+            .unwrap();
+        // 较旧的邮件带了姓名，应回填到同一联系人记录上。
+        store
+            .upsert_message(
+                &MessageSummary {
+                    id: 0,
+                    account_id: acc.id,
+                    folder_id: inbox,
+                    uid: 1,
+                    message_id: None,
+                    subject: "old".into(),
+                    from: Some(Address::new("韩梅梅", "han@example.com")),
+                    reply_to: vec![],
+                    to: vec![],
+                    cc: vec![Address::new("王芳", "wf@example.com")],
+                    date: 100,
+                    preview: String::new(),
+                    flags: Flags::default(),
+                    has_attachments: false,
+                    size: 10,
+                    in_reply_to: None,
+                    references: None,
+                    sender_auth_aligned: true,
+                },
+                Some(1),
+            )
+            .unwrap();
+
+        let contacts = store.known_contacts(50).unwrap();
+        assert_eq!(contacts.len(), 3);
+        assert_eq!(contacts[0].email, "HAN@Example.com");
+        assert_eq!(contacts[0].name.as_deref(), Some("韩梅梅"));
+        assert_eq!(contacts[1].email, "zw@example.com");
+        assert_eq!(contacts[2].email, "wf@example.com");
     }
 
     #[test]

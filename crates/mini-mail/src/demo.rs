@@ -59,6 +59,21 @@ pub fn seed_store(store: &mut Store) -> Result<()> {
     let qq_sent = find_role(&qq_folders, FolderRole::Sent);
     let qq_junk = find_role(&qq_folders, FolderRole::Junk);
 
+    store.upsert_folder(
+        &Folder {
+            id: 0,
+            account_id: qq.id,
+            path: "Archive".into(),
+            delimiter: Some('/'),
+            role: FolderRole::Archive,
+            selectable: true,
+            unread: 0,
+            total: 0,
+        },
+        None,
+        None,
+    )?;
+
     let (work_id, _) = store.upsert_folder(
         &Folder {
             id: 0,
@@ -136,11 +151,20 @@ pub fn seed_store(store: &mut Store) -> Result<()> {
 
     let mut receipt = html(RECEIPT);
     let receipt_pdf = demo_invoice_pdf();
+    let receipt_preview_png = demo_logo_png();
     receipt.attachments.push(Attachment {
         index: 0,
         filename: "电子发票-202612120042.pdf".into(),
         mime_type: "application/pdf".into(),
         size: receipt_pdf.len(),
+        content_id: None,
+        inline: false,
+    });
+    receipt.attachments.push(Attachment {
+        index: 1,
+        filename: "订单商品截图.png".into(),
+        mime_type: "image/png".into(),
+        size: receipt_preview_png.len(),
         content_id: None,
         inline: false,
     });
@@ -158,14 +182,24 @@ pub fn seed_store(store: &mut Store) -> Result<()> {
     )?;
     store.save_attachments(
         receipt_id,
-        &[AttachmentData {
-            index: 0,
-            filename: "电子发票-202612120042.pdf".into(),
-            mime_type: "application/pdf".into(),
-            content_id: None,
-            inline: false,
-            data: receipt_pdf,
-        }],
+        &[
+            AttachmentData {
+                index: 0,
+                filename: "电子发票-202612120042.pdf".into(),
+                mime_type: "application/pdf".into(),
+                content_id: None,
+                inline: false,
+                data: receipt_pdf,
+            },
+            AttachmentData {
+                index: 1,
+                filename: "订单商品截图.png".into(),
+                mime_type: "image/png".into(),
+                content_id: None,
+                inline: false,
+                data: receipt_preview_png,
+            },
+        ],
     )?;
 
     let logo_png = demo_logo_png();
@@ -281,11 +315,11 @@ pub fn seed_store(store: &mut Store) -> Result<()> {
         )?;
     }
 
-    push(
+    push_with_to(
         store,
         qq.id,
         qq_sent,
-        &qq.email,
+        vec![Address::new("韩梅梅", "hanmeimei@example.com")],
         Address::new("李雷", "lilei@qq.com"),
         "邮箱客户端进度同步",
         "下周能约个时间过一下进度吗？",
@@ -423,6 +457,33 @@ fn push(
     flags: Flags,
     body: MessageBody,
 ) -> Result<MessageId> {
+    push_with_to(
+        store,
+        account_id,
+        folder_id,
+        vec![Address::new("", me_email)],
+        from,
+        subject,
+        preview,
+        date,
+        flags,
+        body,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_with_to(
+    store: &mut Store,
+    account_id: i64,
+    folder_id: FolderId,
+    to: Vec<Address>,
+    from: Address,
+    subject: &str,
+    preview: &str,
+    date: i64,
+    flags: Flags,
+    body: MessageBody,
+) -> Result<MessageId> {
     let uid = store.next_local_uid(folder_id)?;
     let size = (body.html.as_ref().map_or(0, String::len)
         + body.text.as_ref().map_or(0, String::len)) as u32;
@@ -436,7 +497,7 @@ fn push(
             subject: subject.to_owned(),
             from: Some(from),
             reply_to: Vec::new(),
-            to: vec![Address::new("", me_email)],
+            to,
             cc: Vec::new(),
             date,
             preview: preview.to_owned(),

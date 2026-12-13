@@ -39,6 +39,40 @@ pub fn full_date(ts: i64) -> String {
     )
 }
 
+/// 窄阅读区使用的紧凑时间：今年显示 `12/12 14:32`，跨年显示 `2025/12/12 14:32`。
+pub fn compact_date(ts: i64) -> String {
+    let Some(date) = local(ts) else {
+        return String::new();
+    };
+    let now = Local::now();
+    if date.year() == now.year() {
+        format!("{}/{} {}", date.month(), date.day(), date.format("%H:%M"))
+    } else {
+        format!(
+            "{}/{}/{} {}",
+            date.year(),
+            date.month(),
+            date.day(),
+            date.format("%H:%M")
+        )
+    }
+}
+
+/// 列表时间分组标签：今天 / 昨天 / 本周 / 更早。
+pub fn date_group(ts: i64) -> &'static str {
+    let Some(date) = local(ts) else {
+        return "更早";
+    };
+    let now = Local::now();
+    let days = (now.date_naive() - date.date_naive()).num_days();
+    match days {
+        ..=0 => "今天",
+        1 => "昨天",
+        2..=6 => "本周",
+        _ => "更早",
+    }
+}
+
 /// 字节数：`512 B`、`12.3 KB`、`4.5 MB`。
 pub fn size(bytes: usize) -> String {
     const KB: f64 = 1024.0;
