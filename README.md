@@ -1,0 +1,191 @@
+# Mini-Mail
+
+用 Rust + [CPUI](https://cpui.io) 编写的轻量原生桌面邮箱客户端。界面和 HTML 正文都在 CPU 上渲染，不依赖 GPU，也不嵌 WebView。
+
+- 不用 Electron，也不用 WebView：界面用即时模式的 CPUI 绘制，HTML 邮件正文由 [Blitz](https://github.com/DioxusLabs/blitz)（Stylo + Taffy + Parley）排版，再用 `vello_cpu` 光栅化。发布包约 15 MB。
+- 常驻托盘：关掉窗口后仍在后台收信，用系统通知提醒新邮件。
+- 凭据加密保存在本地，不上传任何服务器。
+
+[下载最新版本](https://github.com/dreamlonglll/mini-mail/releases/latest)
+
+## 功能
+
+**账户**
+
+- 添加账户向导内置 QQ 邮箱、网易 163 / 126、Gmail、Outlook 预设，输入邮箱地址后自动识别服务商；其他邮箱可手动填写 IMAP / SMTP 服务器。
+- 通用 IMAP / SMTP，用密码或授权码登录，支持 TLS 与 STARTTLS。
+- Gmail 与 Outlook / Microsoft 365 支持浏览器 OAuth2 登录（回环端口 + PKCE S256，IMAP / SMTP 走 `XOAUTH2`），令牌到期自动刷新；也可以改用应用专用密码。
+- 多账户，每个账户可单独设置发件人名称和签名。
+
+**收信与阅读**
+
+- 异步 IMAP4rev1 客户端：服务器支持 IDLE 时实时推送，不支持时按设定间隔轮询；断线后自动重连。
+- 增量同步（UID + UIDVALIDITY），正文按需拉取，本地用 SQLite 缓存。标记、删除、移动操作先在本地生效，再回写服务器。
+- 解析 MIME、RFC 2047、GBK 等中文编码，支持 RFC 6154 SPECIAL-USE 文件夹角色，文件夹按树形结构显示。
+- HTML 正文分块按需渲染；遇到超宽的固定宽度模板会自动缩小以适应阅读区，也可切换为纯文本视图。
+- 深色模式下按邮件内容决定正文配色：邮件自带深色样式时直接采用，背景图或深色背景保持原样，其余邮件自动转换为深色。阅读时可一键切回原样显示。
+- 默认拦截远程图片，防止跟踪像素和 IP 泄露；可以单次放行，也可以信任某个发件人。
+- 附件支持单个另存为和全部保存，`cid:` 内嵌图片正常显示。
+
+**写信**
+
+- 支持回复、全部回复、转发（带原附件以及 `In-Reply-To` / `References`），可添加多个附件。
+- 草稿保存在本地，可以随时恢复；发出的邮件通过 IMAP `APPEND` 保存到「已发送」。
+
+**搜索**
+
+- 基于 SQLite FTS5 的本地全文搜索，包含 HTML 正文，可在当前文件夹或全部文件夹中搜索。搜索结果高亮关键词，并显示命中位置附近的片段。
+
+**系统集成**
+
+- 托盘常驻、单实例运行、系统通知（批量新邮件合并为一条，托盘菜单可暂停提醒）。
+- 开机自启（目前仅 Windows，开启后以 `--background` 参数只启动托盘）。
+- 应用内在线更新：从 GitHub Releases 检查新版本，可选择是否接收预览版，可配置下载镜像。下载完成后必须通过 SHA256 校验才会安装，拿不到官方校验值时拒绝安装。
+- 浅色 / 深色 / 跟随系统主题，标准 / 紧凑两种列表密度，可减弱动效，正文可缩放。
+
+## 快捷键
+
+| 操作 | 快捷键 |
+|---|---|
+| 写邮件 | `Ctrl + N` |
+| 收取新邮件 | `F5` / `Ctrl + R` |
+| 搜索 | `Ctrl + F` |
+| 全部回复 | `Ctrl + Shift + R` |
+| 删除（首次移入已删除，再次彻底删除） | `Delete` |
+| 撤销最近一次移动或删除（5 秒内有效） | `Ctrl + Z` |
+| 上一封 / 下一封 | `Alt + ↑` / `Alt + ↓` |
+| 正文翻页 | `PageUp` / `PageDown` |
+| 切换 HTML / 纯文本视图 | `Ctrl + L` |
+| 正文放大 / 缩小 / 重置 | `Ctrl + =` / `Ctrl + -` / `Ctrl + 0`（也可用 `Ctrl + 滚轮`） |
+| 打开设置 | `Ctrl + ,` |
+| 写信窗口：发送 / 保存草稿 / 关闭 | `Ctrl + Enter` / `Ctrl + S` / `Esc` |
+
+macOS 上 `Ctrl` 对应 `Cmd`。
+
+## 安装
+
+从 [Releases](https://github.com/dreamlonglll/mini-mail/releases) 下载对应平台的安装包：
+
+| 平台 | 文件 |
+|---|---|
+| Windows x64 | `Mini-Mail_<版本>_x64-setup.exe`（用户级安装，无需管理员权限） |
+| macOS Apple Silicon | `Mini-Mail_<版本>_aarch64.dmg` |
+| macOS Intel | `Mini-Mail_<版本>_x64.dmg` |
+| Linux x64 | `Mini-Mail_<版本>_amd64.deb` 或 `Mini-Mail_<版本>_amd64.tar.gz` |
+
+每个版本都附带 `SHA256SUMS.txt`，可用来校验下载的文件。
+
+### 添加邮箱的注意事项
+
+- **QQ / 163 / 126**：先在邮箱网页端的设置里开启 IMAP / SMTP 服务，再把生成的**授权码**填进向导，不要填登录密码。
+- **Gmail / Outlook（OAuth2）**：需要提供你自己在 Google Cloud / Microsoft Entra 注册的桌面应用 Client ID，可以直接在向导里填写，也可以用环境变量预设（见下文）。如果不想走 OAuth2，可以在向导里切换为应用专用密码。
+
+## 数据与隐私
+
+所有数据都保存在本机的数据目录里：
+
+| 平台 | 默认位置 |
+|---|---|
+| Windows | `%APPDATA%\mini-mail` |
+| macOS | `~/Library/Application Support/mini-mail` |
+| Linux | `~/.local/share/mini-mail` |
+
+目录中包括 SQLite 邮件缓存、加密凭据文件 `vault.bin` 和日志目录 `logs/`。
+
+- `vault.bin` 用 AES-256-GCM 加密账户密码和 OAuth2 令牌，每次写入都会重新生成主密钥和 nonce。在 Windows 上，主密钥由 DPAPI 绑定到当前用户；在 macOS / Linux 上，主密钥存放在同目录下权限为 `0600` 的 `vault.key` 中。
+- 日志按大小滚动，单个文件上限 2 MB，最多保留 3 个。
+
+## 命令行参数与环境变量
+
+| 参数 | 作用 |
+|---|---|
+| `--background` | 只显示托盘图标，不打开窗口（开机自启使用） |
+| `--demo` | 用内存中的演示邮箱启动，不读写本地数据库和凭据，也不受单实例限制 |
+| `--quit` | 让正在运行的实例退出（安装器升级或卸载时使用） |
+
+| 环境变量 | 作用 |
+|---|---|
+| `MINI_MAIL_DATA_DIR` | 覆盖默认数据目录 |
+| `MINI_MAIL_GOOGLE_CLIENT_ID` / `MINI_MAIL_GOOGLE_CLIENT_SECRET` | 预设 Gmail OAuth2 客户端 |
+| `MINI_MAIL_MICROSOFT_CLIENT_ID` / `MINI_MAIL_MICROSOFT_CLIENT_SECRET` | 预设 Outlook OAuth2 客户端 |
+| `MINI_MAIL_NO_NOTIFY=1` | 关闭系统通知 |
+| `MINI_MAIL_NO_UPDATE_CHECK=1` | 关闭启动时的更新检查 |
+| `MINI_MAIL_REDUCED_MOTION` | `1` 强制减弱动效，`0` 强制关闭减弱；不设置时在 Windows 上跟随系统动画设置 |
+| `RUST_LOG` | 日志级别，默认 `info` |
+| `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` | 检查更新和下载更新包时使用的代理（Windows 上还会读取系统代理） |
+
+## 从源码构建
+
+工具链由 `rust-toolchain.toml` 固定为 Rust 1.98.1，rustup 会自动安装。
+
+```bash
+git clone https://github.com/dreamlonglll/mini-mail.git
+cd mini-mail
+
+# 开发版，用演示数据直接体验界面
+cargo run -p mini-mail -- --demo
+
+# Release 版
+cargo build --release -p mini-mail
+```
+
+Linux 构建依赖（与 CI 一致）：
+
+```bash
+sudo apt-get install -y build-essential pkg-config \
+  libfontconfig1-dev libwayland-dev \
+  libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libxcb1-dev
+```
+
+Windows 下可以用下面的脚本打出与 CI 同名的安装包、调试符号包和便携 ZIP。没有安装 NSIS（`makensis`）时会跳过安装包，只生成另外两个：
+
+```powershell
+pwsh -File scripts/package-windows.ps1
+```
+
+## 开发
+
+```bash
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings   # 要求零警告
+cargo test --workspace
+
+# 离屏界面快照：不打开窗口，PNG 输出到 target/ui-snapshots/
+cargo test -p mini-mail ui_snapshots -- --ignored
+```
+
+`crates/mail-html` 带有一个把 HTML 邮件渲染成 PNG 的示例，用于调试正文排版（设置 `MAIL_HTML_DARK=1` 可按深色模式渲染）：
+
+```bash
+# 参数：输出目录 排版宽度 缩放倍数 HTML 文件...
+cargo run -p mail-html --example render_png -- .scratch/out 720 1.5 mail.html
+```
+
+### 项目结构
+
+```
+crates/
+  mail-core/   邮件内核（无界面）：模型、SQLite 缓存与 FTS5 搜索、加密凭据、
+               IMAP / SMTP、MIME、OAuth2、同步引擎、在线更新
+  mail-html/   HTML 正文渲染（无界面）：用 Blitz 排版，按区间渲染像素，
+               支持链接命中与深色适配
+  mini-mail/   CPUI 桌面程序：窗口、托盘、通知、写信、设置
+scripts/       图标生成、Windows 打包脚本与 NSIS 安装脚本
+docs/plan.md   开发计划、关键决定与已知问题
+```
+
+依赖方向：`mini-mail → mail-core, mail-html`。`mail-core` 和 `mail-html` 互不依赖，也都不依赖 CPUI。
+
+### CI 与发版
+
+- `.github/workflows/ci.yml`：在 PR、推送 `v*` tag 和手动触发时运行，检查格式、clippy 和测试。
+- `.github/workflows/release.yml`：推送 `v*` tag 后，先为 Windows、macOS（arm64 / x64）和 Linux 构建安装包，全部上传成功后生成 `SHA256SUMS.txt`，再把草稿 release 转为正式发布。tag 中含 `-` 时（如 `v0.2.0-beta.1`）标记为预览版。
+- 发版时先修改根目录 `Cargo.toml` 中的 `workspace.package.version`，再推送同名 tag。
+
+## 已知问题
+
+- Blitz 仍处于 beta 阶段。部分营销邮件使用 `td { display:block !important }` 这类响应式写法，在阅读区较窄时可能有一栏内容不显示。
+
+## 许可证
+
+[MIT](https://opensource.org/licenses/MIT)
