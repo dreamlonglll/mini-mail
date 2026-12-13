@@ -39,6 +39,8 @@ rustls-pki-types = "1"
 webpki-roots = "1"
 encoding_rs = "0.8"
 base64 = "0.23"
+url = "2.5"
+socket2 = "0.6"
 
 mail-core = { path = "crates/mail-core" }
 mail-html = { path = "crates/mail-html" }

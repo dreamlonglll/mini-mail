@@ -205,6 +205,9 @@ pub struct MessageSummary {
     pub message_id: Option<String>,
     pub subject: String,
     pub from: Option<Address>,
+    /// Reply-To 地址列表（非空时回复优先使用）。
+    #[serde(default)]
+    pub reply_to: Vec<Address>,
     pub to: Vec<Address>,
     pub cc: Vec<Address>,
     /// 发信时间，Unix 秒（UTC）。
@@ -215,6 +218,15 @@ pub struct MessageSummary {
     pub has_attachments: bool,
     /// RFC822.SIZE，字节。
     pub size: u32,
+    /// RFC 5322 `In-Reply-To`（不含尖括号），用于会话串关联。
+    #[serde(default)]
+    pub in_reply_to: Option<String>,
+    /// RFC 5322 `References` 原始头，用于会话串与回复链。
+    #[serde(default)]
+    pub references: Option<String>,
+    /// 发件人是否经 `Authentication-Results`（DMARC 或 DKIM 与 From 域名对齐）验证通过。
+    #[serde(default)]
+    pub sender_auth_aligned: bool,
 }
 
 /// 附件信息。
@@ -287,6 +299,7 @@ pub enum MotionPreference {
 
 /// 持久化在本地 SQLite 的应用设置。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppSettings {
     /// 关闭主窗口时最小化到系统托盘；关闭则直接退出进程。
     pub close_to_tray: bool,

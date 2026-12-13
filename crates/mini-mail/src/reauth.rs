@@ -1,0 +1,304 @@
+//! 已有账户更新密码 / 重新授权弹窗（处理密码过期、授权码变更、OAuth2 令牌失效或 vault 重建后的凭据恢复）。
+
+use std::sync::mpsc;
+use std::time::Duration;
+
+use cpui::{IconName, Ui};
+use mail_core::model::{Account, AccountId, AuthMethod};
+use mail_core::oauth::{
+    OAuthCancel, OAuthConfig, OAuthToken, authorize_loopback_blocking, cancel_pair,
+};
+use mail_core::probe::{ProbeConfig, ProbeReport, probe_account_blocking};
+use mail_core::vault::Credential;
+use zeroize::Zeroize;
+
+use crate::platform;
+
+const REAUTH_DIALOG_KEY: &str = "reauth-account";
+
+#[derive(Default)]
+pub struct ReauthDialog {
+    account: Option<Account>,
+    secret: String,
+    oauth_client_id: String,
+    oauth_secret_cache: Option<String>,
+    error: Option<String>,
+    probing: bool,
+    probe_rx: Option<mpsc::Receiver<ProbeReport>>,
+    oauth_busy: bool,
+    oauth_rx: Option<mpsc::Receiver<Result<OAuthToken, String>>>,
+    oauth_cancel: Option<OAuthCancel>,
+}
+
+impl Drop for ReauthDialog {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+        if let Some(s) = &mut self.oauth_secret_cache {
+            s.zeroize();
+        }
+        if let Some(cancel) = self.oauth_cancel.take() {
+            cancel.cancel();
+        }
+    }
+}
+
+impl ReauthDialog {
+    pub fn open(
+        &mut self,
+        ui: &mut Ui<'_>,
+        account: Account,
+        existing_client_id: Option<String>,
+        existing_client_secret: Option<String>,
+    ) {
+        self.reset();
+        let default_cid = match account.auth {
+            AuthMethod::OAuth2(p) => existing_client_id
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| OAuthConfig::env_client_id(p)),
+            AuthMethod::Password => String::new(),
+        };
+        self.account = Some(account);
+        self.oauth_client_id = default_cid;
+        self.oauth_secret_cache = existing_client_secret;
+        ui.open_dialog(REAUTH_DIALOG_KEY);
+    }
+
+    fn reset(&mut self) {
+        self.secret.zeroize();
+        if let Some(s) = &mut self.oauth_secret_cache {
+            s.zeroize();
+        }
+        self.oauth_secret_cache = None;
+        if let Some(cancel) = self.oauth_cancel.take() {
+            cancel.cancel();
+        }
+        self.account = None;
+        self.oauth_client_id.clear();
+        self.error = None;
+        self.probing = false;
+        self.probe_rx = None;
+        self.oauth_busy = false;
+        self.oauth_rx = None;
+    }
+
+    /// 渲染更新凭据弹窗；成功获取并验证新凭据时返回 `Some((account_id, credential))`。
+    pub fn show(&mut self, ui: &mut Ui<'_>) -> Option<(AccountId, Credential)> {
+        let account = self.account.clone()?;
+        let mut completed: Option<(AccountId, Credential)> = None;
+        let mut close_now = false;
+
+        // 轮询异步密码验证结果。
+        if let Some(rx) = &self.probe_rx
+            && let Ok(report) = rx.try_recv()
+        {
+            self.probing = false;
+            self.probe_rx = None;
+            if report.imap_ok {
+                completed = Some((
+                    account.id,
+                    Credential::Password {
+                        secret: self.secret.clone(),
+                    },
+                ));
+                close_now = true;
+            } else {
+                self.error = Some(format!("验证失败：{}", report.imap_detail));
+            }
+        }
+
+        // 轮询异步 OAuth2 授权结果。
+        if let Some(rx) = &self.oauth_rx
+            && let Ok(result) = rx.try_recv()
+        {
+            self.oauth_busy = false;
+            self.oauth_rx = None;
+            self.oauth_cancel = None;
+            match result {
+                Ok(tok) => {
+                    let cid = self.oauth_client_id.trim().to_owned();
+                    let cfg = match account.auth {
+                        AuthMethod::OAuth2(p) => OAuthConfig::for_provider_with_secret(
+                            p,
+                            &cid,
+                            self.oauth_secret_cache.as_deref(),
+                        ),
+                        AuthMethod::Password => unreachable!(),
+                    };
+                    completed = Some((
+                        account.id,
+                        tok.into_credential_with_secret(cid, cfg.client_secret),
+                    ));
+                    close_now = true;
+                }
+                Err(err) => {
+                    self.error = Some(err);
+                }
+            }
+        }
+
+        let mut start_probe = false;
+        let mut save_direct = false;
+        let mut start_oauth = false;
+        let mut cancel_oauth = false;
+
+        ui.dialog(REAUTH_DIALOG_KEY)
+            .title(format!("更新账户凭据 · {}", account.email))
+            .children(|ui| {
+                ui.column().w(420).gap(12).children(|ui| {
+                    if let Some(err) = &self.error {
+                        ui.alert(err).danger();
+                    }
+
+                    match account.auth {
+                        AuthMethod::Password => {
+                            ui.text("请输入新的密码或邮箱客户端授权码：")
+                                .text_sm()
+                                .muted();
+                            ui.field("密码 / 授权码").children(|ui| {
+                                ui.text_input(&mut self.secret)
+                                    .placeholder("请输入新密码或授权码")
+                                    .password()
+                                    .w_fill();
+                            });
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                ui.spacer();
+                                if ui.button("取消").ghost().clicked() {
+                                    close_now = true;
+                                }
+                                if ui
+                                    .button("仅保存")
+                                    .outline()
+                                    .disabled(self.secret.is_empty() || self.probing)
+                                    .clicked()
+                                {
+                                    save_direct = true;
+                                }
+                                if ui
+                                    .button(if self.probing {
+                                        "验证中…"
+                                    } else {
+                                        "验证并保存"
+                                    })
+                                    .primary()
+                                    .loading(self.probing)
+                                    .disabled(self.secret.is_empty() || self.probing)
+                                    .clicked()
+                                {
+                                    start_probe = true;
+                                }
+                            });
+                        }
+                        AuthMethod::OAuth2(_) => {
+                            ui.text("OAuth2 授权已失效或需要重新登录，请在浏览器中完成授权：")
+                                .text_sm()
+                                .muted();
+                            ui.field("OAuth2 Client ID").children(|ui| {
+                                ui.text_input(&mut self.oauth_client_id)
+                                    .placeholder("填写桌面应用 Client ID（或环境变量预设）")
+                                    .w_fill();
+                            });
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                ui.spacer();
+                                if self.oauth_busy {
+                                    if ui.button("取消授权").outline().clicked() {
+                                        cancel_oauth = true;
+                                    }
+                                } else if ui.button("取消").ghost().clicked() {
+                                    close_now = true;
+                                }
+                                if ui
+                                    .button(if self.oauth_busy {
+                                        "等待浏览器授权…"
+                                    } else {
+                                        "在浏览器中重新授权"
+                                    })
+                                    .icon(IconName::ExternalLink)
+                                    .primary()
+                                    .loading(self.oauth_busy)
+                                    .disabled(
+                                        self.oauth_busy || self.oauth_client_id.trim().is_empty(),
+                                    )
+                                    .clicked()
+                                {
+                                    start_oauth = true;
+                                }
+                            });
+                        }
+                    }
+                });
+            });
+
+        if start_probe {
+            self.error = None;
+            self.probing = true;
+            let cfg = ProbeConfig {
+                imap: account.imap.clone(),
+                smtp: account.smtp.clone(),
+                login: account.login.clone(),
+                secret: self.secret.clone(),
+                use_xoauth2: false,
+                timeout: Duration::from_secs(15),
+            };
+            let (tx, rx) = mpsc::channel();
+            let waker = ui.waker();
+            std::thread::spawn(move || {
+                let report = probe_account_blocking(&cfg);
+                let _ = tx.send(report);
+                waker.wake();
+            });
+            self.probe_rx = Some(rx);
+        }
+
+        if save_direct {
+            completed = Some((
+                account.id,
+                Credential::Password {
+                    secret: self.secret.clone(),
+                },
+            ));
+            close_now = true;
+        }
+
+        if start_oauth && let AuthMethod::OAuth2(provider) = account.auth {
+            self.error = None;
+            self.oauth_busy = true;
+            let cfg = OAuthConfig::for_provider_with_secret(
+                provider,
+                self.oauth_client_id.trim(),
+                self.oauth_secret_cache.as_deref(),
+            );
+            let login_hint = Some(account.email.clone());
+            let (cancel, cancel_rx) = cancel_pair();
+            self.oauth_cancel = Some(cancel);
+            let (tx, rx) = mpsc::channel();
+            let waker = ui.waker();
+            std::thread::spawn(move || {
+                let res = authorize_loopback_blocking(
+                    &cfg,
+                    login_hint.as_deref(),
+                    |url| platform::open_url(&url),
+                    cancel_rx,
+                )
+                .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(res);
+                waker.wake();
+            });
+            self.oauth_rx = Some(rx);
+        }
+
+        if cancel_oauth {
+            if let Some(cancel) = self.oauth_cancel.take() {
+                cancel.cancel();
+            }
+            self.oauth_busy = false;
+            self.oauth_rx = None;
+        }
+
+        if close_now || ui.dialog_dismissed(REAUTH_DIALOG_KEY) {
+            ui.close_dialog(REAUTH_DIALOG_KEY);
+            self.reset();
+        }
+
+        completed
+    }
+}
