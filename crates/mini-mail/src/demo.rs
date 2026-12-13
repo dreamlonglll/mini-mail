@@ -281,11 +281,11 @@ pub fn seed_store(store: &mut Store) -> Result<()> {
         )?;
     }
 
-    push(
+    push_with_to(
         store,
         qq.id,
         qq_sent,
-        &qq.email,
+        vec![Address::new("韩梅梅", "hanmeimei@example.com")],
         Address::new("李雷", "lilei@qq.com"),
         "邮箱客户端进度同步",
         "下周能约个时间过一下进度吗？",
@@ -423,6 +423,33 @@ fn push(
     flags: Flags,
     body: MessageBody,
 ) -> Result<MessageId> {
+    push_with_to(
+        store,
+        account_id,
+        folder_id,
+        vec![Address::new("", me_email)],
+        from,
+        subject,
+        preview,
+        date,
+        flags,
+        body,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_with_to(
+    store: &mut Store,
+    account_id: i64,
+    folder_id: FolderId,
+    to: Vec<Address>,
+    from: Address,
+    subject: &str,
+    preview: &str,
+    date: i64,
+    flags: Flags,
+    body: MessageBody,
+) -> Result<MessageId> {
     let uid = store.next_local_uid(folder_id)?;
     let size = (body.html.as_ref().map_or(0, String::len)
         + body.text.as_ref().map_or(0, String::len)) as u32;
@@ -435,7 +462,7 @@ fn push(
             message_id: Some(format!("{folder_id}-{uid}@demo.mini-mail")),
             subject: subject.to_owned(),
             from: Some(from),
-            to: vec![Address::new("", me_email)],
+            to,
             cc: Vec::new(),
             date,
             preview: preview.to_owned(),

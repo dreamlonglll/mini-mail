@@ -479,7 +479,8 @@ fn tab_shortcuts(ui: &mut Ui<'_>) {
         ("F5 / Ctrl + R", "立即收取全部账户新邮件"),
         ("Ctrl + F", "聚焦搜索框（支持 FTS5 正文全文搜索）"),
         ("Ctrl + ,", "打开应用设置"),
-        ("Alt + ↑ / Alt + ↓", "在邮件列表中切换上一封 / 下一封邮件"),
+        ("↑ / ↓ / Home / End", "在邮件列表中上下切换或跳至首尾"),
+        ("Alt + ↑ / Alt + ↓", "全局切换上一封 / 下一封邮件"),
         ("PageUp / PageDown", "在阅读区上下翻页浏览正文"),
         ("Ctrl + Shift + R", "全部回复当前选中的邮件"),
         ("Ctrl + L", "切换当前邮件的 HTML 视图 / 纯文本视图"),
@@ -487,6 +488,9 @@ fn tab_shortcuts(ui: &mut Ui<'_>) {
             "Delete",
             "删除当前选中的邮件（首次移入已删除，再次彻底删除）",
         ),
+        ("Ctrl + Enter（写信）", "发送当前邮件"),
+        ("Ctrl + S（写信）", "保存当前草稿"),
+        ("Esc（写信）", "关闭写信窗口"),
     ];
     settings_group(ui, |ui| {
         for (i, (keys, desc)) in items.iter().enumerate() {

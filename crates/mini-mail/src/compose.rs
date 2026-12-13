@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
-use cpui::{FileDialog, FileDialogOutcome, IconName, Ui, Waker};
+use cpui::{FileDialog, FileDialogOutcome, IconName, Key, Shortcut, Ui, Waker};
 use mail_core::model::{Account, AccountId, Address, AttachmentData, MessageId, SavedDraft};
 use mail_core::oauth::{OAuthConfig, is_token_expiring, refresh_access_token_blocking};
 use mail_core::smtp::{
@@ -20,6 +20,25 @@ const ADD_ATTACHMENTS_DIALOG: &str = "compose-add-attachments";
 /// 单附件体积上限（25 MiB，匹配主流邮箱服务商 SMTP 限制）。
 const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+
+cpui::actions! {
+    /// 写信窗口的命令。
+    pub enum ComposeCommand {
+        Send = "compose-send",
+        SaveDraft = "compose-save-draft",
+        Close = "compose-close",
+    }
+}
+
+/// 写信窗口首次打开时的默认焦点位置。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ComposeFocus {
+    /// 聚焦收件人（新建、转发）。
+    #[default]
+    To,
+    /// 聚焦正文开头（回复、全部回复、继续编辑已有收件人的草稿）。
+    Body,
+}
 
 /// 写信窗口一次帧交互产出的动作，由 [`MailApp`](crate::app::MailApp) 执行落盘或发信。
 pub enum ComposeAction {
@@ -57,6 +76,8 @@ pub struct ComposeState {
     pub references: Option<String>,
     pub reply_to_message: Option<MessageId>,
     pub attachments: Vec<OutgoingAttachment>,
+    pub initial_focus: ComposeFocus,
+    focus_applied: bool,
     error: Option<String>,
     error_seq: u64,
     sending: Option<Receiver<Result<SendOutcome, String>>>,
@@ -66,6 +87,11 @@ impl ComposeState {
     /// 从已保存的本地草稿恢复写信状态。
     pub fn from_saved_draft(draft: SavedDraft) -> ComposeState {
         let show_cc_bcc = !draft.cc.trim().is_empty() || !draft.bcc.trim().is_empty();
+        let initial_focus = if draft.to.trim().is_empty() {
+            ComposeFocus::To
+        } else {
+            ComposeFocus::Body
+        };
         let attachments = draft
             .attachments
             .into_iter()
@@ -88,6 +114,8 @@ impl ComposeState {
             references: draft.references,
             reply_to_message: draft.reply_to_message,
             attachments,
+            initial_focus,
+            focus_applied: false,
             error: None,
             error_seq: 0,
             sending: None,
@@ -224,10 +252,38 @@ impl ComposeState {
             .unwrap_or(0);
 
         let sending = self.is_sending();
+        ui.set_action_enabled(ComposeCommand::Send, !sending);
+        ui.set_action_enabled(ComposeCommand::SaveDraft, !sending);
+        ui.set_action_enabled(ComposeCommand::Close, !sending);
+
         let mut action = ComposeAction::None;
         let mut remove_att: Option<usize> = None;
         let mut add_att = false;
         let mut close_win = false;
+        let mut trigger_send = false;
+
+        // Ctrl+Enter：多行正文框会认领 Key::Enter，必须在声明输入框前截获，避免正文多插入一个换行。
+        if !sending
+            && ui
+                .input()
+                .shortcuts
+                .contains(&Shortcut::command(Key::Enter))
+        {
+            let _ = ui.take_key(Key::Enter);
+            trigger_send = true;
+        }
+        if ui.action(ComposeCommand::Send) && !sending {
+            trigger_send = true;
+        }
+        if ui.action(ComposeCommand::SaveDraft) && !sending {
+            action = ComposeAction::SaveDraft;
+        }
+        if ui.action(ComposeCommand::Close) && !sending {
+            close_win = true;
+        }
+
+        let mut to_resp = None;
+        let mut body_resp = None;
 
         // 版式：无边框的字段行（发件人 / 收件人 / 抄送 / 密送 / 主题）用细线分隔，聚焦的那一行淡淡着色；
         // 正文是一整块无边框的编辑区；底部操作栏铺一层浅底，与编辑区分开。
@@ -260,18 +316,22 @@ impl ComposeState {
             });
             ui.separator();
             field_row(ui, "收件人", |ui| {
-                ui.text_input(&mut self.to)
-                    .placeholder("多个地址用逗号分隔，如 张三 <a@example.com>")
-                    .unframed()
-                    .w_fill()
-                    .disabled(sending)
-                    .autofocus();
+                to_resp = Some(
+                    ui.text_input(&mut self.to)
+                        .placeholder("多个地址用逗号分隔，如 张三 <a@example.com>")
+                        .aria_label("收件人")
+                        .unframed()
+                        .w_fill()
+                        .disabled(sending)
+                        .response(),
+                );
             });
             ui.separator();
             if self.show_cc_bcc {
                 field_row(ui, "抄送", |ui| {
                     ui.text_input(&mut self.cc)
                         .placeholder("选填，多个地址用逗号分隔")
+                        .aria_label("抄送")
                         .unframed()
                         .w_fill()
                         .disabled(sending);
@@ -280,6 +340,7 @@ impl ComposeState {
                 field_row(ui, "密送", |ui| {
                     ui.text_input(&mut self.bcc)
                         .placeholder("选填，收件人彼此不可见")
+                        .aria_label("密送")
                         .unframed()
                         .w_fill()
                         .disabled(sending);
@@ -289,6 +350,7 @@ impl ComposeState {
             field_row(ui, "主题", |ui| {
                 ui.text_input(&mut self.subject)
                     .placeholder("邮件主题")
+                    .aria_label("主题")
                     .unframed()
                     .w_fill()
                     .disabled(sending);
@@ -331,13 +393,17 @@ impl ComposeState {
             }
 
             ui.column().w_fill().h_fill().px(16).py(10).children(|ui| {
-                ui.text_input(&mut self.body)
-                    .placeholder("输入正文…")
-                    .multiline(12)
-                    .unframed()
-                    .disabled(sending)
-                    .w_fill()
-                    .h_fill();
+                body_resp = Some(
+                    ui.text_input(&mut self.body)
+                        .placeholder("输入正文…")
+                        .aria_label("邮件正文")
+                        .multiline(12)
+                        .unframed()
+                        .disabled(sending)
+                        .w_fill()
+                        .h_fill()
+                        .response(),
+                );
             });
 
             if let Some(error) = &self.error {
@@ -385,7 +451,7 @@ impl ComposeState {
                         .icon(IconName::Save)
                         .ghost()
                         .disabled(sending)
-                        .tooltip("保存到「草稿箱」")
+                        .tooltip("保存到「草稿箱」(Ctrl+S)")
                         .clicked()
                     {
                         action = ComposeAction::SaveDraft;
@@ -407,7 +473,13 @@ impl ComposeState {
                             .muted()
                             .truncate();
                     }
-                    if ui.button("取消").ghost().disabled(sending).clicked() {
+                    if ui
+                        .button("取消")
+                        .ghost()
+                        .disabled(sending)
+                        .tooltip("关闭写信窗口 (Esc)")
+                        .clicked()
+                    {
                         close_win = true;
                     }
                     let send_label = if sending { "正在发送…" } else { "发送" };
@@ -416,23 +488,45 @@ impl ComposeState {
                         .icon(IconName::Send)
                         .primary()
                         .loading(sending)
+                        .tooltip("发送邮件 (Ctrl+Enter)")
                         .clicked()
                     {
-                        match self.build_outgoing(accounts, from_id) {
-                            Ok(outgoing) => {
-                                self.error = None;
-                                action = ComposeAction::Send {
-                                    account_id: from_id,
-                                    outgoing: Box::new(outgoing),
-                                };
-                            }
-                            Err(err) => {
-                                self.set_error(err);
-                            }
-                        }
+                        trigger_send = true;
                     }
                 });
         });
+
+        if !self.focus_applied {
+            self.focus_applied = true;
+            match self.initial_focus {
+                ComposeFocus::To => {
+                    if let Some(resp) = to_resp {
+                        ui.focus(&resp);
+                    }
+                }
+                ComposeFocus::Body => {
+                    if let Some(resp) = body_resp {
+                        ui.focus(&resp);
+                        ui.select_text(&resp, 0..0);
+                    }
+                }
+            }
+        }
+
+        if trigger_send && !sending {
+            match self.build_outgoing(accounts, from_id) {
+                Ok(outgoing) => {
+                    self.error = None;
+                    action = ComposeAction::Send {
+                        account_id: from_id,
+                        outgoing: Box::new(outgoing),
+                    };
+                }
+                Err(err) => {
+                    self.set_error(err);
+                }
+            }
+        }
 
         if from_id != 0 {
             self.account_id = Some(from_id);
