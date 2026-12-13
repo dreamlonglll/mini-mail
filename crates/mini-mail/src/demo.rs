@@ -59,6 +59,21 @@ pub fn seed_store(store: &mut Store) -> Result<()> {
     let qq_sent = find_role(&qq_folders, FolderRole::Sent);
     let qq_junk = find_role(&qq_folders, FolderRole::Junk);
 
+    store.upsert_folder(
+        &Folder {
+            id: 0,
+            account_id: qq.id,
+            path: "Archive".into(),
+            delimiter: Some('/'),
+            role: FolderRole::Archive,
+            selectable: true,
+            unread: 0,
+            total: 0,
+        },
+        None,
+        None,
+    )?;
+
     let (work_id, _) = store.upsert_folder(
         &Folder {
             id: 0,

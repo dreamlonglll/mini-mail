@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpui::{FileDialog, FileDialogOutcome, IconName, Key, Shortcut, Ui, Waker};
 use mail_core::model::{Account, AccountId, Address, AttachmentData, MessageId, SavedDraft};
@@ -17,9 +17,12 @@ use mail_core::vault::{Credential, Vault};
 use crate::{format, motion};
 
 const ADD_ATTACHMENTS_DIALOG: &str = "compose-add-attachments";
+const COMPOSE_CLOSE_DIALOG: &str = "compose-close-confirm";
 /// 单附件体积上限（25 MiB，匹配主流邮箱服务商 SMTP 限制）。
 const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+/// 停止输入后自动保存到草稿箱的延迟。
+const AUTO_SAVE_DELAY: Duration = Duration::from_secs(3);
 
 cpui::actions! {
     /// 写信窗口的命令。
@@ -43,12 +46,27 @@ pub enum ComposeFocus {
 /// 写信窗口一次帧交互产出的动作，由 [`MailApp`](crate::app::MailApp) 执行落盘或发信。
 pub enum ComposeAction {
     None,
-    SaveDraft,
+    SaveDraft {
+        silent: bool,
+        close_after: bool,
+    },
     DiscardDraft,
     Send {
         account_id: AccountId,
         outgoing: Box<OutgoingMessage>,
     },
+}
+
+/// 用来比对写信内容是否产生未保存改动的轻量快照（附件仅比对文件名与字节数）。
+#[derive(Clone, Default, PartialEq, Eq)]
+struct ComposeSnapshot {
+    account_id: Option<AccountId>,
+    to: String,
+    cc: String,
+    bcc: String,
+    subject: String,
+    body: String,
+    attachments: Vec<(String, usize)>,
 }
 
 /// 异步发信完成后的结果，回传给主状态写入“已发送”、触发 IMAP APPEND 与清理草稿。
@@ -78,6 +96,14 @@ pub struct ComposeState {
     pub attachments: Vec<OutgoingAttachment>,
     pub initial_focus: ComposeFocus,
     focus_applied: bool,
+    /// 打开或最近一次保存时的基线快照，用于判断是否有未保存改动。
+    saved_snapshot: ComposeSnapshot,
+    /// 仅包含默认签名时的初始正文，避免空白写信窗口误判为“有内容”而不断建空草稿。
+    initial_signature_body: String,
+    last_edit_at: Option<Instant>,
+    auto_saved_at: Option<String>,
+    pending_close_confirm: bool,
+    force_close_confirmed: bool,
     error: Option<String>,
     error_seq: u64,
     sending: Option<Receiver<Result<SendOutcome, String>>>,
@@ -101,7 +127,7 @@ impl ComposeState {
                 data: a.data,
             })
             .collect();
-        ComposeState {
+        let mut state = ComposeState {
             draft_id: draft.message_id,
             account_id: Some(draft.account_id),
             to: draft.to,
@@ -116,10 +142,87 @@ impl ComposeState {
             attachments,
             initial_focus,
             focus_applied: false,
+            saved_snapshot: ComposeSnapshot::default(),
+            initial_signature_body: String::new(),
+            last_edit_at: None,
+            auto_saved_at: None,
+            pending_close_confirm: false,
+            force_close_confirmed: false,
             error: None,
             error_seq: 0,
             sending: None,
+        };
+        state.mark_clean();
+        state
+    }
+
+    fn capture_snapshot(&self) -> ComposeSnapshot {
+        ComposeSnapshot {
+            account_id: self.account_id,
+            to: self.to.clone(),
+            cc: self.cc.clone(),
+            bcc: self.bcc.clone(),
+            subject: self.subject.clone(),
+            body: self.body.clone(),
+            attachments: self
+                .attachments
+                .iter()
+                .map(|a| (a.filename.clone(), a.data.len()))
+                .collect(),
         }
+    }
+
+    /// 记录初始默认签名正文，避免未编辑任何字的空白草稿触发关闭确认或自动保存。
+    pub fn set_initial_signature_body(&mut self, body: &str) {
+        self.initial_signature_body = body.to_owned();
+    }
+
+    /// 把当前内容记为已保存基线（打开写信窗口、保存草稿后调用）。
+    pub fn mark_clean(&mut self) {
+        self.saved_snapshot = self.capture_snapshot();
+        self.last_edit_at = None;
+        self.pending_close_confirm = false;
+        self.force_close_confirmed = false;
+    }
+
+    /// 标记草稿保存成功并刷新底部“已保存 HH:MM”提示。
+    pub fn mark_saved(&mut self, draft_id: MessageId) {
+        self.draft_id = Some(draft_id);
+        self.clear_error();
+        self.mark_clean();
+        self.auto_saved_at = Some(chrono::Local::now().format("%H:%M").to_string());
+    }
+
+    /// 当前内容相对打开/上次保存后是否有未保存改动。
+    pub fn is_dirty(&self) -> bool {
+        self.capture_snapshot() != self.saved_snapshot
+    }
+
+    /// 除了默认签名外，是否包含值得保护的用户输入内容。
+    pub fn has_meaningful_content(&self) -> bool {
+        !self.to.trim().is_empty()
+            || !self.cc.trim().is_empty()
+            || !self.bcc.trim().is_empty()
+            || !self.subject.trim().is_empty()
+            || !self.attachments.is_empty()
+            || (!self.body.trim().is_empty()
+                && self.body.trim() != self.initial_signature_body.trim())
+    }
+
+    /// 关闭写信窗口前是否需要弹出防丢确认。
+    pub fn should_confirm_close(&self) -> bool {
+        !self.force_close_confirmed && self.is_dirty() && self.has_meaningful_content()
+    }
+
+    /// 供 `App::close_requested` 拦截系统关闭按钮后在写信窗口弹出确认框。
+    pub fn request_close_confirm(&mut self) {
+        self.pending_close_confirm = true;
+    }
+
+    /// 允许关闭写信窗口而不再次弹确认（发送成功、保存并关闭、丢弃草稿时调用）。
+    pub fn allow_close(&mut self) {
+        self.force_close_confirmed = true;
+        self.pending_close_confirm = false;
     }
 
     /// 转为可存入 SQLite 草稿箱的 [`SavedDraft`]。
@@ -228,7 +331,7 @@ impl ComposeState {
         demo_mode: bool,
         reduced_motion: bool,
     ) -> ComposeAction {
-        let title = if self.subject.trim().is_empty() {
+        let title_base = if self.subject.trim().is_empty() {
             if self.draft_id.is_some() {
                 "写邮件（草稿）".to_owned()
             } else {
@@ -237,9 +340,19 @@ impl ComposeState {
         } else {
             self.subject.clone()
         };
+        let title = if self.is_dirty() && self.has_meaningful_content() {
+            format!("• {title_base}")
+        } else {
+            title_base
+        };
         ui.set_title(title);
 
+        let before_frame = self.capture_snapshot();
         self.poll_attachment_dialog(ui);
+
+        if std::mem::take(&mut self.pending_close_confirm) {
+            ui.open_dialog(COMPOSE_CLOSE_DIALOG);
+        }
 
         let options: Vec<(AccountId, String)> = accounts
             .iter()
@@ -252,18 +365,20 @@ impl ComposeState {
             .unwrap_or(0);
 
         let sending = self.is_sending();
-        ui.set_action_enabled(ComposeCommand::Send, !sending);
-        ui.set_action_enabled(ComposeCommand::SaveDraft, !sending);
-        ui.set_action_enabled(ComposeCommand::Close, !sending);
+        let close_dialog_open = ui.is_dialog_open(COMPOSE_CLOSE_DIALOG);
+        ui.set_action_enabled(ComposeCommand::Send, !sending && !close_dialog_open);
+        ui.set_action_enabled(ComposeCommand::SaveDraft, !sending && !close_dialog_open);
+        ui.set_action_enabled(ComposeCommand::Close, !sending && !close_dialog_open);
 
         let mut action = ComposeAction::None;
         let mut remove_att: Option<usize> = None;
         let mut add_att = false;
-        let mut close_win = false;
+        let mut request_close = false;
         let mut trigger_send = false;
 
         // Ctrl+Enter：多行正文框会认领 Key::Enter，必须在声明输入框前截获，避免正文多插入一个换行。
         if !sending
+            && !close_dialog_open
             && ui
                 .input()
                 .shortcuts
@@ -272,14 +387,17 @@ impl ComposeState {
             let _ = ui.take_key(Key::Enter);
             trigger_send = true;
         }
-        if ui.action(ComposeCommand::Send) && !sending {
+        if ui.action(ComposeCommand::Send) && !sending && !close_dialog_open {
             trigger_send = true;
         }
-        if ui.action(ComposeCommand::SaveDraft) && !sending {
-            action = ComposeAction::SaveDraft;
+        if ui.action(ComposeCommand::SaveDraft) && !sending && !close_dialog_open {
+            action = ComposeAction::SaveDraft {
+                silent: false,
+                close_after: false,
+            };
         }
-        if ui.action(ComposeCommand::Close) && !sending {
-            close_win = true;
+        if ui.action(ComposeCommand::Close) && !sending && !close_dialog_open {
+            request_close = true;
         }
 
         let mut to_resp = None;
@@ -454,7 +572,10 @@ impl ComposeState {
                         .tooltip("保存到「草稿箱」(Ctrl+S)")
                         .clicked()
                     {
-                        action = ComposeAction::SaveDraft;
+                        action = ComposeAction::SaveDraft {
+                            silent: false,
+                            close_after: false,
+                        };
                     }
                     if self.draft_id.is_some()
                         && ui
@@ -467,7 +588,16 @@ impl ComposeState {
                         action = ComposeAction::DiscardDraft;
                     }
                     ui.spacer();
-                    if demo_mode {
+                    if let Some(saved_at) = &self.auto_saved_at
+                        && !self.is_dirty()
+                    {
+                        ui.text(format_args!("已保存草稿 {saved_at}"))
+                            .text_sm()
+                            .muted()
+                            .truncate();
+                    } else if self.is_dirty() && self.has_meaningful_content() {
+                        ui.text("有未保存修改").text_sm().muted().truncate();
+                    } else if demo_mode {
                         ui.text("演示模式：发送后直接存入已发送")
                             .text_sm()
                             .muted()
@@ -480,7 +610,7 @@ impl ComposeState {
                         .tooltip("关闭写信窗口 (Esc)")
                         .clicked()
                     {
-                        close_win = true;
+                        request_close = true;
                     }
                     let send_label = if sending { "正在发送…" } else { "发送" };
                     if ui
@@ -540,9 +670,89 @@ impl ComposeState {
             let dialog = FileDialog::open_files().title("选择附件");
             ui.show_file_dialog(ADD_ATTACHMENTS_DIALOG, dialog);
         }
-        if close_win {
-            ui.close_window();
+
+        // 记录编辑时间戳，停止输入 3 秒后静默自动保存草稿，防止内容意外丢失。
+        let after_frame = self.capture_snapshot();
+        if after_frame != before_frame {
+            self.last_edit_at = Some(Instant::now());
         }
+        if matches!(action, ComposeAction::None)
+            && !sending
+            && !request_close
+            && !close_dialog_open
+            && !accounts.is_empty()
+            && self.is_dirty()
+            && self.has_meaningful_content()
+        {
+            let edited_at = *self.last_edit_at.get_or_insert_with(Instant::now);
+            let elapsed = edited_at.elapsed();
+            if elapsed >= AUTO_SAVE_DELAY {
+                action = ComposeAction::SaveDraft {
+                    silent: true,
+                    close_after: false,
+                };
+            } else {
+                ui.request_repaint_after(AUTO_SAVE_DELAY - elapsed);
+            }
+        }
+
+        if request_close {
+            if self.should_confirm_close() {
+                ui.open_dialog(COMPOSE_CLOSE_DIALOG);
+            } else {
+                self.allow_close();
+                ui.close_window();
+            }
+        }
+
+        // 未保存关闭确认弹窗：提供“保存草稿并关闭 / 不保存并关闭 / 继续编辑”三选。
+        let mut close_confirm_choice: Option<u8> = None;
+        ui.dialog(COMPOSE_CLOSE_DIALOG)
+            .title("保存未发送的邮件？")
+            .children(|ui| {
+                ui.column().w_fill().gap(14).children(|ui| {
+                    ui.text("当前写信内容有尚未保存的修改。是否先存入「草稿箱」再关闭？")
+                        .muted();
+                    ui.row()
+                        .w_fill()
+                        .gap(8)
+                        .justify_end()
+                        .items_center()
+                        .children(|ui| {
+                            if ui.button("继续编辑").ghost().clicked() {
+                                close_confirm_choice = Some(0);
+                            }
+                            if ui.button("不保存并关闭").danger().clicked() {
+                                close_confirm_choice = Some(1);
+                            }
+                            if ui
+                                .button("保存草稿并关闭")
+                                .icon(IconName::Save)
+                                .primary()
+                                .clicked()
+                            {
+                                close_confirm_choice = Some(2);
+                            }
+                        });
+                });
+            });
+        match close_confirm_choice {
+            Some(0) => ui.close_dialog(COMPOSE_CLOSE_DIALOG),
+            Some(1) => {
+                ui.close_dialog(COMPOSE_CLOSE_DIALOG);
+                self.allow_close();
+                ui.close_window();
+            }
+            Some(2) => {
+                ui.close_dialog(COMPOSE_CLOSE_DIALOG);
+                action = ComposeAction::SaveDraft {
+                    silent: false,
+                    close_after: true,
+                };
+            }
+            _ => {}
+        }
+
         action
     }
 }
@@ -690,4 +900,35 @@ fn send_with_credential(
         draft_id,
         reply_to_message,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compose_dirty_and_close_confirm_ignore_default_signature() {
+        let mut c = ComposeState::default();
+        c.set_initial_signature_body("\n\n-- \n李雷");
+        c.body = "\n\n-- \n李雷".into();
+        c.mark_clean();
+        assert!(!c.is_dirty());
+        assert!(!c.has_meaningful_content());
+        assert!(!c.should_confirm_close());
+
+        c.body.insert_str(0, "你好");
+        assert!(c.is_dirty());
+        assert!(c.has_meaningful_content());
+        assert!(c.should_confirm_close());
+
+        c.mark_saved(42);
+        assert_eq!(c.draft_id, Some(42));
+        assert!(!c.is_dirty());
+        assert!(!c.should_confirm_close());
+
+        c.subject = "修改主题".into();
+        assert!(c.should_confirm_close());
+        c.allow_close();
+        assert!(!c.should_confirm_close());
+    }
 }
