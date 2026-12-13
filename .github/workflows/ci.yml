@@ -1,0 +1,159 @@
+name: CI
+
+# 触发时机（参考 mini-term）：
+# - 推 v* tag（发版）：与 release.yml 并行验证整版代码；
+# - pull_request：PR 合并门禁；
+# - workflow_dispatch：手动在任意分支触发一次完整检查。
+on:
+  push:
+    tags:
+      - 'v*'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # 与 cache-warm.yml / release.yml 保持逐字一致（CARGO_ 前缀参与 rust-cache 环境哈希）
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust workspace (Linux)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve changed-file base
+        id: diff-base
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: bash .github/scripts/resolve_diff_base.sh
+
+      # 与 release.yml 的 Linux 构建依赖保持一致：CPUI / winit / fontconfig 头文件。
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libfontconfig1-dev libwayland-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-dev libxcb1-dev
+
+      - name: Setup Node.js
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 22
+
+      - name: Setup Rust (rust-toolchain.toml)
+        shell: bash
+        run: |
+          rustup toolchain install --no-self-update
+          rustc -vV
+          cargo clippy -V
+          rustfmt -V
+
+      # 只读复用 cache-warm.yml 在 main 上预热的缓存，避免 PR / tag 各自写缓存撑满 10 GB 额度。
+      # prefix-key / shared-key / workspaces 必须与 cache-warm.yml 的 ci-linux 逐字对齐。
+      - name: Rust cache
+        uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          prefix-key: v0-rust
+          shared-key: ci
+          save-if: false
+          workspaces: . -> target
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check generated icons
+        run: node scripts/generate-icons.mjs --check
+
+      - name: Cargo check
+        run: cargo check --locked --workspace --all-targets
+
+      - name: Clippy workspace
+        run: cargo clippy --locked --no-deps --workspace --all-targets -- -D warnings
+
+      - name: Cargo test
+        run: cargo test --locked --workspace
+
+      - name: Whitespace check
+        run: git diff --check "${{ steps.diff-base.outputs.sha }}" HEAD
+
+  # Windows 主力平台编译与单测门禁：覆盖 DPAPI、Win32 注册表代理/安装路径/开机自启、
+  # ShellExecuteW、MOTW、winresource 图标嵌入等 cfg(windows) 路径。
+  windows:
+    name: Windows check
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust (rust-toolchain.toml)
+        shell: bash
+        run: |
+          rustup toolchain install --no-self-update
+          rustc -vV
+          cargo clippy -V
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          prefix-key: v0-rust
+          shared-key: ci
+          save-if: false
+          workspaces: . -> target
+
+      - name: Cargo check
+        run: cargo check --locked --workspace --all-targets
+
+      - name: Clippy workspace
+        run: cargo clippy --locked --no-deps --workspace --all-targets -- -D warnings
+
+      - name: Cargo test
+        run: cargo test --locked --workspace
+
+  # RustSec 漏洞审计：与编译作业并行运行，拦截真实安全漏洞。
+  audit:
+    name: Cargo audit
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust (rust-toolchain.toml)
+        shell: bash
+        run: |
+          rustup toolchain install --no-self-update
+          rustc -vV
+
+      - name: Install cargo-audit
+        shell: bash
+        run: cargo install --locked cargo-audit
+
+      - name: Audit Cargo.lock
+        shell: bash
+        run: cargo audit --file Cargo.lock

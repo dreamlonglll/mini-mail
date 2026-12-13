@@ -316,6 +316,16 @@ pub struct AppSettings {
     /// 邮件列表是否使用紧凑行高（隐藏预览行）。
     #[serde(default)]
     pub compact_list: bool,
+    /// 是否接收预览版更新（`None` 表示跟随当前运行版本：正式版默认关、预览版默认开）。
+    #[serde(default)]
+    pub include_prerelease_updates: Option<bool>,
+    /// 用户选择「忽略此版本」后记录的版本号（仅忽略这一版，更新的版本照常提醒）。
+    #[serde(default)]
+    pub ignored_update_version: Option<String>,
+    /// 可选的自定义更新包镜像地址模板（支持 `{tag}` 与 `{asset}`；为空时直连 GitHub）。
+    /// 安全红线：期望的 SHA256 绝不经过自定义镜像，始终直连官方 GitHub 获取。
+    #[serde(default)]
+    pub update_download_url: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -328,6 +338,9 @@ impl Default for AppSettings {
             notifications_enabled: true,
             default_plain_text: false,
             compact_list: false,
+            include_prerelease_updates: None,
+            ignored_update_version: None,
+            update_download_url: None,
         }
     }
 }

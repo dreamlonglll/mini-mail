@@ -56,4 +56,7 @@ debug = false
 [profile.release]
 lto = "thin"
 codegen-units = 1
-strip = true
+# 保留行号表用于 Windows MSVC 生成带源码行号的独立 mini_mail.pdb（不进 exe，作为单独 release 资产发布）；
+# macOS / Linux 下由 strip = "symbols" 一并剥离，产物大小不变。
+debug = "line-tables-only"
+strip = "symbols"

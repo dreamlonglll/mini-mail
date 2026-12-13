@@ -1,0 +1,8 @@
+# 钉死工具链：本地与 CI 用同一个 rustc / clippy / rustfmt。
+#
+# 升级工具链只改这里的 channel 一处，CI / Release / Cache Warm 全部按本文件安装，
+# 避免本地与 CI 的 clippy / rustfmt 版本漂移导致发版时才报红。
+[toolchain]
+channel = "1.98.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

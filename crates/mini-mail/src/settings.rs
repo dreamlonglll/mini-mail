@@ -1,5 +1,5 @@
 //! 应用设置弹窗：常规（外观主题 / 关闭行为 / 开机自启 / 轮询间隔 / 通知 / 动效偏好）、
-//! 阅读与隐私（默认纯文本视图 / 远程图片信任发件人管理）、账户与签名编辑，以及快捷键总览。
+//! 阅读与隐私（默认纯文本视图 / 远程图片信任发件人管理）、账户与签名编辑、快捷键总览，以及关于与检查更新。
 //!
 //! 动效遵循 `motion` 令牌：
 //! - 弹窗使用 CPUI 原生 `dialog`（居中柔和淡入 + 8px 上浮）。
@@ -9,8 +9,16 @@ use cpui::{IconName, Ui};
 use mail_core::model::{
     Account, AccountId, AppSettings, AuthMethod, MotionPreference, OAuthProvider, ThemeMode,
 };
+use mail_core::update::{
+    GITHUB_REPO_URL, ReleaseInfo, compare_versions, format_published_at, format_size,
+    is_prerelease, is_valid_download_template, match_asset, resolve_include_prerelease,
+};
 
 use crate::motion;
+use crate::update_dialog::{
+    render_release_notes_box, render_update_status, sanitize_release_notes,
+};
+use crate::updater::{self, ManualCheckState, UpdateStage, UpdaterService};
 
 /// 设置弹窗的 key。
 pub const DIALOG_KEY: &str = "settings";
@@ -22,6 +30,7 @@ enum SettingsTab {
     Reading,
     Accounts,
     Shortcuts,
+    About,
 }
 
 impl SettingsTab {
@@ -31,6 +40,7 @@ impl SettingsTab {
             SettingsTab::Reading => 1,
             SettingsTab::Accounts => 2,
             SettingsTab::Shortcuts => 3,
+            SettingsTab::About => 4,
         }
     }
 }
@@ -46,6 +56,13 @@ pub enum SettingsAction {
         display_name: String,
         signature: String,
     },
+    CheckUpdate,
+    UnignoreUpdateVersion,
+    StartUpdateDownload(ReleaseInfo),
+    CancelUpdateDownload,
+    InstallReadyUpdate(String),
+    RevealDownloadedUpdate(String),
+    OpenUrl(String),
 }
 
 /// 设置弹窗界面状态。
@@ -57,14 +74,18 @@ pub struct SettingsDialog {
     edit_display_name: String,
     edit_signature: String,
     profile_dirty: bool,
+    edit_mirror_url: String,
+    mirror_dirty: bool,
 }
 
 impl SettingsDialog {
-    /// 打开设置弹窗并同步当前选中的账户编辑草稿。
-    pub fn open(&mut self, ui: &mut Ui<'_>, accounts: &[Account]) {
+    /// 打开设置弹窗并同步当前选中的账户编辑草稿与更新镜像配置。
+    pub fn open(&mut self, ui: &mut Ui<'_>, accounts: &[Account], settings: &AppSettings) {
         self.tab = SettingsTab::General;
         self.tab_direction = 1;
         self.sync_selected_account(accounts, true);
+        self.edit_mirror_url = settings.update_download_url.clone().unwrap_or_default();
+        self.mirror_dirty = false;
         ui.open_dialog(DIALOG_KEY);
     }
 
@@ -96,6 +117,7 @@ impl SettingsDialog {
         autostart: bool,
         trusted_senders: &[String],
         accounts: &[Account],
+        updater: &UpdaterService,
         demo_mode: bool,
         reduced_motion: bool,
     ) -> SettingsAction {
@@ -114,6 +136,7 @@ impl SettingsDialog {
                         group.item(SettingsTab::Reading, "阅读与隐私");
                         group.item(SettingsTab::Accounts, "账户与签名");
                         group.item(SettingsTab::Shortcuts, "快捷键");
+                        group.item(SettingsTab::About, "关于");
                     });
                 if self.tab != prev_tab {
                     self.tab_direction = if self.tab.index() >= prev_tab.index() {
@@ -151,6 +174,9 @@ impl SettingsDialog {
                         }
                         SettingsTab::Shortcuts => {
                             tab_shortcuts(ui);
+                        }
+                        SettingsTab::About => {
+                            self.tab_about(ui, settings, updater, &mut action, &mut close);
                         }
                     });
 
@@ -485,6 +511,320 @@ impl SettingsDialog {
                 };
             }
         });
+    }
+
+    fn tab_about(
+        &mut self,
+        ui: &mut Ui<'_>,
+        settings: &AppSettings,
+        updater: &UpdaterService,
+        action: &mut SettingsAction,
+        close: &mut bool,
+    ) {
+        let current = env!("CARGO_PKG_VERSION");
+        let current_is_pre = is_prerelease(current);
+        let include_prerelease =
+            resolve_include_prerelease(settings.include_prerelease_updates, current);
+        let mut next_prerelease = include_prerelease;
+
+        settings_group(ui, |ui| {
+            ui.row()
+                .w_fill()
+                .py(10)
+                .gap(10)
+                .items_center()
+                .children(|ui| {
+                    ui.column().w_fill().gap(2).children(|ui| {
+                        ui.row().gap(8).items_center().children(|ui| {
+                            ui.text("Mini-Mail").font_semibold();
+                            ui.badge(format!("v{current}")).primary();
+                            if current_is_pre {
+                                ui.badge("预览版").warning();
+                            }
+                        });
+                        ui.text("Rust + CPUI 原生桌面邮箱客户端").text_sm().muted();
+                    });
+                    if ui
+                        .button("GitHub")
+                        .icon(IconName::ExternalLink)
+                        .small()
+                        .outline()
+                        .clicked()
+                    {
+                        *action = SettingsAction::OpenUrl(GITHUB_REPO_URL.to_owned());
+                    }
+                });
+            ui.separator();
+            setting_row(
+                ui,
+                "接收预览版更新",
+                "开启后同时检查预发布版本；关闭时仅提示正式版",
+                |ui| {
+                    ui.segmented(&mut next_prerelease)
+                        .small()
+                        .aria_label("接收预览版更新")
+                        .children(|g| {
+                            g.item(false, "仅正式版");
+                            g.item(true, "含预览版");
+                        });
+                },
+            );
+        });
+
+        if next_prerelease != include_prerelease {
+            let mut next = settings.clone();
+            next.include_prerelease_updates = Some(next_prerelease);
+            *action = SettingsAction::UpdateSettings(next);
+        }
+
+        // 可选镜像加速模板
+        let trimmed_mirror = self.edit_mirror_url.trim().to_owned();
+        let mirror_valid = trimmed_mirror.is_empty() || is_valid_download_template(&trimmed_mirror);
+        settings_group(ui, |ui| {
+            ui.column().w_fill().py(10).gap(6).children(|ui| {
+                ui.text("更新包下载源（可选镜像）");
+                ui.text("留空则直连 GitHub 官方；可填写含 {tag} 与 {asset} 的镜像地址模板。SHA256 校验值始终直连官方 GitHub 验证。")
+                    .text_sm()
+                    .muted();
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    let res = ui
+                        .text_input(&mut self.edit_mirror_url)
+                        .placeholder("例如：https://mirror.example/releases/{tag}/{asset}")
+                        .w_fill()
+                        .response();
+                    if res.changed() {
+                        self.mirror_dirty = true;
+                    }
+                    if ui
+                        .button("应用")
+                        .small()
+                        .primary()
+                        .disabled(!self.mirror_dirty || !mirror_valid)
+                        .clicked()
+                    {
+                        self.mirror_dirty = false;
+                        let mut next = settings.clone();
+                        next.update_download_url =
+                            (!trimmed_mirror.is_empty()).then_some(trimmed_mirror.clone());
+                        *action = SettingsAction::UpdateSettings(next);
+                    }
+                });
+                if !mirror_valid {
+                    let danger = ui.theme().danger;
+                    ui.text("模板格式无效：需以 http(s):// 开头、包含 {asset} 且不含空白字符")
+                        .text_sm()
+                        .text_color(danger);
+                }
+            });
+        });
+
+        // 手动检查更新按钮与结果卡片
+        let manual_state = updater.manual_state();
+        let checking = matches!(manual_state, ManualCheckState::Checking);
+        let active_release = updater.active_release().and_then(|(rel, stage)| {
+            (!matches!(stage, UpdateStage::Idle) && compare_versions(&rel.version, current).is_gt())
+                .then_some(rel)
+        });
+        let shown_release = match &manual_state {
+            ManualCheckState::Result(rel) => Some(rel.clone()),
+            _ => active_release,
+        };
+
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            if ui
+                .button(if checking {
+                    "正在检查更新…"
+                } else {
+                    "检查更新"
+                })
+                .icon(IconName::Refresh)
+                .primary()
+                .disabled(checking)
+                .clicked()
+            {
+                *action = SettingsAction::CheckUpdate;
+            }
+            if checking {
+                ui.spinner();
+            }
+            if let Some(ignored) = settings.ignored_update_version.as_deref() {
+                ui.spacer();
+                ui.text(format!("已忽略 {ignored}")).text_sm().muted();
+                if ui.button("不再忽略").small().ghost().clicked() {
+                    *action = SettingsAction::UnignoreUpdateVersion;
+                }
+            }
+        });
+
+        if let ManualCheckState::Error(err) = &manual_state {
+            let t = ui.theme();
+            ui.row()
+                .w_fill()
+                .px(12)
+                .py(10)
+                .gap(8)
+                .items_center()
+                .rounded_md()
+                .bg(t.danger.alpha(0.10))
+                .border(1, t.danger.alpha(0.45))
+                .children(|ui| {
+                    ui.icon(IconName::Error).text_color(t.danger);
+                    ui.text(err).text_sm().text_color(t.danger);
+                });
+        }
+
+        if let Some(release) = shown_release {
+            let has_update = compare_versions(&release.version, current).is_gt();
+            let t = ui.theme();
+            if has_update {
+                let stage = updater.stage_for(&release.version);
+                let matched_asset = match_asset(&release);
+                let notes = sanitize_release_notes(&release.body);
+                ui.column()
+                    .w_fill()
+                    .p(12)
+                    .gap(10)
+                    .rounded(10)
+                    .bg(t.surface)
+                    .border(1, t.accent.alpha(0.55))
+                    .children(|ui| {
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            ui.text("发现新版本").font_semibold();
+                            ui.badge(&release.version).primary();
+                            if release.is_prerelease() {
+                                ui.badge("预览版").warning();
+                            }
+                            ui.spacer();
+                            ui.text(format!(
+                                "发布于 {}",
+                                format_published_at(&release.published_at)
+                            ))
+                            .text_sm()
+                            .muted();
+                        });
+                        render_release_notes_box(ui, &notes, 150.0);
+                        render_update_status(ui, &stage);
+                        ui.row()
+                            .w_fill()
+                            .gap(8)
+                            .items_center()
+                            .children(|ui| match &stage {
+                                UpdateStage::Idle => {
+                                    if let Some(asset) = matched_asset.as_ref() {
+                                        let label =
+                                            format!("下载更新（{}）", format_size(asset.size));
+                                        if ui
+                                            .button(label)
+                                            .icon(IconName::Download)
+                                            .small()
+                                            .primary()
+                                            .clicked()
+                                        {
+                                            *action = SettingsAction::StartUpdateDownload(
+                                                release.clone(),
+                                            );
+                                        }
+                                        if ui
+                                            .button("前往 GitHub")
+                                            .icon(IconName::ExternalLink)
+                                            .small()
+                                            .ghost()
+                                            .clicked()
+                                        {
+                                            *action = SettingsAction::OpenUrl(release.url.clone());
+                                        }
+                                    } else if ui
+                                        .button("前往 GitHub 下载")
+                                        .icon(IconName::ExternalLink)
+                                        .small()
+                                        .primary()
+                                        .clicked()
+                                    {
+                                        *action = SettingsAction::OpenUrl(release.url.clone());
+                                    }
+                                }
+                                UpdateStage::FetchingChecksum
+                                | UpdateStage::Downloading { .. }
+                                | UpdateStage::Verifying => {
+                                    if ui.button("取消下载").small().outline().clicked() {
+                                        *action = SettingsAction::CancelUpdateDownload;
+                                    }
+                                }
+                                UpdateStage::Ready { mode, .. } => {
+                                    if ui
+                                        .button(updater::ready_action_label(*mode))
+                                        .icon(IconName::Rocket)
+                                        .small()
+                                        .primary()
+                                        .clicked()
+                                    {
+                                        *action = SettingsAction::InstallReadyUpdate(
+                                            release.version.clone(),
+                                        );
+                                        *close = true;
+                                    }
+                                    if ui
+                                        .button("打开所在文件夹")
+                                        .icon(IconName::FolderOpen)
+                                        .small()
+                                        .outline()
+                                        .clicked()
+                                    {
+                                        *action = SettingsAction::RevealDownloadedUpdate(
+                                            release.version.clone(),
+                                        );
+                                    }
+                                    if ui
+                                        .button("前往 GitHub")
+                                        .icon(IconName::ExternalLink)
+                                        .small()
+                                        .ghost()
+                                        .clicked()
+                                    {
+                                        *action = SettingsAction::OpenUrl(release.url.clone());
+                                    }
+                                }
+                                UpdateStage::Failed(_) => {
+                                    if ui
+                                        .button("重试下载")
+                                        .icon(IconName::Refresh)
+                                        .small()
+                                        .primary()
+                                        .clicked()
+                                    {
+                                        *action =
+                                            SettingsAction::StartUpdateDownload(release.clone());
+                                    }
+                                    if ui
+                                        .button("前往 GitHub")
+                                        .icon(IconName::ExternalLink)
+                                        .small()
+                                        .ghost()
+                                        .clicked()
+                                    {
+                                        *action = SettingsAction::OpenUrl(release.url.clone());
+                                    }
+                                }
+                            });
+                    });
+            } else {
+                ui.row()
+                    .w_fill()
+                    .px(12)
+                    .py(10)
+                    .gap(8)
+                    .items_center()
+                    .rounded_md()
+                    .bg(t.success.alpha(0.12))
+                    .border(1, t.success.alpha(0.45))
+                    .children(|ui| {
+                        ui.icon(IconName::Success).text_color(t.success);
+                        ui.text(format!("当前已是最新版本（v{current}）"))
+                            .text_sm()
+                            .text_color(t.success);
+                    });
+            }
+        }
     }
 }
 

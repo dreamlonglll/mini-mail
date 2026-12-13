@@ -1,0 +1,165 @@
+name: Cache warm
+
+# 在 main 上预热 Rust 依赖缓存，供 ci.yml（PR / v* tag）与 release.yml（v* tag）只读恢复。
+#
+# GitHub Actions 缓存按 ref 隔离，子分支与 tag 可以恢复默认分支（main）上的缓存但互相不可见。
+# 由本 workflow 统一在 main 上写缓存，消费方一律 save-if: false，避免每个 tag 重复存缓存
+# 顶满 10 GB 额度并互相驱逐。
+#
+# ⚠️ 下方各作业的 workflow 级 env、Setup Rust、prefix-key、shared-key、workspaces 与编译命令
+# 必须与 ci.yml / release.yml 对应作业逐字对齐，缓存键才能精确命中。
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'crates/*/Cargo.toml'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/cache-warm.yml'
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  group: cache-warm-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci-linux:
+    name: Warm CI (Linux)
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libfontconfig1-dev libwayland-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-dev libxcb1-dev
+
+      - name: Setup Rust (rust-toolchain.toml)
+        shell: bash
+        run: |
+          rustup toolchain install --no-self-update
+          rustc -vV
+
+      - name: Rust cache
+        id: rust-cache
+        uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          prefix-key: v0-rust
+          shared-key: ci
+          workspaces: . -> target
+
+      - name: Cargo check
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        run: cargo check --locked --workspace --all-targets
+
+      - name: Build tests
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        run: cargo test --locked --workspace --no-run
+
+  ci-windows:
+    name: Warm CI (Windows)
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust (rust-toolchain.toml)
+        shell: bash
+        run: |
+          rustup toolchain install --no-self-update
+          rustc -vV
+
+      - name: Rust cache
+        id: rust-cache
+        uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          prefix-key: v0-rust
+          shared-key: ci
+          workspaces: . -> target
+
+      - name: Cargo check
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        run: cargo check --locked --workspace --all-targets
+
+      - name: Build tests
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        run: cargo test --locked --workspace --no-run
+
+  plan:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-22.04
+    outputs:
+      include: ${{ steps.plan.outputs.include }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          EVENT_NAME: push
+        run: node .github/scripts/release_matrix.mjs
+
+  release:
+    name: Warm release (${{ matrix.key }})
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.include) }}
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Install Linux dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libfontconfig1-dev libwayland-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-dev libxcb1-dev
+
+      - name: Setup Rust (rust-toolchain.toml)
+        shell: bash
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
+        run: |
+          rustup toolchain install --no-self-update
+          rustup target add "$MATRIX_TARGET"
+          rustc -vV
+
+      - name: Rust cache
+        id: rust-cache
+        uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: release
+          workspaces: . -> target
+
+      - name: Build release app
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        run: cargo build --locked --release -p mini-mail

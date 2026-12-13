@@ -31,3 +31,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# Windows exe 图标与版本信息资源嵌入（见 build.rs）。
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
