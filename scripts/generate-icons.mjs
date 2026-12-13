@@ -271,7 +271,8 @@ function downsampleRgba(srcRgba, srcSize, dstSize) {
   return out;
 }
 
-// 小尺寸（<=64）仅对不透明内部区域做轻度 3x3 锐化，保持信封与纸飞机边缘清晰且不在透明圆角边产生白边
+// 小尺寸（<=64）仅对不透明内部区域做 Alpha 加权 3x3 锐化，保持信封与纸飞机边缘清晰，
+// 同时避免透明底外缘把透明像素的 (0,0,0) 混入模糊均值产生过曝白边
 function sharpenSmallIcon(rgba, size, amount) {
   if (amount <= 0) return rgba;
   const out = Buffer.from(rgba);
@@ -296,19 +297,31 @@ function sharpenSmallIcon(rgba, size, amount) {
       const o21 = (yp * size + x) * 4;
       const o22 = (yp * size + xp) * 4;
 
+      const w00 = rgba[o00 + 3] / 255.0;
+      const w01 = 2.0 * (rgba[o01 + 3] / 255.0);
+      const w02 = rgba[o02 + 3] / 255.0;
+      const w10 = 2.0 * (rgba[o10 + 3] / 255.0);
+      const w11 = 4.0 * (alpha / 255.0);
+      const w12 = 2.0 * (rgba[o12 + 3] / 255.0);
+      const w20 = rgba[o20 + 3] / 255.0;
+      const w21 = 2.0 * (rgba[o21 + 3] / 255.0);
+      const w22 = rgba[o22 + 3] / 255.0;
+      const wSum = w00 + w01 + w02 + w10 + w11 + w12 + w20 + w21 + w22;
+      if (wSum <= 0.0) continue;
+
       for (let c = 0; c < 3; c++) {
         const orig = rgba[o + c];
         const blur =
-          (rgba[o00 + c] +
-            2 * rgba[o01 + c] +
-            rgba[o02 + c] +
-            2 * rgba[o10 + c] +
-            4 * orig +
-            2 * rgba[o12 + c] +
-            rgba[o20 + c] +
-            2 * rgba[o21 + c] +
-            rgba[o22 + c]) /
-          16.0;
+          (w00 * rgba[o00 + c] +
+            w01 * rgba[o01 + c] +
+            w02 * rgba[o02 + c] +
+            w10 * rgba[o10 + c] +
+            w11 * orig +
+            w12 * rgba[o12 + c] +
+            w20 * rgba[o20 + c] +
+            w21 * rgba[o21 + c] +
+            w22 * rgba[o22 + c]) /
+          wSum;
         out[o + c] = clampByte(orig + gain * (orig - blur));
       }
     }

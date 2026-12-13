@@ -1,5 +1,6 @@
-//! 应用图标：直接复用编译期内嵌的 `resources/icon.ico`（与 Windows 可执行文件、安装器、macOS/Linux
-//! 打包图标保持同源），未读时在右上角叠加带深色隔离环的抗锯齿红点，供窗口标题栏、任务栏、系统托盘与演示徽标使用。
+//! 应用图标：直接复用编译期内嵌的 `resources/icon.ico`（透明底品牌图标，与 Windows 可执行文件、
+//! 安装器、macOS/Linux 打包图标保持同源），未读时在右上角叠加带透明镂空隔离环的抗锯齿红点，
+//! 供窗口标题栏、任务栏、系统托盘与演示徽标使用。
 
 use cpui::Bitmap;
 
@@ -153,14 +154,14 @@ fn resize_premul(src: &[u8], src_size: u32, dst_size: u32) -> Vec<u8> {
     out
 }
 
-/// 右上角绘制 4×4 超采样抗锯齿未读红点与深海蓝隔离环，与下方青色 mini 徽章清晰分层。
+/// 右上角绘制 4×4 超采样抗锯齿未读红点与透明镂空隔离环，与下方透明底图标及青色 mini 徽章清晰分层，
+/// 在深浅色系统托盘背景下均不引入黑边。
 fn overlay_unread_dot(rgba: &mut [u8], size: u32) {
     let s = size as f32;
-    let cx = 0.77 * s;
-    let cy = 0.23 * s;
-    let r_dot = 0.185 * s;
-    let r_ring = 0.24 * s;
-    let ring = [10.0_f32, 16.0, 30.0];
+    let cx = 0.78 * s;
+    let cy = 0.22 * s;
+    let r_dot = 0.175 * s;
+    let r_ring = 0.23 * s;
 
     let x_min = (cx - r_ring - 1.5).floor().max(0.0) as u32;
     let x_max = (cx + r_ring + 1.5).ceil().min(s - 1.0) as u32;
@@ -201,7 +202,8 @@ fn overlay_unread_dot(rgba: &mut [u8], size: u32) {
                             1.0,
                         )
                     } else if d <= r_ring {
-                        (ring[0], ring[1], ring[2], 1.0)
+                        // 透明镂空隔离环：露出系统托盘背景，不残留黑圈
+                        (0.0, 0.0, 0.0, 0.0)
                     } else {
                         (base_r, base_g, base_b, base_a)
                     };
@@ -212,11 +214,17 @@ fn overlay_unread_dot(rgba: &mut [u8], size: u32) {
                 }
             }
 
-            if a_sum > 1e-6 {
+            let alpha_byte = ((a_sum / total) * 255.0).round().clamp(0.0, 255.0) as u8;
+            if alpha_byte == 0 || a_sum <= 1e-6 {
+                rgba[o] = 0;
+                rgba[o + 1] = 0;
+                rgba[o + 2] = 0;
+                rgba[o + 3] = 0;
+            } else {
                 rgba[o] = (r_sum / a_sum).round().clamp(0.0, 255.0) as u8;
                 rgba[o + 1] = (g_sum / a_sum).round().clamp(0.0, 255.0) as u8;
                 rgba[o + 2] = (b_sum / a_sum).round().clamp(0.0, 255.0) as u8;
-                rgba[o + 3] = ((a_sum / total) * 255.0).round().clamp(0.0, 255.0) as u8;
+                rgba[o + 3] = alpha_byte;
             }
         }
     }
@@ -243,14 +251,22 @@ mod tests {
             let bmp = app_icon(size, false);
             assert_eq!(bmp.size(), (size, size));
             let px = bmp.rgba();
-            // 圆角外左上角透明（16×16 下单个角像素覆盖 32×32 源块，允许微弱抗锯齿半透明），中心信封完全不透明
-            if size >= 32 {
-                assert_eq!(px[3], 0, "size={size} 左上圆角外应完全透明");
-            } else {
-                assert!(
-                    px[3] < 24,
-                    "size={size} 左上圆角外应接近透明，实际 alpha={}",
-                    px[3]
+            let s = size as usize;
+            // 透明底无深色底板：四角以及顶部/底部留白均应完全透明，中心信封完全不透明
+            for (label, x, y) in [
+                ("左上角", 0, 0),
+                ("右上角", s - 1, 0),
+                ("左下角", 0, s - 1),
+                ("右下角", s - 1, s - 1),
+                ("顶部留白", s / 2, 0),
+                ("底部留白", s / 2, s - 1),
+            ] {
+                let o = (y * s + x) * 4;
+                assert_eq!(
+                    px[o + 3],
+                    0,
+                    "size={size} {label} ({x},{y}) 应完全透明，实际 RGBA={:?}",
+                    &px[o..o + 4]
                 );
             }
             let mid = ((size / 2) * size + (size / 2)) as usize * 4;
@@ -265,8 +281,8 @@ mod tests {
         assert_eq!(unread.size(), (32, 32));
         assert_ne!(plain, unread);
 
-        let x = (0.77_f32 * 32.0) as usize;
-        let y = (0.23_f32 * 32.0) as usize;
+        let x = (0.78_f32 * 32.0) as usize;
+        let y = (0.22_f32 * 32.0) as usize;
         let o = (y * 32 + x) * 4;
         let px = unread.rgba();
         assert!(px[o] > 200, "未读红点 R 通道应足够亮，实际 {}", px[o]);
@@ -276,5 +292,15 @@ mod tests {
             &px[o..o + 4]
         );
         assert_eq!(px[o + 3], 255);
+
+        // 隔离环应为透明镂空，不在透明背景区绘制不透明黑环
+        let ring_x = (0.78_f32 * 32.0 - 0.205_f32 * 32.0) as usize;
+        let ring_y = (0.22_f32 * 32.0) as usize;
+        let ro = (ring_y * 32 + ring_x) * 4;
+        assert!(
+            px[ro + 3] < 64,
+            "未读红点隔离环应为透明镂空，实际 RGBA={:?}",
+            &px[ro..ro + 4]
+        );
     }
 }
