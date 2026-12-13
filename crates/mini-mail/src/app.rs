@@ -60,11 +60,14 @@ const READER_COMPACT_W: f32 = 560.0;
 const SIDEBAR_MIN_W: f32 = 196.0;
 const LIST_MIN_W: f32 = 300.0;
 const READER_MIN_W: f32 = 360.0;
-/// 侧栏账户 / 文件夹树的网格：行左距、折叠箭头槽宽、每级子文件夹缩进。
-/// 文件夹项紧贴箭头槽，图标中心正好落在账户头像中心，文件夹名与邮箱文字对齐。
+/// 侧栏账户 / 文件夹树的网格：账户行左距、折叠箭头尺寸、每级子文件夹缩进。
 const TREE_ROW_PL: f32 = 2.0;
 const TREE_CHEVRON_W: f32 = 20.0;
-const TREE_INDENT: f32 = 16.0;
+const TREE_INDENT: f32 = 28.0;
+/// 顶层文件夹行左距：让出账户行的折叠箭头位，图标中心正好落在账户头像中心，文件夹名与邮箱文字对齐。
+const FOLDER_ROW_PL: f32 = TREE_ROW_PL + TREE_CHEVRON_W;
+/// 与 CPUI `sidebar_item` 的内边距一致（图标前 8px，图标与文字间 8px），用来对齐叠在上层的名称与连线。
+const SIDEBAR_ITEM_PAD: f32 = 8.0;
 /// 阅读区正文（Blitz 区域）左右留白；Blitz 自带 16px 页边距，合起来与标题区的 24px 左缘对齐。
 const BODY_GUTTER: f32 = 8.0;
 /// 白底正文“信纸”的圆角半径。
@@ -241,6 +244,11 @@ struct FolderTreeRow<'a> {
     folder: &'a Folder,
     depth: usize,
     has_children: bool,
+    /// 是否是父文件夹下最后一个子项：连线画成 └，否则画成 ├。
+    last: bool,
+    /// 祖先层的竖线是否穿过本行：`rails[j]` 对应第 j 级文件夹图标下方那一列，
+    /// 该级下面还有后续兄弟时为真。长度为 `depth - 1`（顶层与一级子项为空）。
+    rails: Vec<bool>,
 }
 
 /// 当前打开邮件的头部附件与图片缩略图缓存（避免每帧查 SQLite 与重复解码图片）。
@@ -2432,129 +2440,26 @@ impl MailApp {
                                     _ => {}
                                 }
                             }
-                            for node in tree_rows {
-                                let f = node.folder;
-                                let folder_collapsed = self.collapsed_folders.contains(&f.id);
-                                ui.key(f.id, |ui| {
-                                    // 与账户标题行同一套网格：箭头槽和账户折叠箭头同列，
-                                    // 文件夹图标对齐头像，文件夹名对齐邮箱；没有子文件夹也留空槽。
-                                    let depth = node.depth as f32;
-                                    ui.row()
-                                        .w_fill()
-                                        .pl(TREE_ROW_PL + (depth - 1.0).max(0.0) * TREE_INDENT)
-                                        .items_center()
-                                        .children(|ui| {
-                                            if node.depth > 0 {
-                                                // 引导线落在父文件夹箭头的正下方。
-                                                let guide = ui.theme().border;
-                                                ui.row().w(TREE_INDENT).self_stretch().children(
-                                                    |ui| {
-                                                        ui.row()
-                                                            .ml(TREE_CHEVRON_W / 2.0 - 0.5)
-                                                            .w(1)
-                                                            .h_fill()
-                                                            .bg(guide)
-                                                            .children(|_| {});
-                                                    },
-                                                );
-                                            }
-                                            if !node.has_children {
-                                                ui.row()
-                                                    .w(TREE_CHEVRON_W)
-                                                    .h(TREE_CHEVRON_W)
-                                                    .children(|_| {});
-                                            } else {
-                                                let chev = if folder_collapsed {
-                                                    IconName::ChevronRight
-                                                } else {
-                                                    IconName::ChevronDown
-                                                };
-                                                let tip = if folder_collapsed {
-                                                    "展开子文件夹"
-                                                } else {
-                                                    "收起子文件夹"
-                                                };
-                                                let mut tiny = ui.theme();
-                                                tiny.control_height_sm = TREE_CHEVRON_W;
-                                                if ui.with_theme(tiny, |ui| {
-                                                    ui.button(format!("{tip} {}", f.display_name()))
-                                                        .icon(chev)
-                                                        .small()
-                                                        .ghost()
-                                                        .icon_only()
-                                                        .tooltip(tip)
-                                                        .clicked()
-                                                }) {
-                                                    toggle_folder = Some(f.id);
-                                                }
-                                            }
-                                            match f.role {
-                                                FolderRole::Inbox if f.unread > 0 => {
-                                                    // 收件箱未读使用高辨识度强调色徽标，与垃圾箱区分。
-                                                    let accent = t.accent;
-                                                    ui.stack().w_fill().items_center().children(
-                                                        |ui| {
-                                                            ui.sidebar_item(
-                                                                &mut folder,
-                                                                f.id,
-                                                                f.display_name(),
-                                                            )
-                                                            .icon(folder_icon(f));
-                                                            ui.row()
-                                                                .justify_self_end()
-                                                                .pr(8)
-                                                                .children(|ui| {
-                                                                    ui.row()
-                                                                        .px(6)
-                                                                        .py(1)
-                                                                        .rounded_full()
-                                                                        .bg(accent.alpha(
-                                                                            if t.is_dark() {
-                                                                                0.26
-                                                                            } else {
-                                                                                0.14
-                                                                            },
-                                                                        ))
-                                                                        .children(|ui| {
-                                                                            ui.text(f.unread)
-                                                                                .text_size(11)
-                                                                                .font_semibold()
-                                                                                .tabular_nums(true)
-                                                                                .text_color(accent);
-                                                                        });
-                                                                });
-                                                        },
-                                                    );
-                                                }
-                                                FolderRole::Junk | FolderRole::Trash
-                                                    if f.unread > 0 =>
-                                                {
-                                                    // 垃圾邮件/已删除未读弱化对比度，不与收件箱争抢注意力。
-                                                    ui.with_theme(subdued_badge_theme, |ui| {
-                                                        ui.sidebar_item(
-                                                            &mut folder,
-                                                            f.id,
-                                                            f.display_name(),
-                                                        )
-                                                        .icon(folder_icon(f))
-                                                        .badge(f.unread);
-                                                    });
-                                                }
-                                                _ => {
-                                                    ui.sidebar_item(
-                                                        &mut folder,
-                                                        f.id,
-                                                        f.display_name(),
-                                                    )
-                                                    .icon(folder_icon(f))
-                                                    .when(f.unread > 0, |item| {
-                                                        item.badge(f.unread)
-                                                    });
-                                                }
-                                            }
-                                        });
-                                });
-                            }
+                            // 文件夹树：行与行之间不留缝（每行自带 1px 下边距保持行距），树形连线才能上下接上。
+                            ui.column().w_fill().children(|ui| {
+                                for node in &tree_rows {
+                                    let f = node.folder;
+                                    let chevron = node
+                                        .has_children
+                                        .then(|| self.collapsed_folders.contains(&f.id));
+                                    ui.key(f.id, |ui| {
+                                        if folder_tree_row(
+                                            ui,
+                                            node,
+                                            &mut folder,
+                                            chevron,
+                                            subdued_badge_theme,
+                                        ) {
+                                            toggle_folder = Some(f.id);
+                                        }
+                                    });
+                                }
+                            });
                         });
                     }
                 });
@@ -5411,47 +5316,233 @@ fn visible_folder_tree<'a>(
     folders: &[&'a Folder],
     collapsed: &HashSet<FolderId>,
 ) -> Vec<FolderTreeRow<'a>> {
-    let path_to_id: HashMap<&str, FolderId> =
-        folders.iter().map(|f| (f.path.as_str(), f.id)).collect();
-    let parent_of = |f: &Folder| -> Option<FolderId> {
+    let path_to_idx: HashMap<&str, usize> = folders
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.path.as_str(), i))
+        .collect();
+    // 父文件夹：沿路径逐级向上找最近一个存在的文件夹（中间层缺失时挂到更上一级）。
+    // 父路径总比自己短，不会成环。
+    let parent_of = |f: &Folder| -> Option<usize> {
         if f.role != FolderRole::Other {
             return None;
         }
         let delim = f.delimiter?;
-        let (parent_path, _) = f.path.rsplit_once(delim)?;
-        path_to_id.get(parent_path).copied()
+        let mut path = f.path.as_str();
+        while let Some((parent, _)) = path.rsplit_once(delim) {
+            if let Some(&i) = path_to_idx.get(parent) {
+                return Some(i);
+            }
+            path = parent;
+        }
+        None
     };
 
-    let mut parents_with_children: HashSet<FolderId> = HashSet::new();
-    for f in folders {
-        if let Some(pid) = parent_of(f) {
-            parents_with_children.insert(pid);
+    // 按传入顺序（角色、路径）建树，再先序遍历：子文件夹紧跟在父文件夹之后。
+    // 不能直接用排序后的平铺列表：「工作 备份」会排进「工作」与「工作/项目A」之间，
+    // INBOX 的子文件夹也会被排到系统文件夹后面。
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); folders.len()];
+    let mut roots = Vec::new();
+    for (i, f) in folders.iter().enumerate() {
+        match parent_of(f) {
+            Some(p) if p != i => children[p].push(i),
+            _ => roots.push(i),
         }
     }
 
-    let id_map: HashMap<FolderId, &Folder> = folders.iter().map(|&f| (f.id, f)).collect();
-    let mut out = Vec::with_capacity(folders.len());
-    for &f in folders {
-        let mut hidden = false;
-        let mut cur = parent_of(f);
-        let mut depth = 0usize;
-        while let Some(pid) = cur {
-            depth += 1;
-            if collapsed.contains(&pid) {
-                hidden = true;
-                break;
-            }
-            cur = id_map.get(&pid).and_then(|pf| parent_of(pf));
-        }
-        if !hidden {
-            out.push(FolderTreeRow {
+    struct Walk<'w, 'a> {
+        folders: &'w [&'a Folder],
+        children: &'w [Vec<usize>],
+        collapsed: &'w HashSet<FolderId>,
+        /// 从顶层到当前父文件夹，每一级“下面还有后续兄弟”的标记。
+        open: Vec<bool>,
+        out: Vec<FolderTreeRow<'a>>,
+    }
+    impl<'a> Walk<'_, 'a> {
+        fn visit(&mut self, idx: usize, last: bool) {
+            let f = self.folders[idx];
+            let children = self.children;
+            let kids = &children[idx];
+            self.out.push(FolderTreeRow {
                 folder: f,
-                depth: depth.max(f.depth()),
-                has_children: parents_with_children.contains(&f.id),
+                depth: self.open.len(),
+                has_children: !kids.is_empty(),
+                last,
+                // 顶层那一级没有连线列，从第 1 级开始。
+                rails: self.open.iter().skip(1).copied().collect(),
             });
+            if kids.is_empty() || self.collapsed.contains(&f.id) {
+                return;
+            }
+            self.open.push(!last);
+            for (n, &child) in kids.iter().enumerate() {
+                self.visit(child, n + 1 == kids.len());
+            }
+            self.open.pop();
         }
     }
-    out
+
+    let mut walk = Walk {
+        folders,
+        children: &children,
+        collapsed,
+        open: Vec::new(),
+        out: Vec::with_capacity(folders.len()),
+    };
+    let count = roots.len();
+    for (n, &root) in roots.iter().enumerate() {
+        walk.visit(root, n + 1 == count);
+    }
+    walk.out
+}
+
+/// 侧栏文件夹树的一行：祖先竖线 + 接到父文件夹的拐角 + 文件夹项；展开的父文件夹从图标下方伸出竖线。
+/// 返回是否点了折叠箭头。
+fn folder_tree_row(
+    ui: &mut Ui<'_>,
+    node: &FolderTreeRow<'_>,
+    current: &mut FolderId,
+    chevron: Option<bool>,
+    subdued: cpui::Theme,
+) -> bool {
+    let t = ui.theme();
+    let line = t.border;
+    // 竖线落在文件夹图标正中的下方（取整到像素，避免半像素发虚）。
+    let icon = t.font_size + 2.0;
+    let line_x = (SIDEBAR_ITEM_PAD + icon / 2.0 - 0.5).round();
+    let mut toggled = false;
+    ui.row().w_fill().pl(FOLDER_ROW_PL).children(|ui| {
+        for &through in &node.rails {
+            ui.row().w(TREE_INDENT).self_stretch().children(|ui| {
+                if through {
+                    ui.row().ml(line_x).w(1).h_fill().bg(line).children(|_| {});
+                }
+            });
+        }
+        if node.depth > 0 {
+            // ├ / └：竖线从行顶往下（最后一个子项只到行中线），横线从竖线接到本行文件夹的左缘。
+            ui.stack().w(TREE_INDENT).self_stretch().children(|ui| {
+                ui.column().w_fill().h_fill().children(|ui| {
+                    ui.row().ml(line_x).w(1).h_fill().bg(line).children(|_| {});
+                    if node.last {
+                        ui.row().h_fill().children(|_| {});
+                    }
+                });
+                ui.row().w_fill().h_fill().items_center().children(|ui| {
+                    ui.row().ml(line_x).w_fill().h(1).bg(line).children(|_| {});
+                });
+            });
+        }
+        ui.stack().w_fill().children(|ui| {
+            ui.column().w_fill().pb(1).children(|ui| {
+                toggled = folder_item(ui, node.folder, current, chevron, subdued);
+            });
+            if chevron == Some(false) {
+                // 展开的父文件夹：从图标下方一路画到行底，接上第一个子项的连线。
+                ui.column().w_fill().h_fill().children(|ui| {
+                    ui.row().h_fill().children(|_| {});
+                    ui.column().w_fill().h_fill().pt(icon / 2.0).children(|ui| {
+                        ui.row().ml(line_x).w(1).h_fill().bg(line).children(|_| {});
+                    });
+                });
+            }
+        });
+    });
+    toggled
+}
+
+/// 文件夹项：图标 + 名称 + 未读数。`chevron` 为 `Some(已折叠)` 时名称右边紧跟折叠箭头。
+/// 返回是否点了折叠箭头。
+fn folder_item(
+    ui: &mut Ui<'_>,
+    f: &Folder,
+    current: &mut FolderId,
+    chevron: Option<bool>,
+    subdued: cpui::Theme,
+) -> bool {
+    let name = f.display_name();
+    // 收件箱未读用高辨识度的强调色徽标；垃圾邮件 / 已删除的未读弱化对比度，不与收件箱争抢注意力。
+    let pill = f.role == FolderRole::Inbox && f.unread > 0;
+    let dim = matches!(f.role, FolderRole::Junk | FolderRole::Trash) && f.unread > 0;
+    let theme = if dim { subdued } else { ui.theme() };
+    let mut toggled = false;
+    ui.with_theme(theme, |ui| {
+        let Some(collapsed) = chevron else {
+            if pill {
+                ui.stack().w_fill().items_center().children(|ui| {
+                    ui.sidebar_item(current, f.id, name).icon(folder_icon(f));
+                    ui.row()
+                        .justify_self_end()
+                        .pr(8)
+                        .children(|ui| unread_pill(ui, f.unread));
+                });
+            } else {
+                ui.sidebar_item(current, f.id, name)
+                    .icon(folder_icon(f))
+                    .when(f.unread > 0, |item| item.badge(f.unread));
+            }
+            return;
+        };
+        // 有子文件夹：sidebar_item 只画图标与选中底色（无障碍名称照旧），名称、折叠箭头、
+        // 未读数叠在上层一行，箭头紧跟名称；名称过长时先截断名称，箭头始终可见。
+        let t = ui.theme();
+        let text_x = SIDEBAR_ITEM_PAD * 2.0 + t.font_size + 2.0;
+        ui.stack().w_fill().items_center().children(|ui| {
+            ui.sidebar_item(current, f.id, "")
+                .icon(folder_icon(f))
+                .aria_label(name);
+            ui.row()
+                .w_fill()
+                .pl(text_x)
+                .pr(8)
+                .gap(2)
+                .items_center()
+                .children(|ui| {
+                    ui.text(name).text_color(t.foreground).truncate();
+                    let (icon, tip) = if collapsed {
+                        (IconName::ChevronRight, "展开子文件夹")
+                    } else {
+                        (IconName::ChevronDown, "收起子文件夹")
+                    };
+                    let mut tiny = t;
+                    tiny.control_height_sm = TREE_CHEVRON_W;
+                    toggled = ui.with_theme(tiny, |ui| {
+                        ui.button(format!("{tip} {name}"))
+                            .icon(icon)
+                            .small()
+                            .ghost()
+                            .icon_only()
+                            .tooltip(tip)
+                            .clicked()
+                    });
+                    ui.spacer();
+                    if pill {
+                        unread_pill(ui, f.unread);
+                    } else if f.unread > 0 {
+                        ui.text(f.unread).text_sm().muted();
+                    }
+                });
+        });
+    });
+    toggled
+}
+
+/// 收件箱未读数的强调色圆角徽标。
+fn unread_pill(ui: &mut Ui<'_>, unread: u32) {
+    let t = ui.theme();
+    let accent = t.accent;
+    ui.row()
+        .px(6)
+        .py(1)
+        .rounded_full()
+        .bg(accent.alpha(if t.is_dark() { 0.26 } else { 0.14 }))
+        .children(|ui| {
+            ui.text(unread)
+                .text_size(11)
+                .font_semibold()
+                .tabular_nums(true)
+                .text_color(accent);
+        });
 }
 
 /// 把 URL 拆成 `(协议前缀, 加粗域名/目标, 路径后缀)`，供阅读区左下角防钓鱼链接状态栏渲染。
@@ -6345,6 +6436,8 @@ mod tests {
         assert_eq!(expanded.len(), 3);
         assert!(expanded[1].has_children);
         assert_eq!(expanded[2].depth, 1);
+        assert!(expanded[2].last);
+        assert!(expanded[2].rails.is_empty());
 
         let mut collapsed = HashSet::new();
         collapsed.insert(2);
@@ -6352,6 +6445,52 @@ mod tests {
         assert_eq!(hidden.len(), 2);
         assert_eq!(hidden[0].folder.id, 1);
         assert_eq!(hidden[1].folder.id, 2);
+    }
+
+    #[test]
+    fn visible_folder_tree_is_preorder_with_connectors() {
+        let folder = |id: FolderId, path: &str, role: FolderRole| Folder {
+            id,
+            account_id: 1,
+            path: path.into(),
+            delimiter: Some('/'),
+            role,
+            selectable: true,
+            unread: 0,
+            total: 0,
+        };
+        // 按（角色, 路径）排好的输入：「工作 备份」排在「工作」与「工作/…」之间，
+        // INBOX 的子文件夹排在系统文件夹之后；输出要把子文件夹挪回父文件夹正下方。
+        let inbox = folder(1, "INBOX", FolderRole::Inbox);
+        let sent = folder(2, "Sent", FolderRole::Sent);
+        let receipts = folder(3, "INBOX/票据", FolderRole::Other);
+        let work = folder(4, "工作", FolderRole::Other);
+        let backup = folder(5, "工作 备份", FolderRole::Other);
+        let a = folder(6, "工作/项目A", FolderRole::Other);
+        let a_2026 = folder(7, "工作/项目A/2026", FolderRole::Other);
+        let b = folder(8, "工作/项目B", FolderRole::Other);
+        let list = [&inbox, &sent, &receipts, &work, &backup, &a, &a_2026, &b];
+
+        let rows = visible_folder_tree(&list, &HashSet::new());
+        let ids: Vec<FolderId> = rows.iter().map(|r| r.folder.id).collect();
+        assert_eq!(ids, [1, 3, 2, 4, 6, 7, 8, 5]);
+        let depths: Vec<usize> = rows.iter().map(|r| r.depth).collect();
+        assert_eq!(depths, [0, 1, 0, 0, 1, 2, 1, 0]);
+        // 项目A 后面还有项目B：画 ├，它的子项 2026 那一行要有第 1 级的竖线穿过。
+        assert!(!rows[4].last);
+        assert_eq!(rows[5].rails, [true]);
+        assert!(rows[5].last);
+        // 项目B 是最后一个子项：画 └。
+        assert!(rows[6].last);
+        assert!(rows[6].rails.is_empty());
+
+        // 折叠「工作」后，它的整棵子树都不显示。
+        let collapsed = HashSet::from([4]);
+        let ids: Vec<FolderId> = visible_folder_tree(&list, &collapsed)
+            .iter()
+            .map(|r| r.folder.id)
+            .collect();
+        assert_eq!(ids, [1, 3, 2, 4, 5]);
     }
 
     #[test]

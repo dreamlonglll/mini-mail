@@ -187,6 +187,42 @@ fn ui_snapshots() {
     let mut newsletter_dark = demo_app(ThemeMode::Dark);
     select_by_sender(&mut newsletter_dark, "极客周刊");
     render("13-newsletter-dark", newsletter_dark, Scene::Main, full);
+
+    // 侧栏文件夹树：多个子项（├ / └）、二级子项（祖先竖线穿过）、带未读数的父文件夹、超长名称截断。
+    let mut tree = demo_app(ThemeMode::Light);
+    add_tree_folders(&mut tree);
+    render("14-folder-tree", tree, Scene::Main, full);
+    let mut tree_dark = demo_app(ThemeMode::Dark);
+    add_tree_folders(&mut tree_dark);
+    render("15-folder-tree-dark", tree_dark, Scene::Main, full);
+}
+
+/// 给第一个演示账户的「工作」补几个子文件夹（只加在内存里的界面列表上）。
+fn add_tree_folders(app: &mut MailApp) {
+    let work = app
+        .folders
+        .iter()
+        .find(|f| f.path == "工作")
+        .cloned()
+        .expect("演示数据里应有「工作」文件夹");
+    let mut next_id = app.folders.iter().map(|f| f.id).max().unwrap_or(0) + 1;
+    let mut add = |path: &str, unread: u32| {
+        app.folders.push(mail_core::model::Folder {
+            id: next_id,
+            path: path.into(),
+            unread,
+            ..work.clone()
+        });
+        next_id += 1;
+    };
+    add("工作/项目A/2026 年度规划", 0);
+    add("工作/项目A/归档", 0);
+    add("工作/项目B", 3);
+    add("工作/项目B/一个名字特别特别长需要被截断的子文件夹", 0);
+    add("工作/周报", 0);
+    if let Some(work) = app.folders.iter_mut().find(|f| f.path == "工作") {
+        work.unread = 2;
+    }
 }
 
 // ---------------------------------------------------------------------------
