@@ -53,6 +53,13 @@ debug = "line-tables-only"
 opt-level = 1
 debug = false
 
+# icu_provider 在 debug_assertions 下（且未开 logging 特性）会把每次缺数据直接 eprintln。
+# 我们没打包中日文分词词典，dev 下每次排版中文都会刷一行
+# “ICU4X data error: No segmentation model for complex script: Chinese/Japanese”；
+# 行为本身无碍（release 里这段日志本就是空操作），只关掉这一个包的 debug 断言。
+[profile.dev.package.icu_provider]
+debug-assertions = false
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
