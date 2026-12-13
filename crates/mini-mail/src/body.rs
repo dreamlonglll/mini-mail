@@ -8,8 +8,8 @@
 
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use cpui::{Color, Frame, IconName, Rect, Ui, Waker};
 use mail_core::content::{Block, BlockKind, Document, Span};
@@ -27,19 +27,58 @@ const TILE: f32 = 512.0;
 /// 可见范围之外，上下各多保留几块。
 const MARGIN_TILES: u32 = 1;
 
+/// 全局单调递增的 `custom_area` 版本号，确保重建 `BodyView` 后一定触发 CPUI 重绘。
+static NEXT_BODY_REVISION: AtomicU64 = AtomicU64::new(1);
+
+fn next_revision() -> u64 {
+    NEXT_BODY_REVISION.fetch_add(1, Ordering::Relaxed)
+}
+
+/// 放行远程资源后的异步下载状态快照（供阅读区展示加载中/失败与重试反馈）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemoteLoadStatus {
+    pub pending: usize,
+    pub loaded: usize,
+    pub failed: usize,
+    pub last_error: Option<String>,
+}
+
 struct WakerRemoteFetcher {
     loader: Arc<RemoteImageLoader>,
     dirty: Arc<AtomicBool>,
+    stats: Arc<Mutex<RemoteLoadStatus>>,
     waker: Waker,
 }
 
 impl RemoteFetcher for WakerRemoteFetcher {
     fn fetch(&self, url: &str, done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>) {
+        if let Ok(mut stats) = self.stats.lock() {
+            stats.pending += 1;
+        }
         let dirty = Arc::clone(&self.dirty);
+        let stats = Arc::clone(&self.stats);
         let waker = self.waker.clone();
+        let url_owned = url.to_owned();
+        let url_for_log = url_owned.clone();
         self.loader.fetch(
-            url.to_owned(),
+            url_owned,
             Box::new(move |result| {
+                match &result {
+                    Ok(_) => {
+                        if let Ok(mut s) = stats.lock() {
+                            s.pending = s.pending.saturating_sub(1);
+                            s.loaded += 1;
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!("加载邮件远程图片失败（{url_for_log}）：{err}");
+                        if let Ok(mut s) = stats.lock() {
+                            s.pending = s.pending.saturating_sub(1);
+                            s.failed += 1;
+                            s.last_error = Some(err.clone());
+                        }
+                    }
+                }
                 done(result);
                 dirty.store(true, Ordering::Release);
                 waker.wake();
@@ -61,6 +100,8 @@ pub struct BodyView {
     appearance: Appearance,
     /// 后台远程图片到达时由工作线程置位，下一帧触发 `poll_remote`。
     remote_dirty: Arc<AtomicBool>,
+    /// 远程资源异步下载计数与最近一次失败原因。
+    remote_stats: Arc<Mutex<RemoteLoadStatus>>,
     /// 后备结构化块文档（纯文本模式、Blitz 异常回落与“复制全文”共用）。
     fallback: Document,
 }
@@ -84,6 +125,7 @@ impl BodyView {
         };
 
         let remote_dirty = Arc::new(AtomicBool::new(false));
+        let remote_stats = Arc::new(Mutex::new(RemoteLoadStatus::default()));
         let mut resources = Resources::new();
         for (cid, bytes) in inline_resources {
             resources = resources.with_inline(cid, bytes.clone());
@@ -92,6 +134,7 @@ impl BodyView {
             let fetcher = Arc::new(WakerRemoteFetcher {
                 loader,
                 dirty: Arc::clone(&remote_dirty),
+                stats: Arc::clone(&remote_stats),
                 waker,
             });
             resources = resources.allow_remote(fetcher);
@@ -115,16 +158,24 @@ impl BodyView {
             message,
             view,
             tiles: HashMap::new(),
-            revision: 1,
+            revision: next_revision(),
             allow_remote,
             appearance,
             remote_dirty,
+            remote_stats,
             fallback,
         }
     }
 
     pub fn allow_remote(&self) -> bool {
         self.allow_remote
+    }
+
+    pub fn remote_status(&self) -> RemoteLoadStatus {
+        self.remote_stats
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default()
     }
 
     pub fn appearance(&self) -> Appearance {
@@ -156,9 +207,11 @@ impl BodyView {
             return false;
         }
         if let Some(view) = &mut self.view {
-            let _ = std::panic::catch_unwind(AssertUnwindSafe(|| view.poll()));
+            if std::panic::catch_unwind(AssertUnwindSafe(|| view.poll())).is_err() {
+                log::error!("Blitz 轮询远程图片重排失败（message_id={}）", self.message);
+            }
             self.tiles.clear();
-            self.revision += 1;
+            self.revision = next_revision();
             return true;
         }
         false
@@ -195,7 +248,7 @@ impl BodyView {
             return;
         }
         self.tiles.clear();
-        self.revision += 1;
+        self.revision = next_revision();
     }
 
     pub fn height(&self) -> f32 {
@@ -223,7 +276,7 @@ impl BodyView {
     /// 确保内容里 `[top, bottom)` 这一段（逻辑像素）的 tile 都已渲染，并丢掉离得远的。
     pub fn ensure_visible(&mut self, top: f32, bottom: f32) {
         if self.render_range(top, bottom) {
-            self.revision += 1;
+            self.revision = next_revision();
         }
     }
 

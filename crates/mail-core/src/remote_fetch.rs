@@ -693,5 +693,116 @@ mod tests {
         let parsed = ParsedUrl::parse("https://example.com/a").unwrap();
         let next = resolve_redirect(&parsed, "http://example.com/b").unwrap();
         assert!(parsed.https && next.starts_with("http://"));
+
+        // 字面量 198.18.x.x、*.localhost 与尾点 localhost 仍被 SSRF 策略拒绝。
+        for blocked in [
+            "http://198.18.0.1/a.png",
+            "http://sub.localhost/a.png",
+            "http://localhost./a.png",
+        ] {
+            let err = fetch_url(blocked, Duration::from_secs(2), 1024)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("拒绝"),
+                "URL {blocked} 应被拒绝，实际错误：{err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn allows_tun_fake_ip_for_domains_and_prefers_ipv4() {
+        // 域名经 FlClash / Clash TUN Fake-IP 解析到 198.18.x.x（即使双栈混带 ULA IPv6）应保留 198.18.x.x。
+        let mixed = vec![
+            "[fc00::1234]:443".parse::<SocketAddr>().unwrap(),
+            "198.18.0.42:443".parse::<SocketAddr>().unwrap(),
+        ];
+        let safe = filter_safe_addrs("cdn.example.com", mixed, false).unwrap();
+        assert_eq!(safe, vec!["198.18.0.42:443".parse().unwrap()]);
+
+        // 双栈公网地址按 IPv4 优先排序。
+        let dual = vec![
+            "[2606:2800:220:1:248:1893:25c8:1946]:443"
+                .parse::<SocketAddr>()
+                .unwrap(),
+            "93.184.216.34:443".parse::<SocketAddr>().unwrap(),
+        ];
+        let ordered = filter_safe_addrs("example.com", dual, false).unwrap();
+        assert!(ordered[0].is_ipv4());
+        assert!(ordered[1].is_ipv6());
+
+        // 字面量 198.18.0.42 不按域名 Fake-IP 放行。
+        let lit = vec!["198.18.0.42:443".parse::<SocketAddr>().unwrap()];
+        assert!(filter_safe_addrs("198.18.0.42", lit, false).is_err());
+
+        // 域名若全部解析到私网/回环仍被拒绝。
+        let priv_only = vec![
+            "127.0.0.1:443".parse::<SocketAddr>().unwrap(),
+            "192.168.1.1:443".parse::<SocketAddr>().unwrap(),
+        ];
+        assert!(filter_safe_addrs("evil.example", priv_only, false).is_err());
+    }
+
+    #[tokio::test]
+    async fn fetches_via_http_proxy_and_skips_interim_100_continue() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let proxy_server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                req.starts_with("GET http://img.example.com/pic.png?w=200 HTTP/1.1\r\n"),
+                "代理 HTTP 请求行应使用绝对 URI，实际：{req}"
+            );
+            assert!(req.contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"));
+            assert!(
+                req.contains("Accept: image/png,image/jpeg,image/webp,image/gif,image/svg+xml")
+            );
+            let resp =
+                b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n\x89PNG";
+            sock.write_all(resp).await.unwrap();
+        });
+
+        let proxy = HttpProxy {
+            host: "127.0.0.1".into(),
+            port: addr.port(),
+            basic_auth: Some("dXNlcjpwYXNz".into()),
+        };
+        let target = ParsedUrl::parse("HTTP://img.example.com/pic.png?w=200#top").unwrap();
+        let resp = fetch_once_with_proxy(&target, 1024, false, Some(&proxy))
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"\x89PNG");
+
+        // 即使配置了代理，本地/私网目标也必须在连代理前被拦截。
+        let ssrf = ParsedUrl::parse("http://127.0.0.1:8080/secret").unwrap();
+        assert!(
+            fetch_once_with_proxy(&ssrf, 1024, false, Some(&proxy))
+                .await
+                .is_err()
+        );
+
+        proxy_server.await.unwrap();
+    }
+
+    #[test]
+    fn resolves_relative_and_query_redirects() {
+        let base = ParsedUrl::parse("HTTPS://cdn.example.com/dir/a.png?old=1").unwrap();
+        assert_eq!(
+            resolve_redirect(&base, "?new=2").unwrap(),
+            "https://cdn.example.com/dir/a.png?new=2"
+        );
+        assert_eq!(
+            resolve_redirect(&base, "../b.png").unwrap(),
+            "https://cdn.example.com/b.png"
+        );
+        assert_eq!(
+            resolve_redirect(&base, "//other.example.com/c.png").unwrap(),
+            "https://other.example.com/c.png"
+        );
     }
 }

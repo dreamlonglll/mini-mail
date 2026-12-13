@@ -4295,6 +4295,7 @@ impl MailApp {
 
         let blocked = body.blocked_remote();
         let has_remote_images = body.has_remote_images();
+        let remote_status = body.remote_status();
         let blitz_failed = body.is_blitz_failed();
         let shrunk = !use_fallback && body.is_shrunk();
         let fit_pct = (body.fit_scale() * 100.0).round() as u32;
@@ -4305,6 +4306,7 @@ impl MailApp {
         let zoom_pct = (current_zoom * 100.0).round() as u32;
 
         let mut allow_once = false;
+        let mut retry_remote = false;
         let mut trust_sender = false;
         let mut untrust_sender = false;
         let mut fallback_link: Option<LinkHit> = None;
@@ -4388,6 +4390,83 @@ impl MailApp {
                                 }
                             });
                     });
+                }
+
+                if !use_fallback && allow_remote {
+                    if remote_status.pending > 0 {
+                        ui.row().w_fill().px(24).pb(6).children(|ui| {
+                            ui.row()
+                                .w_fill()
+                                .px(10)
+                                .py(5)
+                                .gap(8)
+                                .items_center()
+                                .bg(theme.muted)
+                                .rounded_sm()
+                                .children(|ui| {
+                                    ui.spinner();
+                                    ui.text(format_args!(
+                                        "正在加载远程图片（剩余 {} 项）…",
+                                        remote_status.pending
+                                    ))
+                                    .text_sm()
+                                    .muted();
+                                });
+                        });
+                    } else if remote_status.failed > 0 {
+                        let reason = remote_status
+                            .last_error
+                            .as_deref()
+                            .unwrap_or("网络或服务器错误");
+                        let all_failed = remote_status.loaded == 0;
+                        ui.row().w_fill().px(24).pb(6).children(|ui| {
+                            let bar = ui
+                                .row()
+                                .w_fill()
+                                .px(12)
+                                .py(6)
+                                .gap(8)
+                                .items_center();
+                            let bar = if all_failed {
+                                bar.bg(theme.warning.alpha(0.10))
+                                    .border(1, theme.warning.alpha(0.32))
+                                    .rounded_md()
+                            } else {
+                                bar.bg(theme.muted).rounded_sm()
+                            };
+                            bar.children(|ui| {
+                                ui.icon(IconName::Alert).text_color(theme.warning);
+                                if all_failed {
+                                    ui.text(format_args!(
+                                        "远程图片加载失败（共 {} 项）：{reason}",
+                                        remote_status.failed
+                                    ))
+                                    .text_sm()
+                                    .truncate()
+                                    .tooltip(reason);
+                                } else {
+                                    ui.text(format_args!(
+                                        "已加载 {} 项远程图片，另有 {} 项失败：{reason}",
+                                        remote_status.loaded, remote_status.failed
+                                    ))
+                                    .text_sm()
+                                    .muted()
+                                    .truncate()
+                                    .tooltip(reason);
+                                }
+                                ui.spacer();
+                                if ui
+                                    .button("重试")
+                                    .icon(IconName::Refresh)
+                                    .small()
+                                    .outline()
+                                    .clicked()
+                                {
+                                    retry_remote = true;
+                                }
+                            });
+                        });
+                    }
                 }
 
                 if user_zoomed {
@@ -4513,15 +4592,28 @@ impl MailApp {
             self.body = None;
             self.body_rect = None;
             ui.toast("正在加载远程图片…");
+        } else if retry_remote {
+            self.body = None;
+            self.body_rect = None;
+            ui.toast("正在重新加载远程图片…");
         } else if trust_sender && !sender_email.is_empty() {
             if let Err(err) = self.store.set_sender_trusted(&sender_email, true) {
                 ui.toast(format!("保存信任发件人失败：{err}")).danger();
             } else {
                 self.trusted_senders_cache = self.store.trusted_senders().unwrap_or_default();
+                // 用户正看着本封邮件点击信任：立即放行本封，同时对未来未通过 DMARC/DKIM 认证的邮件仍保持保护。
+                self.allowed_remote_messages.insert(message.id);
                 self.body = None;
                 self.body_rect = None;
-                ui.toast(format!("已信任 {sender_email}，今后将自动显示其远程图片"))
+                if message.sender_auth_aligned {
+                    ui.toast(format!("已信任 {sender_email}，今后将自动显示其远程图片"))
+                        .success();
+                } else {
+                    ui.toast(format!(
+                        "已信任 {sender_email} 并加载本封图片（未通过身份认证的邮件仍需手动确认）"
+                    ))
                     .success();
+                }
             }
         } else if untrust_sender && !sender_email.is_empty() {
             if let Err(err) = self.store.set_sender_trusted(&sender_email, false) {
@@ -6878,5 +6970,66 @@ mod tests {
         assert!(app.search_dirty_at.is_none());
         assert!(app.list.len() < initial_len, "搜索应缩小结果集");
         assert_eq!(app.selected, Some(kept_id), "搜索不应清空当前阅读区选中态");
+    }
+
+    #[test]
+    fn clicking_show_remote_images_enables_remote_loading() {
+        let mut app = MailApp::new(None, false, true);
+        let newsletter_id = app
+            .list
+            .iter()
+            .find(|m| m.from.as_ref().is_some_and(|a| a.short() == "极客周刊"))
+            .expect("演示收件箱应有极客周刊")
+            .id;
+        app.select_message(newsletter_id);
+
+        let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).expect("创建离屏画布失败");
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        ctx.set_keymap(keymap());
+        for _ in 0..5 {
+            ctx.frame(&mut target, &mut app);
+        }
+        let before_rev = app.body.as_ref().map(BodyView::revision);
+        assert!(
+            app.body
+                .as_ref()
+                .is_some_and(|b| !b.allow_remote() && b.blocked_remote() > 0),
+            "默认应拦截极客周刊里的远程图片"
+        );
+
+        // 点击「显示远程图片」按钮位置（1240x780 下见 13-newsletter-dark.png 约 x=1005, y=264）。
+        let mut clicked = false;
+        for y in (200..340).step_by(8) {
+            for x in (880..1080).step_by(16) {
+                ctx.input.pointer = Some((x as f32, y as f32));
+                ctx.input.pressed = true;
+                ctx.frame(&mut target, &mut app);
+                ctx.input.released = true;
+                ctx.frame(&mut target, &mut app);
+                if app.allowed_remote_messages.contains(&newsletter_id) {
+                    clicked = true;
+                    break;
+                }
+            }
+            if clicked {
+                break;
+            }
+        }
+        assert!(clicked, "点击「显示远程图片」按钮应放行本封邮件远程图片");
+        let body = app.body.as_ref().expect("放行后应已重建正文视图");
+        assert!(
+            body.allow_remote(),
+            "放行后正文视图应切换为 allow_remote=true"
+        );
+        assert_ne!(
+            Some(body.revision()),
+            before_rev,
+            "重建正文视图后 revision 应单调递增以触发重绘"
+        );
+        let st = body.remote_status();
+        assert!(
+            st.pending + st.loaded + st.failed >= 3,
+            "放行后应为极客周刊的 3 张远程图片发起异步下载，实际：{st:?}"
+        );
     }
 }

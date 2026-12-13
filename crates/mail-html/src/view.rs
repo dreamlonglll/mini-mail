@@ -539,4 +539,69 @@ mod tests {
         );
         assert_eq!(safe_only.blocked_remote(), 0);
     }
+
+    #[test]
+    fn async_remote_images_and_background_render_after_poll() {
+        use std::sync::Mutex;
+
+        // 生成一张 32x32 纯红色 PNG。
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 32, 32);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            let data = [255u8, 0, 0, 255].repeat(32 * 32);
+            w.write_image_data(&data).unwrap();
+        }
+
+        type Callback = Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>;
+        struct DeferredFetcher {
+            pending: Mutex<Vec<(String, Callback)>>,
+        }
+        impl crate::RemoteFetcher for DeferredFetcher {
+            fn fetch(&self, url: &str, done: Callback) {
+                self.pending.lock().unwrap().push((url.to_owned(), done));
+            }
+        }
+
+        let fetcher = Arc::new(DeferredFetcher {
+            pending: Mutex::new(Vec::new()),
+        });
+        let html = r#"<!DOCTYPE html><html><body style="margin:0;padding:0;background:#ffffff;">
+            <div><img src="https://img.example/intrinsic.png"></div>
+            <div><img src="https://img.example/sized.png" width="32" height="32" style="display:block;"></div>
+            <div style="width:32px;height:32px;background-image:url('https://img.example/bg.png');"></div>
+        </body></html>"#;
+
+        let resources = Arc::new(Resources::new().allow_remote(fetcher.clone()));
+        let mut view = HtmlView::new(html, resources, 200.0, 1.0, Appearance::Light);
+        let before = view.render(0.0, 120.0);
+        let count_red = |px: &Pixels| -> usize {
+            let (rgba, _) = px.rgba.as_chunks::<4>();
+            rgba.iter()
+                .filter(|p| p[0] > 200 && p[1] < 50 && p[2] < 50)
+                .count()
+        };
+        assert_eq!(count_red(&before), 0, "图片送达前不应有红色像素");
+
+        // 模拟异步网络回调到达。
+        let pending = std::mem::take(&mut *fetcher.pending.lock().unwrap());
+        assert_eq!(
+            pending.len(),
+            3,
+            "应发起 3 个远程图片请求（含 background-image）"
+        );
+        for (_url, done) in pending {
+            done(Ok(png_bytes.clone()));
+        }
+
+        view.poll();
+        let after = view.render(0.0, 120.0);
+        let red_pixels = count_red(&after);
+        assert!(
+            red_pixels >= 32 * 32 * 3 - 64,
+            "3 张 32x32 红色远程图片（含无尺寸 img、固定尺寸 img 与 background-image）均应在 poll 后渲染出来，实际红色像素={red_pixels}"
+        );
+    }
 }
