@@ -5,7 +5,7 @@
 //! - 弹窗使用 CPUI 原生 `dialog`（居中柔和淡入 + 8px 上浮）。
 //! - 分页切换使用 200ms 方向感知平移（`motion::slide()`，减弱动效折叠为纯淡入），随时可打断。
 
-use cpui::{IconName, Ui};
+use cpui::{IconName, Scrollbar, Theme, Ui};
 use mail_core::model::{
     Account, AccountId, AppSettings, AuthMethod, MotionPreference, OAuthProvider, ThemeMode,
 };
@@ -23,8 +23,19 @@ use crate::updater::{self, ManualCheckState, UpdateStage, UpdaterService};
 /// 设置弹窗的 key。
 pub const DIALOG_KEY: &str = "settings";
 
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
-enum SettingsTab {
+/// 设置弹窗分页内容区的默认目标高度（逻辑像素，按字号缩放）：
+/// 刚好完整容纳「常规」页（约 392px，另留少量跨平台字体余量）而不出现滚动条，
+/// 并让 5 个分页保持等高，切换时不上下跳动。
+const TAB_BODY_TARGET_H: f32 = 412.0;
+/// 窗口较矮时内容区允许收缩到的最小高度，避免弹窗整体滚出标题栏和底部按钮。
+const TAB_BODY_MIN_H: f32 = 180.0;
+/// 滚动容器内边距，用来容纳焦点环（3px）与右侧悬浮滚动条，避免裁切焦点环或遮挡卡片内容。
+const SCROLL_PAD_LEFT: f32 = 4.0;
+const SCROLL_PAD_RIGHT: f32 = 14.0;
+const SCROLL_PAD_Y: f32 = 2.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub(crate) enum SettingsTab {
     #[default]
     General,
     Reading,
@@ -76,6 +87,16 @@ pub struct SettingsDialog {
     profile_dirty: bool,
     edit_mirror_url: String,
     mirror_dirty: bool,
+    #[cfg(test)]
+    last_layout: Option<LayoutMetrics>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+struct LayoutMetrics {
+    content: cpui::Rect,
+    done_button: cpui::Rect,
+    scroll: Option<cpui::ScrollMetrics>,
 }
 
 impl SettingsDialog {
@@ -87,6 +108,11 @@ impl SettingsDialog {
         self.edit_mirror_url = settings.update_download_url.clone().unwrap_or_default();
         self.mirror_dirty = false;
         ui.open_dialog(DIALOG_KEY);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_tab_for_test(&mut self, tab: SettingsTab) {
+        self.tab = tab;
     }
 
     fn sync_selected_account(&mut self, accounts: &[Account], force: bool) {
@@ -127,66 +153,123 @@ impl SettingsDialog {
         let mut close = false;
 
         ui.dialog(DIALOG_KEY).title("设置").children(|ui| {
-            ui.column().w_fill().gap(14).children(|ui| {
-                let prev_tab = self.tab;
-                ui.segmented(&mut self.tab)
-                    .aria_label("设置分类")
-                    .children(|group| {
-                        group.item(SettingsTab::General, "常规");
-                        group.item(SettingsTab::Reading, "阅读与隐私");
-                        group.item(SettingsTab::Accounts, "账户与签名");
-                        group.item(SettingsTab::Shortcuts, "快捷键");
-                        group.item(SettingsTab::About, "关于");
+            let ((body_res, done_res), content_res) =
+                ui.column().w_fill().gap(14).children_with_response(|ui| {
+                    let prev_tab = self.tab;
+                    ui.segmented(&mut self.tab)
+                        .aria_label("设置分类")
+                        .children(|group| {
+                            group.item(SettingsTab::General, "常规");
+                            group.item(SettingsTab::Reading, "阅读与隐私");
+                            group.item(SettingsTab::Accounts, "账户与签名");
+                            group.item(SettingsTab::Shortcuts, "快捷键");
+                            group.item(SettingsTab::About, "关于");
+                        });
+                    if self.tab != prev_tab {
+                        self.tab_direction = if self.tab.index() >= prev_tab.index() {
+                            1
+                        } else {
+                            -1
+                        };
+                    }
+
+                    let p = motion::enter_on_change(
+                        ui,
+                        "settings-tab-body",
+                        self.tab.index(),
+                        0.0,
+                        motion::slide(),
+                        reduced_motion,
+                    );
+                    let shift_x = motion::settle_offset(
+                        12.0 * f32::from(self.tab_direction),
+                        p,
+                        reduced_motion,
+                    );
+
+                    let theme = ui.theme();
+                    let body_h = tab_body_height(ui.window_size().1, &theme);
+                    let inner_h = (body_h - SCROLL_PAD_Y * 2.0).max(0.0);
+
+                    // 按分页分键：切换分页时重置滚动位置并停止上一页的惯性滚动；
+                    // 微负外边距配合等量内边距，把焦点环与滚动条放到弹窗内边距里，既不裁切焦点环也不挤窄卡片。
+                    let body_res = ui.key(self.tab, |ui| {
+                        ui.scroll()
+                            .w_fill()
+                            .h(body_h)
+                            .ml(-SCROLL_PAD_LEFT)
+                            .mr(-SCROLL_PAD_RIGHT)
+                            .my(-SCROLL_PAD_Y)
+                            .pl(SCROLL_PAD_LEFT)
+                            .pr(SCROLL_PAD_RIGHT)
+                            .py(SCROLL_PAD_Y)
+                            .scrollbar(Scrollbar::Auto)
+                            .children_with_response(|ui| {
+                                ui.column()
+                                    .w_fill()
+                                    .gap(12)
+                                    .opacity(p)
+                                    .offset(shift_x, 0.0)
+                                    .children(|ui| match self.tab {
+                                        SettingsTab::General => {
+                                            self.tab_general(ui, settings, autostart, &mut action);
+                                        }
+                                        SettingsTab::Reading => {
+                                            self.tab_reading(
+                                                ui,
+                                                settings,
+                                                trusted_senders,
+                                                &mut action,
+                                            );
+                                        }
+                                        SettingsTab::Accounts => {
+                                            self.tab_accounts(
+                                                ui,
+                                                accounts,
+                                                demo_mode,
+                                                inner_h,
+                                                &mut action,
+                                            );
+                                        }
+                                        SettingsTab::Shortcuts => {
+                                            tab_shortcuts(ui);
+                                        }
+                                        SettingsTab::About => {
+                                            self.tab_about(
+                                                ui,
+                                                settings,
+                                                updater,
+                                                &mut action,
+                                                &mut close,
+                                            );
+                                        }
+                                    });
+                            })
+                            .1
                     });
-                if self.tab != prev_tab {
-                    self.tab_direction = if self.tab.index() >= prev_tab.index() {
-                        1
-                    } else {
-                        -1
-                    };
-                }
 
-                let p = motion::enter_on_change(
-                    ui,
-                    "settings-tab-body",
-                    self.tab.index(),
-                    0.0,
-                    motion::slide(),
-                    reduced_motion,
-                );
-                let shift_x =
-                    motion::settle_offset(12.0 * f32::from(self.tab_direction), p, reduced_motion);
-
-                ui.column()
-                    .w_fill()
-                    .gap(12)
-                    .opacity(p)
-                    .offset(shift_x, 0.0)
-                    .children(|ui| match self.tab {
-                        SettingsTab::General => {
-                            self.tab_general(ui, settings, autostart, &mut action);
-                        }
-                        SettingsTab::Reading => {
-                            self.tab_reading(ui, settings, trusted_senders, &mut action);
-                        }
-                        SettingsTab::Accounts => {
-                            self.tab_accounts(ui, accounts, demo_mode, &mut action);
-                        }
-                        SettingsTab::Shortcuts => {
-                            tab_shortcuts(ui);
-                        }
-                        SettingsTab::About => {
-                            self.tab_about(ui, settings, updater, &mut action, &mut close);
-                        }
-                    });
-
-                ui.separator();
-                ui.row().w_fill().justify_end().children(|ui| {
-                    if ui.button("完成").primary().clicked() {
+                    ui.separator();
+                    let done_res = ui
+                        .row()
+                        .w_fill()
+                        .justify_end()
+                        .children(|ui| ui.button("完成").primary().response());
+                    if done_res.clicked() {
                         close = true;
                     }
+                    (body_res, done_res)
                 });
-            });
+
+            #[cfg(test)]
+            {
+                self.last_layout = Some(LayoutMetrics {
+                    content: content_res.rect(),
+                    done_button: done_res.rect(),
+                    scroll: ui.scroll_metrics(&body_res),
+                });
+            }
+            #[cfg(not(test))]
+            let _ = (content_res, body_res, done_res);
         });
 
         if close {
@@ -412,10 +495,13 @@ impl SettingsDialog {
         ui: &mut Ui<'_>,
         accounts: &[Account],
         demo_mode: bool,
+        inner_h: f32,
         action: &mut SettingsAction,
     ) {
         if accounts.is_empty() {
-            ui.empty("尚未添加邮箱账户，请先在主界面点击「添加账户」。");
+            ui.column().w_fill().h(inner_h).children(|ui| {
+                ui.empty("尚未添加邮箱账户，请先在主界面点击「添加账户」。");
+            });
             return;
         }
         let options: Vec<(AccountId, String)> = accounts
@@ -908,5 +994,240 @@ fn auth_badge_label(auth: AuthMethod) -> &'static str {
         AuthMethod::Password => "密码 / 授权码",
         AuthMethod::OAuth2(OAuthProvider::Google) => "OAuth2 · Google",
         AuthMethod::OAuth2(OAuthProvider::Microsoft) => "OAuth2 · Microsoft",
+    }
+}
+
+/// 计算设置弹窗在当前窗口与主题下的统一分页内容高度。
+///
+/// 优先采用能完整容纳默认「常规」页的目标高度；当主窗口较矮（例如接近最小高度 520px）时，
+/// 按弹窗自身上下留白与标题/分页栏/底部栏高度自动收敛，保证 5 个分页始终等高且不触发外层弹窗滚动。
+fn tab_body_height(window_height: f32, theme: &Theme) -> f32 {
+    let title_h = ((theme.font_size + theme.font_size_heading) * 0.5) * 1.4;
+    let chrome_h = 32.0
+        + 2.0
+        + theme.spacing * 7.0
+        + title_h
+        + theme.control_height * 2.0
+        + 14.0 * 3.0
+        + 1.0
+        + 12.0;
+    let target = (TAB_BODY_TARGET_H * theme.text_scale.max(1.0)).round();
+    let max_body = (window_height - chrome_h).max(TAB_BODY_MIN_H);
+    target.min(max_body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cpui::{App, Context, Offscreen};
+    use mail_core::model::{Security, ServerConfig};
+
+    struct TestHarness {
+        dialog: SettingsDialog,
+        settings: AppSettings,
+        trusted_senders: Vec<String>,
+        accounts: Vec<Account>,
+        updater: UpdaterService,
+        opened: bool,
+    }
+
+    impl App for TestHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            if !self.opened {
+                self.opened = true;
+                let tab = self.dialog.tab;
+                self.dialog.open(ui, &self.accounts, &self.settings);
+                self.dialog.tab = tab;
+            }
+            self.dialog.show(
+                ui,
+                &self.settings,
+                false,
+                &self.trusted_senders,
+                &self.accounts,
+                &self.updater,
+                true,
+                true,
+            );
+        }
+    }
+
+    fn sample_accounts() -> Vec<Account> {
+        let server = |host: &str, port: u16| ServerConfig {
+            host: host.to_owned(),
+            port,
+            security: Security::Tls,
+        };
+        vec![
+            Account {
+                id: 1,
+                display_name: "李雷".into(),
+                email: "lilei@qq.com".into(),
+                login: "lilei@qq.com".into(),
+                imap: server("imap.qq.com", 993),
+                smtp: server("smtp.qq.com", 465),
+                auth: AuthMethod::Password,
+                signature: "-- \n李雷".into(),
+            },
+            Account {
+                id: 2,
+                display_name: "Li Lei".into(),
+                email: "lilei.dev@gmail.com".into(),
+                login: "lilei.dev@gmail.com".into(),
+                imap: server("imap.gmail.com", 993),
+                smtp: server("smtp.gmail.com", 465),
+                auth: AuthMethod::OAuth2(OAuthProvider::Google),
+                signature: String::new(),
+            },
+        ]
+    }
+
+    fn sample_newer_release() -> ReleaseInfo {
+        ReleaseInfo {
+            version: "v99.0.0".into(),
+            body: "## 更新内容\n- 修复多项问题\n- 改进阅读区性能\n- 优化设置弹窗布局\n- 补齐快捷键说明\n- 支持更多平台安装包"
+                .into(),
+            url: "https://github.com/example/mini-mail/releases/tag/v99.0.0".into(),
+            published_at: "2026-12-13T10:00:00Z".into(),
+            prerelease: false,
+            assets: vec![],
+        }
+    }
+
+    fn step_frames(
+        ctx: &mut Context,
+        target: &mut Offscreen,
+        harness: &mut TestHarness,
+    ) -> LayoutMetrics {
+        for _ in 0..3 {
+            ctx.frame(target, harness);
+        }
+        harness
+            .dialog
+            .last_layout
+            .expect("应已产出设置弹窗布局信息")
+    }
+
+    fn assert_same_geometry(label: &str, actual: LayoutMetrics, expected: LayoutMetrics) {
+        assert!(
+            (actual.content.y - expected.content.y).abs() < 1e-3,
+            "{label}: 弹窗顶部位置跳动 ({} vs {})",
+            actual.content.y,
+            expected.content.y
+        );
+        assert!(
+            (actual.content.h - expected.content.h).abs() < 1e-3,
+            "{label}: 弹窗总高度不一致 ({} vs {})",
+            actual.content.h,
+            expected.content.h
+        );
+        assert!(
+            (actual.done_button.y - expected.done_button.y).abs() < 1e-3,
+            "{label}: 底部完成按钮位置跳动 ({} vs {})",
+            actual.done_button.y,
+            expected.done_button.y
+        );
+        let actual_vp = actual.scroll.expect("应存在内容滚动区").viewport;
+        let expected_vp = expected.scroll.expect("应存在内容滚动区").viewport;
+        assert!(
+            (actual_vp - expected_vp).abs() < 1e-3,
+            "{label}: 分页内容视口高度不一致 ({actual_vp} vs {expected_vp})"
+        );
+    }
+
+    #[test]
+    fn all_settings_tabs_keep_exact_height_when_switching() {
+        let tabs = [
+            SettingsTab::General,
+            SettingsTab::Reading,
+            SettingsTab::Accounts,
+            SettingsTab::Shortcuts,
+            SettingsTab::About,
+        ];
+        let instant = |t: Theme| Theme { motion: 0.0, ..t };
+        let scenarios = [
+            ("default-window", (1240.0, 780.0), instant(Theme::light())),
+            ("min-window", (860.0, 520.0), instant(Theme::light())),
+            (
+                "large-text-scale",
+                (1240.0, 780.0),
+                instant(Theme::light().with_text_scale(1.25)),
+            ),
+        ];
+
+        for (name, size, theme) in scenarios {
+            let mut harness = TestHarness {
+                dialog: SettingsDialog::default(),
+                settings: AppSettings::default(),
+                trusted_senders: vec![],
+                accounts: sample_accounts(),
+                updater: UpdaterService::new(),
+                opened: false,
+            };
+            let mut target = Offscreen::new(size.0, size.1, 1.0).expect("创建离屏目标失败");
+            let mut ctx = Context::new(theme);
+
+            let baseline = step_frames(&mut ctx, &mut target, &mut harness);
+
+            // 默认尺寸与标准字号下，「常规」页应完整显示而不出现滚动条。
+            if name == "default-window" {
+                let general_scroll = baseline.scroll.expect("常规页应有滚动区度量");
+                assert_eq!(
+                    general_scroll.max_offset(),
+                    0.0,
+                    "默认窗口下「常规」页不应溢出滚动：viewport={}, extent={}",
+                    general_scroll.viewport,
+                    general_scroll.extent
+                );
+            }
+
+            // 弹窗主体（含完成按钮）应完整留在窗口上下边距之内，避免触发外层弹窗滚动。
+            assert!(
+                baseline.content.y > 16.0 && baseline.done_button.bottom() < size.1 - 16.0,
+                "{name}: 弹窗超出窗口可视范围：content={:?}, done={:?}, window={size:?}",
+                baseline.content,
+                baseline.done_button
+            );
+
+            // 在同一个已打开的设置弹窗内依次切换全部 5 个分页，校验坐标和高度完全一致。
+            for tab in tabs {
+                harness.dialog.tab = tab;
+                let m = step_frames(&mut ctx, &mut target, &mut harness);
+                assert_same_geometry(&format!("{name}/{tab:?}"), m, baseline);
+            }
+
+            // 校验动态内容变化：空账户 / 单账户 / 大量信任发件人 / 关于页展示新版本卡片。
+            harness.dialog.tab = SettingsTab::Accounts;
+            harness.accounts.clear();
+            let empty_acc = step_frames(&mut ctx, &mut target, &mut harness);
+            assert_same_geometry(&format!("{name}/Accounts-empty"), empty_acc, baseline);
+
+            harness.accounts = vec![sample_accounts().remove(0)];
+            let one_acc = step_frames(&mut ctx, &mut target, &mut harness);
+            assert_same_geometry(&format!("{name}/Accounts-one"), one_acc, baseline);
+
+            harness.accounts = sample_accounts();
+            harness.dialog.tab = SettingsTab::Reading;
+            harness.trusted_senders = (0..15).map(|i| format!("sender{i}@example.com")).collect();
+            let many_senders = step_frames(&mut ctx, &mut target, &mut harness);
+            assert_same_geometry(&format!("{name}/Reading-many"), many_senders, baseline);
+
+            harness.dialog.tab = SettingsTab::About;
+            harness
+                .updater
+                .mark_launch_failed(sample_newer_release(), "测试错误提示".into());
+            let about_update = step_frames(&mut ctx, &mut target, &mut harness);
+            assert_same_geometry(&format!("{name}/About-update"), about_update, baseline);
+        }
+    }
+
+    #[test]
+    fn tab_body_height_scales_and_clamps_for_short_windows() {
+        let theme = Theme::light();
+        assert_eq!(tab_body_height(780.0, &theme), TAB_BODY_TARGET_H);
+        let short = tab_body_height(520.0, &theme);
+        assert!(short < TAB_BODY_TARGET_H);
+        assert!(short >= TAB_BODY_MIN_H);
+        assert_eq!(tab_body_height(200.0, &theme), TAB_BODY_MIN_H);
     }
 }

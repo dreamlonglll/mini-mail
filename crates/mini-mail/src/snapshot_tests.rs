@@ -10,13 +10,15 @@ use std::time::Duration;
 use cpui::{App, Context, Frame, Offscreen, Rect, Theme, Ui};
 use mail_core::model::ThemeMode;
 
+use crate::settings::SettingsTab;
+
 use super::MailApp;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Scene {
     Main,
     Compose,
-    Settings,
+    Settings(SettingsTab),
     Wizard,
 }
 
@@ -31,12 +33,13 @@ impl App for Harness {
         match self.scene {
             Scene::Compose => self.app.compose(ui),
             Scene::Main => self.app.main_window(ui),
-            Scene::Settings => {
+            Scene::Settings(tab) => {
                 if !self.opened {
                     self.opened = true;
                     self.app
                         .settings_dialog
                         .open(ui, &self.app.accounts, &self.app.settings);
+                    self.app.settings_dialog.set_tab_for_test(tab);
                 }
                 self.app.main_window(ui);
             }
@@ -159,7 +162,7 @@ fn ui_snapshots() {
     render(
         "08-settings",
         demo_app(ThemeMode::Light),
-        Scene::Settings,
+        Scene::Settings(SettingsTab::General),
         full,
     );
     render("09-wizard", demo_app(ThemeMode::Light), Scene::Wizard, full);
@@ -197,6 +200,49 @@ fn ui_snapshots() {
     let mut tree_dark = demo_app(ThemeMode::Dark);
     add_tree_folders(&mut tree_dark);
     render("15-folder-tree-dark", tree_dark, Scene::Main, full);
+}
+
+#[test]
+#[ignore = "生成设置弹窗各分页快照 PNG，需手动运行"]
+fn settings_tab_snapshots() {
+    let full = (1240.0, 780.0);
+    let min_win = (860.0, 520.0);
+    for (name, tab) in [
+        ("settings-01-general", SettingsTab::General),
+        ("settings-02-reading", SettingsTab::Reading),
+        ("settings-03-accounts", SettingsTab::Accounts),
+        ("settings-04-shortcuts", SettingsTab::Shortcuts),
+        ("settings-05-about", SettingsTab::About),
+    ] {
+        render(name, demo_app(ThemeMode::Light), Scene::Settings(tab), full);
+    }
+    render(
+        "settings-06-shortcuts-dark",
+        demo_app(ThemeMode::Dark),
+        Scene::Settings(SettingsTab::Shortcuts),
+        full,
+    );
+    render(
+        "settings-07-general-min",
+        demo_app(ThemeMode::Light),
+        Scene::Settings(SettingsTab::General),
+        min_win,
+    );
+    render(
+        "settings-08-shortcuts-min",
+        demo_app(ThemeMode::Light),
+        Scene::Settings(SettingsTab::Shortcuts),
+        min_win,
+    );
+    let mut empty_accounts = demo_app(ThemeMode::Light);
+    empty_accounts.accounts.clear();
+    empty_accounts.demo_mode = false;
+    render(
+        "settings-09-accounts-empty",
+        empty_accounts,
+        Scene::Settings(SettingsTab::Accounts),
+        full,
+    );
 }
 
 /// 给第一个演示账户的「工作」补几个子文件夹（只加在内存里的界面列表上）。
