@@ -808,6 +808,9 @@ fn is_form_managed_clause(clause: &SearchClause) -> bool {
 const SNIPPET_LEAD_CHARS: usize = 12;
 /// 片段最多保留的字符数（列表里只显示一行，够填满即可）。
 const SNIPPET_MAX_CHARS: usize = 90;
+/// 列表单行预览能稳妥看到的开头字符数；关键词仅出现在此之后时易被 `truncate()` 截断，
+/// 仍需居中截取片段让用户直接看到命中高亮。
+const PREVIEW_VISIBLE_LEAD_CHARS: usize = 18;
 
 /// 解析搜索框字符串为结构化 [`SearchQuery`]（以当前本地日期为基准）。
 pub fn parse_query(query: &str) -> SearchQuery {
@@ -970,7 +973,7 @@ pub fn hit_snippet(
         }
     }
 
-    // 2. 显式 `body:` 命中，且预览里看不到该关键词时截取正文片段。
+    // 2. 显式 `body:` 命中，且预览开头看不到该关键词时截取正文片段。
     for clause in &query.clauses {
         if !clause.negated
             && let SearchClauseKind::Text {
@@ -978,16 +981,20 @@ pub fn hit_snippet(
                 value,
                 ..
             } = &clause.kind
-            && !contains_ignore_case(&message.preview, value)
+            && !is_visible_near_start(&message.preview, value)
         {
             let body = collapse_whitespace(body_text);
             if let Some(found) = find_ignore_case(&body, value, 0) {
                 return Some(snippet_around(&body, found.start));
             }
+            let preview = collapse_whitespace(&message.preview);
+            if let Some(found) = find_ignore_case(&preview, value, 0) {
+                return Some(snippet_around(&preview, found.start));
+            }
         }
     }
 
-    // 3. 自由关键词不在列表可见文字中时，依次在正文、附件名、收件人/抄送里定位片段。
+    // 3. 自由关键词不在列表可见开头文字中时，依次在正文、预览后段、附件名、收件人/抄送里定位片段。
     let shows_recipients_in_header =
         matches!(folder_role, Some(FolderRole::Sent | FolderRole::Drafts));
     let header_who = if shows_recipients_in_header {
@@ -1003,11 +1010,6 @@ pub fn hit_snippet(
             .map(ToString::to_string)
             .unwrap_or_default()
     };
-    let visible = [
-        header_who.as_str(),
-        message.subject.as_str(),
-        message.preview.as_str(),
-    ];
 
     let free_terms: Vec<&str> = query
         .clauses
@@ -1024,12 +1026,19 @@ pub fn hit_snippet(
         .collect();
 
     for term in free_terms {
-        if visible.iter().any(|text| contains_ignore_case(text, term)) {
+        if contains_ignore_case(&header_who, term)
+            || contains_ignore_case(&message.subject, term)
+            || is_visible_near_start(&message.preview, term)
+        {
             continue;
         }
         let body = collapse_whitespace(body_text);
         if let Some(found) = find_ignore_case(&body, term, 0) {
             return Some(snippet_around(&body, found.start));
+        }
+        let preview = collapse_whitespace(&message.preview);
+        if let Some(found) = find_ignore_case(&preview, term, 0) {
+            return Some(snippet_around(&preview, found.start));
         }
         if let Some(name) = attachments
             .iter()
@@ -1554,6 +1563,13 @@ fn split_respecting_quotes(input: &str) -> Vec<String> {
     tokenize_query(input).into_iter().map(|t| t.text).collect()
 }
 
+fn is_visible_near_start(preview: &str, needle: &str) -> bool {
+    let Some(found) = find_ignore_case(preview, needle, 0) else {
+        return false;
+    };
+    preview[..found.start].chars().count() <= PREVIEW_VISIBLE_LEAD_CHARS
+}
+
 fn find_matching_address(addrs: &[Address], needle: &str) -> Option<String> {
     addrs
         .iter()
@@ -1781,6 +1797,22 @@ mod tests {
             hit_snippet(&msg, "", &atts, &q_cc, Some(FolderRole::Inbox)).as_deref(),
             Some("抄送：韩梅梅 <han@example.com>")
         );
+
+        // 关键词落在预览后半段（会被列表单行截断隐藏）时，也应居中截取片段带到前面展示。
+        let long_msg = summary(
+            "第 50 周研发进度周报",
+            "本周完成 mini-mail M5 OAuth2 与 M6 全文检索。跨目录检索唯一标记词：银河系跨目录归档凭证。",
+        );
+        let q_tail = parse_query_at("银河系跨目录归档凭证", today);
+        let tail_snippet = hit_snippet(
+            &long_msg,
+            &long_msg.preview,
+            &[],
+            &q_tail,
+            Some(FolderRole::Other),
+        )
+        .expect("靠后的预览命中应生成居中片段");
+        assert!(tail_snippet.starts_with('…') && tail_snippet.contains("银河系跨目录归档凭证"));
     }
 
     #[test]

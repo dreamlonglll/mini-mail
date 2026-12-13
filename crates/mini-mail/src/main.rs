@@ -120,6 +120,26 @@ impl log::Log for RollingFileLogger {
     fn flush(&self) {}
 }
 
+/// 根据 `MINI_MAIL_DATA_DIR` 计算单实例标识：
+/// - 未覆盖数据目录（正式装机版）固定使用 [`APP_ID`]，与安装器 `--quit` 完全兼容；
+/// - 覆盖了 `MINI_MAIL_DATA_DIR`（开发 / 隐藏桌面 E2E 隔离实例）派生独立标识，
+///   既保持同目录单实例互斥，又绝不唤醒用户桌面正在运行的正式版窗口。
+fn single_instance_id(data_dir_override: Option<&str>) -> String {
+    let Some(raw) = data_dir_override.map(str::trim).filter(|s| !s.is_empty()) else {
+        return APP_ID.to_owned();
+    };
+    let normalized = raw
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in normalized.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{APP_ID}.dir-{hash:016x}")
+}
+
 fn main() -> Result<(), cpui::Error> {
     let mut background = false;
     let mut demo_mode = false;
@@ -135,15 +155,19 @@ fn main() -> Result<(), cpui::Error> {
 
     RollingFileLogger::init(demo_mode);
 
+    let data_dir_env = std::env::var("MINI_MAIL_DATA_DIR").ok();
+    let instance_id = single_instance_id(data_dir_env.as_deref());
+
     // 正式模式只允许一个实例：再次启动时把参数交给已运行的那个（它会把窗口带到前台或响应 `--quit`），自己退出。
     // `--demo` 演示/E2E 模式使用独立内存库，不与正式实例互斥，也不唤醒前台已有窗口。
+    // 设置了 `MINI_MAIL_DATA_DIR` 的开发/E2E 实例使用派生标识，与装机版彻底隔离。
     let instance = if demo_mode {
         None
     } else {
-        match SingleInstance::acquire(APP_ID) {
+        match SingleInstance::acquire(&instance_id) {
             Ok(Acquired::Held(instance)) => {
                 if quit_running {
-                    // 没有其他正式实例在运行，`--quit` 无需再启动界面。
+                    // 没有其他同目录实例在运行，`--quit` 无需再启动界面。
                     return Ok(());
                 }
                 Some(instance)
@@ -163,4 +187,22 @@ fn main() -> Result<(), cpui::Error> {
         .app_id(APP_ID)
         .keymap(app::keymap());
     cpui::run_in_background(options, MailApp::new(instance, background, demo_mode))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_instance_id_isolates_custom_data_dir_from_default() {
+        assert_eq!(single_instance_id(None), APP_ID);
+        assert_eq!(single_instance_id(Some("   ")), APP_ID);
+
+        let a = single_instance_id(Some(r"D:\Git\mini-mail\.scratch\e2e\data-search"));
+        let b = single_instance_id(Some("d:/git/mini-mail/.scratch/e2e/data-search/"));
+        let c = single_instance_id(Some(r"D:\Git\mini-mail\.scratch\e2e\data-other"));
+        assert_ne!(a, APP_ID);
+        assert_eq!(a, b, "等价路径应派生相同单实例标识");
+        assert_ne!(a, c, "不同数据目录应彼此隔离");
+    }
 }

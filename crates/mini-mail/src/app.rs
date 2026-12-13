@@ -3798,19 +3798,23 @@ impl MailApp {
                             ui.text(stage).text_sm().muted();
                         } else if self.list_filter != ListFilter::All && !self.list.is_empty() {
                             ui.empty(format!("没有「{}」邮件", self.list_filter.label()))
-                                .icon(IconName::Filter);
-                            if ui.button("显示全部").small().outline().clicked() {
-                                clear_filter = true;
-                            }
+                                .icon(IconName::Filter)
+                                .children(|ui| {
+                                    if ui.button("显示全部").small().outline().clicked() {
+                                        clear_filter = true;
+                                    }
+                                });
                         } else if self.query.trim().is_empty() {
                             ui.empty("这个文件夹是空的").icon(IconName::Inbox);
                         } else if let Some(warn) = parsed.warnings.first() {
                             ui.empty("搜索条件格式有误")
                                 .icon(IconName::Warning)
-                                .description(warn);
-                            if ui.button("清除搜索").small().outline().clicked() {
-                                clear_search = true;
-                            }
+                                .description(warn)
+                                .children(|ui| {
+                                    if ui.button("清除搜索").small().outline().clicked() {
+                                        clear_search = true;
+                                    }
+                                });
                         } else {
                             let hint = if self.search_all_folders {
                                 "换个关键词或放宽筛选条件试试"
@@ -3819,32 +3823,37 @@ impl MailApp {
                             };
                             ui.empty("没有匹配的邮件")
                                 .icon(IconName::Search)
-                                .description(hint);
-                            ui.row().gap(8).items_center().children(|ui| {
-                                if parsed.has_structured_filters()
-                                    && ui.button("清除搜索条件").small().outline().clicked()
-                                {
-                                    clear_search = true;
-                                }
-                                if can_remote_search
-                                    && let Some(f) = &current_folder_meta
-                                    && ui
-                                        .button(if self.searching_remote {
-                                            "正在服务端搜索…"
-                                        } else {
-                                            "在服务器搜索"
-                                        })
-                                        .icon(IconName::Search)
-                                        .small()
-                                        .outline()
-                                        .loading(self.searching_remote)
-                                        .disabled(self.searching_remote)
-                                        .clicked()
-                                {
-                                    trigger_remote_search =
-                                        Some((f.account_id, f.id, self.query.trim().to_owned()));
-                                }
-                            });
+                                .description(hint)
+                                .children(|ui| {
+                                    ui.row().gap(8).items_center().children(|ui| {
+                                        if parsed.has_structured_filters()
+                                            && ui.button("清除搜索条件").small().outline().clicked()
+                                        {
+                                            clear_search = true;
+                                        }
+                                        if can_remote_search
+                                            && let Some(f) = &current_folder_meta
+                                            && ui
+                                                .button(if self.searching_remote {
+                                                    "正在服务端搜索…"
+                                                } else {
+                                                    "在服务器搜索"
+                                                })
+                                                .icon(IconName::Search)
+                                                .small()
+                                                .outline()
+                                                .loading(self.searching_remote)
+                                                .disabled(self.searching_remote)
+                                                .clicked()
+                                        {
+                                            trigger_remote_search = Some((
+                                                f.account_id,
+                                                f.id,
+                                                self.query.trim().to_owned(),
+                                            ));
+                                        }
+                                    });
+                                });
                         }
                     });
                 return;
