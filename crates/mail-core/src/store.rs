@@ -7,7 +7,10 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OptionalExtension, Transaction, TransactionBehavior, params, params_from_iter,
+    types::Value,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::content::Document;
@@ -18,11 +21,11 @@ use crate::model::{
     Folder, FolderId, FolderRole, MessageBody, MessageId, MessageSummary, OAuthProvider,
     SavedDraft, Security, ServerConfig, sanitize_account_note,
 };
-use crate::search::{SearchHit, body_snippet, query_terms};
+use crate::search::{SearchHit, format_addresses, hit_snippet, parse_query};
 use crate::security::extract_angle_ids;
 use crate::smtp::{OutgoingMessage, parse_recipient_input};
 
-const SCHEMA_VERSION: i32 = 6;
+const SCHEMA_VERSION: i32 = 7;
 /// 本地暂存记录（未同步草稿、发信乐观写入的已发送、乐观移动/删除占位行）使用的临时 UID 起点，避免与 IMAP 服务器 UID 冲突。
 const LOCAL_UID_BASE: u32 = 2_000_000_000;
 /// 写入 FTS5 索引的正文最大字节数，防止超大 HTML 撑爆全文索引与写事务。
@@ -290,23 +293,9 @@ impl Store {
                 "CREATE TABLE IF NOT EXISTS app_settings (
                     key   TEXT PRIMARY KEY NOT NULL,
                     value TEXT NOT NULL
-                );
-
-                CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
-                    subject,
-                    sender,
-                    preview,
-                    body_text,
-                    tokenize='unicode61'
-                );
-
-                CREATE TRIGGER IF NOT EXISTS messages_fts_ad
-                AFTER DELETE ON messages BEGIN
-                    DELETE FROM messages_fts WHERE rowid = old.id;
-                END;",
+                );",
             )
             .context("迁移数据库至 v4 失败")?;
-            rebuild_fts_tx(&tx)?;
         }
         if version < 5 {
             ensure_column_tx(
@@ -348,6 +337,28 @@ impl Store {
         if version < 6 {
             ensure_column_tx(&tx, "accounts", "note", "TEXT NOT NULL DEFAULT ''")
                 .context("迁移数据库至 v6 失败")?;
+        }
+        if version < 7 {
+            tx.execute_batch(
+                "DROP TABLE IF EXISTS messages_fts;
+
+                CREATE VIRTUAL TABLE messages_fts USING fts5(
+                    subject,
+                    sender,
+                    recipients,
+                    preview,
+                    body_text,
+                    attachments,
+                    tokenize='unicode61'
+                );
+
+                CREATE TRIGGER IF NOT EXISTS messages_fts_ad
+                AFTER DELETE ON messages BEGIN
+                    DELETE FROM messages_fts WHERE rowid = old.id;
+                END;",
+            )
+            .context("迁移数据库至 v7（重建全文搜索索引）失败")?;
+            rebuild_fts_tx(&tx)?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)
             .context("更新数据库版本号失败")?;
@@ -990,10 +1001,10 @@ impl Store {
             .collect())
     }
 
-    /// 与 [`Store::search_messages`] 相同，另外给出正文命中处的片段（关键词只出现在正文里时）。
+    /// 与 [`Store::search_messages`] 相同，另外给出正文/附件/收件人命中处的片段。
     pub fn search_hits(&self, folder: Option<FolderId>, query: &str) -> Result<Vec<SearchHit>> {
-        let terms = query_terms(query);
-        if terms.is_empty() {
+        let parsed = parse_query(query);
+        if parsed.is_empty() {
             let messages = match folder {
                 Some(fid) => self.list_messages(fid, "")?,
                 None => Vec::new(),
@@ -1007,9 +1018,16 @@ impl Store {
                 .collect());
         }
 
-        // 先尝试通过 FTS5 倒排索引拿到候选 rowid（所有词均为纯 ASCII 词时直接走前缀索引）。
+        let constraints = parsed.sql_constraints();
+        if constraints.impossible {
+            return Ok(Vec::new());
+        }
+
+        // 简单正向纯 ASCII 词查询先用 FTS5 倒排索引快速召回（涵盖主题/发件人/收件人/预览/正文/附件名）。
         let mut fts_ids = std::collections::HashSet::<MessageId>::new();
-        if let Some(fts_expr) = build_fts_query(&terms) {
+        if let Some(simple_terms) = parsed.simple_fts_terms()
+            && let Some(fts_expr) = build_fts_query(&simple_terms)
+        {
             let sql = match folder {
                 Some(_) => {
                     "SELECT f.rowid
@@ -1032,36 +1050,69 @@ impl Store {
             }
         }
 
-        // 兜底子串扫描（命中中文短语、符号片段、子串邮箱地址等 unicode61 不会拆词的场景）。
+        // 组装带状态/日期下推条件的查询，再对结果执行完整语法与中文字串匹配。
         let mut sql = String::from(
             "SELECT m.id, m.account_id, m.folder_id, m.uid, m.message_id, m.subject,
                     m.from_name, m.from_email, m.reply_to_json, m.to_json, m.cc_json, m.date, m.preview,
                     m.seen, m.flagged, m.answered, m.draft, m.has_attachments, m.size,
                     m.in_reply_to, m.references_header, m.sender_auth_aligned,
-                    COALESCE(f.body_text, '')
+                    COALESCE(f.body_text, ''),
+                    COALESCE(f.attachments, ''),
+                    fl.role
                FROM messages m
+               JOIN folders fl ON fl.id = m.folder_id
                LEFT JOIN messages_fts f ON f.rowid = m.id",
         );
-        let mut results = Vec::new();
-        let mut collect = |row: rusqlite::Result<(MessageSummary, String)>| -> Result<()> {
-            let (message, body_text) = row?;
-            if fts_ids.contains(&message.id) || matches_all_terms(&message, &body_text, &terms) {
-                let snippet = body_snippet(&message, &body_text, &terms);
-                results.push(SearchHit { message, snippet });
-            }
-            Ok(())
+        let mut wheres: Vec<String> = Vec::new();
+        let mut values: Vec<Value> = Vec::new();
+        let mut push_cond = |col_op: &str, val: Value| {
+            values.push(val);
+            wheres.push(format!("{col_op} ?{}", values.len()));
         };
+
         if let Some(fid) = folder {
-            sql.push_str(" WHERE m.folder_id = ?1 ORDER BY m.date DESC, m.id DESC");
-            let mut stmt = self.conn.prepare(&sql)?;
-            for row in stmt.query_map([fid], map_message_with_body)? {
-                collect(row)?;
-            }
-        } else {
-            sql.push_str(" ORDER BY m.date DESC, m.id DESC");
-            let mut stmt = self.conn.prepare(&sql)?;
-            for row in stmt.query_map([], map_message_with_body)? {
-                collect(row)?;
+            push_cond("m.folder_id =", Value::Integer(fid));
+        }
+        if let Some(seen) = constraints.seen {
+            push_cond("m.seen =", Value::Integer(i64::from(seen)));
+        }
+        if let Some(flagged) = constraints.flagged {
+            push_cond("m.flagged =", Value::Integer(i64::from(flagged)));
+        }
+        if let Some(draft) = constraints.draft {
+            push_cond("m.draft =", Value::Integer(i64::from(draft)));
+        }
+        if let Some(answered) = constraints.answered {
+            push_cond("m.answered =", Value::Integer(i64::from(answered)));
+        }
+        if let Some(has_att) = constraints.has_attachments {
+            push_cond("m.has_attachments =", Value::Integer(i64::from(has_att)));
+        }
+        if let Some(gte) = constraints.date_gte {
+            push_cond("m.date >=", Value::Integer(gte));
+        }
+        if let Some(lt) = constraints.date_lt {
+            push_cond("m.date <", Value::Integer(lt));
+        }
+        if !wheres.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&wheres.join(" AND "));
+        }
+        sql.push_str(" ORDER BY m.date DESC, m.id DESC");
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut results = Vec::new();
+        for row in stmt.query_map(params_from_iter(values.iter()), map_message_for_search)? {
+            let (message, body_text, attachments_raw, folder_role) = row?;
+            let att_names: Vec<&str> = attachments_raw
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if fts_ids.contains(&message.id) || parsed.matches(&message, &body_text, &att_names) {
+                let snippet =
+                    hit_snippet(&message, &body_text, &att_names, &parsed, Some(folder_role));
+                results.push(SearchHit { message, snippet });
             }
         }
         Ok(results)
@@ -1217,13 +1268,19 @@ impl Store {
         Ok(results)
     }
 
-    /// 写入或覆盖邮件正文与附件信息，并同步刷新 FTS5 正文全文索引（HTML 解析在写事务之外执行）。
+    /// 写入或覆盖邮件正文与附件信息，并同步刷新 FTS5 正文与附件名索引（HTML 解析在写事务之外执行）。
     pub fn save_body(&mut self, id: MessageId, body: &MessageBody) -> Result<()> {
         let searchable_body = extract_searchable_body(body.text.as_deref(), body.html.as_deref());
+        let searchable_attachments = extract_searchable_attachments(&body.attachments);
         let attachments_json = serde_json::to_string(&body.attachments)?;
         let tx = self.write_tx()?;
         save_body_inner_tx(&tx, id, body, &attachments_json)?;
-        sync_fts_row_with_body_tx(&tx, id, Some(&searchable_body))?;
+        sync_fts_row_with_body_tx(
+            &tx,
+            id,
+            Some(&searchable_body),
+            Some(&searchable_attachments),
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -1239,6 +1296,7 @@ impl Store {
         sender_auth_aligned: Option<bool>,
     ) -> Result<()> {
         let searchable_body = extract_searchable_body(body.text.as_deref(), body.html.as_deref());
+        let searchable_attachments = extract_searchable_attachments(&body.attachments);
         let attachments_json = serde_json::to_string(&body.attachments)?;
         let tx = self.write_tx()?;
         save_body_inner_tx(&tx, id, body, &attachments_json)?;
@@ -1255,7 +1313,12 @@ impl Store {
                 params![i64::from(aligned), id],
             )?;
         }
-        sync_fts_row_with_body_tx(&tx, id, Some(&searchable_body))?;
+        sync_fts_row_with_body_tx(
+            &tx,
+            id,
+            Some(&searchable_body),
+            Some(&searchable_attachments),
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -1284,7 +1347,7 @@ impl Store {
             params![preview, id],
         )?;
         if changed > 0 {
-            sync_fts_row_with_body_tx(&tx, id, None)?;
+            sync_fts_row_with_body_tx(&tx, id, None, None)?;
         }
         tx.commit()?;
         Ok(())
@@ -2078,8 +2141,14 @@ impl Store {
                         let att_json = serde_json::to_string(&body.attachments)?;
                         let searchable =
                             extract_searchable_body(body.text.as_deref(), body.html.as_deref());
+                        let searchable_atts = extract_searchable_attachments(&body.attachments);
                         save_body_inner_tx(&tx, restored_id, &body, &att_json)?;
-                        sync_fts_row_with_body_tx(&tx, restored_id, Some(&searchable))?;
+                        sync_fts_row_with_body_tx(
+                            &tx,
+                            restored_id,
+                            Some(&searchable),
+                            Some(&searchable_atts),
+                        )?;
                     }
                     recount_folder_tx(&tx, snap.summary.folder_id)?;
                     affected_folder = Some(snap.summary.folder_id);
@@ -2450,7 +2519,14 @@ impl Store {
             ],
         )?;
 
-        sync_fts_row_with_body_tx(&tx, msg_id, Some(&searchable_body))?;
+        let searchable_atts = draft
+            .attachments
+            .iter()
+            .map(|a| a.filename.trim())
+            .filter(|name| !name.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        sync_fts_row_with_body_tx(&tx, msg_id, Some(&searchable_body), Some(&searchable_atts))?;
         recount_folder_tx(&tx, drafts_folder)?;
         tx.commit()?;
         Ok(msg_id)
@@ -2648,7 +2724,8 @@ impl Store {
         if !att_data.is_empty() {
             save_attachments_inner_tx(&tx, id, &att_data)?;
         }
-        sync_fts_row_with_body_tx(&tx, id, Some(&searchable_body))?;
+        let searchable_atts = extract_searchable_attachments(&body.attachments);
+        sync_fts_row_with_body_tx(&tx, id, Some(&searchable_body), Some(&searchable_atts))?;
         recount_folder_tx(&tx, sent_folder)?;
         tx.commit()?;
         Ok(id)
@@ -2988,7 +3065,7 @@ fn upsert_message_tx(
                         pid,
                     ],
                 )?;
-                sync_fts_row_with_body_tx(tx, pid, None)?;
+                sync_fts_row_with_body_tx(tx, pid, None, None)?;
                 return Ok((pid, false));
             } else {
                 tx.execute("DELETE FROM messages WHERE id = ?1", [pid])?;
@@ -3072,7 +3149,7 @@ fn upsert_message_tx(
         params![msg.folder_id, msg.uid],
         |r| r.get(0),
     )?;
-    sync_fts_row_with_body_tx(tx, id, None)?;
+    sync_fts_row_with_body_tx(tx, id, None, None)?;
     Ok((id, existed.is_none()))
 }
 
@@ -3192,28 +3269,54 @@ pub(crate) fn extract_searchable_body(text: Option<&str>, html: Option<&str>) ->
     String::new()
 }
 
+/// 提取可下载（非内嵌 `cid:`）附件的文件名列表，按行连接供 FTS5 索引与搜索命中定位。
+fn extract_searchable_attachments(attachments: &[Attachment]) -> String {
+    attachments
+        .iter()
+        .filter(|a| !a.inline || a.content_id.is_none())
+        .map(|a| a.filename.trim())
+        .filter(|name| !name.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn extract_searchable_attachments_json(json: Option<&str>) -> String {
+    let Some(raw) = json else {
+        return String::new();
+    };
+    let parsed: Vec<Attachment> = serde_json::from_str(raw).unwrap_or_default();
+    extract_searchable_attachments(&parsed)
+}
+
 struct FtsHeaderRow {
     subject: String,
     from_name: String,
     from_email: String,
+    to_json: String,
+    cc_json: String,
     preview: String,
     existing_body_text: Option<String>,
+    existing_attachments: Option<String>,
 }
 
-/// 刷新单封邮件的 FTS5 索引行；若外部已提前计算好 `precomputed_body` 则直接复用，
-/// 不在 SQLite 写事务内重复解析 HTML。
+/// 刷新单封邮件的 FTS5 索引行；若外部已提前计算好 `precomputed_body` / `precomputed_attachments` 则直接复用，
+/// 不在 SQLite 写事务内重复解析 HTML 或 JSON。
 fn sync_fts_row_with_body_tx(
     tx: &Transaction<'_>,
     message_id: MessageId,
     precomputed_body: Option<&str>,
+    precomputed_attachments: Option<&str>,
 ) -> rusqlite::Result<()> {
     let row: Option<FtsHeaderRow> = tx
         .query_row(
             "SELECT m.subject,
                     COALESCE(m.from_name, ''),
                     COALESCE(m.from_email, ''),
+                    m.to_json,
+                    m.cc_json,
                     m.preview,
-                    f.body_text
+                    f.body_text,
+                    f.attachments
                FROM messages m
                LEFT JOIN messages_fts f ON f.rowid = m.id
               WHERE m.id = ?1",
@@ -3223,8 +3326,11 @@ fn sync_fts_row_with_body_tx(
                     subject: r.get(0)?,
                     from_name: r.get(1)?,
                     from_email: r.get(2)?,
-                    preview: r.get(3)?,
-                    existing_body_text: r.get(4)?,
+                    to_json: r.get(3)?,
+                    cc_json: r.get(4)?,
+                    preview: r.get(5)?,
+                    existing_body_text: r.get(6)?,
+                    existing_attachments: r.get(7)?,
                 })
             },
         )
@@ -3234,40 +3340,77 @@ fn sync_fts_row_with_body_tx(
         let sender = format!("{} {}", row.from_name, row.from_email)
             .trim()
             .to_owned();
+        let to_addrs: Vec<Address> = serde_json::from_str(&row.to_json).unwrap_or_default();
+        let cc_addrs: Vec<Address> = serde_json::from_str(&row.cc_json).unwrap_or_default();
+        let to_text = format_addresses(&to_addrs);
+        let cc_text = format_addresses(&cc_addrs);
+        let recipients = match (to_text.is_empty(), cc_text.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => to_text,
+            (true, false) => cc_text,
+            (false, false) => format!("{to_text} {cc_text}"),
+        };
         let body_text = match precomputed_body {
             Some(pre) => pre.to_owned(),
             None => row.existing_body_text.unwrap_or_default(),
         };
+        let attachments = match precomputed_attachments {
+            Some(pre) => pre.to_owned(),
+            None => row.existing_attachments.unwrap_or_default(),
+        };
         tx.execute(
-            "INSERT INTO messages_fts (rowid, subject, sender, preview, body_text)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![message_id, row.subject, sender, row.preview, body_text],
+            "INSERT INTO messages_fts (rowid, subject, sender, recipients, preview, body_text, attachments)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                message_id,
+                row.subject,
+                sender,
+                recipients,
+                row.preview,
+                body_text,
+                attachments
+            ],
         )?;
     }
     Ok(())
+}
+
+struct FtsRebuildRow {
+    id: MessageId,
+    text: Option<String>,
+    html: Option<String>,
+    att_json: Option<String>,
 }
 
 fn rebuild_fts_tx(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute("DELETE FROM messages_fts", [])?;
-    let rows: Vec<(MessageId, Option<String>, Option<String>)> = {
+    let rows: Vec<FtsRebuildRow> = {
         let mut stmt = tx.prepare(
-            "SELECT m.id, b.text, b.html
+            "SELECT m.id, b.text, b.html, b.attachments_json
                FROM messages m
                LEFT JOIN message_bodies b ON b.message_id = m.id",
         )?;
         let res = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .query_map([], |r| {
+                Ok(FtsRebuildRow {
+                    id: r.get(0)?,
+                    text: r.get(1)?,
+                    html: r.get(2)?,
+                    att_json: r.get(3)?,
+                })
+            })?
             .collect::<rusqlite::Result<Vec<_>>>();
         res?
     };
-    for (id, text, html) in rows {
-        let body_text = extract_searchable_body(text.as_deref(), html.as_deref());
-        sync_fts_row_with_body_tx(tx, id, Some(&body_text))?;
+    for row in rows {
+        let body_text = extract_searchable_body(row.text.as_deref(), row.html.as_deref());
+        let attachments = extract_searchable_attachments_json(row.att_json.as_deref());
+        sync_fts_row_with_body_tx(tx, row.id, Some(&body_text), Some(&attachments))?;
     }
     Ok(())
 }
 
-fn build_fts_query(terms: &[String]) -> Option<String> {
+fn build_fts_query(terms: &[&str]) -> Option<String> {
     if terms.is_empty() {
         return None;
     }
@@ -3282,27 +3425,14 @@ fn build_fts_query(terms: &[String]) -> Option<String> {
     Some(parts.join(" "))
 }
 
-fn matches_all_terms(m: &MessageSummary, body_text: &str, terms: &[String]) -> bool {
-    let from = m
-        .from
-        .as_ref()
-        .map(|a| a.to_string().to_lowercase())
-        .unwrap_or_default();
-    let subject = m.subject.to_lowercase();
-    let preview = m.preview.to_lowercase();
-    let body = body_text.to_lowercase();
-    terms.iter().all(|term| {
-        subject.contains(term)
-            || from.contains(term)
-            || preview.contains(term)
-            || body.contains(term)
-    })
-}
-
-fn map_message_with_body(row: &rusqlite::Row<'_>) -> rusqlite::Result<(MessageSummary, String)> {
+fn map_message_for_search(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(MessageSummary, String, String, FolderRole)> {
     let msg = map_message(row)?;
     let body_text: String = row.get(22)?;
-    Ok((msg, body_text))
+    let attachments: String = row.get(23)?;
+    let role_str: String = row.get(24)?;
+    Ok((msg, body_text, attachments, str_to_role(&role_str)))
 }
 
 fn map_account(row: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
@@ -4244,5 +4374,135 @@ mod tests {
         }
         let store = Store::open(&db).unwrap();
         assert_eq!(store.list_messages(inbox_id, "").unwrap().len(), 120);
+    }
+
+    #[test]
+    fn structured_search_covers_recipients_attachments_dates_status_and_negation() {
+        use crate::search::local_day_start_timestamp;
+        use chrono::NaiveDate;
+
+        let mut store = Store::open_in_memory().unwrap();
+        let acc = store.add_account(&sample_account("adv@ex.com")).unwrap();
+        let inbox = store
+            .folders_of(acc.id)
+            .unwrap()
+            .into_iter()
+            .find(|f| f.role == FolderRole::Inbox)
+            .unwrap()
+            .id;
+
+        let mut m1 = sample_message(acc.id, inbox, 1);
+        m1.subject = "第四季度财务对账单".into();
+        m1.from = Some(Address::new("财务部", "finance@corp.com"));
+        m1.to = vec![Address::new("王小明", "wang@corp.com")];
+        m1.cc = vec![Address::new("审计组", "audit@corp.com")];
+        m1.date = local_day_start_timestamp(NaiveDate::from_ymd_opt(2026, 12, 10).unwrap()) + 3600;
+        m1.flags = Flags {
+            seen: false,
+            flagged: true,
+            ..Flags::default()
+        };
+        let id1 = store.upsert_message(&m1, Some(1)).unwrap();
+        store
+            .save_body(
+                id1,
+                &MessageBody {
+                    text: Some("请核对本季度的预算明细与电子发票。".into()),
+                    html: None,
+                    attachments: vec![
+                        Attachment {
+                            index: 0,
+                            filename: "电子发票-Q4.pdf".into(),
+                            mime_type: "application/pdf".into(),
+                            size: 1024,
+                            content_id: None,
+                            inline: false,
+                        },
+                        Attachment {
+                            index: 1,
+                            filename: "company-logo.png".into(),
+                            mime_type: "image/png".into(),
+                            size: 512,
+                            content_id: Some("logo@corp".into()),
+                            inline: true,
+                        },
+                    ],
+                },
+            )
+            .unwrap();
+
+        let mut m2 = sample_message(acc.id, inbox, 2);
+        m2.subject = "促销活动推广通知".into();
+        m2.from = Some(Address::new("营销中心", "promo@shop.com"));
+        m2.to = vec![Address::new("普通用户", "user@ex.com")];
+        m2.date = local_day_start_timestamp(NaiveDate::from_ymd_opt(2026, 11, 20).unwrap()) + 3600;
+        m2.flags = Flags {
+            seen: true,
+            flagged: false,
+            ..Flags::default()
+        };
+        let id2 = store.upsert_message(&m2, Some(1)).unwrap();
+        store
+            .save_body(
+                id2,
+                &MessageBody {
+                    text: Some("限时促销，点击领取优惠券。".into()),
+                    html: None,
+                    attachments: Vec::new(),
+                },
+            )
+            .unwrap();
+
+        // 按附件名与自由词均可搜到非内嵌附件，且内嵌 cid: 图片不被当作可下载附件命中。
+        let att_hits = store.search_hits(Some(inbox), "filename:pdf").unwrap();
+        assert_eq!(att_hits.len(), 1);
+        assert_eq!(att_hits[0].message.id, id1);
+        assert_eq!(
+            att_hits[0].snippet.as_deref(),
+            Some("附件：电子发票-Q4.pdf")
+        );
+        assert!(
+            store
+                .search_messages(Some(inbox), "filename:company-logo")
+                .unwrap()
+                .is_empty()
+        );
+
+        // 按收件人与抄送搜索，并验证 snippet 说明命中位置。
+        let to_hits = store.search_hits(Some(inbox), "to:wang@corp.com").unwrap();
+        assert_eq!(to_hits.len(), 1);
+        assert_eq!(to_hits[0].message.id, id1);
+        let cc_hits = store.search_hits(Some(inbox), "cc:审计组").unwrap();
+        assert_eq!(cc_hits.len(), 1);
+        assert_eq!(cc_hits[0].message.id, id1);
+        assert_eq!(
+            cc_hits[0].snippet.as_deref(),
+            Some("抄送：审计组 <audit@corp.com>")
+        );
+
+        // 状态 + 日期 + 排除组合下推。
+        let combo = store
+            .search_messages(
+                Some(inbox),
+                "has:attachment is:unread is:flagged after:2026-12-01 before:2026-12-12 -促销",
+            )
+            .unwrap();
+        assert_eq!(combo.len(), 1);
+        assert_eq!(combo[0].id, id1);
+
+        // 排除词能准确滤掉命中的邮件。
+        assert!(
+            store
+                .search_messages(Some(inbox), "财务 -电子发票")
+                .unwrap()
+                .is_empty()
+        );
+        // 矛盾条件（同为已读与未读）直接短路为空。
+        assert!(
+            store
+                .search_messages(Some(inbox), "is:read is:unread")
+                .unwrap()
+                .is_empty()
+        );
     }
 }

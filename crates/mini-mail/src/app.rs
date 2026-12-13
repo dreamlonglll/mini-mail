@@ -17,8 +17,9 @@ use std::time::{Duration, Instant};
 
 use cpui::accesskit::Role;
 use cpui::{
-    App, AppControl, Appearance, Bitmap, Color, CursorIcon, FileDialog, FileDialogOutcome, Font,
-    FontWeight, Frame, IconName, Key, Keymap, Options, Rect, Shortcut, Sizing, Ui, Waker, Window,
+    Align, App, AppControl, Appearance, Bitmap, Color, CursorIcon, FileDialog, FileDialogOutcome,
+    Font, FontWeight, Frame, IconName, Key, Keymap, Options, Rect, Shortcut, Sizing, Ui, Waker,
+    Window,
 };
 use cpui_desktop::{SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
 use cpui_notify::{Notification, Notifications};
@@ -27,7 +28,10 @@ use mail_core::model::{
     MessageSummary, MotionPreference, ThemeMode,
 };
 use mail_core::remote_fetch::RemoteImageLoader;
-use mail_core::search::{match_ranges, query_terms};
+use mail_core::search::{
+    DatePreset, HighlightTerms, SearchFilterForm, SearchQuery, match_ranges, parse_query,
+    remove_query_span,
+};
 use mail_core::security::{
     InspectedLink, build_references_chain, inspect_link, is_dangerous_attachment_ext,
     sanitize_attachment_filename,
@@ -415,6 +419,11 @@ pub struct MailApp {
     query: String,
     search_dirty_at: Option<Instant>,
     search_all_folders: bool,
+    search_filter_form: SearchFilterForm,
+    search_filter_error: Option<String>,
+    search_filter_popover_open: bool,
+    #[cfg(test)]
+    search_filter_btn_rect: Rect,
     list_filter: ListFilter,
     filter_pill_paint: FilterPillPaint,
     collapsed_accounts: HashSet<AccountId>,
@@ -537,6 +546,11 @@ impl MailApp {
             query: String::new(),
             search_dirty_at: None,
             search_all_folders: false,
+            search_filter_form: SearchFilterForm::default(),
+            search_filter_error: None,
+            search_filter_popover_open: false,
+            #[cfg(test)]
+            search_filter_btn_rect: Rect::default(),
             list_filter: ListFilter::All,
             filter_pill_paint: FilterPillPaint::default(),
             collapsed_accounts: HashSet::new(),
@@ -745,12 +759,14 @@ impl MailApp {
                 && *hit_folder == folder
                 && hit_query == trimmed
             {
+                let parsed = parse_query(&self.query);
                 let mut seen_ids: HashSet<MessageId> = self.list.iter().map(|m| m.id).collect();
                 let mut added = false;
                 for &id in hit_ids {
                     if seen_ids.insert(id)
                         && let Ok(Some(msg)) = self.store.message(id)
                         && msg.folder_id == folder
+                        && parsed.matches_remote_summary(&msg)
                     {
                         self.list.push(msg);
                         added = true;
@@ -999,6 +1015,8 @@ impl MailApp {
         self.folder = Some(folder);
         self.search_dirty_at = None;
         self.search_all_folders = false;
+        self.search_filter_form.clear();
+        self.search_filter_error = None;
         self.list_filter = ListFilter::All;
         self.remote_search_hits = None;
         self.selected = None;
@@ -2068,10 +2086,18 @@ impl MailApp {
         }
     }
 
-    /// 邮件列表顶部的搜索条：搜索框（内嵌清除按钮、200ms 防抖）+ “全库”范围切换开关。
-    fn search_bar(&mut self, ui: &mut Ui<'_>) {
+    /// 邮件列表顶部的搜索条：搜索框（内嵌清除按钮、200ms 防抖）+ 高级筛选面板入口 + “全库”范围开关。
+    fn search_bar(&mut self, ui: &mut Ui<'_>, parsed: &SearchQuery) {
         self.flush_search_debounce(ui);
         let has_accounts = !self.accounts.is_empty();
+        let structured_count = parsed.chips().len();
+        let has_structured = structured_count > 0;
+        let t = ui.theme();
+        let active_bg = t
+            .background
+            .mix(t.accent, if t.is_dark() { 0.28 } else { 0.14 });
+        let mut applied_query: Option<String> = None;
+
         ui.row()
             .w_fill()
             .px(12)
@@ -2080,71 +2106,86 @@ impl MailApp {
             .gap(6)
             .items_center()
             .children(|ui| {
-                // 清除按钮叠在搜索框右端：输入关键字时 160ms 原地淡入，绝不引起搜索框横向抖动。
-                ui.stack().w_fill().items_center().children(|ui| {
-                    let search = ui
-                        .text_input(&mut self.query)
-                        .placeholder("搜索主题、发件人、正文")
-                        .aria_label("搜索邮件")
-                        .icon(IconName::Search)
-                        .w_fill()
-                        .disabled(!has_accounts)
-                        .response();
-                    if search.changed() {
-                        if self.query.trim().is_empty() {
-                            self.search_dirty_at = None;
-                            self.reload_list_preserving_selection();
-                        } else {
-                            self.search_dirty_at = Some(Instant::now());
-                            ui.request_repaint_after(SEARCH_DEBOUNCE);
-                        }
+                let search = ui
+                    .text_input(&mut self.query)
+                    .placeholder("搜索邮件，支持 from: / is: 等条件")
+                    .aria_label("搜索邮件")
+                    .icon(IconName::Search)
+                    .clearable()
+                    .w_fill()
+                    .disabled(!has_accounts)
+                    .response();
+                if search.changed() {
+                    if self.query.trim().is_empty() {
+                        self.search_dirty_at = None;
+                        self.search_filter_form.clear();
+                        self.search_filter_error = None;
+                        self.remote_search_hits = None;
+                        self.reload_list_preserving_selection();
+                    } else {
+                        self.search_dirty_at = Some(Instant::now());
+                        ui.request_repaint_after(SEARCH_DEBOUNCE);
                     }
-                    // 在搜索框按 Enter 立即刷新防抖中的查询，按 Enter 或 ↓ 把焦点交出方便用方向键浏览结果。
-                    if search.submitted()
-                        || (search.focused() && ui.input().keys.contains(&Key::Down))
-                    {
-                        if self.search_dirty_at.take().is_some() {
-                            self.reload_list_preserving_selection();
-                        }
-                        ui.clear_focus();
-                        if self.selected.is_none() && !self.list.is_empty() {
-                            self.select_edge(true);
-                        }
+                }
+                // 在搜索框按 Enter 立即刷新防抖中的查询，按 Enter 或 ↓ 把焦点交出方便用方向键浏览结果。
+                if search.submitted() || (search.focused() && ui.input().keys.contains(&Key::Down))
+                {
+                    if self.search_dirty_at.take().is_some() {
+                        self.reload_list_preserving_selection();
                     }
-                    if ui.action(Command::Find) && has_accounts {
-                        ui.focus(&search);
+                    ui.clear_focus();
+                    if self.selected.is_none() && !self.list.is_empty() {
+                        self.select_edge(true);
                     }
+                }
+                if ui.action(Command::Find) && has_accounts {
+                    ui.focus(&search);
+                }
 
-                    let has_query = !self.query.is_empty();
-                    let clear_alpha = ui.animate_with(
-                        "search-clear-alpha",
-                        if has_query { 1.0 } else { 0.0 },
-                        motion::fast(),
-                    );
-                    if clear_alpha > 0.02 {
-                        let btn = ui
-                            .row()
-                            .justify_self_end()
-                            .pr(4)
-                            .opacity(clear_alpha)
-                            .children(|ui| {
-                                ui.button("清除搜索")
-                                    .icon(IconName::Close)
-                                    .small()
-                                    .ghost()
-                                    .icon_only()
-                                    .tooltip("清除搜索")
-                                    .disabled(!has_query)
-                                    .clicked()
-                            });
-                        if btn {
-                            self.query.clear();
-                            self.search_dirty_at = None;
-                            self.search_all_folders = false;
-                            self.reload_list_preserving_selection();
-                        }
-                    }
-                });
+                let filter_tip = if has_structured {
+                    format!("高级筛选（已启用 {structured_count} 项条件）")
+                } else {
+                    "高级筛选（发件人、收件人、主题、附件、时间等）".to_owned()
+                };
+                let filter_btn = if has_structured {
+                    let mut active_th = t;
+                    active_th.secondary = active_bg;
+                    active_th.secondary_foreground = t.accent;
+                    ui.with_theme(active_th, |ui| {
+                        ui.button("高级筛选")
+                            .icon(IconName::Filter)
+                            .icon_only()
+                            .disabled(!has_accounts)
+                            .tooltip(&filter_tip)
+                            .response()
+                    })
+                } else {
+                    ui.button("高级筛选")
+                        .icon(IconName::Filter)
+                        .outline()
+                        .icon_only()
+                        .disabled(!has_accounts)
+                        .tooltip(&filter_tip)
+                        .response()
+                };
+                #[cfg(test)]
+                {
+                    self.search_filter_btn_rect = filter_btn.rect();
+                }
+                if filter_btn.clicked() {
+                    self.search_filter_form = SearchFilterForm::from_query(&self.query);
+                    self.search_filter_error = None;
+                }
+
+                let pop_open = ui
+                    .popover(&filter_btn)
+                    .align(Align::End)
+                    .w(372)
+                    .children(|ui| {
+                        applied_query = self.search_filter_popover_body(ui);
+                    })
+                    .is_some();
+                self.search_filter_popover_open = pop_open;
 
                 let scope_tip = if self.search_all_folders {
                     "搜索范围：全部文件夹（点击切回当前文件夹）"
@@ -2164,6 +2205,276 @@ impl MailApp {
                     self.reload_list_preserving_selection();
                 }
             });
+
+        if let Some(next_query) = applied_query {
+            self.query = next_query;
+            self.search_dirty_at = None;
+            self.remote_search_hits = None;
+            self.reload_list_preserving_selection();
+        }
+    }
+
+    /// 高级筛选 Popover 表单内容；点「应用」或「清空」时返回新的搜索串并关闭浮层。
+    fn search_filter_popover_body(&mut self, ui: &mut Ui<'_>) -> Option<String> {
+        let t = ui.theme();
+        let active_bg = t
+            .background
+            .mix(t.accent, if t.is_dark() { 0.28 } else { 0.14 });
+        let mut submit = false;
+        let mut clear_and_apply = false;
+
+        ui.column().w_fill().gap(10).children(|ui| {
+            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                ui.icon(IconName::Filter).size(14).text_color(t.accent);
+                ui.text("高级筛选").font_semibold();
+                ui.spacer();
+                if ui
+                    .button("重置")
+                    .small()
+                    .ghost()
+                    .disabled(!self.search_filter_form.has_any())
+                    .clicked()
+                {
+                    self.search_filter_form.clear();
+                    self.search_filter_error = None;
+                }
+            });
+
+            ui.separator();
+
+            let mut field_row = |ui: &mut Ui<'_>, label: &str, val: &mut String, ph: &str| {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.row().w(48).children(|ui| {
+                        ui.text(label).text_sm().muted();
+                    });
+                    let r = ui
+                        .text_input(val)
+                        .placeholder(ph)
+                        .aria_label(label)
+                        .w_fill()
+                        .response();
+                    if r.submitted() {
+                        submit = true;
+                    }
+                });
+            };
+            field_row(
+                ui,
+                "发件人",
+                &mut self.search_filter_form.from,
+                "姓名或邮箱",
+            );
+            field_row(
+                ui,
+                "收件人",
+                &mut self.search_filter_form.to,
+                "收件人或抄送",
+            );
+            field_row(
+                ui,
+                "主题",
+                &mut self.search_filter_form.subject,
+                "主题关键词",
+            );
+            field_row(
+                ui,
+                "附件名",
+                &mut self.search_filter_form.filename,
+                "如 pdf、电子发票",
+            );
+            field_row(
+                ui,
+                "不包含",
+                &mut self.search_filter_form.exclude,
+                "排除词，空格分隔",
+            );
+
+            // 时间范围快捷预设
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                ui.row().w(48).children(|ui| {
+                    ui.text("时间").text_sm().muted();
+                });
+                let presets = [
+                    (DatePreset::Any, "不限"),
+                    (DatePreset::Last7Days, "7 天"),
+                    (DatePreset::Last30Days, "30 天"),
+                    (DatePreset::Last90Days, "90 天"),
+                    (DatePreset::Custom, "自定义"),
+                ];
+                let mut chip_th = t;
+                chip_th.control_height_sm = 24.0;
+                ui.with_theme(chip_th, |ui| {
+                    ui.row().w_fill().gap(2).items_center().children(|ui| {
+                        for (preset, label) in presets {
+                            let active = self.search_filter_form.date_preset == preset;
+                            let clicked = if active {
+                                let mut act_th = ui.theme();
+                                act_th.secondary = active_bg;
+                                act_th.secondary_foreground = t.accent;
+                                ui.with_theme(act_th, |ui| ui.button(label).small().clicked())
+                            } else {
+                                ui.button(label).small().ghost().clicked()
+                            };
+                            if clicked {
+                                self.search_filter_form.date_preset = preset;
+                                self.search_filter_error = None;
+                            }
+                        }
+                    });
+                });
+            });
+
+            if self.search_filter_form.date_preset == DatePreset::Custom {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.row().w(48).children(|ui| {
+                        ui.text("区间").text_sm().muted();
+                    });
+                    let after_r = ui
+                        .text_input(&mut self.search_filter_form.after_date)
+                        .placeholder("起始 YYYY-MM-DD")
+                        .aria_label("起始日期")
+                        .w_fill()
+                        .response();
+                    ui.text("至").text_sm().muted();
+                    let before_r = ui
+                        .text_input(&mut self.search_filter_form.before_date)
+                        .placeholder("早于 YYYY-MM-DD")
+                        .aria_label("早于日期")
+                        .w_fill()
+                        .response();
+                    if after_r.changed() || before_r.changed() {
+                        self.search_filter_error = None;
+                    }
+                    if after_r.submitted() || before_r.submitted() {
+                        submit = true;
+                    }
+                });
+            }
+
+            // 状态复选框
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                ui.row().w(48).children(|ui| {
+                    ui.text("状态").text_sm().muted();
+                });
+                ui.row().w_fill().gap(12).items_center().children(|ui| {
+                    ui.checkbox(&mut self.search_filter_form.has_attachment, "有附件");
+                    ui.checkbox(&mut self.search_filter_form.unread_only, "仅未读");
+                    ui.checkbox(&mut self.search_filter_form.flagged_only, "已星标");
+                });
+            });
+
+            if let Some(err) = &self.search_filter_error {
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    ui.icon(IconName::Warning).size(13).text_color(t.danger);
+                    ui.text(err).text_size(12).text_color(t.danger);
+                });
+            }
+
+            ui.separator();
+
+            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                ui.text(r#"语法: "短语" -排除 after:7d"#)
+                    .text_size(11)
+                    .muted();
+                ui.spacer();
+                if ui.button("清空").small().ghost().clicked() {
+                    clear_and_apply = true;
+                }
+                if ui.button("应用").small().primary().clicked() {
+                    submit = true;
+                }
+            });
+        });
+
+        if clear_and_apply {
+            self.search_filter_form.clear();
+            self.search_filter_error = None;
+            let next = self.search_filter_form.apply_to_query(&self.query);
+            ui.close_popover();
+            return Some(next);
+        }
+        if submit {
+            if let Some(err) = self.search_filter_form.validate() {
+                self.search_filter_error = Some(err);
+                return None;
+            }
+            self.search_filter_error = None;
+            let next = self.search_filter_form.apply_to_query(&self.query);
+            ui.close_popover();
+            return Some(next);
+        }
+        None
+    }
+
+    /// 搜索框下方的结构化条件胶囊条与语法警告提示；无结构化条件且无警告时不占用空间。
+    fn search_chips_bar(&mut self, ui: &mut Ui<'_>, parsed: &SearchQuery) {
+        let chips = parsed.chips();
+        if chips.is_empty() && parsed.warnings.is_empty() {
+            return;
+        }
+        let t = ui.theme();
+        let chip_bg = t
+            .background
+            .mix(t.accent, if t.is_dark() { 0.22 } else { 0.11 });
+        let chip_border = t.accent.alpha(if t.is_dark() { 0.36 } else { 0.26 });
+        let mut remove_span: Option<Range<usize>> = None;
+
+        if !chips.is_empty() {
+            let mut close_th = t;
+            close_th.control_height_sm = 16.0;
+            close_th.foreground = t.accent.alpha(0.75);
+            ui.flow().w_fill().px(12).pb(6).gap(4).children(|ui| {
+                for chip in &chips {
+                    ui.row()
+                        .pl(7)
+                        .pr(3)
+                        .py(2)
+                        .gap(2)
+                        .items_center()
+                        .rounded_sm()
+                        .bg(chip_bg)
+                        .border(1, chip_border)
+                        .children(|ui| {
+                            ui.text(&chip.label).text_size(11).text_color(t.accent);
+                            ui.with_theme(close_th, |ui| {
+                                let tip = format!("移除条件「{}」", chip.label);
+                                let aria = format!("移除 {}", chip.label);
+                                if ui
+                                    .button(&aria)
+                                    .icon(IconName::Close)
+                                    .small()
+                                    .ghost()
+                                    .icon_only()
+                                    .tooltip(&tip)
+                                    .clicked()
+                                {
+                                    remove_span = Some(chip.span.clone());
+                                }
+                            });
+                        });
+                }
+            });
+        }
+
+        if let Some(warn) = parsed.warnings.first() {
+            ui.row()
+                .w_fill()
+                .px(12)
+                .pb(6)
+                .gap(5)
+                .items_center()
+                .children(|ui| {
+                    ui.icon(IconName::Warning).size(13).text_color(t.warning);
+                    ui.text(warn).text_size(11).text_color(t.warning).truncate();
+                });
+        }
+
+        if let Some(span) = remove_span {
+            self.query = remove_query_span(&self.query, span);
+            self.search_dirty_at = None;
+            self.remote_search_hits = None;
+            self.reload_list_preserving_selection();
+        }
     }
 
     fn handle_settings_action(&mut self, ui: &mut Ui<'_>, action: SettingsAction) {
@@ -3340,8 +3651,10 @@ impl MailApp {
             && current_folder_meta
                 .as_ref()
                 .is_some_and(|f| f.selectable && *self.folder_has_more.get(&f.id).unwrap_or(&true));
+        let mut parsed = parse_query(&self.query);
         let can_remote_search = !self.demo_mode
             && !self.query.trim().is_empty()
+            && !parsed.has_warnings()
             && !self.search_all_folders
             && current_folder_meta.as_ref().is_some_and(|f| f.selectable);
         let reduced = self.reduced_motion;
@@ -3353,8 +3666,6 @@ impl MailApp {
             .filter(|e| matches!(e, ListRowItem::Message(_)))
             .count();
         let unread = self.list.iter().filter(|m| !m.flags.seen).count();
-        // 搜索时关键词用于列表高亮，副标题也说明这是搜索或筛选结果。
-        let terms = query_terms(&self.query);
         let subtitle = if is_searching {
             match visible_count {
                 0 => "没有匹配的邮件".to_owned(),
@@ -3375,7 +3686,7 @@ impl MailApp {
         };
 
         // 主窗口无弹窗且无输入控件占用方向键时，支持 ↑ / ↓ / Home / End / Enter 浏览列表。
-        if !self.any_main_dialog_open(ui) && visible_count > 0 {
+        if !self.any_main_dialog_open(ui) && !self.search_filter_popover_open && visible_count > 0 {
             if ui.key_pressed(Key::Down) {
                 self.step_selection(1);
             } else if ui.key_pressed(Key::Up) {
@@ -3404,6 +3715,7 @@ impl MailApp {
         let mut list_resp = None;
         let mut pending_row_action: Option<(MessageId, RowAction)> = None;
         let mut clear_filter = false;
+        let mut clear_search = false;
 
         ui.column().fill().children(|ui| {
             ui.row()
@@ -3432,7 +3744,11 @@ impl MailApp {
                         });
                 });
             ui.separator();
-            self.search_bar(ui);
+            self.search_bar(ui, &parsed);
+            parsed = parse_query(&self.query);
+            self.search_chips_bar(ui, &parsed);
+            parsed = parse_query(&self.query);
+            let highlights = parsed.highlight_terms();
             self.filter_bar(ui);
             // 仅在筛选条件变更时对非空列表整体做 160ms 柔和淡入（起始 0.50、零位移），
             // 在空列表判断之前驱动，确保“空结果 → 切回有结果”也能衔接。
@@ -3444,8 +3760,8 @@ impl MailApp {
                 motion::fast(),
                 reduced,
             );
-            // search_bar / filter_bar 在本帧可能刷新 self.list 或变更筛选条件，必须重新构建 entries，
-            // 否则旧下标索引新 list 会越界 panic。
+            // search_bar / search_chips_bar / filter_bar 在本帧可能刷新 self.list 或变更筛选条件，
+            // 必须重新构建 entries，否则旧下标索引新 list 会越界 panic。
             entries = build_list_entries(&self.list, self.list_filter);
             let show_location = self.search_all_folders && !self.query.trim().is_empty();
             let compact_list = self.settings.compact_list;
@@ -3488,41 +3804,49 @@ impl MailApp {
                             }
                         } else if self.query.trim().is_empty() {
                             ui.empty("这个文件夹是空的").icon(IconName::Inbox);
+                        } else if let Some(warn) = parsed.warnings.first() {
+                            ui.empty("搜索条件格式有误")
+                                .icon(IconName::Warning)
+                                .description(warn);
+                            if ui.button("清除搜索").small().outline().clicked() {
+                                clear_search = true;
+                            }
                         } else {
                             let hint = if self.search_all_folders {
-                                "换个关键词试试"
+                                "换个关键词或放宽筛选条件试试"
                             } else {
-                                "换个关键词，或点搜索框右侧的图标在全部文件夹中搜索"
+                                "换个关键词、调整筛选条件，或切换到全库搜索"
                             };
                             ui.empty("没有匹配的邮件")
                                 .icon(IconName::Search)
                                 .description(hint);
-                            if can_remote_search
-                                && let Some(f) = &current_folder_meta
-                                && ui
-                                    .button(if self.searching_remote {
-                                        "正在服务端搜索…"
-                                    } else {
-                                        "在服务器搜索"
-                                    })
-                                    .icon(IconName::Search)
-                                    .outline()
-                                    .loading(self.searching_remote)
-                                    .disabled(self.searching_remote)
-                                    .clicked()
-                            {
-                                trigger_remote_search =
-                                    Some((f.account_id, f.id, self.query.trim().to_owned()));
-                            }
+                            ui.row().gap(8).items_center().children(|ui| {
+                                if parsed.has_structured_filters()
+                                    && ui.button("清除搜索条件").small().outline().clicked()
+                                {
+                                    clear_search = true;
+                                }
+                                if can_remote_search
+                                    && let Some(f) = &current_folder_meta
+                                    && ui
+                                        .button(if self.searching_remote {
+                                            "正在服务端搜索…"
+                                        } else {
+                                            "在服务器搜索"
+                                        })
+                                        .icon(IconName::Search)
+                                        .small()
+                                        .outline()
+                                        .loading(self.searching_remote)
+                                        .disabled(self.searching_remote)
+                                        .clicked()
+                                {
+                                    trigger_remote_search =
+                                        Some((f.account_id, f.id, self.query.trim().to_owned()));
+                                }
+                            });
                         }
                     });
-                if let Some((acc_id, fid, q)) = trigger_remote_search.take() {
-                    self.searching_remote = true;
-                    self.ensure_sync_engine();
-                    if let Some(engine) = &self.sync_engine {
-                        engine.search_remote(acc_id, fid, q);
-                    }
-                }
                 return;
             }
             let list = &self.list;
@@ -3592,7 +3916,7 @@ impl MailApp {
                                 compact: compact_list,
                                 reduced_motion: reduced,
                                 quick_action: &mut quick_action,
-                                terms: &terms,
+                                highlights: &highlights,
                                 snippet: snippets.get(&m.id).map(String::as_str),
                             };
                             let row = ui
@@ -3743,6 +4067,15 @@ impl MailApp {
         });
         if clear_filter {
             self.list_filter = ListFilter::All;
+        }
+        if clear_search {
+            self.query.clear();
+            self.search_dirty_at = None;
+            self.search_all_folders = false;
+            self.search_filter_form.clear();
+            self.search_filter_error = None;
+            self.remote_search_hits = None;
+            self.reload_list_preserving_selection();
         }
         if let Some((id, act)) = pending_row_action {
             self.apply_row_action(ui, id, act);
@@ -5658,9 +5991,9 @@ struct MessageRow<'m> {
     compact: bool,
     reduced_motion: bool,
     quick_action: &'m mut Option<RowAction>,
-    /// 搜索关键词（已拆分、转小写）；非空时高亮发件人、主题、预览里的命中处。
-    terms: &'m [String],
-    /// 关键词只出现在正文里时，正文命中处的片段，代替预览显示。
+    /// 搜索高亮关键词（按列表栏位拆分、已转小写、不含排除词）。
+    highlights: &'m HighlightTerms,
+    /// 关键词只出现在正文、附件名或收件人里时的上下文片段，代替预览显示。
     snippet: Option<&'m str>,
 }
 
@@ -5747,7 +6080,7 @@ impl cpui::Widget for MessageRow<'_> {
                             self.compact,
                             reduced,
                             quick_action,
-                            self.terms,
+                            self.highlights,
                             self.snippet,
                         );
                     });
@@ -5810,7 +6143,7 @@ fn row_label(m: &MessageSummary, role: Option<FolderRole>) -> String {
 
 /// 邮件行的内容：未读圆点 | 头像 | 联系人、时间/悬停快捷操作 / 主题 / 预览（紧凑模式下隐藏预览）。
 ///
-/// 搜索时 `terms` 命中的文字加底色高亮；关键词只出现在正文里时，预览行换成正文命中处的片段。
+/// 搜索时按栏位精准高亮命中文字；关键词只出现在正文、附件或收件人里时，预览行换成命中片段。
 #[allow(clippy::too_many_arguments)]
 fn message_row(
     ui: &mut Ui<'_>,
@@ -5821,7 +6154,7 @@ fn message_row(
     compact: bool,
     reduced_motion: bool,
     quick_action: &mut Option<RowAction>,
-    terms: &[String],
+    highlights: &HighlightTerms,
     snippet: Option<&str>,
 ) {
     let unread = !m.flags.seen;
@@ -5869,7 +6202,13 @@ fn message_row(
             .gap(6)
             .items_center()
             .children(|ui| {
-                match_line(ui, &who_display, terms, mark, weight, false);
+                let who_terms =
+                    if matches!(folder_role, Some(FolderRole::Sent | FolderRole::Drafts)) {
+                        &highlights.to
+                    } else {
+                        &highlights.from
+                    };
+                match_line(ui, &who_display, who_terms, mark, weight, false);
                 ui.spacer();
                 if hover_t > 0.08 {
                     // 悬停时在时间位置平滑淡入星标 / 已读未读 / 删除三个快捷按钮。
@@ -5972,7 +6311,7 @@ fn message_row(
         let preview_text = snippet.unwrap_or(&m.preview);
         if compact {
             ui.row().w_fill().gap(6).items_center().children(|ui| {
-                match_line(ui, subject, terms, mark, weight, true);
+                match_line(ui, subject, &highlights.subject, mark, weight, true);
                 if let Some(loc) = location_badge {
                     ui.spacer();
                     ui.row()
@@ -5988,7 +6327,7 @@ fn message_row(
                 }
             });
         } else {
-            match_line(ui, subject, terms, mark, weight, false);
+            match_line(ui, subject, &highlights.subject, mark, weight, false);
             if let Some(loc) = location_badge {
                 ui.row().w_fill().gap(6).items_center().children(|ui| {
                     ui.row()
@@ -6001,10 +6340,10 @@ fn message_row(
                         .children(|ui| {
                             ui.text(loc).text_size(11).muted().truncate();
                         });
-                    match_line(ui, preview_text, terms, mark, None, true);
+                    match_line(ui, preview_text, &highlights.preview, mark, None, true);
                 });
             } else {
-                match_line(ui, preview_text, terms, mark, None, true);
+                match_line(ui, preview_text, &highlights.preview, mark, None, true);
             }
         }
     });
@@ -7732,5 +8071,60 @@ mod tests {
         }
         let done = step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
         assert!(!done.repaint, "减弱动效色彩过渡结束后应停止重绘");
+    }
+
+    #[test]
+    fn structured_search_chips_popover_and_removal_work_end_to_end() {
+        let mut app = MailApp::new(None, false, true);
+        app.query = "from:云购商城 filename:pdf has:attachment is:unread".into();
+        app.reload_list();
+        assert_eq!(app.list.len(), 1, "组合条件应精准命中云购商城订单邮件");
+        let order_id = app.list[0].id;
+        assert_eq!(
+            app.search_snippets.get(&order_id).map(String::as_str),
+            Some("附件：电子发票-202612120042.pdf")
+        );
+
+        let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).expect("创建离屏画布失败");
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        ctx.set_keymap(keymap());
+        let mut now = Instant::now();
+        for _ in 0..5 {
+            step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+        }
+
+        // 点击高级筛选按钮：打开 Popover 并自动把当前 query 同步到表单。
+        assert!(app.search_filter_btn_rect.w > 0.0);
+        click_filter_button(&mut ctx, &mut target, &mut app, &mut now, "高级筛选");
+        for _ in 0..5 {
+            step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+        }
+        assert!(app.search_filter_popover_open, "点击后应展开高级筛选浮层");
+        assert_eq!(app.search_filter_form.from, "云购商城");
+        assert_eq!(app.search_filter_form.filename, "pdf");
+        assert!(app.search_filter_form.has_attachment);
+        assert!(app.search_filter_form.unread_only);
+
+        // 在表单里取消「仅未读」并添加排除词，点击「应用」写回搜索框。
+        app.search_filter_form.unread_only = false;
+        app.search_filter_form.exclude = "促销".into();
+        click_filter_button(&mut ctx, &mut target, &mut app, &mut now, "应用");
+        for _ in 0..10 {
+            step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+        }
+        assert!(app.query.contains("from:云购商城"));
+        assert!(app.query.contains("filename:pdf"));
+        assert!(app.query.contains("has:attachment"));
+        assert!(app.query.contains("-促销"));
+        assert!(!app.query.contains("is:unread"));
+        assert_eq!(app.list.len(), 1);
+
+        // 点击「移除 有附件」胶囊按钮，应精准删除 has:attachment 并保留其余条件。
+        click_filter_button(&mut ctx, &mut target, &mut app, &mut now, "移除 有附件");
+        step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+        assert!(!app.query.contains("has:attachment"));
+        assert!(app.query.contains("from:云购商城"));
+        assert!(app.query.contains("filename:pdf"));
+        assert_eq!(app.list.len(), 1);
     }
 }

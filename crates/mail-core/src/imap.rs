@@ -26,6 +26,9 @@ use crate::mime::{self, ParsedHeaders};
 use crate::model::{Flags, FolderRole, Security, ServerConfig};
 use crate::oauth::xoauth2_sasl_b64;
 use crate::probe::imap_quote;
+use crate::search::{
+    DateBoundKind, SearchClauseKind, SearchQuery, StatusFilter, TextField, parse_query,
+};
 use crate::tls::{configure_tcp_keepalive, tls_connector};
 
 /// 单次网络流式分块读写的块大小（32 KiB），用于无进展超时判定。
@@ -453,55 +456,79 @@ impl ImapClient {
         Ok(parse_search_uids(&responses))
     }
 
-    /// 在当前选中文件夹执行服务端关键字搜索（优先 `CHARSET UTF-8`，服务器不支持时回退纯 ASCII）。
+    /// 在当前选中文件夹执行服务端关键字/结构化语法搜索。
+    ///
+    /// 自动把搜索语法（多词 AND、引号短语、`-` 排除、`from:`/`to:`/`cc:`/`subject:`/`body:`、
+    /// `is:*` 与 `after:`/`before:` 日期）映射为 RFC 3501 `UID SEARCH` 条件；
+    /// 含非 ASCII 文本时使用 `CHARSET UTF-8` + 同步 literal 逐段发送。
     pub async fn uid_search_text(&mut self, query: &str) -> Result<Vec<u32>> {
-        let q = query.trim();
-        if q.is_empty() {
+        let parsed = parse_query(query);
+        self.uid_search_query(&parsed).await
+    }
+
+    /// 执行已解析 [`SearchQuery`] 对应的 IMAP 服务端搜索。
+    pub async fn uid_search_query(&mut self, query: &SearchQuery) -> Result<Vec<u32>> {
+        if query.is_empty() || query.has_warnings() {
             return Ok(Vec::new());
         }
-        let quoted = imap_quote(q);
-        if q.is_ascii() {
-            let cmd = format!("UID SEARCH TEXT {quoted}");
-            let responses = self.command(&cmd).await.context("服务端搜索失败")?;
+        let Some(plan) = build_imap_search_plan(query) else {
+            return Err(anyhow!(
+                "服务端搜索不支持单独按「有附件」条件检索，请搭配关键词、发件人或日期条件"
+            ));
+        };
+        if plan.literals.is_empty() {
+            let responses = self
+                .command(&plan.chunks[0])
+                .await
+                .context("服务端搜索失败")?;
             return Ok(parse_search_uids(&responses));
         }
-        // 非 ASCII 关键字使用 RFC 3501 `CHARSET UTF-8` + literal 发送。
-        let bytes = q.as_bytes();
+
+        // 含非 ASCII literal 时按 RFC 3501 同步 literal 协议逐段等待 `+` 续行后发送。
         let tag = self.alloc_tag();
-        let prefix_cmd = format!(
-            "{tag} UID SEARCH CHARSET UTF-8 TEXT {{{}}}\r\n",
-            bytes.len()
-        );
-        self.write_all_timeout(prefix_cmd.as_bytes()).await?;
         let tag_prefix = format!("{tag} ");
+        let first_line = format!("{tag} {}", plan.chunks[0]);
+        self.write_all_timeout(first_line.as_bytes()).await?;
+
         let mut responses = Vec::new();
-        loop {
-            let resp = self
-                .read_response()
-                .await
-                .context("等待服务端 UTF-8 搜索续行失败")?;
-            if resp.line.starts_with('+') {
-                self.write_all_timeout(bytes).await?;
-                self.write_all_timeout(b"\r\n").await?;
-                responses = self
-                    .read_until_tag(&tag)
+        let mut completed_early = false;
+        for (idx, literal) in plan.literals.iter().enumerate() {
+            loop {
+                let resp = self
+                    .read_response()
                     .await
-                    .context("服务端 UTF-8 搜索失败")?;
-                break;
-            }
-            if let Some(rest) = resp.line.strip_prefix(&tag_prefix) {
-                let upper = rest.to_ascii_uppercase();
-                if upper.starts_with("OK") {
-                    responses.push(resp);
+                    .context("等待服务端 UTF-8 搜索续行失败")?;
+                if resp.line.starts_with('+') {
+                    self.write_all_timeout(literal).await?;
+                    self.write_all_timeout(plan.chunks[idx + 1].as_bytes())
+                        .await?;
                     break;
                 }
-                return Err(ImapError::CommandRejected {
-                    status: status_word(rest),
-                    detail: strip_status_word(rest).to_owned(),
+                if let Some(rest) = resp.line.strip_prefix(&tag_prefix) {
+                    let upper = rest.to_ascii_uppercase();
+                    if upper.starts_with("OK") {
+                        responses.push(resp);
+                        completed_early = true;
+                        break;
+                    }
+                    return Err(ImapError::CommandRejected {
+                        status: status_word(rest),
+                        detail: strip_status_word(rest).to_owned(),
+                    }
+                    .into());
                 }
-                .into());
+                responses.push(resp);
             }
-            responses.push(resp);
+            if completed_early {
+                break;
+            }
+        }
+        if !completed_early {
+            let tail = self
+                .read_until_tag(&tag)
+                .await
+                .context("服务端 UTF-8 搜索失败")?;
+            responses.extend(tail);
         }
         Ok(parse_search_uids(&responses))
     }
@@ -1007,6 +1034,161 @@ fn parse_search_uids(responses: &[ImapResponse]) -> Vec<u32> {
     uids
 }
 
+/// 分段发送的 IMAP `UID SEARCH` 命令计划。
+///
+/// - 当 `literals` 为空时，`chunks.len() == 1`，可直接作为普通单行命令发送；
+/// - 当 `literals` 非空时，`chunks.len() == literals.len() + 1`，每段 `chunks[i]`
+///   以 `{len}\r\n` 结尾，收到 `+` 后发送 `literals[i]` + `chunks[i + 1]`，最后一段以 `\r\n` 结束。
+#[derive(Debug, PartialEq, Eq)]
+struct ImapSearchPlan {
+    chunks: Vec<String>,
+    literals: Vec<Vec<u8>>,
+}
+
+impl ImapSearchPlan {
+    fn new(use_utf8: bool) -> Self {
+        let head = if use_utf8 {
+            "UID SEARCH CHARSET UTF-8".to_owned()
+        } else {
+            "UID SEARCH".to_owned()
+        };
+        Self {
+            chunks: vec![head],
+            literals: Vec::new(),
+        }
+    }
+
+    fn push_raw(&mut self, text: &str) {
+        self.chunks.last_mut().unwrap().push_str(text);
+    }
+
+    fn push_string(&mut self, text: &str) {
+        if needs_imap_literal(text) {
+            let bytes = text.as_bytes().to_vec();
+            self.push_raw(&format!("{{{}}}\r\n", bytes.len()));
+            self.literals.push(bytes);
+            self.chunks.push(String::new());
+        } else {
+            self.push_raw(&imap_quote(text));
+        }
+    }
+
+    fn finish(mut self) -> Self {
+        if !self.literals.is_empty() {
+            self.push_raw("\r\n");
+        }
+        self
+    }
+}
+
+fn needs_imap_literal(s: &str) -> bool {
+    !s.is_ascii() || s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+}
+
+fn format_imap_date(date: chrono::NaiveDate) -> String {
+    use chrono::Datelike;
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mon = MONTHS[(date.month() - 1) as usize];
+    format!("{:02}-{mon}-{:04}", date.day(), date.year())
+}
+
+fn build_imap_search_plan(query: &SearchQuery) -> Option<ImapSearchPlan> {
+    let mut use_utf8 = false;
+    let mut has_criterion = false;
+    for clause in &query.clauses {
+        match &clause.kind {
+            SearchClauseKind::Text { display, .. } => {
+                if !display.is_empty() {
+                    has_criterion = true;
+                    if needs_imap_literal(display) {
+                        use_utf8 = true;
+                    }
+                }
+            }
+            SearchClauseKind::Status(StatusFilter::HasAttachment) => {}
+            SearchClauseKind::Status(_) | SearchClauseKind::Date { .. } => {
+                has_criterion = true;
+            }
+        }
+    }
+    if !has_criterion {
+        return None;
+    }
+
+    let mut plan = ImapSearchPlan::new(use_utf8);
+    for clause in &query.clauses {
+        match &clause.kind {
+            SearchClauseKind::Text { field, display, .. } => {
+                if display.is_empty() {
+                    continue;
+                }
+                match field {
+                    TextField::To => {
+                        if clause.negated {
+                            plan.push_raw(" NOT (OR TO ");
+                            plan.push_string(display);
+                            plan.push_raw(" CC ");
+                            plan.push_string(display);
+                            plan.push_raw(")");
+                        } else {
+                            plan.push_raw(" OR TO ");
+                            plan.push_string(display);
+                            plan.push_raw(" CC ");
+                            plan.push_string(display);
+                        }
+                    }
+                    other => {
+                        let key = match other {
+                            TextField::Any | TextField::Filename => "TEXT",
+                            TextField::From => "FROM",
+                            TextField::Cc => "CC",
+                            TextField::Subject => "SUBJECT",
+                            TextField::Body => "BODY",
+                            TextField::To => unreachable!(),
+                        };
+                        if clause.negated {
+                            plan.push_raw(" NOT ");
+                        } else {
+                            plan.push_raw(" ");
+                        }
+                        plan.push_raw(key);
+                        plan.push_raw(" ");
+                        plan.push_string(display);
+                    }
+                }
+            }
+            SearchClauseKind::Status(status) => {
+                let token = match (status, clause.negated) {
+                    (StatusFilter::HasAttachment, _) => continue,
+                    (StatusFilter::Unread, false) | (StatusFilter::Read, true) => "UNSEEN",
+                    (StatusFilter::Read, false) | (StatusFilter::Unread, true) => "SEEN",
+                    (StatusFilter::Flagged, false) => "FLAGGED",
+                    (StatusFilter::Flagged, true) => "UNFLAGGED",
+                    (StatusFilter::Draft, false) => "DRAFT",
+                    (StatusFilter::Draft, true) => "UNDRAFT",
+                    (StatusFilter::Answered, false) => "ANSWERED",
+                    (StatusFilter::Answered, true) => "UNANSWERED",
+                };
+                plan.push_raw(" ");
+                plan.push_raw(token);
+            }
+            SearchClauseKind::Date { kind, spec } => {
+                let key = match (kind, clause.negated) {
+                    (DateBoundKind::After, false) | (DateBoundKind::Before, true) => "SINCE",
+                    (DateBoundKind::Before, false) | (DateBoundKind::After, true) => "BEFORE",
+                };
+                plan.push_raw(" ");
+                plan.push_raw(key);
+                plan.push_raw(" ");
+                plan.push_raw(&format_imap_date(spec.date));
+            }
+        }
+    }
+    Some(plan.finish())
+}
+
 fn parse_status_response(line: &str) -> Option<FolderStatus> {
     let trimmed = line.trim();
     if trimmed.len() < 9 || !trimmed[..9].eq_ignore_ascii_case("* STATUS ") {
@@ -1497,5 +1679,93 @@ mod tests {
         let resp = client.read_response().await.unwrap();
         assert_eq!(resp.line, "* 1 FETCH (UID 9 BODY[1] {#0} BODY[2] {#1})");
         assert_eq!(resp.literals, vec![b"HELLO".to_vec(), b"WORLD".to_vec()]);
+    }
+
+    #[test]
+    fn build_imap_search_plan_maps_structured_ascii_and_utf8_queries() {
+        use crate::search::parse_query_at;
+        use chrono::NaiveDate;
+
+        let today = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
+        let ascii = parse_query_at(
+            r#"from:alice@ex.com to:bob@ex.com subject:"Q4 Report" is:unread -promo after:2026-12-01 before:2026-12-13"#,
+            today,
+        );
+        let plan = build_imap_search_plan(&ascii).unwrap();
+        assert!(plan.literals.is_empty());
+        assert_eq!(
+            plan.chunks[0],
+            r#"UID SEARCH FROM "alice@ex.com" OR TO "bob@ex.com" CC "bob@ex.com" SUBJECT "Q4 Report" UNSEEN NOT TEXT "promo" SINCE 01-Dec-2026 BEFORE 13-Dec-2026"#
+        );
+
+        let utf8 = parse_query_at("from:张伟 电子发票 has:attachment", today);
+        let plan_u = build_imap_search_plan(&utf8).unwrap();
+        assert_eq!(plan_u.literals.len(), 2);
+        assert_eq!(plan_u.literals[0], "张伟".as_bytes());
+        assert_eq!(plan_u.literals[1], "电子发票".as_bytes());
+        assert_eq!(plan_u.chunks[0], "UID SEARCH CHARSET UTF-8 FROM {6}\r\n");
+        assert_eq!(plan_u.chunks[1], " TEXT {12}\r\n");
+        assert_eq!(plan_u.chunks[2], "\r\n");
+
+        // 仅含 has:attachment 时无法映射为有效 RFC 3501 条件，返回 None。
+        let only_att = parse_query_at("has:attachment", today);
+        assert!(build_imap_search_plan(&only_att).is_none());
+    }
+
+    #[tokio::test]
+    async fn uid_search_query_sends_multiple_utf8_literals_sequentially() {
+        use crate::search::parse_query_at;
+        use chrono::NaiveDate;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut sock);
+            let mut line1 = String::new();
+            reader.read_line(&mut line1).await.unwrap();
+            assert_eq!(line1, "A0001 UID SEARCH CHARSET UTF-8 FROM {6}\r\n");
+            reader.get_mut().write_all(b"+ go ahead\r\n").await.unwrap();
+
+            let mut lit1 = [0u8; 6];
+            reader.read_exact(&mut lit1).await.unwrap();
+            assert_eq!(&lit1, "张伟".as_bytes());
+
+            let mut line2 = String::new();
+            reader.read_line(&mut line2).await.unwrap();
+            assert_eq!(line2, " TEXT {12}\r\n");
+            reader.get_mut().write_all(b"+ go ahead\r\n").await.unwrap();
+
+            let mut lit2 = [0u8; 12];
+            reader.read_exact(&mut lit2).await.unwrap();
+            assert_eq!(&lit2, "电子发票".as_bytes());
+
+            let mut tail = String::new();
+            reader.read_line(&mut tail).await.unwrap();
+            assert_eq!(tail, "\r\n");
+
+            reader
+                .get_mut()
+                .write_all(b"* SEARCH 12 45\r\nA0001 OK SEARCH completed\r\n")
+                .await
+                .unwrap();
+        });
+
+        let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut client = ImapClient {
+            reader: BufReader::new(ImapStream::Plain(tcp)),
+            next_tag: 1,
+            capabilities: HashSet::new(),
+            selected: None,
+            io_timeout: Duration::from_secs(3),
+            last_bye_reason: None,
+        };
+        let q = parse_query_at(
+            "from:张伟 电子发票",
+            NaiveDate::from_ymd_opt(2026, 12, 13).unwrap(),
+        );
+        let uids = client.uid_search_query(&q).await.unwrap();
+        assert_eq!(uids, vec![12, 45]);
+        server.await.unwrap();
     }
 }

@@ -217,6 +217,81 @@ fn ui_snapshots() {
 }
 
 #[test]
+#[ignore = "生成高级搜索条件胶囊与筛选面板快照 PNG，用于人工肉眼检视排版"]
+fn search_ui_snapshots() {
+    use std::time::Instant;
+
+    let full = (1240.0, 780.0);
+    // 1. 浅色模式：条件胶囊 + 附件命中片段高亮
+    let mut chips = demo_app(ThemeMode::Light);
+    chips.query = "from:云购商城 filename:pdf has:attachment -促销".into();
+    chips.reload_list();
+    select_first(&mut chips);
+    render("17-search-chips-light", chips, Scene::Main, full);
+
+    // 2. 浅色与深色模式：点击高级筛选按钮展开 Popover 面板（含自定义日期区间展开态）
+    for (name, mode, theme_base, show_custom_date) in [
+        (
+            "18-search-popover-light",
+            ThemeMode::Light,
+            Theme::light(),
+            false,
+        ),
+        (
+            "19-search-popover-dark",
+            ThemeMode::Dark,
+            Theme::dark(),
+            true,
+        ),
+    ] {
+        let mut harness = Harness {
+            app: demo_app(mode),
+            scene: Scene::Main,
+            opened: false,
+        };
+        harness.app.query = if show_custom_date {
+            "from:云购商城 filename:pdf has:attachment after:2026-12-01 before:2026-12-31".into()
+        } else {
+            "from:云购商城 filename:pdf has:attachment after:7d -促销".into()
+        };
+        harness.app.reload_list();
+        select_first(&mut harness.app);
+
+        let mut target = Offscreen::new(full.0, full.1, 1.0).expect("创建离屏目标失败");
+        let mut ctx = Context::new(theme_base);
+        ctx.set_themes(Theme::light(), Theme::dark());
+        let mut now = Instant::now();
+        let mut step = |ctx: &mut Context, target: &mut Offscreen, harness: &mut Harness, ms| {
+            now += Duration::from_millis(ms);
+            ctx.input.time = Some(now);
+            ctx.frame(target, harness);
+        };
+        for _ in 0..35 {
+            step(&mut ctx, &mut target, &mut harness, 16);
+        }
+        let r = harness.app.search_filter_btn_rect;
+        assert!(r.w > 0.0, "应测量到高级筛选按钮矩形");
+        ctx.input.pointer = Some((r.x + r.w * 0.5, r.y + r.h * 0.5));
+        ctx.input.pressed = true;
+        step(&mut ctx, &mut target, &mut harness, 16);
+        ctx.input.released = true;
+        step(&mut ctx, &mut target, &mut harness, 16);
+        ctx.input.pointer = None;
+        for _ in 0..30 {
+            step(&mut ctx, &mut target, &mut harness, 16);
+        }
+        assert!(
+            harness.app.search_filter_popover_open,
+            "高级筛选浮层应处于打开态"
+        );
+        let snap = target.snapshot();
+        let path = out_dir().join(format!("{name}.png"));
+        write_png(&path, snap.width, snap.height, &snap.pixels).expect("写入 PNG 失败");
+        println!("{}", path.display());
+    }
+}
+
+#[test]
 #[ignore = "生成设置弹窗各分页快照 PNG，需手动运行"]
 fn settings_tab_snapshots() {
     let full = (1240.0, 780.0);
