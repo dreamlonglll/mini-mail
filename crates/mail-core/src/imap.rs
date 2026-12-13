@@ -338,7 +338,11 @@ impl ImapClient {
         // NetEase 163 / 126 等要求登录后发 RFC 2971 ID，否则 SELECT INBOX 会被拒绝。
         if client.has_cap("ID") {
             let _ = client
-                .command(r#"ID ("name" "mini-mail" "version" "0.1.0" "vendor" "mini-mail")"#)
+                .command(concat!(
+                    r#"ID ("name" "mini-mail" "version" ""#,
+                    env!("CARGO_PKG_VERSION"),
+                    r#"" "vendor" "mini-mail")"#
+                ))
                 .await;
         }
 
