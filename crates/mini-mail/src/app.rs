@@ -7,7 +7,9 @@
 //! - 普通模式读写 `dirs::data_dir()/mini-mail`（可用 `MINI_MAIL_DATA_DIR` 覆盖）；
 //! - `--demo` 参数或欢迎页“体验演示邮箱”使用内存 SQLite 与内存凭据，不碰磁盘上的真实数据。
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use cpui::accesskit::Role;
 use cpui::{
-    App, AppControl, Appearance, Bitmap, Color, CursorIcon, FileDialog, FileDialogOutcome,
+    App, AppControl, Appearance, Bitmap, Color, CursorIcon, FileDialog, FileDialogOutcome, Font,
     FontWeight, Frame, IconName, Key, Keymap, Options, Rect, Shortcut, Sizing, Ui, Waker, Window,
 };
 use cpui_desktop::{SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
@@ -80,6 +82,11 @@ const SIDEBAR_ITEM_PAD: f32 = 8.0;
 const BODY_GUTTER: f32 = 8.0;
 /// 白底正文“信纸”的圆角半径。
 const BODY_RADIUS: f32 = 8.0;
+/// 筛选条滑动胶囊上层裁剪文本的 `custom_area` 标签（与 `BODY_TAG = 1` 区分）。
+const FILTER_PILL_TAG: u32 = 2;
+/// 邮件列表快速筛选胶囊高度与项间距。
+const FILTER_CHIP_H: f32 = 24.0;
+const FILTER_CHIP_GAP: f32 = 4.0;
 
 const EDIT_ACCOUNT_NOTE_DIALOG: &str = "edit-account-note";
 const DELETE_ACCOUNT_DIALOG: &str = "delete-account";
@@ -228,7 +235,23 @@ enum ListFilter {
     HasAttachments,
 }
 
+const LIST_FILTERS: [ListFilter; 4] = [
+    ListFilter::All,
+    ListFilter::Unread,
+    ListFilter::Flagged,
+    ListFilter::HasAttachments,
+];
+
 impl ListFilter {
+    fn index(self) -> usize {
+        match self {
+            ListFilter::All => 0,
+            ListFilter::Unread => 1,
+            ListFilter::Flagged => 2,
+            ListFilter::HasAttachments => 3,
+        }
+    }
+
     fn matches(self, m: &MessageSummary) -> bool {
         match self {
             ListFilter::All => true,
@@ -245,6 +268,50 @@ impl ListFilter {
             ListFilter::Flagged => "星标",
             ListFilter::HasAttachments => "有附件",
         }
+    }
+}
+
+/// 筛选条滑动胶囊上层裁剪文本的绘制快照（按帧在 `filter_bar` 刷新，供 `App::paint` 绘制）。
+#[derive(Clone, Copy, Debug)]
+struct FilterPillPaint {
+    /// 各筛选项相对于筛选行左缘的 `(x, width)`。
+    slots: [(f32, f32); 4],
+    /// 当前胶囊相对于筛选行左缘的 `(x, width)`。
+    pill: (f32, f32),
+    font_size: f32,
+    text_color: Color,
+}
+
+impl Default for FilterPillPaint {
+    fn default() -> Self {
+        Self {
+            slots: [(0.0, 0.0); 4],
+            pill: (0.0, 0.0),
+            font_size: 12.0,
+            text_color: Color::hex(0x2563eb),
+        }
+    }
+}
+
+impl FilterPillPaint {
+    fn revision(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        for (x, w) in self.slots {
+            x.to_bits().hash(&mut h);
+            w.to_bits().hash(&mut h);
+        }
+        self.pill.0.to_bits().hash(&mut h);
+        self.pill.1.to_bits().hash(&mut h);
+        self.font_size.to_bits().hash(&mut h);
+        for c in [
+            self.text_color.r,
+            self.text_color.g,
+            self.text_color.b,
+            self.text_color.a,
+        ] {
+            c.to_bits().hash(&mut h);
+        }
+        h.finish()
     }
 }
 
@@ -349,6 +416,7 @@ pub struct MailApp {
     search_dirty_at: Option<Instant>,
     search_all_folders: bool,
     list_filter: ListFilter,
+    filter_pill_paint: FilterPillPaint,
     collapsed_accounts: HashSet<AccountId>,
     collapsed_folders: HashSet<FolderId>,
     demo_card_collapsed: bool,
@@ -470,6 +538,7 @@ impl MailApp {
             search_dirty_at: None,
             search_all_folders: false,
             list_filter: ListFilter::All,
+            filter_pill_paint: FilterPillPaint::default(),
             collapsed_accounts: HashSet::new(),
             collapsed_folders: HashSet::new(),
             demo_card_collapsed: false,
@@ -1522,6 +1591,8 @@ impl App for MailApp {
             // 原样呈现的正文是白纸：修圆四角，深色主题下像一张浮在面板上的信纸，而不是生硬的白块。
             // 转成深色的正文纸色就是阅读区底色，修圆角看不出来，也无妨。
             frame.round_corners(rect, BODY_RADIUS, self.reader_background);
+        } else if tag == FILTER_PILL_TAG {
+            paint_filter_pill(frame, rect, &self.filter_pill_paint);
         }
     }
 }
@@ -3068,43 +3139,158 @@ impl MailApp {
     }
 
     /// 邮件列表快速筛选条（全部 / 未读 / 星标 / 有附件）与列表密度切换。
+    ///
+    /// 动效（遵循空间连续性与可中断原则）：
+    /// - 标准动效：底层保留原生按钮的点击、悬停、键盘焦点环与无障碍语义，上层用圆角裁剪胶囊承载
+    ///   强调色文案副本并按 `motion::glide()`（240ms 强 `ease-in-out`）滑移变形，背景与文字颜色
+    ///   在胶囊边界处严格同步切换，随时点击可从当前位置平滑折返；
+    /// - 减弱动效：关闭水平滑移，改为各选项 160ms `ease-out` 的柔和背景与文字色过渡。
     fn filter_bar(&mut self, ui: &mut Ui<'_>) {
-        let mut next_filter = self.list_filter;
+        let prev_filter = self.list_filter;
+        let mut next_filter = prev_filter;
         let mut toggle_compact = false;
+        let reduced = self.reduced_motion;
         let t = ui.theme();
+        let active_bg = t
+            .background
+            .mix(t.accent, if t.is_dark() { 0.28 } else { 0.14 });
         let mut chip_theme = t;
-        chip_theme.control_height_sm = 24.0;
+        chip_theme.control_height_sm = FILTER_CHIP_H;
+
         ui.with_theme(chip_theme, |ui| {
             ui.row()
                 .w_fill()
                 .px(12)
                 .pb(6)
-                .gap(4)
+                .gap(FILTER_CHIP_GAP)
                 .items_center()
                 .children(|ui| {
-                    for filter in [
-                        ListFilter::All,
-                        ListFilter::Unread,
-                        ListFilter::Flagged,
-                        ListFilter::HasAttachments,
-                    ] {
-                        let active = self.list_filter == filter;
-                        let clicked = if active {
-                            let mut active_th = ui.theme();
-                            active_th.secondary = t
-                                .background
-                                .mix(t.accent, if t.is_dark() { 0.28 } else { 0.14 });
-                            active_th.secondary_foreground = t.accent;
-                            ui.with_theme(active_th, |ui| {
-                                ui.button(filter.label()).small().clicked()
-                            })
-                        } else {
-                            ui.button(filter.label()).small().ghost().clicked()
-                        };
-                        if clicked {
-                            next_filter = filter;
+                    ui.stack().children(|ui| {
+                        // 与下方 `local_mut("filter-bar-measured")` 处于同一 stack 作用域：
+                        // 首次拿到全部按钮测量矩形之前，先由激活按钮自绘底色，避免首帧闪烁。
+                        let slide_ready = !reduced && ui.local("filter-bar-measured", || false);
+                        let mut chip_rects = [Rect::default(); LIST_FILTERS.len()];
+                        let mut chip_hovered = [false; LIST_FILTERS.len()];
+                        let mut chip_pressed = [false; LIST_FILTERS.len()];
+
+                        ui.row().gap(FILTER_CHIP_GAP).items_center().children(|ui| {
+                            for (i, filter) in LIST_FILTERS.into_iter().enumerate() {
+                                let active = prev_filter == filter;
+                                let resp = if reduced {
+                                    // 减弱动效：不做位移，保留 160ms 柔和底色与文字色淡入淡出。
+                                    let sel = ui.animate_with(
+                                        ("filter-chip-sel", filter),
+                                        if active { 1.0 } else { 0.0 },
+                                        motion::fast(),
+                                    );
+                                    if sel > 0.01 {
+                                        let mut fade_th = ui.theme();
+                                        fade_th.secondary = t.background.mix(active_bg, sel);
+                                        fade_th.secondary_foreground =
+                                            t.foreground.mix(t.accent, sel);
+                                        ui.with_theme(fade_th, |ui| {
+                                            ui.button(filter.label()).small().response()
+                                        })
+                                    } else {
+                                        ui.button(filter.label()).small().ghost().response()
+                                    }
+                                } else if slide_ready {
+                                    // 滑动胶囊接管激活态视觉；当前选中项的底层悬停底色置透明，
+                                    // 避免与上层圆角胶囊在抗锯齿圆角边缘叠出灰边。
+                                    if active {
+                                        let mut quiet_th = ui.theme();
+                                        quiet_th.muted = t.background.alpha(0.0);
+                                        ui.with_theme(quiet_th, |ui| {
+                                            ui.button(filter.label()).small().ghost().response()
+                                        })
+                                    } else {
+                                        ui.button(filter.label()).small().ghost().response()
+                                    }
+                                } else if active {
+                                    let mut active_th = ui.theme();
+                                    active_th.secondary = active_bg;
+                                    active_th.secondary_foreground = t.accent;
+                                    ui.with_theme(active_th, |ui| {
+                                        ui.button(filter.label()).small().response()
+                                    })
+                                } else {
+                                    ui.button(filter.label()).small().ghost().response()
+                                };
+
+                                chip_rects[i] = resp.rect();
+                                chip_hovered[i] = resp.hovered();
+                                chip_pressed[i] = resp.pressed();
+                                if resp.clicked() {
+                                    next_filter = filter;
+                                }
+                            }
+                        });
+
+                        let measured = chip_rects.iter().all(|r| r.w > 0.0 && r.h > 0.0);
+                        ui.local_mut(
+                            "filter-bar-measured",
+                            || false,
+                            |ready| *ready = measured,
+                        );
+
+                        if measured {
+                            let origin_x = chip_rects[0].x;
+                            let mut slots = [(0.0f32, 0.0f32); LIST_FILTERS.len()];
+                            for i in 0..LIST_FILTERS.len() {
+                                slots[i] = (chip_rects[i].x - origin_x, chip_rects[i].w);
+                            }
+                            let prev_slot = slots[prev_filter.index()];
+                            let next_slot = slots[next_filter.index()];
+                            let (pill_x, pill_w) = motion::glide_span(
+                                ui,
+                                "filter-pill",
+                                (prev_filter, prev_slot.0, prev_slot.1),
+                                next_filter,
+                                next_slot.0,
+                                next_slot.1,
+                                motion::glide(),
+                                reduced,
+                            );
+
+                            if !reduced {
+                                let target_idx = next_filter.index();
+                                let hov = ui.animate_with(
+                                    "filter-pill-hov",
+                                    if chip_hovered[target_idx] { 1.0 } else { 0.0 },
+                                    motion::fast(),
+                                );
+                                let prs = ui.animate_with(
+                                    "filter-pill-prs",
+                                    if chip_pressed[target_idx] { 1.0 } else { 0.0 },
+                                    motion::press(),
+                                );
+                                let pill_bg =
+                                    active_bg.mix(t.accent, hov * 0.05 + prs * 0.08);
+                                let paint_data = FilterPillPaint {
+                                    slots,
+                                    pill: (pill_x, pill_w),
+                                    font_size: chip_theme.font_size_sm,
+                                    text_color: t.accent,
+                                };
+                                let rev = paint_data.revision();
+                                self.filter_pill_paint = paint_data;
+
+                                // 仅包裹移动中的圆角裁剪窗口，不拦截鼠标事件，不向无障碍树重复暴露文本。
+                                ui.row()
+                                    .w(pill_w)
+                                    .h(FILTER_CHIP_H)
+                                    .offset(pill_x, 0.0)
+                                    .rounded(t.radius)
+                                    .bg(pill_bg)
+                                    .overflow_hidden()
+                                    .children(|ui| {
+                                        ui.custom_area(FILTER_PILL_TAG, pill_w, FILTER_CHIP_H)
+                                            .pointer_events_none()
+                                            .revision(rev);
+                                    });
+                            }
                         }
-                    }
+                    });
                     ui.spacer();
                     let compact_tip = if self.settings.compact_list {
                         "当前：紧凑列表（点击切换为舒适模式）"
@@ -3253,6 +3439,16 @@ impl MailApp {
             ui.separator();
             self.search_bar(ui);
             self.filter_bar(ui);
+            // 仅在筛选条件变更时对非空列表整体做 160ms 柔和淡入（起始 0.50、零位移），
+            // 在空列表判断之前驱动，确保“空结果 → 切回有结果”也能衔接。
+            let filter_fade = motion::fade_on_change(
+                ui,
+                "list-filter-content",
+                self.list_filter,
+                0.50,
+                motion::fast(),
+                reduced,
+            );
             // search_bar / filter_bar 在本帧可能刷新 self.list 或变更筛选条件，必须重新构建 entries，
             // 否则旧下标索引新 list 会越界 panic。
             entries = build_list_entries(&self.list, self.list_filter);
@@ -3365,16 +3561,21 @@ impl MailApp {
                 Vec::new()
             };
             // 高频邮件列表绝不做逐行 stagger 入场；行内状态切换（选中/悬停/未读/星标）走 150ms 平滑过渡。
-            let mut list_widget = ui.list(entries.len()).estimated_row_height(row_h).fill();
-            if !reduced {
-                list_widget = list_widget.scroll_smooth();
-            }
-            let resp = list_widget
-                .row_key(|i| match entries[i] {
-                    ListRowItem::Group(label) => (0u8, label, 0i64),
-                    ListRowItem::Message(idx) => (1u8, "", list[idx].id),
-                })
-                .show(|ui, i| match entries[i] {
+            let resp = ui
+                .column()
+                .fill()
+                .opacity(filter_fade)
+                .children(|ui| {
+                    let mut list_widget = ui.list(entries.len()).estimated_row_height(row_h).fill();
+                    if !reduced {
+                        list_widget = list_widget.scroll_smooth();
+                    }
+                    list_widget
+                        .row_key(|i| match entries[i] {
+                            ListRowItem::Group(label) => (0u8, label, 0i64),
+                            ListRowItem::Message(idx) => (1u8, "", list[idx].id),
+                        })
+                        .show(|ui, i| match entries[i] {
                     ListRowItem::Group(label) => {
                         ui.row()
                             .w_fill()
@@ -3501,6 +3702,7 @@ impl MailApp {
                             clicked = Some(m.id);
                         }
                     }
+                })
                 });
             list_resp = Some(resp);
             if can_remote_search && let Some(f) = &current_folder_meta {
@@ -6232,6 +6434,47 @@ fn account_status_dot(ui: &mut Ui<'_>, account_id: AccountId, state: &AccountSyn
     }
 }
 
+/// 绘制快速筛选条滑动胶囊内的强调色文案副本，与底层按钮的基线与水平居中保持像素级一致。
+///
+/// 外层容器已设置 `.rounded(t.radius).overflow_hidden()`，因此任何跨出胶囊边缘的字形都会被
+/// 精确裁切在圆角边界内，实现底色与文字颜色的严格同步切换。
+fn paint_filter_pill(frame: &mut Frame<'_>, rect: Rect, data: &FilterPillPaint) {
+    if rect.w <= 0.0 || rect.h <= 0.0 || data.pill.1 <= 0.0 {
+        return;
+    }
+    let font = Font::ui(data.font_size);
+    let m = frame.metrics(font);
+    let line = (m.ascent + m.descent).ceil();
+    let baseline_in = if m.cap_height > 0.0 {
+        (line + m.cap_height) * 0.5
+    } else {
+        (line - m.ascent - m.descent) * 0.5 + m.ascent
+    };
+    let top = rect.y + (rect.h - line) * 0.5;
+    let scale = frame.scale();
+    let scaled = (top + baseline_in) * scale;
+    let floor = scaled.floor();
+    let baseline = (if scaled - floor >= 0.5 {
+        floor + 1.0
+    } else {
+        floor
+    }) / scale;
+    let strip_x = rect.x - data.pill.0;
+    let pill_left = data.pill.0;
+    let pill_right = data.pill.0 + data.pill.1;
+
+    for (i, filter) in LIST_FILTERS.into_iter().enumerate() {
+        let (slot_x, slot_w) = data.slots[i];
+        if slot_w <= 0.0 || slot_x + slot_w <= pill_left || slot_x >= pill_right {
+            continue;
+        }
+        let label = filter.label();
+        let text_w = frame.measure(font, label).ceil();
+        let x = strip_x + slot_x + (slot_w - text_w).max(0.0) * 0.5;
+        frame.text(font, (x, baseline), label, data.text_color, rect);
+    }
+}
+
 /// 按窗口宽度算出侧栏与邮件列表这一帧实际用的宽度：放不下时先压邮件列表（到 LIST_MIN_W），
 /// 再压侧栏（到 SIDEBAR_MIN_W），让阅读区尽量保有 READER_MIN_W。
 fn fit_panes(window_w: f32, sidebar: f32, list: f32) -> (f32, f32) {
@@ -7288,5 +7531,206 @@ mod tests {
             harness.app.message_location_badge(&fake_msg).as_deref(),
             Some("lilei.dev · 收件箱")
         );
+    }
+
+    fn find_button_center(ctx: &cpui::Context, label: &str) -> (f32, f32) {
+        let tree = ctx.accessibility();
+        let node = tree
+            .nodes
+            .iter()
+            .map(|(_, n)| n)
+            .find(|n| n.role() == Role::Button && n.label() == Some(label))
+            .unwrap_or_else(|| panic!("未在无障碍树中找到按钮「{label}」"));
+        let b = node.bounds().expect("按钮应有边界矩形");
+        (((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32)
+    }
+
+    fn step_frame(
+        ctx: &mut cpui::Context,
+        target: &mut cpui::Offscreen,
+        app: &mut MailApp,
+        now: &mut Instant,
+        dt_ms: u64,
+    ) -> cpui::FrameOutput {
+        *now += Duration::from_millis(dt_ms);
+        ctx.input.time = Some(*now);
+        ctx.frame(target, app)
+    }
+
+    fn click_filter_button(
+        ctx: &mut cpui::Context,
+        target: &mut cpui::Offscreen,
+        app: &mut MailApp,
+        now: &mut Instant,
+        label: &str,
+    ) {
+        let pos = find_button_center(ctx, label);
+        ctx.input.pointer = Some(pos);
+        ctx.input.pressed = true;
+        step_frame(ctx, target, app, now, 16);
+        ctx.input.released = true;
+        step_frame(ctx, target, app, now, 16);
+    }
+
+    #[test]
+    fn filter_bar_pill_glides_and_interrupts_smoothly() {
+        let mut app = MailApp::new(None, false, true);
+        app.reduced_motion = false;
+        let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).expect("创建离屏画布失败");
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        ctx.set_keymap(keymap());
+        let mut now = Instant::now();
+
+        // 预热到所有初始入场动效落定，验证空闲态不再请求重绘。
+        for _ in 0..40 {
+            step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+        }
+        let idle = step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+        assert!(!idle.repaint, "筛选条静止后空闲帧不应继续请求重绘");
+
+        let slots = app.filter_pill_paint.slots;
+        assert!(slots[0].1 > 0.0 && slots[3].1 > slots[0].1, "「有附件」应比「全部」宽");
+        assert!(
+            slots[0].0 < slots[1].0 && slots[1].0 < slots[2].0 && slots[2].0 < slots[3].0,
+            "四个筛选项应自左向右排列：{slots:?}"
+        );
+        assert!((app.filter_pill_paint.pill.0 - slots[0].0).abs() < 1e-3);
+        assert!((app.filter_pill_paint.pill.1 - slots[0].1).abs() < 1e-3);
+
+        // 1. 点击「有附件」：状态当帧生效，胶囊平滑滑移且宽度同步形变。
+        click_filter_button(&mut ctx, &mut target, &mut app, &mut now, "有附件");
+        ctx.input.pointer = None;
+        assert_eq!(app.list_filter, ListFilter::HasAttachments);
+
+        // 推进约 80ms（240ms 的 ~33%）：应处于起点与终点之间，未瞬移。
+        for _ in 0..5 {
+            step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+        }
+        let (mid_x, mid_w) = app.filter_pill_paint.pill;
+        assert!(
+            mid_x > slots[0].0 + 5.0 && mid_x < slots[3].0 - 5.0,
+            "胶囊滑移中应处于中间位置，实际 x={mid_x}, slots={slots:?}"
+        );
+        assert!(
+            mid_w > slots[0].1 && mid_w < slots[3].1,
+            "胶囊宽度应随滑移平滑形变，实际 w={mid_w}, slots={slots:?}"
+        );
+        // 滑移途中「有附件」槽位尚未被胶囊覆盖，不应出现“第二个激活蓝底胶囊”。
+        {
+            let snap = target.snapshot();
+            let tree = ctx.accessibility();
+            let att_b = tree
+                .nodes
+                .iter()
+                .map(|(_, n)| n)
+                .find(|n| n.role() == Role::Button && n.label() == Some("有附件"))
+                .and_then(|n| n.bounds())
+                .expect("应找到「有附件」按钮");
+            // 取按钮左上角内缩 3px 处的背景像素（避开文字与圆角）。
+            let px = (att_b.x0 + 3.0) as u32;
+            let py = (att_b.y0 + 3.0) as u32;
+            let rgb = snap.pixels[(py * snap.width + px) as usize];
+            let (r, g, b) = ((rgb >> 16) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff);
+            assert!(
+                r >= 245 && g >= 245 && b >= 245,
+                "胶囊滑移途中目标槽位不应提前画蓝底（双胶囊缺陷），实际 RGB=({r},{g},{b})"
+            );
+        }
+
+        // 2. 半途打断切往「未读」：必须从当前视觉位置平滑折返，不能先跳到「有附件」或回零。
+        click_filter_button(&mut ctx, &mut target, &mut app, &mut now, "未读");
+        assert_eq!(app.list_filter, ListFilter::Unread);
+        let (after_interrupt_x, _) = app.filter_pill_paint.pill;
+        assert!(
+            (after_interrupt_x - mid_x).abs() < 35.0,
+            "半途打断时胶囊不应跳变：mid_x={mid_x}, after={after_interrupt_x}"
+        );
+
+        // 推进 320ms 直到落定。
+        for _ in 0..20 {
+            step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+        }
+        let (settled_x, settled_w) = app.filter_pill_paint.pill;
+        assert!(
+            (settled_x - slots[1].0).abs() < 1e-3 && (settled_w - slots[1].1).abs() < 1e-3,
+            "打断后应准确落定在「未读」，实际=({settled_x}, {settled_w}), 目标={:?}",
+            slots[1]
+        );
+        // 移走鼠标避免悬停态干扰，再等悬停淡出后确认回到 0 CPU 空闲。
+        ctx.input.pointer = None;
+        for _ in 0..15 {
+            step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+        }
+        let settled_idle = step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+        assert!(!settled_idle.repaint, "动画结束后应停止重绘");
+
+        // 3. 快速连续切换 5 次，最终应落在最后一次点击的选项上且无状态错乱。
+        for label in ["星标", "全部", "有附件", "未读", "星标"] {
+            click_filter_button(&mut ctx, &mut target, &mut app, &mut now, label);
+        }
+        assert_eq!(app.list_filter, ListFilter::Flagged);
+        for _ in 0..25 {
+            step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+        }
+        let (final_x, final_w) = app.filter_pill_paint.pill;
+        assert!(
+            (final_x - slots[2].0).abs() < 1e-3 && (final_w - slots[2].1).abs() < 1e-3,
+            "快速连点 5 次后应准确落定在「星标」，实际=({final_x}, {final_w}), 目标={:?}",
+            slots[2]
+        );
+    }
+
+    #[test]
+    fn filter_bar_reduced_motion_and_accessibility_clean() {
+        let mut app = MailApp::new(None, false, true);
+        app.reduced_motion = false;
+        let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).expect("创建离屏画布失败");
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        ctx.set_keymap(keymap());
+        let mut now = Instant::now();
+
+        for _ in 0..5 {
+            step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+        }
+
+        // 上层裁剪文本走 custom_area，不能向无障碍树泄露重复的筛选项文本节点。
+        let tree = ctx.accessibility();
+        for filter in LIST_FILTERS {
+            let matches: Vec<_> = tree
+                .nodes
+                .iter()
+                .map(|(_, n)| n)
+                .filter(|n| n.label() == Some(filter.label()) || n.value() == Some(filter.label()))
+                .collect();
+            assert_eq!(
+                matches.len(),
+                1,
+                "筛选项「{}」在无障碍树中只能出现 1 次（按钮本身），实际：{}",
+                filter.label(),
+                matches.len()
+            );
+            assert_eq!(matches[0].role(), Role::Button);
+        }
+
+        // 切换到减弱动效：点击「有附件」应立即切换状态，保留柔和色彩过渡但不再驱动滑动胶囊。
+        app.reduced_motion = true;
+        for _ in 0..20 {
+            step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+        }
+        let prev_paint = app.filter_pill_paint;
+        click_filter_button(&mut ctx, &mut target, &mut app, &mut now, "有附件");
+        assert_eq!(app.list_filter, ListFilter::HasAttachments);
+        let during_fade = step_frame(&mut ctx, &mut target, &mut app, &mut now, 32);
+        assert!(during_fade.repaint, "减弱动效下应保留 160ms 柔和色彩/淡入过渡");
+        assert_eq!(
+            app.filter_pill_paint.pill, prev_paint.pill,
+            "减弱动效下不应绘制水平滑动胶囊"
+        );
+        ctx.input.pointer = None;
+        for _ in 0..20 {
+            step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+        }
+        let done = step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+        assert!(!done.repaint, "减弱动效色彩过渡结束后应停止重绘");
     }
 }

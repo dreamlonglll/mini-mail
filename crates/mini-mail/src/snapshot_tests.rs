@@ -259,6 +259,119 @@ fn settings_tab_snapshots() {
     );
 }
 
+#[test]
+#[ignore = "生成筛选条滑移动效逐帧快照 PNG，用于人工肉眼检视裁剪对齐与过渡质感"]
+fn filter_bar_motion_frames() {
+    use std::time::Instant;
+
+    let size = (1240.0, 780.0);
+    for (suffix, mode, theme_base) in [
+        ("light", ThemeMode::Light, Theme::light()),
+        ("dark", ThemeMode::Dark, Theme::dark()),
+    ] {
+        let mut harness = Harness {
+            app: demo_app(mode),
+            scene: Scene::Main,
+            opened: false,
+        };
+        select_first(&mut harness.app);
+        let mut target = Offscreen::new(size.0, size.1, 2.0).expect("创建离屏画布失败");
+        let mut ctx = Context::new(theme_base);
+        ctx.set_themes(Theme::light(), Theme::dark());
+        let mut now = Instant::now();
+        let mut step = |ctx: &mut Context, target: &mut Offscreen, harness: &mut Harness, ms| {
+            now += Duration::from_millis(ms);
+            ctx.input.time = Some(now);
+            ctx.frame(target, harness);
+        };
+
+        for _ in 0..45 {
+            step(&mut ctx, &mut target, &mut harness, 16);
+        }
+
+        let button_center = |ctx: &Context, label: &str| {
+            let tree = ctx.accessibility();
+            let b = tree
+                .nodes
+                .iter()
+                .map(|(_, n)| n)
+                .find(|n| n.role() == cpui::accesskit::Role::Button && n.label() == Some(label))
+                .and_then(|n| n.bounds())
+                .expect("应找到筛选按钮");
+            (((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32)
+        };
+        let all_bounds = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .map(|(_, n)| n)
+            .find(|n| n.role() == cpui::accesskit::Role::Button && n.label() == Some("全部"))
+            .and_then(|n| n.bounds())
+            .expect("应找到「全部」按钮");
+
+        // 裁剪包含筛选条与上方一点搜索框、下方第一行邮件的区域（2x HiDPI，便于像素级检视）。
+        let crop_x = ((all_bounds.x0 - 16.0).max(0.0) * 2.0) as u32;
+        let crop_y = ((all_bounds.y0 - 16.0).max(0.0) * 2.0) as u32;
+        let crop_w = (360.0 * 2.0) as u32;
+        let crop_h = (64.0 * 2.0) as u32;
+
+        let mut strips: Vec<Vec<u32>> = Vec::new();
+        let mut capture = |target: &Offscreen| {
+            let snap = target.snapshot();
+            let mut buf = vec![0u32; (crop_w * crop_h) as usize];
+            for y in 0..crop_h {
+                let sy = (crop_y + y).min(snap.height - 1);
+                for x in 0..crop_w {
+                    let sx = (crop_x + x).min(snap.width - 1);
+                    buf[(y * crop_w + x) as usize] = snap.pixels[(sy * snap.width + sx) as usize];
+                }
+            }
+            strips.push(buf);
+        };
+
+        // Frame 0: 静止在「全部」
+        capture(&target);
+
+        // 点击「有附件」，截取 ~25% / ~45% / ~65% / 100% 关键帧。
+        let target_pos = button_center(&ctx, "有附件");
+        ctx.input.pointer = Some(target_pos);
+        ctx.input.pressed = true;
+        step(&mut ctx, &mut target, &mut harness, 16);
+        ctx.input.released = true;
+        step(&mut ctx, &mut target, &mut harness, 16);
+        ctx.input.pointer = None;
+
+        for frame_i in 1..=16 {
+            step(&mut ctx, &mut target, &mut harness, 16);
+            if matches!(frame_i, 3 | 6 | 9 | 16) {
+                capture(&target);
+            }
+        }
+
+        // 把 5 帧纵向拼成一张条带图（帧间加 4px 分隔线）。
+        let gap = 4u32;
+        let total_h = crop_h * strips.len() as u32 + gap * (strips.len() as u32 - 1);
+        let sep_color = if mode == ThemeMode::Dark {
+            0x0033_3338
+        } else {
+            0x00d4_d4d8
+        };
+        let mut combined = vec![sep_color; (crop_w * total_h) as usize];
+        for (idx, frame_buf) in strips.iter().enumerate() {
+            let y_off = idx as u32 * (crop_h + gap);
+            for y in 0..crop_h {
+                let dst = ((y_off + y) * crop_w) as usize;
+                let src = (y * crop_w) as usize;
+                combined[dst..dst + crop_w as usize]
+                    .copy_from_slice(&frame_buf[src..src + crop_w as usize]);
+            }
+        }
+        let path = out_dir().join(format!("filter-bar-motion-{suffix}.png"));
+        write_png(&path, crop_w, total_h, &combined).expect("写入动效逐帧图失败");
+        println!("{}", path.display());
+    }
+}
+
 /// 给第一个演示账户的「工作」补几个子文件夹（只加在内存里的界面列表上）。
 fn add_tree_folders(app: &mut MailApp) {
     let work = app

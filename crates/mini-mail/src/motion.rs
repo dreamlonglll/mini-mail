@@ -94,6 +94,153 @@ pub fn enter_on_change<T: PartialEq + Clone + 'static>(
     ui.animate_with(("enter-val", key), 1.0, effective)
 }
 
+/// 推动一个“仅在首次之后 `token` 改变时才重新播放”的淡入过渡，返回 `progress ∈ [from, 1.0]`。
+///
+/// 与 [`enter_on_change`] 的区别：首次出现时直接停在 `1.0`（避免应用冷启动时列表等高频区域闪一下），
+/// 之后每次 `token` 改变都从 `from` 平滑过渡到 `1.0`，可随时中断。
+pub fn fade_on_change<T: PartialEq + Clone + 'static>(
+    ui: &mut Ui<'_>,
+    key: impl Hash + Copy,
+    token: T,
+    from: f32,
+    motion: Motion,
+    reduced: bool,
+) -> f32 {
+    let mut changed = false;
+    let initial = token.clone();
+    ui.local_mut(
+        ("fade-token", key),
+        move || initial,
+        |last| {
+            if *last != token {
+                *last = token;
+                changed = true;
+            }
+        },
+    );
+    let from = from.clamp(0.0, 0.99);
+    if changed {
+        let _ = ui.animate_with(("fade-val", key), from, Motion::new(0.0));
+    }
+    let effective = if reduced {
+        Motion::new(0.15).easing(EASE_OUT)
+    } else {
+        motion
+    };
+    ui.animate_with(("fade-val", key), 1.0, effective)
+}
+
+/// 屏内指示条/胶囊的一维区间滑移状态（位置 `x` 与宽度 `w` 同步过渡）。
+///
+/// CPUI 的 `Ui::animate_with` 会按 `|to - from| * seconds` 缩放时长（为 `[0, 1]` 设计），
+/// 直接传像素坐标会把时长放大几十倍。这里用单一 `[0, 1]` 进度驱动起点到终点的区间插值：
+/// - 切换目标项时从当前视觉 `(shown_x, shown_w)` 立刻启程，随时可打断且绝不跳变；
+/// - 目标项未变而布局微调（窗口缩放 / 字号变化）时直接贴合目标，不滞后漂移；
+/// - 减弱动效时直接落位，不做水平滑移。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpanTrack<T> {
+    target: T,
+    from_x: f32,
+    from_w: f32,
+    to_x: f32,
+    to_w: f32,
+    shown_x: f32,
+    shown_w: f32,
+}
+
+impl<T: PartialEq + Copy> SpanTrack<T> {
+    pub fn new(target: T, x: f32, w: f32) -> Self {
+        Self {
+            target,
+            from_x: x,
+            from_w: w,
+            to_x: x,
+            to_w: w,
+            shown_x: x,
+            shown_w: w,
+        }
+    }
+
+    /// 同步最新目标与测量到的 `(target_x, target_w)`；返回是否需要重启 `[0, 1]` 进度通道。
+    pub fn sync(&mut self, target: T, target_x: f32, target_w: f32, reduced: bool) -> bool {
+        if reduced {
+            self.target = target;
+            self.from_x = target_x;
+            self.from_w = target_w;
+            self.to_x = target_x;
+            self.to_w = target_w;
+            self.shown_x = target_x;
+            self.shown_w = target_w;
+            return false;
+        }
+        if self.target != target {
+            self.target = target;
+            self.from_x = self.shown_x;
+            self.from_w = self.shown_w;
+            self.to_x = target_x;
+            self.to_w = target_w;
+            return true;
+        }
+        if (self.to_x - target_x).abs() > 0.01 || (self.to_w - target_w).abs() > 0.01 {
+            let settled = (self.shown_x - self.to_x).abs() <= 0.01
+                && (self.shown_w - self.to_w).abs() <= 0.01;
+            self.to_x = target_x;
+            self.to_w = target_w;
+            if settled {
+                self.from_x = target_x;
+                self.from_w = target_w;
+                self.shown_x = target_x;
+                self.shown_w = target_w;
+            }
+        }
+        false
+    }
+
+    /// 按归一化进度 `progress ∈ [0, 1]` 计算当前帧视觉 `(x, w)` 并记作下次打断的起点。
+    pub fn sample(&mut self, progress: f32) -> (f32, f32) {
+        let p = progress.clamp(0.0, 1.0);
+        self.shown_x = self.from_x + (self.to_x - self.from_x) * p;
+        self.shown_w = self.from_w + (self.to_w - self.from_w) * p;
+        (self.shown_x, self.shown_w)
+    }
+}
+
+/// 驱动屏内指示胶囊从上次位置平滑滑移到目标 `(target_x, target_w)`，返回本帧视觉 `(x, w)`。
+///
+/// `initial` 用于首次拿到测量矩形且同一帧恰好发生切换的场景：从切换前选项的矩形启程，
+/// 即使首帧无悬停直接点击也能平滑滑出；平时则直接静止在初始位置，不会从 `0` 飞入。
+#[allow(clippy::too_many_arguments)]
+pub fn glide_span<T: PartialEq + Copy + 'static>(
+    ui: &mut Ui<'_>,
+    key: impl Hash + Copy,
+    initial: (T, f32, f32),
+    target: T,
+    target_x: f32,
+    target_w: f32,
+    motion: Motion,
+    reduced: bool,
+) -> (f32, f32) {
+    let retarget = ui.local_mut(
+        ("span-track", key),
+        || SpanTrack::new(initial.0, initial.1, initial.2),
+        |track| track.sync(target, target_x, target_w, reduced),
+    );
+    if reduced {
+        // 保持进度通道静止在 1.0，避免减弱动效切换回标准模式时残留半途进度。
+        let _ = ui.animate_with(("span-p", key), 1.0, Motion::new(0.0));
+        return (target_x, target_w);
+    }
+    if retarget {
+        let _ = ui.animate_with(("span-p", key), 0.0, Motion::new(0.0));
+    }
+    let p = ui.animate_with(("span-p", key), 1.0, motion);
+    ui.local_mut(
+        ("span-track", key),
+        || SpanTrack::new(target, target_x, target_w),
+        |track| track.sample(p),
+    )
+}
+
 /// 推动一次性的线性时间线（0..`total_ms`），用于欢迎页等低频场景的编排；到达终点后自动停止重绘。
 pub fn timeline_ms<T: PartialEq + Clone + 'static>(
     ui: &mut Ui<'_>,
@@ -176,5 +323,39 @@ mod tests {
         }
         // ease-out 在中点应超过 0.5（起步快、收尾缓）。
         assert!(EASE_OUT.at(0.5) > 0.75);
+    }
+
+    #[test]
+    fn span_track_interrupts_from_current_visual_position() {
+        let mut track = SpanTrack::new(0usize, 0.0, 44.0);
+        // 切到第 4 项（x=152, w=56）。
+        assert!(track.sync(3, 152.0, 56.0, false));
+        let (mid_x, mid_w) = track.sample(0.5);
+        assert!((mid_x - 76.0).abs() < 1e-5);
+        assert!((mid_w - 50.0).abs() < 1e-5);
+
+        // 半途打断切往第 2 项（x=48, w=44）：必须从 (76, 50) 出发，而非从 152 折返。
+        assert!(track.sync(1, 48.0, 44.0, false));
+        let (start_x, start_w) = track.sample(0.0);
+        assert!((start_x - mid_x).abs() < 1e-5);
+        assert!((start_w - mid_w).abs() < 1e-5);
+
+        let (end_x, end_w) = track.sample(1.0);
+        assert!((end_x - 48.0).abs() < 1e-5);
+        assert!((end_w - 44.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn span_track_snaps_on_layout_resize_and_reduced_motion() {
+        let mut track = SpanTrack::new(1usize, 48.0, 44.0);
+        // 静止时布局尺寸微调不应重新触发动画，直接贴合新坐标。
+        assert!(!track.sync(1, 52.0, 46.0, false));
+        let (x, w) = track.sample(1.0);
+        assert_eq!((x, w), (52.0, 46.0));
+
+        // 减弱动效下切换目标直接落位，不要求重启滑移进度。
+        assert!(!track.sync(3, 160.0, 58.0, true));
+        let (rx, rw) = track.sample(0.0);
+        assert_eq!((rx, rw), (160.0, 58.0));
     }
 }
