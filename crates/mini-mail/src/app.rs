@@ -63,6 +63,8 @@ const SAVE_ATTACHMENT_DIALOG: &str = "save-attachment";
 const SAVE_ALL_ATTACHMENTS_DIALOG: &str = "save-all-attachments";
 /// 软删除与移动的撤销窗口时长。
 const UNDO_WINDOW: Duration = Duration::from_secs(5);
+/// 搜索输入防抖延迟：打字停顿后触发 FTS5 查询，避免每个按键都全库检索。
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(200);
 /// 正文阅读缩放范围与快捷键单步增减幅度。
 const MIN_BODY_ZOOM: f32 = 0.5;
 const MAX_BODY_ZOOM: f32 = 2.5;
@@ -238,6 +240,7 @@ pub struct MailApp {
     quit_requested: bool,
     reduced_motion: bool,
     settings: AppSettings,
+    autostart_cached: bool,
     applied_theme: Option<ThemeMode>,
     settings_dialog: SettingsDialog,
     trusted_senders_cache: Vec<String>,
@@ -264,6 +267,7 @@ pub struct MailApp {
     pending_scroll_to_selected: bool,
     reset_reader_scroll: bool,
     query: String,
+    search_dirty_at: Option<Instant>,
     search_all_folders: bool,
     list_filter: ListFilter,
     collapsed_accounts: HashSet<AccountId>,
@@ -321,6 +325,7 @@ impl MailApp {
         };
 
         let settings = store.load_settings().unwrap_or_default();
+        let autostart_cached = platform::autostart_enabled();
         let reduced_motion = effective_reduced_motion(settings.motion);
         let prefer_plain_text = settings.default_plain_text;
 
@@ -337,6 +342,7 @@ impl MailApp {
             quit_requested: false,
             reduced_motion,
             settings,
+            autostart_cached,
             applied_theme: None,
             settings_dialog: SettingsDialog::default(),
             trusted_senders_cache: Vec::new(),
@@ -358,6 +364,7 @@ impl MailApp {
             pending_scroll_to_selected: false,
             reset_reader_scroll: false,
             query: String::new(),
+            search_dirty_at: None,
             search_all_folders: false,
             list_filter: ListFilter::All,
             collapsed_accounts: HashSet::new(),
@@ -723,6 +730,7 @@ impl MailApp {
 
     fn select_folder(&mut self, folder: FolderId) {
         self.folder = Some(folder);
+        self.search_dirty_at = None;
         self.search_all_folders = false;
         self.list_filter = ListFilter::All;
         self.selected = None;
@@ -738,6 +746,29 @@ impl MailApp {
         }
     }
 
+    /// 内存中原地更新邮件已读状态与文件夹/收件箱未读计数，避免切信时整库重查。
+    fn apply_seen_in_memory(&mut self, id: MessageId, folder_id: FolderId, next_seen: bool) {
+        if let Some(m) = self.list.iter_mut().find(|m| m.id == id) {
+            m.flags.seen = next_seen;
+        }
+        let mut is_inbox = false;
+        if let Some(f) = self.folders.iter_mut().find(|f| f.id == folder_id) {
+            is_inbox = f.role == FolderRole::Inbox;
+            if next_seen {
+                f.unread = f.unread.saturating_sub(1);
+            } else {
+                f.unread = f.unread.saturating_add(1);
+            }
+        }
+        if is_inbox {
+            if next_seen {
+                self.inbox_unread = self.inbox_unread.saturating_sub(1);
+            } else {
+                self.inbox_unread = self.inbox_unread.saturating_add(1);
+            }
+        }
+    }
+
     fn select_message(&mut self, id: MessageId) {
         let info = self.message_by_id(id);
         let was_unseen = info.as_ref().is_some_and(|m| !m.flags.seen);
@@ -746,26 +777,32 @@ impl MailApp {
             self.clear_opened_body();
             self.reset_reader_scroll = true;
         }
-        if let Err(e) = self.store.set_seen(id, true) {
-            log::warn!("标记已读失败：{e}");
+        if was_unseen {
+            if let Err(e) = self.store.set_seen(id, true) {
+                log::warn!("标记已读失败：{e}");
+            } else if let Some(msg) = &info {
+                self.apply_seen_in_memory(id, msg.folder_id, true);
+            }
         }
         if !self.demo_mode
             && let Some(msg) = info
-            && let Some(engine) = &self.sync_engine
         {
-            if was_unseen {
-                engine.set_seen(msg.account_id, msg.folder_id, msg.uid, true);
-            }
-            if !self.store.has_body(msg.id).unwrap_or(false)
-                && !self.loading_bodies.contains(&msg.id)
-            {
-                self.body_errors.remove(&msg.id);
-                self.loading_bodies.insert(msg.id);
-                engine.fetch_body(msg.account_id, msg.folder_id, msg.id, msg.uid);
+            self.ensure_opened_cache(msg.id);
+            let has_body = self
+                .opened_cache
+                .as_ref()
+                .is_some_and(|c| c.message_id == msg.id && c.has_body);
+            if let Some(engine) = &self.sync_engine {
+                if was_unseen {
+                    engine.set_seen(msg.account_id, msg.folder_id, msg.uid, true);
+                }
+                if !has_body && !self.loading_bodies.contains(&msg.id) {
+                    self.body_errors.remove(&msg.id);
+                    self.loading_bodies.insert(msg.id);
+                    engine.fetch_body(msg.account_id, msg.folder_id, msg.id, msg.uid);
+                }
             }
         }
-        self.refresh_snapshot();
-        self.reload_list();
     }
 
     fn enter_demo_mode(&mut self) {
@@ -945,7 +982,7 @@ impl MailApp {
             return;
         };
         let muted = self.notifications_muted();
-        let state = (self.inbox_unread, platform::autostart_enabled(), muted);
+        let state = (self.inbox_unread, self.autostart_cached, muted);
         if self.tray_state == Some(state) {
             return;
         }
@@ -1058,9 +1095,13 @@ impl App for MailApp {
                         self.mute_until = None;
                     }
                     "autostart" => {
-                        let enable = !platform::autostart_enabled();
-                        if let Err(error) = platform::set_autostart(enable) {
-                            log::warn!("{error}");
+                        let enable = !self.autostart_cached;
+                        match platform::set_autostart(enable) {
+                            Ok(()) => {
+                                self.autostart_cached = enable;
+                                self.tray_state = None;
+                            }
+                            Err(error) => log::warn!("{error}"),
                         }
                     }
                     "quit" => self.quit_requested = true,
@@ -1203,6 +1244,7 @@ impl MailApp {
             ui.toast(msg);
         }
         if ui.action(Command::Settings) {
+            self.autostart_cached = platform::autostart_enabled();
             self.settings_dialog.open(ui, &self.accounts);
         }
         if ui.action(Command::Delete)
@@ -1294,7 +1336,7 @@ impl MailApp {
         let settings_action = self.settings_dialog.show(
             ui,
             &self.settings,
-            platform::autostart_enabled(),
+            self.autostart_cached,
             &self.trusted_senders_cache,
             &self.accounts,
             self.demo_mode,
@@ -1406,8 +1448,17 @@ impl MailApp {
         }
     }
 
-    /// 邮件列表顶部的搜索条：搜索框（内嵌清除按钮）+ “全库”范围切换图标。
+    /// 邮件列表顶部的搜索条：搜索框（内嵌清除按钮、200ms 防抖）+ “全库”范围切换开关。
     fn search_bar(&mut self, ui: &mut Ui<'_>) {
+        if let Some(since) = self.search_dirty_at {
+            let elapsed = since.elapsed();
+            if elapsed >= SEARCH_DEBOUNCE {
+                self.search_dirty_at = None;
+                self.reload_list_preserving_selection();
+            } else {
+                ui.request_repaint_after(SEARCH_DEBOUNCE - elapsed);
+            }
+        }
         let has_accounts = !self.accounts.is_empty();
         ui.row()
             .w_fill()
@@ -1428,12 +1479,21 @@ impl MailApp {
                         .disabled(!has_accounts)
                         .response();
                     if search.changed() {
-                        self.reload_list_preserving_selection();
+                        if self.query.trim().is_empty() {
+                            self.search_dirty_at = None;
+                            self.reload_list_preserving_selection();
+                        } else {
+                            self.search_dirty_at = Some(Instant::now());
+                            ui.request_repaint_after(SEARCH_DEBOUNCE);
+                        }
                     }
-                    // 在搜索框按 Enter 或 ↓ 直接把焦点交出，方便立刻用方向键浏览搜索结果。
+                    // 在搜索框按 Enter 立即刷新防抖中的查询，按 Enter 或 ↓ 把焦点交出方便用方向键浏览结果。
                     if search.submitted()
                         || (search.focused() && ui.input().keys.contains(&Key::Down))
                     {
+                        if self.search_dirty_at.take().is_some() {
+                            self.reload_list_preserving_selection();
+                        }
                         ui.clear_focus();
                         if self.selected.is_none() && !self.list.is_empty() {
                             self.select_edge(true);
@@ -1467,24 +1527,28 @@ impl MailApp {
                             });
                         if btn {
                             self.query.clear();
+                            self.search_dirty_at = None;
                             self.search_all_folders = false;
                             self.reload_list_preserving_selection();
                         }
                     }
                 });
 
-                let scope = ui.button("全库").icon(IconName::Layers).icon_only();
-                let scope = if self.search_all_folders {
-                    scope
-                        .primary()
-                        .tooltip("搜索范围：全部文件夹（点击切回当前文件夹）")
+                let scope_tip = if self.search_all_folders {
+                    "搜索范围：全部文件夹（点击切回当前文件夹）"
                 } else {
-                    scope
-                        .outline()
-                        .tooltip("搜索范围：当前文件夹（点击切换为全部文件夹全文搜索）")
+                    "搜索范围：当前文件夹（点击切换为全部文件夹全文搜索）"
                 };
-                if scope.disabled(!has_accounts).clicked() {
-                    self.search_all_folders = !self.search_all_folders;
+                if ui
+                    .toggle(&mut self.search_all_folders, "全库搜索")
+                    .icon(IconName::Layers)
+                    .outline()
+                    .icon_only()
+                    .disabled(!has_accounts)
+                    .tooltip(scope_tip)
+                    .changed()
+                {
+                    self.search_dirty_at = None;
                     self.reload_list_preserving_selection();
                 }
             });
@@ -1517,6 +1581,7 @@ impl MailApp {
             }
             SettingsAction::SetAutostart(enable) => match platform::set_autostart(enable) {
                 Ok(()) => {
+                    self.autostart_cached = enable;
                     self.tray_state = None;
                     ui.toast(if enable {
                         "已开启开机自启（后台托盘运行）"
@@ -3663,6 +3728,9 @@ impl MailApp {
         };
         match self.store.toggle_flagged(id) {
             Ok(flagged) => {
+                if let Some(m) = self.list.iter_mut().find(|m| m.id == id) {
+                    m.flags.flagged = flagged;
+                }
                 if !self.demo_mode
                     && let Some(engine) = &self.sync_engine
                 {
@@ -3671,7 +3739,6 @@ impl MailApp {
             }
             Err(e) => log::warn!("切换星标失败：{e}"),
         }
-        self.reload_list();
     }
 
     fn toggle_seen_for(&mut self, ui: &mut Ui<'_>, id: MessageId) {
@@ -3684,6 +3751,7 @@ impl MailApp {
             ui.toast(format!("修改已读状态失败：{e}")).danger();
             return;
         }
+        self.apply_seen_in_memory(id, message.folder_id, next_seen);
         if !self.demo_mode
             && let Some(engine) = &self.sync_engine
         {
@@ -3694,8 +3762,6 @@ impl MailApp {
                 next_seen,
             );
         }
-        self.refresh_snapshot();
-        self.reload_list();
         ui.toast(if next_seen {
             "已标为已读"
         } else {
@@ -5387,5 +5453,49 @@ mod tests {
         ));
         assert!(is_previewable_image("pic.bin", "image/webp"));
         assert!(!is_previewable_image("invoice.pdf", "application/pdf"));
+    }
+
+    #[test]
+    fn select_message_updates_unread_and_opened_cache_in_memory() {
+        let mut app = MailApp::new(None, false, true);
+        let initial_unread = app.inbox_unread;
+        let unseen_id = app
+            .list
+            .iter()
+            .find(|m| !m.flags.seen)
+            .expect("演示收件箱应有未读邮件")
+            .id;
+
+        app.select_message(unseen_id);
+        assert_eq!(app.inbox_unread, initial_unread.saturating_sub(1));
+        assert!(
+            app.list
+                .iter()
+                .find(|m| m.id == unseen_id)
+                .unwrap()
+                .flags
+                .seen
+        );
+
+        // 再次选中同一封已读邮件不会二次扣减未读数。
+        app.select_message(unseen_id);
+        assert_eq!(app.inbox_unread, initial_unread.saturating_sub(1));
+
+        // 切到带图片附件的订单邮件，ensure_opened_cache 应解码出缩略图。
+        let order_id = app
+            .list
+            .iter()
+            .find(|m| m.has_attachments && m.subject.contains("订单"))
+            .expect("演示收件箱应有带附件的订单邮件")
+            .id;
+        app.select_message(order_id);
+        app.ensure_opened_cache(order_id);
+        let cache = app.opened_cache.as_ref().expect("已建立打开邮件缓存");
+        assert!(cache.has_body);
+        assert!(cache.attachments.len() >= 2);
+        assert!(
+            !cache.thumbs.is_empty(),
+            "PNG 附件应解码出图片缩略图 Bitmap"
+        );
     }
 }
