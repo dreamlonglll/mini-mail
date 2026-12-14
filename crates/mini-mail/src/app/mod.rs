@@ -623,6 +623,8 @@ pub struct MailApp {
     notifications: Option<Notifications>,
     /// `MINI_MAIL_NO_NOTIFY` 环境变量为非空时，同时静默系统原生通知与自定义通知弹窗（供无头 E2E 隔离）。
     notify_suppressed_by_env: bool,
+    /// 检测前台是否有其他应用全屏（全屏时不发新邮件提醒）。单测里换成固定值，不受跑测试时的前台窗口影响。
+    fullscreen_probe: fn() -> bool,
     notify_popup: NotifyPopupState,
     /// 自定义通知弹窗请求打开并聚焦主窗口。
     pending_open_main: bool,
@@ -880,6 +882,11 @@ impl MailApp {
             test_last_tray_state: None,
             notifications: None,
             notify_suppressed_by_env: false,
+            fullscreen_probe: if cfg!(test) {
+                || false
+            } else {
+                platform::foreground_fullscreen
+            },
             notify_popup: NotifyPopupState::default(),
             pending_open_main: false,
             otp_copied_feedback: None,

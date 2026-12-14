@@ -24,10 +24,12 @@ env_logger.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true
 
-# 打开链接（ShellExecuteW）与开机自启（HKCU\…\Run）。与 cpui 用同一个版本，不多拉 crate。
+# 打开链接（ShellExecuteW）、开机自启（HKCU\…\Run）与全屏检测（前台窗口 / 显示器矩形）。
+# 与 cpui 用同一个版本，不多拉 crate。
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_System_Registry",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
