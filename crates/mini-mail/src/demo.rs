@@ -509,6 +509,7 @@ fn push_with_to(
             in_reply_to: None,
             references: None,
             sender_auth_aligned: true,
+            sender_auth_failed: false,
         },
         Some(1),
     )?;

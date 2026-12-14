@@ -355,53 +355,227 @@ fn strip_www(host: &str) -> &str {
     host.strip_prefix("www.").unwrap_or(host)
 }
 
+/// 邮件发件人身份认证判定结果（依据最顶层可信接收服务器写入的 `Authentication-Results`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SenderAuthStatus {
+    /// 未检测到来自可信接收服务器的有效认证结果（例如无头、服务商未写入或 authserv-id 不可信）。
+    #[default]
+    Unknown,
+    /// 最顶层可信 `Authentication-Results` 证明 `From` 域名已通过 DMARC 或对齐的 DKIM 认证。
+    Passed,
+    /// 最顶层可信 `Authentication-Results` 明确报告 DMARC 失败（或 SPF/DKIM 同时失败），存在冒充风险。
+    Failed,
+}
+
+impl SenderAuthStatus {
+    pub fn is_passed(self) -> bool {
+        self == Self::Passed
+    }
+
+    pub fn is_failed(self) -> bool {
+        self == Self::Failed
+    }
+}
+
 /// 验证邮件 `Authentication-Results` 信头是否证明 `From` 域名已通过 DMARC 或对齐的 DKIM 认证。
 ///
-/// 防止攻击者仅靠伪造 `From` 地址绕过“信任发件人自动加载远程图片”。
+/// 仅采信最顶层（第一条，即接收服务器写入的）`Authentication-Results` 并校验 `authserv-id` 合法性，
+/// 防止攻击者在信件内伪造额外的 `Authentication-Results` 绕过“信任发件人自动加载远程图片”。
 pub fn verify_sender_auth(auth_results_headers: &[String], from_email: &str) -> bool {
-    let Some(from_domain) = email_domain(from_email) else {
-        return false;
-    };
-    for header in auth_results_headers {
-        let stripped = strip_rfc5322_comments(header);
-        // 首段是 authserv-id（接收服务器标识），后续以 `;` 分隔各个结果子句。
-        for clause in stripped.split(';').skip(1) {
-            let tokens = tokenize_auth_clause(clause);
-            if tokens.is_empty() {
-                continue;
-            }
-            let Some((method, result)) = tokens[0].split_once('=') else {
-                continue;
-            };
-            let method = method.trim().to_ascii_lowercase();
-            let result = result.trim().to_ascii_lowercase();
-            if result != "pass" {
-                continue;
-            }
+    evaluate_sender_auth(auth_results_headers, from_email, None).is_passed()
+}
 
-            if method == "dmarc" {
+/// 结合接收服务器主机名评估发件人认证状态：
+/// - 只检查最顶层（第一条）`Authentication-Results`，忽略其后可能由发件人或中间节点伪造的同名词头；
+/// - 校验首段 `authserv-id` 非空、格式合法；提供账户 IMAP 主机名（域名形式）时，进一步校验
+///   `authserv-id` 与账户收信服务商同源（同根域或内置主流邮箱等价服务商家族）；
+/// - 区分 `Passed` / `Failed` / `Unknown`，供远程图片自动放行与阅读区冒充警告使用。
+pub fn evaluate_sender_auth(
+    auth_results_headers: &[String],
+    from_email: &str,
+    trusted_imap_host: Option<&str>,
+) -> SenderAuthStatus {
+    let Some(from_domain) = email_domain(from_email) else {
+        return SenderAuthStatus::Unknown;
+    };
+    // 按 RFC 8601，最终接收边界 MTA 会将自己的 Authentication-Results 插在信头最上方；
+    // 绝不扫描后续条目，防止最上方 dmarc=fail/none 时被下方伪造的 dmarc=pass 绕过。
+    let Some(top_header) = auth_results_headers.first() else {
+        return SenderAuthStatus::Unknown;
+    };
+    let stripped = strip_rfc5322_comments(top_header);
+    let mut parts = stripped.split(';');
+    let Some(authserv_raw) = parts.next() else {
+        return SenderAuthStatus::Unknown;
+    };
+    let Some(authserv_id) = extract_authserv_id(authserv_raw) else {
+        return SenderAuthStatus::Unknown;
+    };
+    if let Some(imap_host) = trusted_imap_host
+        && !authserv_matches_server(&authserv_id, imap_host)
+    {
+        return SenderAuthStatus::Unknown;
+    }
+
+    let mut dmarc_failed = false;
+    let mut spf_failed = false;
+    let mut dkim_failed = false;
+
+    for clause in parts {
+        let tokens = tokenize_auth_clause(clause);
+        if tokens.is_empty() {
+            continue;
+        }
+        let Some((method, result)) = tokens[0].split_once('=') else {
+            continue;
+        };
+        let method = method.trim().to_ascii_lowercase();
+        let result = result.trim().to_ascii_lowercase();
+
+        match method.as_str() {
+            "dmarc" => {
                 let header_from = find_auth_prop(&tokens[1..], "header.from");
-                match header_from {
+                let aligned = match header_from {
                     Some(hf) => {
                         let hf_dom = email_domain(&hf).unwrap_or_else(|| normalize_domain(&hf));
-                        if domains_aligned(&from_domain, &hf_dom) {
-                            return true;
-                        }
+                        domains_aligned(&from_domain, &hf_dom)
                     }
-                    // 部分服务器（如简写 `dmarc=pass` 未附带 `header.from`）的 DMARC pass 本身即代表对齐。
-                    None => return true,
-                }
-            } else if method == "dkim"
-                && let Some(d) = find_auth_prop(&tokens[1..], "header.d")
-            {
-                let dkim_dom = normalize_domain(&d);
-                if domains_aligned(&from_domain, &dkim_dom) {
-                    return true;
+                    // 部分服务器简写 `dmarc=pass`/`dmarc=fail` 未附带 `header.from`，直接指向当前 From。
+                    None => true,
+                };
+                if aligned {
+                    if result == "pass" {
+                        return SenderAuthStatus::Passed;
+                    }
+                    if result == "fail" {
+                        dmarc_failed = true;
+                    }
                 }
             }
+            "dkim" => {
+                if let Some(d) = find_auth_prop(&tokens[1..], "header.d") {
+                    let dkim_dom = normalize_domain(&d);
+                    if domains_aligned(&from_domain, &dkim_dom) {
+                        if result == "pass" {
+                            return SenderAuthStatus::Passed;
+                        }
+                        if matches!(result.as_str(), "fail" | "permerror") {
+                            dkim_failed = true;
+                        }
+                    }
+                } else if result == "fail" {
+                    dkim_failed = true;
+                }
+            }
+            "spf" => {
+                if matches!(result.as_str(), "fail" | "softfail") {
+                    spf_failed = true;
+                }
+            }
+            _ => {}
         }
     }
-    false
+
+    if dmarc_failed || (spf_failed && dkim_failed) {
+        SenderAuthStatus::Failed
+    } else {
+        SenderAuthStatus::Unknown
+    }
+}
+
+/// 从 `Authentication-Results` 首段提取并校验 `authserv-id`（可带可选版本号，如 `mx.google.com 1`）。
+fn extract_authserv_id(raw: &str) -> Option<String> {
+    let first_token = raw.split_whitespace().next()?;
+    let id = normalize_domain(first_token);
+    if id.is_empty() || id.contains('=') || id.contains('@') {
+        return None;
+    }
+    // 合法的 authserv-id 应为主机名/域名或单标签本地主机名，只允许 ASCII 字母数字、点、连字符。
+    if !id.split('.').all(|label| {
+        !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    }) {
+        return None;
+    }
+    Some(id)
+}
+
+/// 校验最顶层 `authserv-id` 是否与当前账户的 IMAP 接收服务器同源。
+/// 若 IMAP 服务器配置为纯 IP 或 `localhost`（本地代理/测试环境），放行合法的 `authserv-id`。
+fn authserv_matches_server(authserv_id: &str, imap_host: &str) -> bool {
+    let server = normalize_domain(imap_host);
+    if server.is_empty() || server == "localhost" || server.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    if authserv_id == server {
+        return true;
+    }
+    if let (Some(a_family), Some(s_family)) =
+        (provider_family(authserv_id), provider_family(&server))
+        && a_family == s_family
+    {
+        return true;
+    }
+    match (registrable_domain(authserv_id), registrable_domain(&server)) {
+        (Some(a_root), Some(s_root)) => a_root == s_root,
+        _ => false,
+    }
+}
+
+/// 识别主流邮箱服务商的受信基础设施域家族（IMAP 主机域与边界 MX authserv-id 域常分属不同品牌子域）。
+fn provider_family(host: &str) -> Option<&'static str> {
+    const FAMILIES: &[(&str, &[&str])] = &[
+        ("google", &["google.com", "gmail.com", "googlemail.com"]),
+        (
+            "microsoft",
+            &[
+                "outlook.com",
+                "office365.com",
+                "microsoft.com",
+                "hotmail.com",
+                "live.com",
+                "msn.com",
+            ],
+        ),
+        ("qq", &["qq.com", "tencent.com", "foxmail.com"]),
+        (
+            "netease",
+            &["163.com", "126.com", "netease.com", "yeah.net", "188.com"],
+        ),
+        ("apple", &["icloud.com", "me.com", "mac.com", "apple.com"]),
+        ("yahoo", &["yahoo.com", "yahoodns.net"]),
+        ("lark", &["feishu.cn", "larksuite.com"]),
+        ("aliyun", &["aliyun.com", "alibaba-inc.com", "dingtalk.com"]),
+    ];
+    for (family, roots) in FAMILIES {
+        if roots
+            .iter()
+            .any(|root| host == *root || host.ends_with(&format!(".{root}")))
+        {
+            return Some(*family);
+        }
+    }
+    None
+}
+
+/// 提取简单可注册根域（兼容常见二级国家顶级域如 `.com.cn` / `.co.uk` / `.org.cn`）。
+fn registrable_domain(host: &str) -> Option<String> {
+    let labels: Vec<&str> = host.split('.').filter(|s| !s.is_empty()).collect();
+    if labels.len() < 2 {
+        return None;
+    }
+    let last = *labels.last()?;
+    let second_last = labels[labels.len() - 2];
+    let is_two_part_tld = last.len() == 2
+        && matches!(
+            second_last,
+            "com" | "net" | "org" | "gov" | "edu" | "co" | "ac" | "ne" | "or"
+        );
+    let take = if is_two_part_tld && labels.len() >= 3 {
+        3
+    } else {
+        2
+    };
+    Some(labels[labels.len() - take..].join("."))
 }
 
 fn email_domain(email: &str) -> Option<String> {
@@ -691,6 +865,71 @@ mod tests {
         ));
         // 无认证头 -> 拒绝。
         assert!(!verify_sender_auth(&[], "alerts@bank.com"));
+        // 缺少 authserv-id（以分号开头）-> 拒绝。
+        assert!(!verify_sender_auth(
+            &["; dmarc=pass header.from=bank.com".into()],
+            "alerts@bank.com"
+        ));
+    }
+
+    #[test]
+    fn evaluate_sender_auth_rejects_forged_lower_headers_and_untrusted_authserv_id() {
+        // 场景 1：最顶层接收服务器报告 dmarc=fail，下方混入攻击者伪造的 dmarc=pass -> 必须判定为 Failed！
+        let headers = vec![
+            "mx.google.com; dmarc=fail (p=REJECT) header.from=bank.com; spf=fail".into(),
+            "fake.attacker.com; dmarc=pass header.from=bank.com; dkim=pass header.d=bank.com"
+                .into(),
+        ];
+        assert_eq!(
+            evaluate_sender_auth(&headers, "alerts@bank.com", Some("imap.gmail.com")),
+            SenderAuthStatus::Failed
+        );
+        assert!(!verify_sender_auth(&headers, "alerts@bank.com"));
+
+        // 场景 2：最顶层无 pass，下方伪造 pass -> 不得通过。
+        let lower_forged = vec![
+            "mx.qq.com; spf=none; dmarc=none".into(),
+            "mx.qq.com; dmarc=pass header.from=bank.com".into(),
+        ];
+        assert_eq!(
+            evaluate_sender_auth(&lower_forged, "alerts@bank.com", Some("imap.qq.com")),
+            SenderAuthStatus::Unknown
+        );
+
+        // 场景 3：转发服务器没写自己的 A-R 头，导致攻击者伪造的 A-R 浮到最顶层，但 authserv-id 与账户 IMAP 域不匹配 -> 拒绝！
+        let spoofed_only = vec![
+            "spoofed.evil.org; dmarc=pass header.from=bank.com; dkim=pass header.d=bank.com".into(),
+        ];
+        assert_eq!(
+            evaluate_sender_auth(&spoofed_only, "alerts@bank.com", Some("imap.qq.com")),
+            SenderAuthStatus::Unknown
+        );
+
+        // 场景 4：合法服务商跨品牌域映射（Gmail <-> mx.google.com，Outlook <-> protection.outlook.com，自建同根域）。
+        assert_eq!(
+            evaluate_sender_auth(
+                &["mx.google.com; dmarc=pass header.from=bank.com".into()],
+                "alerts@bank.com",
+                Some("imap.gmail.com")
+            ),
+            SenderAuthStatus::Passed
+        );
+        assert_eq!(
+            evaluate_sender_auth(
+                &["nam12-mw2-obe.outbound.protection.outlook.com; dmarc=pass header.from=bank.com".into()],
+                "alerts@bank.com",
+                Some("outlook.office365.com")
+            ),
+            SenderAuthStatus::Passed
+        );
+        assert_eq!(
+            evaluate_sender_auth(
+                &["mx1.corp.com.cn; dkim=pass header.d=bank.com".into()],
+                "alerts@bank.com",
+                Some("imap.corp.com.cn")
+            ),
+            SenderAuthStatus::Passed
+        );
     }
 
     #[test]

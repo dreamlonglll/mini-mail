@@ -625,10 +625,10 @@ impl SearchFilterForm {
             }
         }
 
-        form.from = froms.join(" ");
-        form.to = tos.join(" ");
-        form.subject = subjects.join(" ");
-        form.filename = filenames.join(" ");
+        form.from = join_form_values(&froms);
+        form.to = join_form_values(&tos);
+        form.subject = join_form_values(&subjects);
+        form.filename = join_form_values(&filenames);
         form.exclude = excludes
             .into_iter()
             .map(quote_if_needed)
@@ -730,16 +730,16 @@ impl SearchFilterForm {
             }
         }
 
-        if let Some(v) = non_empty_trimmed(&self.from) {
+        for v in split_form_values(&self.from) {
             parts.push(format!("from:{}", quote_if_needed(v)));
         }
-        if let Some(v) = non_empty_trimmed(&self.to) {
+        for v in split_form_values(&self.to) {
             parts.push(format!("to:{}", quote_if_needed(v)));
         }
-        if let Some(v) = non_empty_trimmed(&self.subject) {
+        for v in split_form_values(&self.subject) {
             parts.push(format!("subject:{}", quote_if_needed(v)));
         }
-        if let Some(v) = non_empty_trimmed(&self.filename) {
+        for v in split_form_values(&self.filename) {
             parts.push(format!("filename:{}", quote_if_needed(v)));
         }
         if self.has_attachment {
@@ -829,7 +829,11 @@ pub fn parse_query_at(query: &str, today: NaiveDate) -> SearchQuery {
 
 /// 从原始搜索串中精准移除某个条件的字节范围并规整多余空格。
 pub fn remove_query_span(query: &str, span: Range<usize>) -> String {
-    if span.start > span.end || span.end > query.len() {
+    if span.start > span.end
+        || span.end > query.len()
+        || !query.is_char_boundary(span.start)
+        || !query.is_char_boundary(span.end)
+    {
         return query.to_owned();
     }
     let left = query[..span.start].trim_end();
@@ -1138,18 +1142,23 @@ pub fn parse_date_spec(raw: &str, today: NaiveDate) -> Option<DateSpec> {
         _ => {}
     }
 
-    // 相对时长：`7d` / `2w` / `3m` / `1y`
-    if lower.len() >= 2 {
-        let (num_part, unit) = lower.split_at(lower.len() - 1);
-        if let Ok(n) = num_part.parse::<u32>()
+    // 相对时长：`7d` / `2w` / `3m` / `1y`（严格按字符边界切分，避免非 ASCII/中文结尾 panic）。
+    if let Some(unit) = lower.chars().next_back()
+        && unit.is_ascii()
+    {
+        let split_at = lower.len() - unit.len_utf8();
+        let num_part = &lower[..split_at];
+        if !num_part.is_empty()
+            && num_part.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(n) = num_part.parse::<u32>()
             && n > 0
             && n <= 36500
         {
             let days = match unit {
-                "d" => Some(n),
-                "w" => n.checked_mul(7),
-                "m" => n.checked_mul(30),
-                "y" => n.checked_mul(365),
+                'd' => Some(n),
+                'w' => n.checked_mul(7),
+                'm' => n.checked_mul(30),
+                'y' => n.checked_mul(365),
                 _ => None,
             };
             if let Some(days) = days {
@@ -1207,6 +1216,8 @@ struct RawToken {
     span: Range<usize>,
     /// 该 token 是否直接由外层引号包裹（如 `"from:abc"` 应强制视为字面短语而非字段修饰符）。
     quoted_whole: bool,
+    /// 该 token 是否以 `-"...` 形式直接包裹排除短语（如 `-"from:abc"`），区别于 `-from:"张 伟"`。
+    quoted_after_neg: bool,
 }
 
 fn tokenize_query(input: &str) -> Vec<RawToken> {
@@ -1231,6 +1242,7 @@ fn tokenize_query(input: &str) -> Vec<RawToken> {
         let start = i;
         let first_ch = input[i..].chars().next().unwrap();
         let mut quoted_whole = false;
+        let quoted_after_neg = first_ch == '-' && input[i + 1..].starts_with('"');
         let mut buf = String::new();
 
         if first_ch == '"' {
@@ -1274,6 +1286,7 @@ fn tokenize_query(input: &str) -> Vec<RawToken> {
                 text: buf,
                 span: start..i,
                 quoted_whole,
+                quoted_after_neg,
             });
         }
     }
@@ -1323,10 +1336,11 @@ fn parse_token(tok: &RawToken, today: NaiveDate, out: &mut SearchQuery) {
         (false, tok.text.as_str())
     };
 
-    // 检查 `key:value` 或中文全角 `key：value`；整串是 `-"短语"` 时（原串以 `-"`) 不按修饰符拆解。
-    let raw_slice = &tok.text;
-    let is_negated_quoted = negated && raw_slice.len() > 1 && tok.span.len() > body.len() + 1;
-    if !is_negated_quoted && let Some((key, val)) = split_modifier(body) {
+    // 检查 `key:value` 或中文全角 `key：value`；仅当原串以 `-"...` 开头时按排除自由短语处理，
+    // `-from:"张 伟"` 等带引号字段值仍按修饰符解析。
+    if !tok.quoted_after_neg
+        && let Some((key, val)) = split_modifier(body)
+    {
         let key_lower = key.to_ascii_lowercase();
         let val_trimmed = val.trim();
 
@@ -1563,6 +1577,18 @@ fn split_respecting_quotes(input: &str) -> Vec<String> {
     tokenize_query(input).into_iter().map(|t| t.text).collect()
 }
 
+fn join_form_values(values: &[&str]) -> String {
+    values.join(", ")
+}
+
+fn split_form_values(input: &str) -> Vec<&str> {
+    input
+        .split([',', '，'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 fn is_visible_near_start(preview: &str, needle: &str) -> bool {
     let Some(found) = find_ignore_case(preview, needle, 0) else {
         return false;
@@ -1649,6 +1675,7 @@ mod tests {
             in_reply_to: None,
             references: None,
             sender_auth_aligned: false,
+            sender_auth_failed: false,
         }
     }
 
@@ -1852,5 +1879,110 @@ mod tests {
         let parsed = parse_query_at(&rebuilt, today);
         assert!(parsed.warnings.is_empty());
         assert_eq!(parsed.clauses.len(), 8);
+    }
+
+    #[test]
+    fn parse_date_spec_never_panics_on_cjk_fullwidth_or_multibyte_input() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        for bad in [
+            "7天",
+            "上周",
+            "上个月",
+            "７ｄ",
+            "３０天",
+            "天",
+            "📅",
+            "2026年12月",
+            "7d天",
+            "-7d",
+            "+7d",
+            "9999999999d",
+            "0d",
+        ] {
+            assert!(
+                parse_date_spec(bad, today).is_none(),
+                "非法日期 {bad:?} 不应解析成功"
+            );
+            let q = parse_query_at(&format!("after:{bad} before:{bad}"), today);
+            assert_eq!(q.warnings.len(), 2, "输入 {bad:?} 应产生两条警告而非崩溃");
+        }
+        // 中文“今天”与“昨天”依然有效。
+        assert_eq!(parse_date_spec("今天", today).unwrap().date, today);
+        assert_eq!(
+            parse_date_spec("昨天", today).unwrap().date,
+            today - Duration::days(1)
+        );
+    }
+
+    #[test]
+    fn negated_quoted_field_modifier_and_multi_value_filter_form_roundtrip() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        let mut msg = summary("季度汇报", "进度正常");
+        msg.from = Some(Address::new("张 伟", "zhang@example.com"));
+
+        // `-from:"张 伟"` 必须作为排除发件人条件生效。
+        let q = parse_query_at(r#"-from:"张 伟""#, today);
+        assert!(q.warnings.is_empty());
+        assert_eq!(q.clauses.len(), 1);
+        assert!(q.clauses[0].negated);
+        assert!(matches!(
+            &q.clauses[0].kind,
+            SearchClauseKind::Text {
+                field: TextField::From,
+                value,
+                ..
+            } if value == "张 伟"
+        ));
+        assert!(!q.matches(&msg, "", &[]));
+
+        // `-"from:张 伟"` 依然是排除自由短语，不当作字段修饰符。
+        let q_phrase = parse_query_at(r#"-"from:张 伟""#, today);
+        assert!(matches!(
+            &q_phrase.clauses[0].kind,
+            SearchClauseKind::Text {
+                field: TextField::Any,
+                ..
+            }
+        ));
+
+        // 筛选面板来回同步同一字段多值时，保持多条独立子句而不是拼成单个短语。
+        let multi = r#"from:alice@ex.com from:"张 伟" subject:周报 subject:预算"#;
+        let form = SearchFilterForm::from_query_at(multi, today);
+        assert_eq!(form.from, "alice@ex.com, 张 伟");
+        assert_eq!(form.subject, "周报, 预算");
+        let rebuilt = form.apply_to_query_at(multi, today);
+        assert_eq!(
+            rebuilt,
+            r#"from:alice@ex.com from:"张 伟" subject:周报 subject:预算"#
+        );
+    }
+
+    #[test]
+    fn fuzz_parse_query_never_panics_on_arbitrary_utf8_inputs() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        let alphabet = [
+            "a", "7", "d", "w", "m", "y", "-", ":", "：", "\"", "\\", " ", "\t", "天", "周", "上",
+            "７", "ｄ", "from:", "after:", "before:", "is:", "has:", "🔥", "\u{200b}", ",", "，",
+        ];
+        let mut seed: u64 = 0x5EED_CAFE_1214;
+        for _ in 0..400 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let count = ((seed >> 32) as usize % 12) + 1;
+            let mut input = String::new();
+            for _ in 0..count {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let idx = (seed >> 32) as usize % alphabet.len();
+                input.push_str(alphabet[idx]);
+            }
+            let parsed = parse_query_at(&input, today);
+            let _ = parsed.highlight_terms();
+            let _ = parsed.sql_constraints();
+            for chip in parsed.chips() {
+                let _ = remove_query_span(&input, chip.span);
+            }
+            let form = SearchFilterForm::from_query_at(&input, today);
+            let _ = form.validate();
+            let _ = form.apply_to_query_at(&input, today);
+        }
     }
 }

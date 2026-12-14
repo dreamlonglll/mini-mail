@@ -4983,6 +4983,25 @@ impl MailApp {
             .offset(0.0, dy)
             .children(|ui| {
                 let theme = ui.theme();
+                if message.sender_auth_failed {
+                    ui.row().w_fill().px(24).pb(8).children(|ui| {
+                        ui.row()
+                            .w_fill()
+                            .px(12)
+                            .py(8)
+                            .gap(8)
+                            .items_center()
+                            .bg(theme.danger.alpha(0.10))
+                            .border(1, theme.danger.alpha(0.38))
+                            .rounded_md()
+                            .children(|ui| {
+                                ui.icon(IconName::Shield).text_color(theme.danger);
+                                ui.text("发件人未通过 DMARC/DKIM 安全认证，可能存在冒充风险，请谨慎核实链接与附件。")
+                                    .text_sm()
+                                    .text_color(theme.danger);
+                            });
+                    });
+                }
                 if !use_fallback && !allow_remote && blocked > 0 {
                     ui.row().w_fill().px(24).pb(8).children(|ui| {
                         ui.row()
@@ -7354,6 +7373,7 @@ mod tests {
             in_reply_to: None,
             references: None,
             sender_auth_aligned: true,
+            sender_auth_failed: false,
         };
         assert_eq!(row_correspondent(&msg, Some(FolderRole::Inbox)).0, "李雷");
         assert_eq!(
@@ -7424,6 +7444,7 @@ mod tests {
             in_reply_to: Some("mid@example.com".into()),
             references: Some("<root@example.com> <mid@example.com>".into()),
             sender_auth_aligned: true,
+            sender_auth_failed: false,
         };
         let draft = reply_draft(&msg, "正文", "me@example.com", "", true);
         assert_eq!(draft.to.to_raw(), "support@example.com");
@@ -7475,6 +7496,7 @@ mod tests {
             in_reply_to: None,
             references: None,
             sender_auth_aligned: true,
+            sender_auth_failed: false,
         };
         let list = vec![
             make(1, now - 60, false, false, true),
@@ -7844,6 +7866,7 @@ mod tests {
             in_reply_to: None,
             references: None,
             sender_auth_aligned: false,
+            sender_auth_failed: false,
         };
         assert_eq!(
             harness.app.message_location_badge(&fake_msg).as_deref(),

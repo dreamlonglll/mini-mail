@@ -289,6 +289,9 @@ pub struct MessageSummary {
     /// 发件人是否经 `Authentication-Results`（DMARC 或 DKIM 与 From 域名对齐）验证通过。
     #[serde(default)]
     pub sender_auth_aligned: bool,
+    /// 最顶层可信接收服务器的 `Authentication-Results` 是否明确报告认证失败（疑似冒充发件人）。
+    #[serde(default)]
+    pub sender_auth_failed: bool,
 }
 
 /// 附件信息。
