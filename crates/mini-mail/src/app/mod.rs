@@ -26,8 +26,8 @@ use cpui::{
 use cpui_desktop::{SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
 use cpui_notify::{Notification, Notifications};
 use mail_core::model::{
-    Account, AccountId, Address, AppSettings, Attachment, Folder, FolderId, FolderRole, MessageId,
-    MessageSummary, MotionPreference, ThemeMode,
+    Account, AccountGroup, AccountGroupId, AccountId, Address, AppSettings, Attachment, Folder,
+    FolderId, FolderRole, MessageId, MessageSummary, MotionPreference, ThemeMode,
 };
 use mail_core::otp::{self, DetectedOtp};
 use mail_core::remote_fetch::RemoteImageLoader;
@@ -84,6 +84,8 @@ const READER_MIN_W: f32 = 360.0;
 const TREE_ROW_PL: f32 = 2.0;
 const TREE_CHEVRON_W: f32 = 20.0;
 const TREE_INDENT: f32 = 28.0;
+/// 侧栏分组内账户相对顶层的缩进。
+const GROUP_ACCOUNT_INDENT: f32 = 12.0;
 /// 顶层文件夹行左距：让出账户行的折叠箭头位，图标中心正好落在账户头像中心，文件夹名与邮箱文字对齐。
 const FOLDER_ROW_PL: f32 = TREE_ROW_PL + TREE_CHEVRON_W;
 /// 与 CPUI `sidebar_item` 的内边距一致（图标前 8px，图标与文字间 8px），用来对齐叠在上层的名称与连线。
@@ -105,6 +107,9 @@ const BATCH_PERMANENT_DELETE_DIALOG: &str = "batch-permanent-delete-messages";
 const CREATE_FOLDER_DIALOG: &str = "create-folder";
 const RENAME_FOLDER_DIALOG: &str = "rename-folder";
 const DELETE_FOLDER_DIALOG: &str = "delete-folder";
+const CREATE_GROUP_DIALOG: &str = "create-account-group";
+const RENAME_GROUP_DIALOG: &str = "rename-account-group";
+const DELETE_GROUP_DIALOG: &str = "delete-account-group";
 const RESET_VAULT_DIALOG: &str = "confirm-reset-vault";
 const REBUILD_STORAGE_DIALOG: &str = "confirm-rebuild-storage";
 const DISCARD_DRAFT_DIALOG: &str = "confirm-discard-draft";
@@ -466,6 +471,44 @@ struct DraggedMessages {
     ids: Vec<MessageId>,
 }
 
+/// 拖拽侧栏账户到分组（或未分组区域）时携带的载荷。
+#[derive(Clone, Debug)]
+struct DraggedAccount {
+    account_id: AccountId,
+    from_group: Option<AccountGroupId>,
+}
+
+/// 拖拽侧栏分组以调整排序时携带的载荷。
+#[derive(Clone, Debug)]
+struct DraggedGroup {
+    group_id: AccountGroupId,
+}
+
+/// 新建账户分组弹窗草稿。
+#[derive(Clone, Debug)]
+struct CreateGroupState {
+    name: String,
+    /// 从某账户菜单触发「新建分组并移入…」时携带目标账户 (id, 显示标签)。
+    assign_account: Option<(AccountId, String)>,
+    focus_requested: bool,
+}
+
+/// 重命名账户分组弹窗草稿。
+#[derive(Clone, Debug)]
+struct RenameGroupState {
+    group_id: AccountGroupId,
+    name: String,
+    focus_requested: bool,
+}
+
+/// 删除账户分组二次确认状态。
+#[derive(Clone, Debug)]
+struct DeleteGroupState {
+    group_id: AccountGroupId,
+    name: String,
+    account_count: usize,
+}
+
 /// 新建文件夹 / 子文件夹弹窗草稿。
 #[derive(Clone, Debug)]
 struct CreateFolderState {
@@ -575,6 +618,7 @@ pub struct MailApp {
 
     /// 内存快照：界面按帧直接读，变更时从 `store` 同步刷新，避免 60fps 动效期间碰磁盘。
     accounts: Vec<Account>,
+    account_groups: Vec<AccountGroup>,
     folders: Vec<Folder>,
     folders_revision: u64,
     /// 当前文件夹（或全局 FTS5 搜索）的邮件摘要，新的在前。
@@ -611,6 +655,10 @@ pub struct MailApp {
     search_filter_popover_open: bool,
     #[cfg(test)]
     search_filter_btn_rect: Rect,
+    #[cfg(test)]
+    sidebar_account_rects: HashMap<AccountId, Rect>,
+    #[cfg(test)]
+    sidebar_group_rects: HashMap<AccountGroupId, Rect>,
     list_filter: ListFilter,
     filter_pill_paint: FilterPillPaint,
     collapsed_accounts: HashSet<AccountId>,
@@ -676,6 +724,10 @@ pub struct MailApp {
     pending_create_folder: Option<CreateFolderState>,
     pending_rename_folder: Option<RenameFolderState>,
     pending_delete_folder: Option<DeleteFolderState>,
+    /// 新建/重命名/删除侧栏账户分组的弹窗状态。
+    pending_create_group: Option<CreateGroupState>,
+    pending_rename_group: Option<RenameGroupState>,
+    pending_delete_group: Option<DeleteGroupState>,
     /// 等待二次确认重置凭据文件。
     pending_reset_vault: bool,
     /// 等待二次确认重建本地数据库。
@@ -786,6 +838,7 @@ impl MailApp {
             searching_remote: false,
             remote_search_hits: None,
             accounts: Vec::new(),
+            account_groups: Vec::new(),
             folders: Vec::new(),
             folders_revision: 0,
             list: Vec::new(),
@@ -816,6 +869,10 @@ impl MailApp {
             search_filter_popover_open: false,
             #[cfg(test)]
             search_filter_btn_rect: Rect::default(),
+            #[cfg(test)]
+            sidebar_account_rects: HashMap::new(),
+            #[cfg(test)]
+            sidebar_group_rects: HashMap::new(),
             list_filter: ListFilter::All,
             filter_pill_paint: FilterPillPaint::default(),
             collapsed_accounts: HashSet::new(),
@@ -860,6 +917,9 @@ impl MailApp {
             pending_create_folder: None,
             pending_rename_folder: None,
             pending_delete_folder: None,
+            pending_create_group: None,
+            pending_rename_group: None,
+            pending_delete_group: None,
             pending_reset_vault: false,
             pending_rebuild_storage: false,
             pending_discard_draft: None,
@@ -1137,6 +1197,9 @@ impl MailApp {
         self.create_folder_dialog(ui);
         self.rename_folder_dialog(ui);
         self.delete_folder_dialog(ui);
+        self.create_group_dialog(ui);
+        self.rename_group_dialog(ui);
+        self.delete_group_dialog(ui);
         self.confirm_reset_vault_dialog(ui);
         self.confirm_rebuild_storage_dialog(ui);
         self.confirm_discard_draft_dialog(ui);

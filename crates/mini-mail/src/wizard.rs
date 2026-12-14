@@ -924,6 +924,8 @@ impl AccountWizard {
             },
             signature: String::new(),
             note: String::new(),
+            group_id: None,
+            sort_order: 0,
         }
     }
 

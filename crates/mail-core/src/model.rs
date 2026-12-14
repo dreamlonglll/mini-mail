@@ -7,10 +7,26 @@ use serde::{Deserialize, Serialize};
 
 /// 本地数据库里账户的主键。
 pub type AccountId = i64;
+/// 本地数据库里账户分组的主键。
+pub type AccountGroupId = i64;
 /// 本地数据库里文件夹的主键。
 pub type FolderId = i64;
 /// 本地数据库里邮件的主键（不是 IMAP UID，也不是 RFC 5322 的 Message-ID）。
 pub type MessageId = i64;
+
+/// 侧栏邮箱账户分组（仅本地组织与展示，不影响邮件服务器）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountGroup {
+    pub id: AccountGroupId,
+    /// 分组显示名称（已规整空白与控制字符，非空）。
+    pub name: String,
+    /// 排序序号，数值越小越靠前；同序号按 id 升序。
+    #[serde(default)]
+    pub sort_order: i64,
+    /// 侧栏中该分组是否处于折叠状态。
+    #[serde(default)]
+    pub collapsed: bool,
+}
 
 /// 连接加密方式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -68,6 +84,12 @@ pub struct Account {
     /// 账户备注（仅本地界面展示，不影响发信时的发件人名称）。
     #[serde(default)]
     pub note: String,
+    /// 所属侧栏账户分组；`None` 表示未分组。
+    #[serde(default)]
+    pub group_id: Option<AccountGroupId>,
+    /// 侧栏展示排序序号，数值越小越靠前；同序号按 id 升序。
+    #[serde(default)]
+    pub sort_order: i64,
 }
 
 /// 规整用户输入的账户备注：去除控制字符与换行并收敛多余首尾空白。
@@ -77,6 +99,11 @@ pub fn sanitize_account_note(raw: &str) -> String {
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// 规整用户输入的分组名称：去除控制字符与换行并收敛多余首尾空白。
+pub fn sanitize_group_name(raw: &str) -> String {
+    sanitize_account_note(raw)
 }
 
 impl Account {
@@ -442,7 +469,15 @@ mod tests {
             auth: AuthMethod::Password,
             signature: String::new(),
             note: note.into(),
+            group_id: None,
+            sort_order: 0,
         }
+    }
+
+    #[test]
+    fn sanitize_group_name_strips_controls_and_collapses_whitespace() {
+        assert_eq!(sanitize_group_name("  工作\t项目\r\n组  "), "工作 项目 组");
+        assert_eq!(sanitize_group_name("  \n\t "), "");
     }
 
     #[test]

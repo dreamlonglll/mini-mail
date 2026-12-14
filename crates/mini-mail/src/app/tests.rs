@@ -1351,3 +1351,538 @@ fn custom_notification_popup_receives_otp_and_normal_incoming_and_respects_toggl
     assert!(app.message_by_id(new_id).unwrap().flags.seen);
     assert!(!app.notify_popup.cards()[0].unread);
 }
+
+#[test]
+fn partition_accounts_by_group_handles_grouped_ungrouped_and_orphans() {
+    use mail_core::model::{AccountGroup, AuthMethod, Security, ServerConfig};
+
+    let make_acc = |id: AccountId, group_id: Option<AccountGroupId>| Account {
+        id,
+        display_name: format!("用户{id}"),
+        email: format!("u{id}@example.com"),
+        login: format!("u{id}@example.com"),
+        imap: ServerConfig {
+            host: "imap.example.com".into(),
+            port: 993,
+            security: Security::Tls,
+        },
+        smtp: ServerConfig {
+            host: "smtp.example.com".into(),
+            port: 465,
+            security: Security::Tls,
+        },
+        auth: AuthMethod::Password,
+        signature: String::new(),
+        note: String::new(),
+        group_id,
+        sort_order: 0,
+    };
+
+    let groups = vec![
+        AccountGroup {
+            id: 10,
+            name: "工作".into(),
+            sort_order: 0,
+            collapsed: false,
+        },
+        AccountGroup {
+            id: 20,
+            name: "个人".into(),
+            sort_order: 1,
+            collapsed: true,
+        },
+    ];
+    let accounts = vec![
+        make_acc(1, Some(20)),
+        make_acc(2, None),
+        make_acc(3, Some(10)),
+        make_acc(4, Some(999)), // 指向不存在的分组 → 兜底归入未分组
+        make_acc(5, Some(10)),
+    ];
+
+    let (grouped, ungrouped) = partition_accounts_by_group(&accounts, &groups);
+    assert_eq!(grouped.len(), 2);
+    assert_eq!(grouped[0], vec![2, 4]);
+    assert_eq!(grouped[1], vec![0]);
+    assert_eq!(ungrouped, vec![1, 3]);
+}
+
+#[test]
+fn clicking_account_header_opens_inbox_and_expands_collapsed_account() {
+    struct MainHarness {
+        app: MailApp,
+    }
+    impl App for MainHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.app.main_window(ui);
+        }
+        fn paint(&mut self, tag: u32, frame: &mut Frame<'_>, rect: Rect) {
+            self.app.paint(tag, frame, rect);
+        }
+    }
+
+    let mut app = MailApp::new(None, false, true);
+    let qq_id = app.accounts[0].id;
+    let gmail_id = app.accounts[1].id;
+    let qq_inbox = app
+        .folders_of(qq_id)
+        .into_iter()
+        .find(|f| f.role == FolderRole::Inbox)
+        .expect("QQ 应有收件箱")
+        .id;
+    let gmail_inbox = app
+        .folders_of(gmail_id)
+        .into_iter()
+        .find(|f| f.role == FolderRole::Inbox)
+        .expect("Gmail 应有收件箱")
+        .id;
+
+    // 初始在 QQ 收件箱，并把 Gmail 账户折叠。
+    assert_eq!(app.folder, Some(qq_inbox));
+    app.collapsed_accounts.insert(gmail_id);
+
+    let mut harness = MainHarness { app };
+    let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).unwrap();
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+
+    // 首帧渲染拿到 Gmail 账户标题按钮的实际屏幕矩形。
+    ctx.frame(&mut target, &mut harness);
+    let gmail_rect = *harness
+        .app
+        .sidebar_account_rects
+        .get(&gmail_id)
+        .expect("应记录 Gmail 账户标题区矩形");
+    assert!(
+        gmail_rect.w > 20.0 && gmail_rect.h > 10.0,
+        "账户标题区矩形应有效：{gmail_rect:?}"
+    );
+
+    // 模拟鼠标左键点击 Gmail 账户标题区域中心。
+    let center = (
+        gmail_rect.x + gmail_rect.w * 0.5,
+        gmail_rect.y + gmail_rect.h * 0.5,
+    );
+    ctx.input.pointer = Some(center);
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(&mut target, &mut harness);
+    ctx.input.pressed = false;
+    ctx.input.down = false;
+    ctx.input.released = true;
+    ctx.frame(&mut target, &mut harness);
+    ctx.input.released = false;
+    ctx.frame(&mut target, &mut harness);
+
+    assert_eq!(
+        harness.app.folder,
+        Some(gmail_inbox),
+        "点击账户标题行应立即打开对应邮箱的收件箱"
+    );
+    assert!(
+        !harness.app.collapsed_accounts.contains(&gmail_id),
+        "点击折叠中的账户标题行后应自动展开该账户的文件夹列表"
+    );
+}
+
+#[test]
+fn account_group_dialogs_and_header_collapse_toggle_work_end_to_end() {
+    struct GroupHarness {
+        app: MailApp,
+        open_create_for: Option<Option<(AccountId, String)>>,
+        open_rename: Option<mail_core::model::AccountGroup>,
+    }
+    impl App for GroupHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            if let Some(assign) = self.open_create_for.take() {
+                self.app.open_create_group_dialog(ui, assign);
+            }
+            if let Some(group) = self.open_rename.take() {
+                self.app.open_rename_group_dialog(ui, &group);
+            }
+            self.app.main_window(ui);
+        }
+        fn paint(&mut self, tag: u32, frame: &mut Frame<'_>, rect: Rect) {
+            self.app.paint(tag, frame, rect);
+        }
+    }
+
+    let app = MailApp::new(None, false, true);
+    let qq = app.accounts[0].clone();
+    let gmail = app.accounts[1].clone();
+
+    let mut harness = GroupHarness {
+        app,
+        open_create_for: Some(Some((qq.id, qq.title_label()))),
+        open_rename: None,
+    };
+    let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).unwrap();
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+
+    // 1. 打开「新建分组并移入」弹窗，输入「常用工作」并回车提交。
+    ctx.frame(&mut target, &mut harness);
+    ctx.frame(&mut target, &mut harness);
+    assert!(harness.app.pending_create_group.is_some());
+    ctx.input.text = "  常用工作  ".into();
+    ctx.frame(&mut target, &mut harness);
+    ctx.input.keys.push(Key::Enter);
+    ctx.frame(&mut target, &mut harness);
+
+    assert!(harness.app.pending_create_group.is_none());
+    assert_eq!(harness.app.account_groups.len(), 1);
+    let group = harness.app.account_groups[0].clone();
+    assert_eq!(group.name, "常用工作");
+    assert_eq!(
+        harness
+            .app
+            .accounts
+            .iter()
+            .find(|a| a.id == qq.id)
+            .unwrap()
+            .group_id,
+        Some(group.id),
+        "QQ 账户应自动归入新创建的分组"
+    );
+    assert_eq!(
+        harness
+            .app
+            .accounts
+            .iter()
+            .find(|a| a.id == gmail.id)
+            .unwrap()
+            .group_id,
+        None,
+        "未指定的 Gmail 账户应留在未分组"
+    );
+
+    // 2. 点击侧栏分组标题行，应折叠分组并持久化到 SQLite；再点一次展开。
+    ctx.frame(&mut target, &mut harness);
+    let group_rect = *harness
+        .app
+        .sidebar_group_rects
+        .get(&group.id)
+        .expect("应记录分组标题按钮矩形");
+    assert!(group_rect.w > 20.0 && group_rect.h > 10.0);
+    let click_group =
+        |ctx: &mut cpui::Context, target: &mut cpui::Offscreen, harness: &mut GroupHarness| {
+            let center = (
+                group_rect.x + group_rect.w * 0.5,
+                group_rect.y + group_rect.h * 0.5,
+            );
+            ctx.input.pointer = Some(center);
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            ctx.frame(target, harness);
+            ctx.input.pressed = false;
+            ctx.input.down = false;
+            ctx.input.released = true;
+            ctx.frame(target, harness);
+            ctx.input.released = false;
+            ctx.frame(target, harness);
+        };
+    click_group(&mut ctx, &mut target, &mut harness);
+    assert!(
+        harness.app.account_groups[0].collapsed,
+        "点击分组标题应折叠"
+    );
+    assert!(
+        harness.app.store.list_account_groups().unwrap()[0].collapsed,
+        "折叠状态应持久化到数据库"
+    );
+
+    click_group(&mut ctx, &mut target, &mut harness);
+    assert!(
+        !harness.app.account_groups[0].collapsed,
+        "再次点击分组标题应展开"
+    );
+
+    // 3. 重命名分组并确认同步落库。
+    harness.open_rename = Some(harness.app.account_groups[0].clone());
+    ctx.frame(&mut target, &mut harness);
+    ctx.frame(&mut target, &mut harness);
+    assert!(harness.app.pending_rename_group.is_some());
+    if let Some(state) = &mut harness.app.pending_rename_group {
+        state.name = "核心工作".into();
+    }
+    ctx.input.keys.push(Key::Enter);
+    ctx.frame(&mut target, &mut harness);
+    assert!(harness.app.pending_rename_group.is_none());
+    assert_eq!(harness.app.account_groups[0].name, "核心工作");
+    assert_eq!(
+        harness.app.store.list_account_groups().unwrap()[0].name,
+        "核心工作"
+    );
+}
+
+#[test]
+fn compute_reordered_group_ids_handles_before_after_and_noops() {
+    let ids = vec![1, 2, 3];
+    assert_eq!(
+        compute_reordered_group_ids(&ids, 3, 1, true),
+        Some(vec![3, 1, 2])
+    );
+    assert_eq!(
+        compute_reordered_group_ids(&ids, 1, 2, false),
+        Some(vec![2, 1, 3])
+    );
+    assert_eq!(
+        compute_reordered_group_ids(&ids, 1, 3, false),
+        Some(vec![2, 3, 1])
+    );
+    // 放回紧邻原位或自身属于无变化，返回 None。
+    assert_eq!(compute_reordered_group_ids(&ids, 1, 2, true), None);
+    assert_eq!(compute_reordered_group_ids(&ids, 2, 1, false), None);
+    assert_eq!(compute_reordered_group_ids(&ids, 2, 2, true), None);
+    assert_eq!(compute_reordered_group_ids(&ids, 99, 1, true), None);
+}
+
+#[test]
+fn dragging_account_to_group_shows_preview_and_moves_account() {
+    struct DragHarness {
+        app: MailApp,
+        saw_active_drag: bool,
+    }
+    impl App for DragHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.app.main_window(ui);
+            if ui.drag_payload::<DraggedAccount>().is_some() {
+                self.saw_active_drag = true;
+            }
+        }
+        fn paint(&mut self, tag: u32, frame: &mut Frame<'_>, rect: Rect) {
+            self.app.paint(tag, frame, rect);
+        }
+    }
+
+    let mut app = MailApp::new(None, false, true);
+    let work_group = app.store.create_account_group("工作").unwrap();
+    let qq_id = app.accounts[0].id;
+    let gmail_id = app.accounts[1].id;
+    app.store
+        .set_account_group(qq_id, Some(work_group.id))
+        .unwrap();
+    app.refresh_snapshot();
+
+    let mut harness = DragHarness {
+        app,
+        saw_active_drag: false,
+    };
+    let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).unwrap();
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+
+    // 首帧渲染取得未分组 Gmail 账户与「工作」分组标题的实际屏幕坐标。
+    ctx.frame(&mut target, &mut harness);
+    let gmail_rect = *harness
+        .app
+        .sidebar_account_rects
+        .get(&gmail_id)
+        .expect("应记录 Gmail 账户标题矩形");
+    let group_rect = *harness
+        .app
+        .sidebar_group_rects
+        .get(&work_group.id)
+        .expect("应记录「工作」分组标题矩形");
+
+    let start = (
+        gmail_rect.x + gmail_rect.w * 0.5,
+        gmail_rect.y + gmail_rect.h * 0.5,
+    );
+    let mid = (start.0, start.1 - 24.0);
+    let dest = (
+        group_rect.x + group_rect.w * 0.5,
+        group_rect.y + group_rect.h * 0.5,
+    );
+
+    // 按下 Gmail 账户并拖动超过阈值，再移动到「工作」分组上悬停并松手。
+    ctx.input.pointer = Some(start);
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(&mut target, &mut harness);
+
+    ctx.input.pressed = false;
+    ctx.input.pointer = Some(mid);
+    ctx.frame(&mut target, &mut harness);
+
+    ctx.input.pointer = Some(dest);
+    ctx.frame(&mut target, &mut harness);
+    ctx.frame(&mut target, &mut harness);
+    assert!(
+        harness.saw_active_drag,
+        "拖动账户标题行超过阈值后应激活 DraggedAccount 拖拽态与跟随预览"
+    );
+
+    ctx.input.down = false;
+    ctx.input.released = true;
+    ctx.frame(&mut target, &mut harness);
+    ctx.input.released = false;
+    ctx.frame(&mut target, &mut harness);
+
+    assert_eq!(
+        harness
+            .app
+            .accounts
+            .iter()
+            .find(|a| a.id == gmail_id)
+            .unwrap()
+            .group_id,
+        Some(work_group.id),
+        "拖拽松手到「工作」分组后，Gmail 账户应归入该分组"
+    );
+    assert_eq!(
+        harness
+            .app
+            .store
+            .account(gmail_id)
+            .unwrap()
+            .unwrap()
+            .group_id,
+        Some(work_group.id),
+        "拖拽归组结果应持久化到 SQLite"
+    );
+}
+
+#[test]
+fn compute_reordered_account_ids_handles_same_group_cross_group_and_noops() {
+    use mail_core::model::{AuthMethod, Security, ServerConfig};
+
+    let make = |id: AccountId, group_id: Option<AccountGroupId>| Account {
+        id,
+        display_name: format!("u{id}"),
+        email: format!("u{id}@example.com"),
+        login: format!("u{id}@example.com"),
+        imap: ServerConfig {
+            host: "imap.example.com".into(),
+            port: 993,
+            security: Security::Tls,
+        },
+        smtp: ServerConfig {
+            host: "smtp.example.com".into(),
+            port: 465,
+            security: Security::Tls,
+        },
+        auth: AuthMethod::Password,
+        signature: String::new(),
+        note: String::new(),
+        group_id,
+        sort_order: id,
+    };
+
+    // 全局顺序 [1(g2), 2(g1), 3(g2), 4(g1), 5(g1)]：g1 组内可见顺序为 [2, 4, 5]。
+    let accounts = vec![
+        make(1, Some(2)),
+        make(2, Some(1)),
+        make(3, Some(2)),
+        make(4, Some(1)),
+        make(5, Some(1)),
+    ];
+
+    // 同组内拖动 5 到 2 上方 → 2 之前插入 5。
+    assert_eq!(
+        compute_reordered_account_ids(&accounts, 5, 2, Some(1), true),
+        Some(vec![1, 5, 2, 3, 4])
+    );
+    // 2 和 4 在组 1 内本就紧邻（即使全局中间隔了组 2 的 3），拖 2 到 4 上方应视作无变化。
+    assert_eq!(
+        compute_reordered_account_ids(&accounts, 2, 4, Some(1), true),
+        None
+    );
+    assert_eq!(
+        compute_reordered_account_ids(&accounts, 4, 2, Some(1), false),
+        None
+    );
+    // 跨组：把组 2 的 1 拖到组 1 的 4 下方，应返回精确插入后的全局顺序。
+    assert_eq!(
+        compute_reordered_account_ids(&accounts, 1, 4, Some(1), false),
+        Some(vec![2, 3, 4, 1, 5])
+    );
+}
+
+#[test]
+fn dragging_account_within_group_reorders_and_persists() {
+    struct ReorderHarness {
+        app: MailApp,
+    }
+    impl App for ReorderHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.app.main_window(ui);
+        }
+        fn paint(&mut self, tag: u32, frame: &mut Frame<'_>, rect: Rect) {
+            self.app.paint(tag, frame, rect);
+        }
+    }
+
+    let mut app = MailApp::new(None, false, true);
+    let work_group = app.store.create_account_group("工作").unwrap();
+    let qq_id = app.accounts[0].id;
+    let gmail_id = app.accounts[1].id;
+    app.store
+        .set_account_group(qq_id, Some(work_group.id))
+        .unwrap();
+    app.store
+        .set_account_group(gmail_id, Some(work_group.id))
+        .unwrap();
+    app.refresh_snapshot();
+    // 收起两个账户的文件夹树，便于精确拖放到目标账户上半区。
+    app.collapsed_accounts.insert(qq_id);
+    app.collapsed_accounts.insert(gmail_id);
+
+    let initial_ids: Vec<AccountId> = app.accounts.iter().map(|a| a.id).collect();
+    assert_eq!(initial_ids, vec![qq_id, gmail_id]);
+
+    let mut harness = ReorderHarness { app };
+    let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).unwrap();
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+
+    ctx.frame(&mut target, &mut harness);
+    let qq_rect = harness.app.sidebar_account_rects[&qq_id];
+    let gmail_rect = harness.app.sidebar_account_rects[&gmail_id];
+
+    let start = (
+        gmail_rect.x + gmail_rect.w * 0.5,
+        gmail_rect.y + gmail_rect.h * 0.5,
+    );
+    // 落点选在 QQ 账户上半区（before = true）。
+    let dest_top = (qq_rect.x + qq_rect.w * 0.5, qq_rect.y + qq_rect.h * 0.2);
+
+    ctx.input.pointer = Some(start);
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(&mut target, &mut harness);
+    ctx.input.pressed = false;
+
+    ctx.input.pointer = Some((start.0, start.1 - 18.0));
+    ctx.frame(&mut target, &mut harness);
+
+    ctx.input.pointer = Some(dest_top);
+    ctx.frame(&mut target, &mut harness);
+    ctx.frame(&mut target, &mut harness);
+
+    ctx.input.down = false;
+    ctx.input.released = true;
+    ctx.frame(&mut target, &mut harness);
+    ctx.input.released = false;
+    ctx.frame(&mut target, &mut harness);
+
+    let reordered: Vec<AccountId> = harness.app.accounts.iter().map(|a| a.id).collect();
+    assert_eq!(
+        reordered,
+        vec![gmail_id, qq_id],
+        "在分组内把 Gmail 拖到 QQ 上方后应即时交换显示顺序"
+    );
+    let persisted: Vec<AccountId> = harness
+        .app
+        .store
+        .list_accounts()
+        .unwrap()
+        .into_iter()
+        .map(|a| a.id)
+        .collect();
+    assert_eq!(
+        persisted,
+        vec![gmail_id, qq_id],
+        "账户排序应持久化到 SQLite"
+    );
+}

@@ -1052,6 +1052,74 @@ impl MailApp {
                 });
             }
         });
+        if let Some(dragged) = ui.drag_payload::<DraggedMessages>().cloned() {
+            ui.set_cursor(CursorIcon::Grabbing);
+            let count = dragged.ids.len();
+            let first_msg = dragged
+                .ids
+                .first()
+                .and_then(|id| self.list.iter().find(|m| m.id == *id));
+            let subject = first_msg
+                .map(|m| {
+                    if m.subject.trim().is_empty() {
+                        "（无主题）".to_owned()
+                    } else {
+                        m.subject.clone()
+                    }
+                })
+                .unwrap_or_else(|| format!("{count} 封邮件"));
+            let sender = first_msg
+                .and_then(|m| m.from.as_ref())
+                .map(|a| a.short().to_owned());
+            let key = dragged.ids.first().copied().unwrap_or(0);
+            let enter = motion::enter_on_change(
+                ui,
+                ("drag-msg-preview", key, count),
+                (key, count),
+                0.0,
+                motion::fast(),
+                self.reduced_motion,
+            );
+            let lift_dy = motion::settle_offset(4.0, enter, self.reduced_motion);
+            ui.drag_preview(|ui| {
+                let t = ui.theme();
+                ui.row()
+                    .max_w(260)
+                    .px(8)
+                    .py(6)
+                    .gap(8)
+                    .items_center()
+                    .opacity(0.65 + 0.35 * enter)
+                    .offset(0.0, lift_dy)
+                    .children(|ui| {
+                        ui.icon(IconName::Mail).size(15).text_color(t.accent);
+                        if count > 1 {
+                            ui.text(format!("移动 {count} 封邮件"))
+                                .text_sm()
+                                .font_semibold();
+                            ui.row()
+                                .px(6)
+                                .py(1)
+                                .rounded_full()
+                                .bg(t.accent.alpha(if t.is_dark() { 0.24 } else { 0.14 }))
+                                .children(|ui| {
+                                    ui.text(count)
+                                        .text_size(11)
+                                        .font_semibold()
+                                        .tabular_nums(true)
+                                        .text_color(t.accent);
+                                });
+                        } else {
+                            ui.column().gap(1).children(|ui| {
+                                ui.text(&subject).text_sm().font_semibold().truncate();
+                                if let Some(who) = &sender {
+                                    ui.text(who).text_size(11).muted().truncate();
+                                }
+                            });
+                        }
+                    });
+            });
+        }
         if trigger_mark_all_seen && let Some(fid) = self.folder {
             self.mark_folder_all_seen_with_feedback(ui, fid);
         }
@@ -1460,6 +1528,14 @@ impl cpui::Widget for MessageRow<'_> {
         };
         let bar_slot_h = if self.compact { 38.0 } else { 64.0 };
         let bar_max_h = if self.compact { 28.0 } else { 44.0 };
+        let is_dragged = ui
+            .drag_payload::<DraggedMessages>()
+            .is_some_and(|d| d.ids.contains(&id));
+        let drag_opacity = ui.animate_with(
+            ("row-drag-dim", id),
+            if is_dragged { 0.42 } else { 1.0 },
+            motion::fast(),
+        );
         // 外层整行（含行间留白）都可点击；内层是带圆角的卡片，四周留 6px / 2px 让选中态浮起来。
         let (_, response) = ui
             .row()
@@ -1467,6 +1543,7 @@ impl cpui::Widget for MessageRow<'_> {
             .h(row_h)
             .px(6)
             .py(2)
+            .opacity(drag_opacity)
             .children_with_response(|ui| {
                 ui.row()
                     .w_fill()

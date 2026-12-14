@@ -487,6 +487,157 @@ fn filter_bar_motion_frames() {
     }
 }
 
+#[test]
+#[ignore = "生成侧栏账户分组与折叠汇总快照 PNG，用于人工肉眼检视排版"]
+fn account_groups_ui_snapshots() {
+    use mail_core::model::{Account, AuthMethod, Security, ServerConfig};
+
+    let build_grouped_app = |theme: ThemeMode| {
+        let mut app = demo_app(theme);
+        // 补充一个第 3 账户，展示多分组（展开 + 折叠汇总未读 + 空分组）与未分组并存。
+        let extra = app
+            .store
+            .add_account(&Account {
+                id: 0,
+                display_name: "个人主号".into(),
+                email: "dreamlong80@gmail.com".into(),
+                login: "dreamlong80@gmail.com".into(),
+                imap: ServerConfig {
+                    host: "imap.gmail.com".into(),
+                    port: 993,
+                    security: Security::Tls,
+                },
+                smtp: ServerConfig {
+                    host: "smtp.gmail.com".into(),
+                    port: 465,
+                    security: Security::Tls,
+                },
+                auth: AuthMethod::OAuth2(mail_core::model::OAuthProvider::Google),
+                signature: String::new(),
+                note: "个人Gmail".into(),
+                group_id: None,
+                sort_order: 0,
+            })
+            .expect("添加演示账户失败");
+        let work_group = app.store.create_account_group("工作").unwrap();
+        let personal_group = app.store.create_account_group("个人常用").unwrap();
+        let _empty_group = app.store.create_account_group("客户项目").unwrap();
+
+        let qq_id = app.accounts[0].id;
+        let gmail_id = app.accounts[1].id;
+        app.store
+            .set_account_group(qq_id, Some(work_group.id))
+            .unwrap();
+        app.store
+            .set_account_group(extra.id, Some(personal_group.id))
+            .unwrap();
+        app.store
+            .set_account_group(gmail_id, Some(personal_group.id))
+            .unwrap();
+        // 让「个人常用」处于折叠态（展示组内聚合未读徽标），再加一个未分组账户验证底部未分组区。
+        app.store
+            .set_account_group_collapsed(personal_group.id, true)
+            .unwrap();
+        let _ungrouped = app
+            .store
+            .add_account(&Account {
+                id: 0,
+                display_name: "备用".into(),
+                email: "backup@163.com".into(),
+                login: "backup@163.com".into(),
+                imap: ServerConfig {
+                    host: "imap.163.com".into(),
+                    port: 993,
+                    security: Security::Tls,
+                },
+                smtp: ServerConfig {
+                    host: "smtp.163.com".into(),
+                    port: 465,
+                    security: Security::Tls,
+                },
+                auth: AuthMethod::Password,
+                signature: String::new(),
+                note: "备用 163".into(),
+                group_id: None,
+                sort_order: 0,
+            })
+            .expect("添加未分组演示账户失败");
+        app.refresh_snapshot();
+        app.collapsed_accounts.insert(_ungrouped.id);
+        select_first(&mut app);
+        app
+    };
+
+    render(
+        "20-account-groups-light",
+        build_grouped_app(ThemeMode::Light),
+        Scene::Main,
+        (1240.0, 780.0),
+    );
+    render(
+        "21-account-groups-dark",
+        build_grouped_app(ThemeMode::Dark),
+        Scene::Main,
+        (1240.0, 780.0),
+    );
+    render(
+        "22-account-groups-narrow",
+        build_grouped_app(ThemeMode::Light),
+        Scene::Main,
+        (860.0, 580.0),
+    );
+
+    // 4. 拖拽中实时视觉快照：把未分组账户「备用 163」拖悬在「工作」分组上方，检视跟随预览卡、源行淡化与投放区高亮。
+    for (name, mode) in [
+        ("23-account-drag-preview-light", ThemeMode::Light),
+        ("24-account-drag-preview-dark", ThemeMode::Dark),
+    ] {
+        let app = build_grouped_app(mode);
+        let ungrouped_id = app
+            .accounts
+            .iter()
+            .find(|a| a.group_id.is_none())
+            .expect("应有未分组账户")
+            .id;
+        let work_group_id = app.account_groups[0].id;
+        let mut harness = Harness {
+            app,
+            scene: Scene::Main,
+            opened: false,
+        };
+        let mut target = Offscreen::new(1240.0, 780.0, 1.0).expect("创建离屏目标失败");
+        let mut ctx = Context::new(Theme::light());
+        ctx.set_themes(Theme::light(), Theme::dark());
+        for _ in 0..8 {
+            ctx.frame(&mut target, &mut harness);
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        let src_rect = harness.app.sidebar_account_rects[&ungrouped_id];
+        let dst_rect = harness.app.sidebar_group_rects[&work_group_id];
+        let start = (src_rect.x + src_rect.w * 0.5, src_rect.y + src_rect.h * 0.5);
+        let dest = (dst_rect.x + dst_rect.w * 0.5, dst_rect.y + dst_rect.h * 0.5);
+
+        ctx.input.pointer = Some(start);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut harness);
+        ctx.input.pressed = false;
+
+        ctx.input.pointer = Some((start.0, start.1 - 24.0));
+        ctx.frame(&mut target, &mut harness);
+
+        ctx.input.pointer = Some(dest);
+        for _ in 0..18 {
+            ctx.frame(&mut target, &mut harness);
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        let snap = target.snapshot();
+        let path = out_dir().join(format!("{name}.png"));
+        write_png(&path, snap.width, snap.height, &snap.pixels).expect("写入拖拽快照 PNG 失败");
+        println!("{}", path.display());
+    }
+}
+
 /// 给第一个演示账户的「工作」补几个子文件夹（只加在内存里的界面列表上）。
 fn add_tree_folders(app: &mut MailApp) {
     let work = app

@@ -17,9 +17,10 @@ use crate::content::Document;
 use crate::imap::RemoteFolder;
 use crate::mime::build_preview;
 use crate::model::{
-    Account, AccountId, Address, AppSettings, Attachment, AttachmentData, AuthMethod, Flags,
-    Folder, FolderId, FolderRole, MessageBody, MessageId, MessageSummary, OAuthProvider,
-    SavedDraft, Security, ServerConfig, sanitize_account_note,
+    Account, AccountGroup, AccountGroupId, AccountId, Address, AppSettings, Attachment,
+    AttachmentData, AuthMethod, Flags, Folder, FolderId, FolderRole, MessageBody, MessageId,
+    MessageSummary, OAuthProvider, SavedDraft, Security, ServerConfig, sanitize_account_note,
+    sanitize_group_name,
 };
 use crate::search::{
     SearchClauseKind, SearchHit, TextField, format_addresses, hit_snippet, parse_query,
@@ -27,7 +28,7 @@ use crate::search::{
 use crate::security::{SenderAuthStatus, extract_angle_ids};
 use crate::smtp::{OutgoingMessage, parse_recipient_input};
 
-const SCHEMA_VERSION: i32 = 8;
+const SCHEMA_VERSION: i32 = 10;
 /// 本地暂存记录（未同步草稿、发信乐观写入的已发送、乐观移动/删除占位行）使用的临时 UID 起点，避免与 IMAP 服务器 UID 冲突。
 const LOCAL_UID_BASE: u32 = 2_000_000_000;
 /// 写入 FTS5 索引的正文最大字节数，防止超大 HTML 撑爆全文索引与写事务。
@@ -374,6 +375,42 @@ impl Store {
             ensure_column_tx(&tx, "pending_ops", "version", "INTEGER NOT NULL DEFAULT 1")
                 .context("迁移数据库至 v8（添加 pending_ops 乐观版本号）失败")?;
         }
+        if version < 9 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS account_groups (
+                    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name       TEXT    NOT NULL,
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    collapsed  INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_account_groups_order
+                    ON account_groups(sort_order ASC, id ASC);",
+            )
+            .context("迁移数据库至 v9（创建账户分组表）失败")?;
+            ensure_column_tx(
+                &tx,
+                "accounts",
+                "group_id",
+                "INTEGER REFERENCES account_groups(id) ON DELETE SET NULL",
+            )
+            .context("迁移数据库至 v9（添加账户所属分组列）失败")?;
+        }
+        if version < 10 {
+            ensure_column_tx(&tx, "accounts", "sort_order", "INTEGER NOT NULL DEFAULT 0")
+                .context("迁移数据库至 v10（添加账户排序列）失败")?;
+            let ids: Vec<AccountId> = {
+                let mut stmt = tx.prepare("SELECT id FROM accounts ORDER BY id ASC")?;
+                let rows = stmt.query_map([], |r| r.get(0))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for (idx, id) in ids.into_iter().enumerate() {
+                tx.execute(
+                    "UPDATE accounts SET sort_order = ?1 WHERE id = ?2",
+                    params![idx as i64, id],
+                )?;
+            }
+        }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)
             .context("更新数据库版本号失败")?;
         tx.commit().context("提交迁移事务失败")?;
@@ -397,15 +434,15 @@ impl Store {
     // 账户
     // -----------------------------------------------------------------------
 
-    /// 列出所有账户，按 id 升序。
+    /// 列出所有账户，按 `sort_order ASC, id ASC` 排序。
     pub fn list_accounts(&self) -> Result<Vec<Account>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, display_name, email, login,
                     imap_host, imap_port, imap_security,
                     smtp_host, smtp_port, smtp_security,
-                    auth_method, signature, note
+                    auth_method, signature, note, group_id, sort_order
                FROM accounts
-              ORDER BY id ASC",
+              ORDER BY sort_order ASC, id ASC",
         )?;
         let rows = stmt.query_map([], map_account)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -419,7 +456,7 @@ impl Store {
                 "SELECT id, display_name, email, login,
                         imap_host, imap_port, imap_security,
                         smtp_host, smtp_port, smtp_security,
-                        auth_method, signature, note
+                        auth_method, signature, note, group_id, sort_order
                    FROM accounts
                   WHERE id = ?1",
                 [id],
@@ -447,14 +484,29 @@ impl Store {
         if exists.is_some() {
             return Err(anyhow!("邮箱账户 {email} 已存在"));
         }
+        if let Some(gid) = account.group_id {
+            let group_exists: Option<i64> = tx
+                .query_row("SELECT id FROM account_groups WHERE id = ?1", [gid], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if group_exists.is_none() {
+                return Err(anyhow!("未找到分组 id={gid}"));
+            }
+        }
+        let next_order: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM accounts",
+            [],
+            |r| r.get(0),
+        )?;
         let now = chrono::Utc::now().timestamp();
         tx.execute(
             "INSERT INTO accounts (
                 display_name, email, login,
                 imap_host, imap_port, imap_security,
                 smtp_host, smtp_port, smtp_security,
-                auth_method, signature, note, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                auth_method, signature, note, group_id, sort_order, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 account.display_name.trim(),
                 email,
@@ -468,6 +520,8 @@ impl Store {
                 auth_to_str(account.auth),
                 account.signature,
                 &note,
+                account.group_id,
+                next_order,
                 now,
             ],
         )
@@ -496,6 +550,7 @@ impl Store {
         saved.display_name = account.display_name.trim().to_owned();
         saved.login = account.login.trim().to_owned();
         saved.note = note;
+        saved.sort_order = next_order;
         Ok(saved)
     }
 
@@ -584,6 +639,218 @@ impl Store {
                 .conn
                 .execute_batch("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);");
         }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // 账户分组
+    // -----------------------------------------------------------------------
+
+    /// 列出全部侧栏账户分组，按 `sort_order ASC, id ASC` 排序。
+    pub fn list_account_groups(&self) -> Result<Vec<AccountGroup>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, sort_order, collapsed
+               FROM account_groups
+              ORDER BY sort_order ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], map_account_group)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .context("读取账户分组列表失败")
+    }
+
+    /// 新建账户分组，名称去首尾空白且不能与已有分组重名（大小写不敏感）。
+    pub fn create_account_group(&mut self, name: &str) -> Result<AccountGroup> {
+        let cleaned = sanitize_group_name(name);
+        if cleaned.is_empty() {
+            return Err(anyhow!("分组名称不能为空"));
+        }
+        let tx = self.write_tx()?;
+        let duplicate: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM account_groups WHERE lower(name) = lower(?1)",
+                [&cleaned],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if duplicate.is_some() {
+            return Err(anyhow!("已存在同名分组「{cleaned}」"));
+        }
+        let next_order: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM account_groups",
+            [],
+            |r| r.get(0),
+        )?;
+        let now = chrono::Utc::now().timestamp();
+        tx.execute(
+            "INSERT INTO account_groups (name, sort_order, collapsed, created_at)
+             VALUES (?1, ?2, 0, ?3)",
+            params![&cleaned, next_order, now],
+        )
+        .context("创建账户分组失败")?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(AccountGroup {
+            id,
+            name: cleaned,
+            sort_order: next_order,
+            collapsed: false,
+        })
+    }
+
+    /// 重命名账户分组，返回规整后的名称。
+    pub fn rename_account_group(&mut self, id: AccountGroupId, name: &str) -> Result<String> {
+        let cleaned = sanitize_group_name(name);
+        if cleaned.is_empty() {
+            return Err(anyhow!("分组名称不能为空"));
+        }
+        let tx = self.write_tx()?;
+        let duplicate: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM account_groups WHERE id != ?1 AND lower(name) = lower(?2)",
+                params![id, &cleaned],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if duplicate.is_some() {
+            return Err(anyhow!("已存在同名分组「{cleaned}」"));
+        }
+        let affected = tx.execute(
+            "UPDATE account_groups SET name = ?1 WHERE id = ?2",
+            params![&cleaned, id],
+        )?;
+        if affected == 0 {
+            return Err(anyhow!("未找到分组 id={id}"));
+        }
+        tx.commit()?;
+        Ok(cleaned)
+    }
+
+    /// 持久化分组的折叠/展开状态。
+    pub fn set_account_group_collapsed(
+        &mut self,
+        id: AccountGroupId,
+        collapsed: bool,
+    ) -> Result<()> {
+        let affected = self.conn.execute(
+            "UPDATE account_groups SET collapsed = ?1 WHERE id = ?2",
+            params![i64::from(collapsed), id],
+        )?;
+        if affected == 0 {
+            return Err(anyhow!("未找到分组 id={id}"));
+        }
+        Ok(())
+    }
+
+    /// 按给定 id 顺序重排账户分组的展示次序（未列出的分组保持在尾部原序）。
+    pub fn reorder_account_groups(&mut self, ordered_ids: &[AccountGroupId]) -> Result<()> {
+        let tx = self.write_tx()?;
+        let existing: Vec<AccountGroupId> = {
+            let mut stmt =
+                tx.prepare("SELECT id FROM account_groups ORDER BY sort_order ASC, id ASC")?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let existing_set: HashSet<AccountGroupId> = existing.iter().copied().collect();
+        let mut final_order = Vec::with_capacity(existing.len());
+        let mut seen = HashSet::with_capacity(existing.len());
+        for &id in ordered_ids {
+            if existing_set.contains(&id) && seen.insert(id) {
+                final_order.push(id);
+            }
+        }
+        for id in existing {
+            if seen.insert(id) {
+                final_order.push(id);
+            }
+        }
+        for (idx, id) in final_order.into_iter().enumerate() {
+            tx.execute(
+                "UPDATE account_groups SET sort_order = ?1 WHERE id = ?2",
+                params![idx as i64, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 删除账户分组：不会删除组内账户，原组内账户自动变为未分组（`group_id = NULL`）。
+    pub fn delete_account_group(&mut self, id: AccountGroupId) -> Result<()> {
+        let tx = self.write_tx()?;
+        tx.execute(
+            "UPDATE accounts SET group_id = NULL WHERE group_id = ?1",
+            [id],
+        )?;
+        let affected = tx.execute("DELETE FROM account_groups WHERE id = ?1", [id])?;
+        if affected == 0 {
+            return Err(anyhow!("未找到分组 id={id}"));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 将指定账户分配到某个分组，或传 `None` 移出分组回到未分组。
+    pub fn set_account_group(
+        &mut self,
+        account_id: AccountId,
+        group_id: Option<AccountGroupId>,
+    ) -> Result<()> {
+        let tx = self.write_tx()?;
+        if let Some(gid) = group_id {
+            let exists: Option<i64> = tx
+                .query_row("SELECT id FROM account_groups WHERE id = ?1", [gid], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if exists.is_none() {
+                return Err(anyhow!("未找到分组 id={gid}"));
+            }
+        }
+        let affected = tx.execute(
+            "UPDATE accounts SET group_id = ?1 WHERE id = ?2",
+            params![group_id, account_id],
+        )?;
+        if affected == 0 {
+            return Err(anyhow!("未找到账户 id={account_id}"));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 按给定 id 顺序重排账户的展示次序（未列出的账户保持在尾部原序）。
+    pub fn reorder_accounts(&mut self, ordered_ids: &[AccountId]) -> Result<()> {
+        let tx = self.write_tx()?;
+        apply_account_order_tx(&tx, ordered_ids)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 原子更新指定账户的所属分组并重排全局账户次序（供跨组或组内精确拖拽定位使用）。
+    pub fn move_account_to_group_and_reorder(
+        &mut self,
+        account_id: AccountId,
+        group_id: Option<AccountGroupId>,
+        ordered_ids: &[AccountId],
+    ) -> Result<()> {
+        let tx = self.write_tx()?;
+        if let Some(gid) = group_id {
+            let exists: Option<i64> = tx
+                .query_row("SELECT id FROM account_groups WHERE id = ?1", [gid], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if exists.is_none() {
+                return Err(anyhow!("未找到分组 id={gid}"));
+            }
+        }
+        let affected = tx.execute(
+            "UPDATE accounts SET group_id = ?1 WHERE id = ?2",
+            params![group_id, account_id],
+        )?;
+        if affected == 0 {
+            return Err(anyhow!("未找到账户 id={account_id}"));
+        }
+        apply_account_order_tx(&tx, ordered_ids)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -4182,6 +4449,45 @@ fn map_account(row: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
         auth: str_to_auth(&auth),
         signature: row.get(11)?,
         note: row.get(12)?,
+        group_id: row.get(13)?,
+        sort_order: row.get(14)?,
+    })
+}
+
+fn apply_account_order_tx(tx: &Transaction<'_>, ordered_ids: &[AccountId]) -> Result<()> {
+    let existing: Vec<AccountId> = {
+        let mut stmt = tx.prepare("SELECT id FROM accounts ORDER BY sort_order ASC, id ASC")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let existing_set: HashSet<AccountId> = existing.iter().copied().collect();
+    let mut final_order = Vec::with_capacity(existing.len());
+    let mut seen = HashSet::with_capacity(existing.len());
+    for &id in ordered_ids {
+        if existing_set.contains(&id) && seen.insert(id) {
+            final_order.push(id);
+        }
+    }
+    for id in existing {
+        if seen.insert(id) {
+            final_order.push(id);
+        }
+    }
+    for (idx, id) in final_order.into_iter().enumerate() {
+        tx.execute(
+            "UPDATE accounts SET sort_order = ?1 WHERE id = ?2",
+            params![idx as i64, id],
+        )?;
+    }
+    Ok(())
+}
+
+fn map_account_group(row: &rusqlite::Row<'_>) -> rusqlite::Result<AccountGroup> {
+    Ok(AccountGroup {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        sort_order: row.get(2)?,
+        collapsed: row.get::<_, i64>(3)? != 0,
     })
 }
 
@@ -4322,6 +4628,8 @@ mod tests {
             auth: AuthMethod::Password,
             signature: String::new(),
             note: String::new(),
+            group_id: None,
+            sort_order: 0,
         }
     }
 
@@ -4897,12 +5205,21 @@ mod tests {
         let accounts = reopened.list_accounts().unwrap();
         assert_eq!(accounts.len(), 1);
         assert_eq!(accounts[0].note, "");
+        assert_eq!(accounts[0].group_id, None);
         reopened
             .update_account_note(accounts[0].id, "老邮箱")
             .unwrap();
         assert_eq!(
             reopened.account(accounts[0].id).unwrap().unwrap().note,
             "老邮箱"
+        );
+        let group = reopened.create_account_group("工作").unwrap();
+        reopened
+            .set_account_group(accounts[0].id, Some(group.id))
+            .unwrap();
+        assert_eq!(
+            reopened.account(accounts[0].id).unwrap().unwrap().group_id,
+            Some(group.id)
         );
     }
 
@@ -5473,5 +5790,100 @@ mod tests {
             loaded.body_html.as_deref(),
             Some("<p>收到</p><blockquote>原内容</blockquote>")
         );
+    }
+
+    #[test]
+    fn account_groups_crud_reorder_and_delete_preserves_accounts() {
+        let mut store = Store::open_in_memory().unwrap();
+        let a1 = store.add_account(&sample_account("work@ex.com")).unwrap();
+        let a2 = store.add_account(&sample_account("life@ex.com")).unwrap();
+        assert_eq!(a1.group_id, None);
+        assert!(store.list_account_groups().unwrap().is_empty());
+
+        // 空名称与重名（大小写不敏感）均应拒绝。
+        assert!(store.create_account_group("   \n\t ").is_err());
+        let g_work = store.create_account_group("  工作 \t 邮箱 ").unwrap();
+        assert_eq!(g_work.name, "工作 邮箱");
+        assert_eq!(g_work.sort_order, 0);
+        assert!(!g_work.collapsed);
+        assert!(store.create_account_group("工作 邮箱").is_err());
+
+        let g_personal = store.create_account_group("Personal").unwrap();
+        assert_eq!(g_personal.sort_order, 1);
+        assert!(store.create_account_group("personal").is_err());
+
+        // 分配账户、折叠与重命名。
+        store.set_account_group(a1.id, Some(g_work.id)).unwrap();
+        store.set_account_group(a2.id, Some(g_personal.id)).unwrap();
+        assert!(store.set_account_group(a1.id, Some(999_999)).is_err());
+        assert!(store.set_account_group(999_999, Some(g_work.id)).is_err());
+        assert_eq!(
+            store.account(a1.id).unwrap().unwrap().group_id,
+            Some(g_work.id)
+        );
+
+        let renamed = store.rename_account_group(g_work.id, "公司项目").unwrap();
+        assert_eq!(renamed, "公司项目");
+        assert!(store.rename_account_group(g_work.id, "personal").is_err());
+        assert!(store.rename_account_group(g_work.id, "   ").is_err());
+
+        store.set_account_group_collapsed(g_work.id, true).unwrap();
+        assert!(
+            store
+                .list_account_groups()
+                .unwrap()
+                .into_iter()
+                .find(|g| g.id == g_work.id)
+                .unwrap()
+                .collapsed
+        );
+
+        // 重排分组顺序。
+        store
+            .reorder_account_groups(&[g_personal.id, g_work.id])
+            .unwrap();
+        let ordered: Vec<AccountGroupId> = store
+            .list_account_groups()
+            .unwrap()
+            .into_iter()
+            .map(|g| g.id)
+            .collect();
+        assert_eq!(ordered, vec![g_personal.id, g_work.id]);
+
+        // 删除分组不会删除账户，原组内账户回到未分组；更新账户常规设置不丢失分组归属。
+        let mut updated_a2 = store.account(a2.id).unwrap().unwrap();
+        updated_a2.display_name = "改名后的用户".into();
+        store.update_account(&updated_a2).unwrap();
+        assert_eq!(
+            store.account(a2.id).unwrap().unwrap().group_id,
+            Some(g_personal.id)
+        );
+
+        store.delete_account_group(g_work.id).unwrap();
+        assert_eq!(store.account(a1.id).unwrap().unwrap().group_id, None);
+        assert_eq!(
+            store.account(a2.id).unwrap().unwrap().group_id,
+            Some(g_personal.id)
+        );
+        assert_eq!(store.list_account_groups().unwrap().len(), 1);
+
+        // 账户排序与原子跨组定位。
+        let a3 = store.add_account(&sample_account("third@ex.com")).unwrap();
+        store.reorder_accounts(&[a3.id, a2.id, a1.id]).unwrap();
+        let acc_order: Vec<AccountId> = store
+            .list_accounts()
+            .unwrap()
+            .into_iter()
+            .map(|a| a.id)
+            .collect();
+        assert_eq!(acc_order, vec![a3.id, a2.id, a1.id]);
+
+        store
+            .move_account_to_group_and_reorder(a1.id, Some(g_personal.id), &[a1.id, a2.id, a3.id])
+            .unwrap();
+        let after = store.list_accounts().unwrap();
+        let after_ids: Vec<AccountId> = after.iter().map(|a| a.id).collect();
+        assert_eq!(after_ids, vec![a1.id, a2.id, a3.id]);
+        assert_eq!(after[0].group_id, Some(g_personal.id));
     }
 }

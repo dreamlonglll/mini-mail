@@ -34,10 +34,14 @@ impl MailApp {
         self.mark_folders_dirty();
     }
 
-    /// 仅刷新账户、文件夹与未读计数（不重查信任发件人或 200 条联系人补全缓存）。
+    /// 仅刷新账户、分组、文件夹与未读计数（不重查信任发件人或 200 条联系人补全缓存）。
     pub(super) fn refresh_accounts_and_folders(&mut self) {
         self.accounts = self.store.list_accounts().unwrap_or_else(|e| {
             log::error!("读取账户列表失败：{e}");
+            Vec::new()
+        });
+        self.account_groups = self.store.list_account_groups().unwrap_or_else(|e| {
+            log::error!("读取账户分组列表失败：{e}");
             Vec::new()
         });
         self.refresh_folders_and_unread();
@@ -509,6 +513,43 @@ impl MailApp {
         }
     }
 
+    /// 快捷打开指定账户的收件箱（若无收件箱则回退到首个可选文件夹），并自动展开该账户的文件夹树。
+    pub(super) fn open_account_inbox(&mut self, account_id: AccountId) -> bool {
+        self.collapsed_accounts.remove(&account_id);
+        if let Some(gid) = self
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .and_then(|a| a.group_id)
+            && self
+                .account_groups
+                .iter()
+                .any(|g| g.id == gid && g.collapsed)
+        {
+            if let Err(err) = self.store.set_account_group_collapsed(gid, false) {
+                log::warn!("展开账户所属分组失败：{err}");
+            }
+            if let Some(g) = self.account_groups.iter_mut().find(|g| g.id == gid) {
+                g.collapsed = false;
+            }
+        }
+        let acc_folders = self.folders_of(account_id);
+        let target = acc_folders
+            .iter()
+            .find(|f| f.role == FolderRole::Inbox && f.selectable)
+            .or_else(|| acc_folders.iter().find(|f| f.role == FolderRole::Inbox))
+            .or_else(|| acc_folders.iter().find(|f| f.selectable))
+            .or_else(|| acc_folders.first())
+            .map(|f| f.id);
+        let Some(fid) = target else {
+            return false;
+        };
+        if self.folder != Some(fid) || self.search_all_folders {
+            self.select_folder(fid);
+        }
+        true
+    }
+
     pub(super) fn select_folder(&mut self, folder: FolderId) {
         self.folder = Some(folder);
         self.list_page_limit = DEFAULT_LIST_PAGE_LIMIT;
@@ -634,6 +675,9 @@ impl MailApp {
                 self.demo_mode = true;
                 self.folder = None;
                 self.selected = None;
+                self.pending_create_group = None;
+                self.pending_rename_group = None;
+                self.pending_delete_group = None;
                 self.clear_opened_body();
                 self.query.clear();
                 self.refresh_snapshot();
@@ -657,6 +701,9 @@ impl MailApp {
         self.allowed_remote_messages.clear();
         self.folder = None;
         self.selected = None;
+        self.pending_create_group = None;
+        self.pending_rename_group = None;
+        self.pending_delete_group = None;
         self.clear_opened_body();
         self.query.clear();
         self.search_all_folders = false;
@@ -689,6 +736,9 @@ impl MailApp {
         self.demo_mode = backend.demo_mode;
         self.storage_error = None;
         self.vault_error = backend.vault_error;
+        self.pending_create_group = None;
+        self.pending_rename_group = None;
+        self.pending_delete_group = None;
         self.reload_settings_from_store();
         self.refresh_snapshot();
         self.pick_default_folder();

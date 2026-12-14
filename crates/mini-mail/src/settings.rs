@@ -1465,6 +1465,8 @@ mod tests {
                 auth: AuthMethod::Password,
                 signature: "-- \n李雷".into(),
                 note: "工作邮箱".into(),
+                group_id: None,
+                sort_order: 0,
             },
             Account {
                 id: 2,
@@ -1476,6 +1478,8 @@ mod tests {
                 auth: AuthMethod::OAuth2(OAuthProvider::Google),
                 signature: String::new(),
                 note: String::new(),
+                group_id: None,
+                sort_order: 0,
             },
         ]
     }

@@ -43,6 +43,8 @@ pub fn seed_store(store: &mut Store) -> Result<()> {
         auth: AuthMethod::Password,
         signature: "-- \n李雷".into(),
         note: "工作邮箱".into(),
+        group_id: None,
+        sort_order: 0,
     })?;
     let gmail = store.add_account(&Account {
         id: 0,
@@ -54,6 +56,8 @@ pub fn seed_store(store: &mut Store) -> Result<()> {
         auth: AuthMethod::OAuth2(OAuthProvider::Google),
         signature: String::new(),
         note: String::new(),
+        group_id: None,
+        sort_order: 0,
     })?;
 
     let qq_folders = store.folders_of(qq.id)?;
