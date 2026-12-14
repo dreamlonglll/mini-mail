@@ -2108,10 +2108,7 @@ fn tray_state_refreshes_immediately_on_ui_read_and_folder_actions() {
     let initial_unread = app.inbox_unread;
     assert!(initial_unread >= 2, "演示收件箱初始应至少有 2 封未读");
     app.refresh_tray();
-    assert_eq!(
-        app.test_last_tray_state.map(|s| s.0),
-        Some(initial_unread)
-    );
+    assert_eq!(app.test_last_tray_state.map(|s| s.0), Some(initial_unread));
 
     // 1. 主界面点选未读邮件标为已读后，无需等 App::update 唤醒，托盘状态必须立刻更新。
     let unseen_id = app
