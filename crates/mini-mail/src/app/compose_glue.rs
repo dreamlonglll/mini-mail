@@ -1,6 +1,32 @@
 use super::*;
 
 impl MailApp {
+    pub(super) fn original_html_for(&self, message: &MessageSummary) -> Option<String> {
+        self.store
+            .body(message.id)
+            .ok()
+            .flatten()
+            .and_then(|b| b.html)
+            .filter(|h| !h.trim().is_empty())
+    }
+
+    pub(super) fn open_reply(&mut self, ui: &mut Ui<'_>, message: &MessageSummary, all: bool) {
+        let full = self.plain_text_for(message);
+        let orig_html = self.original_html_for(message);
+        let (self_email, sig) = self.account_email_and_signature(message.account_id);
+        let draft = reply_draft(message, &full, orig_html.as_deref(), &self_email, &sig, all);
+        self.open_compose(ui, draft);
+    }
+
+    pub(super) fn open_forward(&mut self, ui: &mut Ui<'_>, message: &MessageSummary) {
+        let full = self.plain_text_for(message);
+        let orig_html = self.original_html_for(message);
+        let (_, sig) = self.account_email_and_signature(message.account_id);
+        let attachments = self.forwardable_attachments(message.id);
+        let draft = forward_draft(message, &full, orig_html.as_deref(), &sig, attachments);
+        self.open_compose(ui, draft);
+    }
+
     pub(super) fn plain_text_for(&self, message: &MessageSummary) -> String {
         if self.selected == Some(message.id) {
             return self.current_plain_text(message);
@@ -329,6 +355,7 @@ pub(super) fn forward_subject(subject: &str) -> String {
 pub(super) fn reply_draft(
     message: &MessageSummary,
     full_text: &str,
+    original_html: Option<&str>,
     self_email: &str,
     signature: &str,
     all: bool,
@@ -363,7 +390,9 @@ pub(super) fn reply_draft(
         .as_ref()
         .map(ToString::to_string)
         .unwrap_or_default();
+    let quote_header = format!("在 {}，{} 写道：", format::full_date(message.date), from);
     let quoted: String = full_text.lines().map(|l| format!("> {l}\n")).collect();
+    let quoted_plain = format!("{quote_header}\n{quoted}");
     let sig_part = if signature.trim().is_empty() {
         String::new()
     } else {
@@ -371,6 +400,9 @@ pub(super) fn reply_draft(
     };
     let references =
         build_references_chain(message.references.as_deref(), message.message_id.as_deref());
+    let cleaned_html = original_html
+        .map(mail_core::smtp::sanitize_quoted_html)
+        .filter(|h| !h.trim().is_empty());
 
     let mut state = ComposeState::default();
     state.account_id = Some(message.account_id);
@@ -378,11 +410,15 @@ pub(super) fn reply_draft(
     state.cc.set_raw(&cc_list.join(", "));
     state.show_cc_bcc = !cc_list.is_empty();
     state.subject = reply_subject(&message.subject);
-    state.body = format!(
-        "{sig_part}\n\n在 {}，{} 写道：\n{quoted}",
-        format::full_date(message.date),
-        from,
-    );
+    if let Some(html) = cleaned_html {
+        state.body = sig_part;
+        state.quoted_html = Some(html);
+        state.quote_header = quote_header;
+        state.quoted_plain = quoted_plain;
+        state.preserve_html_quote = true;
+    } else {
+        state.body = format!("{sig_part}\n\n{quoted_plain}");
+    }
     state.in_reply_to = message.message_id.clone();
     state.references = references;
     state.reply_to_message = Some(message.id);
@@ -394,6 +430,7 @@ pub(super) fn reply_draft(
 pub(super) fn forward_draft(
     message: &MessageSummary,
     text: &str,
+    original_html: Option<&str>,
     signature: &str,
     attachments: Vec<OutgoingAttachment>,
 ) -> ComposeState {
@@ -402,20 +439,33 @@ pub(super) fn forward_draft(
         .as_ref()
         .map(ToString::to_string)
         .unwrap_or_default();
+    let quote_header = format!(
+        "---------- 转发的邮件 ----------\n发件人：{from}\n日期：{}\n主题：{}",
+        format::full_date(message.date),
+        message.subject
+    );
     let quoted: String = text.lines().map(|l| format!("> {l}\n")).collect();
+    let quoted_plain = format!("{quote_header}\n\n{quoted}");
     let sig_part = if signature.trim().is_empty() {
         String::new()
     } else {
         format!("\n\n{}", signature.trim())
     };
+    let cleaned_html = original_html
+        .map(mail_core::smtp::sanitize_quoted_html)
+        .filter(|h| !h.trim().is_empty());
     let mut state = ComposeState::default();
     state.account_id = Some(message.account_id);
     state.subject = forward_subject(&message.subject);
-    state.body = format!(
-        "{sig_part}\n\n---------- 转发的邮件 ----------\n发件人：{from}\n日期：{}\n主题：{}\n\n{quoted}",
-        format::full_date(message.date),
-        message.subject
-    );
+    if let Some(html) = cleaned_html {
+        state.body = sig_part;
+        state.quoted_html = Some(html);
+        state.quote_header = quote_header;
+        state.quoted_plain = quoted_plain;
+        state.preserve_html_quote = true;
+    } else {
+        state.body = format!("{sig_part}\n\n{quoted_plain}");
+    }
     state.attachments = attachments;
     state.mark_clean();
     state

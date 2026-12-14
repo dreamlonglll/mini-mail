@@ -1698,6 +1698,90 @@ impl Store {
         Ok(())
     }
 
+    /// 将指定文件夹内全部未读邮件标为已读（纯本地，不入队远端）。返回变更封数。
+    pub fn mark_folder_all_seen(&mut self, folder_id: FolderId) -> Result<usize> {
+        let (count, _) = self.mark_folder_all_seen_inner(folder_id, false)?;
+        Ok(count)
+    }
+
+    /// 将指定文件夹内全部未读邮件标为已读，并在同一事务中为需要回写的邮件入队 `pending_ops`。
+    /// 返回 `(本地已标封数, 是否有入队远端操作)`。
+    pub fn queue_mark_folder_all_seen(&mut self, folder_id: FolderId) -> Result<(usize, bool)> {
+        self.mark_folder_all_seen_inner(folder_id, true)
+    }
+
+    fn mark_folder_all_seen_inner(
+        &mut self,
+        folder_id: FolderId,
+        enqueue_remote: bool,
+    ) -> Result<(usize, bool)> {
+        let tx = self.write_tx()?;
+        struct UnseenRow {
+            id: MessageId,
+            account_id: AccountId,
+            uid: u32,
+            uidvalidity: Option<u32>,
+        }
+        let rows: Vec<UnseenRow> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, account_id, uid, uidvalidity
+                   FROM messages
+                  WHERE folder_id = ?1 AND seen = 0",
+            )?;
+            stmt.query_map([folder_id], |r| {
+                Ok(UnseenRow {
+                    id: r.get(0)?,
+                    account_id: r.get(1)?,
+                    uid: r.get(2)?,
+                    uidvalidity: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if rows.is_empty() {
+            return Ok((0, false));
+        }
+        tx.execute(
+            "UPDATE messages SET seen = 1 WHERE folder_id = ?1 AND seen = 0",
+            [folder_id],
+        )?;
+        let mut queued_any = false;
+        if enqueue_remote {
+            for row in &rows {
+                if row.uidvalidity.is_some() {
+                    enqueue_flag_op_tx(
+                        &tx,
+                        row.account_id,
+                        row.id,
+                        "set_seen",
+                        folder_id,
+                        row.uid,
+                        row.uidvalidity,
+                        true,
+                        false,
+                    )?;
+                    queued_any = true;
+                } else if has_pending_origin_tx(&tx, row.id)? {
+                    enqueue_flag_op_tx(
+                        &tx,
+                        row.account_id,
+                        row.id,
+                        "set_seen",
+                        folder_id,
+                        0,
+                        None,
+                        true,
+                        false,
+                    )?;
+                    queued_any = true;
+                }
+            }
+        }
+        recount_folder_tx(&tx, folder_id)?;
+        tx.commit()?;
+        Ok((rows.len(), queued_any))
+    }
+
     /// 修改已读状态并在同一事务内持久化回写任务（返回是否入队远端操作）。
     pub fn queue_set_seen(&mut self, id: MessageId, seen: bool) -> Result<bool> {
         self.set_seen_inner(id, seen, true)
@@ -2775,7 +2859,7 @@ impl Store {
             .collect();
         let body = MessageBody {
             text: Some(draft.body.clone()),
-            html: None,
+            html: draft.body_html.clone(),
             attachments: attachments_meta,
         };
         let preview = build_preview(&body);
@@ -2867,12 +2951,12 @@ impl Store {
 
         tx.execute(
             "INSERT INTO message_bodies (message_id, text, html, attachments_json)
-             VALUES (?1, ?2, NULL, ?3)
+             VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(message_id) DO UPDATE SET
                 text = excluded.text,
-                html = NULL,
+                html = excluded.html,
                 attachments_json = excluded.attachments_json",
-            params![msg_id, draft.body, attachments_json],
+            params![msg_id, draft.body, draft.body_html, attachments_json],
         )?;
 
         tx.execute(
@@ -3011,6 +3095,7 @@ impl Store {
             bcc,
             subject: msg.subject,
             body: body.text.unwrap_or_default(),
+            body_html: body.html,
             in_reply_to,
             references,
             reply_to_message,
@@ -3059,7 +3144,7 @@ impl Store {
             .collect();
         let body = MessageBody {
             text: Some(outgoing.body_text.clone()),
-            html: None,
+            html: outgoing.body_html.clone(),
             attachments: attachments_meta,
         };
         let preview = build_preview(&body);
@@ -3121,6 +3206,145 @@ impl Store {
         recount_folder_tx(&tx, sent_folder)?;
         tx.commit()?;
         Ok(id)
+    }
+
+    /// 本地创建一个新文件夹（演示模式即时生效，真实模式由调用方同步发起 IMAP `CREATE`）。
+    pub fn create_folder(
+        &mut self,
+        account_id: AccountId,
+        path: &str,
+        delimiter: Option<char>,
+        role: FolderRole,
+    ) -> Result<Folder> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Err(anyhow!("文件夹名称不能为空"));
+        }
+        let exists: Option<FolderId> = self
+            .conn
+            .query_row(
+                "SELECT id FROM folders WHERE account_id = ?1 AND path = ?2",
+                params![account_id, trimmed],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_some() {
+            return Err(anyhow!("文件夹「{trimmed}」已存在"));
+        }
+        let folder = Folder {
+            id: 0,
+            account_id,
+            path: trimmed.to_owned(),
+            delimiter: delimiter.or(Some('/')),
+            role,
+            selectable: true,
+            unread: 0,
+            total: 0,
+        };
+        let (id, _) = self.upsert_folder(&folder, None, None)?;
+        self.folder(id)?
+            .ok_or_else(|| anyhow!("创建文件夹后读取失败"))
+    }
+
+    /// 本地重命名自定义文件夹，并级联更新其所有子文件夹的路径前缀。
+    pub fn rename_folder(&mut self, folder_id: FolderId, new_path: &str) -> Result<Folder> {
+        let trimmed = new_path.trim();
+        if trimmed.is_empty() {
+            return Err(anyhow!("新文件夹名称不能为空"));
+        }
+        let tx = self.write_tx()?;
+        let row: Option<(AccountId, String, Option<String>, String)> = tx
+            .query_row(
+                "SELECT account_id, path, delimiter, role FROM folders WHERE id = ?1",
+                [folder_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((account_id, old_path, delim, role_str)) = row else {
+            return Err(anyhow!("文件夹不存在"));
+        };
+        let role = str_to_role(&role_str);
+        if matches!(
+            role,
+            FolderRole::Inbox
+                | FolderRole::Sent
+                | FolderRole::Drafts
+                | FolderRole::Trash
+                | FolderRole::Junk
+        ) {
+            return Err(anyhow!("系统文件夹不可重命名"));
+        }
+        if old_path == trimmed {
+            tx.commit()?;
+            return self
+                .folder(folder_id)?
+                .ok_or_else(|| anyhow!("文件夹不存在"));
+        }
+        let conflict: Option<FolderId> = tx
+            .query_row(
+                "SELECT id FROM folders WHERE account_id = ?1 AND path = ?2 AND id != ?3",
+                params![account_id, trimmed, folder_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if conflict.is_some() {
+            return Err(anyhow!("目标文件夹名称「{trimmed}」已存在"));
+        }
+        tx.execute(
+            "UPDATE folders SET path = ?1 WHERE id = ?2",
+            params![trimmed, folder_id],
+        )?;
+        let sep = delim.as_deref().unwrap_or("/");
+        let prefix = format!("{old_path}{sep}");
+        let children: Vec<(FolderId, String)> = {
+            let mut stmt =
+                tx.prepare("SELECT id, path FROM folders WHERE account_id = ?1 AND id != ?2")?;
+            stmt.query_map(params![account_id, folder_id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for (cid, cpath) in children {
+            if let Some(rest) = cpath.strip_prefix(&prefix) {
+                let updated = format!("{trimmed}{sep}{rest}");
+                tx.execute(
+                    "UPDATE folders SET path = ?1 WHERE id = ?2",
+                    params![updated, cid],
+                )?;
+            }
+        }
+        tx.commit()?;
+        self.folder(folder_id)?
+            .ok_or_else(|| anyhow!("重命名文件夹后读取失败"))
+    }
+
+    /// 本地删除自定义文件夹（系统默认文件夹禁止删除），返回被删文件夹路径供同步引擎执行 IMAP `DELETE`。
+    pub fn delete_folder(&mut self, folder_id: FolderId) -> Result<String> {
+        let tx = self.write_tx()?;
+        let row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT path, role FROM folders WHERE id = ?1",
+                [folder_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((path, role_str)) = row else {
+            return Err(anyhow!("文件夹不存在"));
+        };
+        let role = str_to_role(&role_str);
+        if matches!(
+            role,
+            FolderRole::Inbox
+                | FolderRole::Sent
+                | FolderRole::Drafts
+                | FolderRole::Trash
+                | FolderRole::Junk
+        ) {
+            return Err(anyhow!("系统文件夹不可删除"));
+        }
+        tx.execute("DELETE FROM folders WHERE id = ?1", [folder_id])?;
+        tx.commit()?;
+        Ok(path)
     }
 
     fn ensure_role_folder(
@@ -4339,6 +4563,7 @@ mod tests {
             bcc: "secret@example.com".into(),
             subject: "草稿主题".into(),
             body: "这是一封未完成的草稿正文。".into(),
+            body_html: None,
             in_reply_to: Some("orig-42@example.com".into()),
             references: Some("<orig-42@example.com>".into()),
             reply_to_message: None,
@@ -4377,6 +4602,7 @@ mod tests {
             bcc: vec![],
             subject: "已发出主题".into(),
             body_text: "已发出正文".into(),
+            body_html: None,
             in_reply_to: None,
             references: None,
             attachments: vec![crate::smtp::OutgoingAttachment {
@@ -5184,5 +5410,64 @@ mod tests {
         store.move_message(m3, archive).unwrap();
         assert_eq!(store.cleanup_orphaned_placeholders(archive).unwrap(), 1);
         assert!(store.message(m3).unwrap().is_none());
+    }
+
+    #[test]
+    fn folder_management_mark_all_seen_and_html_draft_roundtrip() {
+        let mut store = Store::open_in_memory().unwrap();
+        let acc = store.add_account(&sample_account("mgr@ex.com")).unwrap();
+        let inbox = store
+            .folders_of(acc.id)
+            .unwrap()
+            .into_iter()
+            .find(|f| f.role == FolderRole::Inbox)
+            .unwrap()
+            .id;
+
+        // 1. 全部标为已读并入队 pending_ops。
+        let _m1 = store
+            .upsert_message(&sample_message(acc.id, inbox, 1), Some(99))
+            .unwrap();
+        let _m2 = store
+            .upsert_message(&sample_message(acc.id, inbox, 2), Some(99))
+            .unwrap();
+        assert_eq!(store.inbox_unread().unwrap(), 2);
+        let (marked, queued) = store.queue_mark_folder_all_seen(inbox).unwrap();
+        assert_eq!(marked, 2);
+        assert!(queued);
+        assert_eq!(store.inbox_unread().unwrap(), 0);
+        assert_eq!(store.list_pending_ops(acc.id).unwrap().len(), 2);
+
+        // 2. 自定义文件夹创建、重命名（含子文件夹级联）、删除，以及系统文件夹保护。
+        let work = store
+            .create_folder(acc.id, "工作", Some('/'), FolderRole::Other)
+            .unwrap();
+        let sub = store
+            .create_folder(acc.id, "工作/项目A", Some('/'), FolderRole::Other)
+            .unwrap();
+        let renamed = store.rename_folder(work.id, "研发").unwrap();
+        assert_eq!(renamed.path, "研发");
+        assert_eq!(store.folder(sub.id).unwrap().unwrap().path, "研发/项目A");
+        assert!(store.rename_folder(inbox, "NewInbox").is_err());
+        assert!(store.delete_folder(inbox).is_err());
+        assert_eq!(store.delete_folder(sub.id).unwrap(), "研发/项目A");
+        assert!(store.folder(sub.id).unwrap().is_none());
+
+        // 3. 草稿与已发送邮件的 HTML 正文持久化和回读。
+        let draft_id = store
+            .save_draft(&SavedDraft {
+                account_id: acc.id,
+                to: "bob@ex.com".into(),
+                subject: "Re: 测试".into(),
+                body: "收到".into(),
+                body_html: Some("<p>收到</p><blockquote>原内容</blockquote>".into()),
+                ..SavedDraft::default()
+            })
+            .unwrap();
+        let loaded = store.load_draft(draft_id).unwrap().unwrap();
+        assert_eq!(
+            loaded.body_html.as_deref(),
+            Some("<p>收到</p><blockquote>原内容</blockquote>")
+        );
     }
 }

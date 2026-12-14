@@ -121,6 +121,10 @@ impl MailApp {
         let mut toggle_account: Option<AccountId> = None;
         let mut toggle_folder: Option<FolderId> = None;
         let mut reauth_account: Option<Account> = None;
+        let mut create_folder_for: Option<(AccountId, Option<String>, char)> = None;
+        let mut create_archive_for: Option<(AccountId, char)> = None;
+        let mut folder_ctx_action: Option<FolderContextAction> = None;
+        let mut dropped_move: Option<(Vec<MessageId>, FolderId)> = None;
         let mut reset_vault = false;
         let mut open_wizard = false;
         let mut open_update: Option<ReleaseInfo> = None;
@@ -195,6 +199,11 @@ impl MailApp {
                             .filter(|f| !matches!(f.role, FolderRole::Junk | FolderRole::Trash))
                             .map(|f| f.unread)
                             .sum();
+                        let account_has_archive = acc_folders
+                            .iter()
+                            .any(|f| f.role == FolderRole::Archive && f.selectable);
+                        let account_delimiter =
+                            acc_folders.iter().find_map(|f| f.delimiter).unwrap_or('/');
                         let is_collapsed = self.collapsed_accounts.contains(&account.id);
                         let tree_rows = if is_collapsed {
                             Vec::new()
@@ -208,12 +217,19 @@ impl MailApp {
                                 (!self.demo_mode).then_some(sync_state.as_ref()).flatten(),
                                 account_unread,
                                 is_collapsed,
+                                !account_has_archive,
                             );
                             match action {
                                 Some(AccountMenu::ToggleCollapse) => {
                                     toggle_account = Some(account.id);
                                 }
                                 Some(AccountMenu::Sync) => sync_account = Some(account.id),
+                                Some(AccountMenu::CreateFolder) => {
+                                    create_folder_for = Some((account.id, None, account_delimiter));
+                                }
+                                Some(AccountMenu::CreateArchive) => {
+                                    create_archive_for = Some((account.id, account_delimiter));
+                                }
                                 Some(AccountMenu::EditNote) => {
                                     edit_note_account = Some(account.clone());
                                 }
@@ -310,14 +326,21 @@ impl MailApp {
                                         .has_children
                                         .then(|| self.collapsed_folders.contains(&f.id));
                                     ui.key(f.id, |ui| {
-                                        if folder_tree_row(
+                                        let ev = folder_tree_row(
                                             ui,
                                             node,
                                             &mut folder,
                                             chevron,
                                             subdued_badge_theme,
-                                        ) {
+                                        );
+                                        if ev.toggled {
                                             toggle_folder = Some(f.id);
+                                        }
+                                        if let Some((dragged, dest_id)) = ev.dropped {
+                                            dropped_move = Some((dragged.ids, dest_id));
+                                        }
+                                        if let Some(ctx) = ev.context {
+                                            folder_ctx_action = Some(ctx);
                                         }
                                     });
                                 }
@@ -376,6 +399,72 @@ impl MailApp {
         }
         if Some(folder) != self.folder && folder != 0 {
             self.select_folder(folder);
+        }
+        if let Some((ids, dest_id)) = dropped_move {
+            self.batch_move_to(ui, &ids, dest_id);
+        }
+        if let Some((acc_id, parent_path, delimiter)) = create_folder_for {
+            self.pending_create_folder = Some(CreateFolderState {
+                account_id: acc_id,
+                parent_path,
+                delimiter,
+                name: String::new(),
+                focus_requested: false,
+            });
+            ui.open_dialog(CREATE_FOLDER_DIALOG);
+        }
+        if let Some((acc_id, delimiter)) = create_archive_for
+            && let Err(err) = self.create_folder_action(
+                ui,
+                acc_id,
+                "Archive".into(),
+                delimiter,
+                FolderRole::Archive,
+            )
+        {
+            ui.toast(format!("创建归档文件夹失败：{err}")).danger();
+        }
+        if let Some(ctx) = folder_ctx_action {
+            match ctx {
+                FolderContextAction::MarkAllSeen(fid) => {
+                    self.mark_folder_all_seen_with_feedback(ui, fid);
+                }
+                FolderContextAction::CreateSubfolder(parent) => {
+                    self.pending_create_folder = Some(CreateFolderState {
+                        account_id: parent.account_id,
+                        parent_path: Some(parent.path.clone()),
+                        delimiter: parent.delimiter.unwrap_or('/'),
+                        name: String::new(),
+                        focus_requested: false,
+                    });
+                    ui.open_dialog(CREATE_FOLDER_DIALOG);
+                }
+                FolderContextAction::Rename(f) => {
+                    let delim = f.delimiter.unwrap_or('/');
+                    let (prefix, leaf) = match f.path.rsplit_once(delim) {
+                        Some((p, l)) => (Some(format!("{p}{delim}")), l.to_owned()),
+                        None => (None, f.path.clone()),
+                    };
+                    self.pending_rename_folder = Some(RenameFolderState {
+                        folder_id: f.id,
+                        account_id: f.account_id,
+                        old_path: f.path,
+                        parent_prefix: prefix,
+                        new_leaf_name: leaf,
+                        focus_requested: false,
+                    });
+                    ui.open_dialog(RENAME_FOLDER_DIALOG);
+                }
+                FolderContextAction::Delete(f) => {
+                    self.pending_delete_folder = Some(DeleteFolderState {
+                        folder_id: f.id,
+                        account_id: f.account_id,
+                        display_name: f.display_name().to_owned(),
+                        path: f.path,
+                    });
+                    ui.open_dialog(DELETE_FOLDER_DIALOG);
+                }
+            }
         }
         if let Some(id) = sync_account {
             if self.demo_mode {
@@ -653,6 +742,241 @@ impl MailApp {
         }
     }
 
+    pub(super) fn batch_permanent_delete_dialog(&mut self, ui: &mut Ui<'_>) {
+        let Some(ids) = self.pending_batch_permanent_delete.clone() else {
+            return;
+        };
+        let count = ids.len();
+        let confirmed = ui
+            .alert_dialog(
+                BATCH_PERMANENT_DELETE_DIALOG,
+                format!("永久删除选中的 {count} 封邮件？"),
+            )
+            .description("这些邮件将从本地与服务器彻底删除，无法撤销。")
+            .cancel("取消")
+            .confirm("永久删除")
+            .danger()
+            .confirmed();
+        if confirmed {
+            self.pending_batch_permanent_delete = None;
+            self.batch_delete_now(ui, &ids, true);
+        } else if ui.dialog_dismissed(BATCH_PERMANENT_DELETE_DIALOG) {
+            self.pending_batch_permanent_delete = None;
+        }
+    }
+
+    pub(super) fn create_folder_dialog(&mut self, ui: &mut Ui<'_>) {
+        let Some(mut state) = self.pending_create_folder.take() else {
+            return;
+        };
+        let mut submit = false;
+        let mut cancel = false;
+        let reduced = self.reduced_motion;
+        let title = if state.parent_path.is_some() {
+            "新建子文件夹"
+        } else {
+            "新建文件夹"
+        };
+
+        ui.dialog(CREATE_FOLDER_DIALOG).title(title).children(|ui| {
+            let t = ui.theme();
+            ui.column().w(380).gap(12).children(|ui| {
+                if let Some(parent) = &state.parent_path {
+                    ui.row()
+                        .w_fill()
+                        .px(10)
+                        .py(6)
+                        .gap(6)
+                        .items_center()
+                        .bg(t.muted)
+                        .rounded_md()
+                        .children(|ui| {
+                            ui.icon(IconName::Folder).text_color(t.accent);
+                            ui.text(format!("上级文件夹：{parent}"))
+                                .text_sm()
+                                .muted()
+                                .truncate();
+                        });
+                }
+                ui.field("文件夹名称").children(|ui| {
+                    let resp = ui
+                        .text_input(&mut state.name)
+                        .placeholder("例如：项目通知、发票归档")
+                        .w_fill()
+                        .response();
+                    if !state.focus_requested {
+                        state.focus_requested = true;
+                        ui.focus(&resp);
+                    }
+                    if resp.submitted() {
+                        submit = true;
+                    }
+                });
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.spacer();
+                    if motion::animated_action(ui, "create-folder-cancel", false, reduced, |ui| {
+                        ui.button("取消").ghost().response()
+                    })
+                    .clicked()
+                    {
+                        cancel = true;
+                    }
+                    if motion::animated_action(ui, "create-folder-confirm", false, reduced, |ui| {
+                        ui.button("创建")
+                            .icon(IconName::FolderPlus)
+                            .primary()
+                            .disabled(state.name.trim().is_empty())
+                            .response()
+                    })
+                    .clicked()
+                    {
+                        submit = true;
+                    }
+                });
+            });
+        });
+
+        if submit {
+            let leaf = state.name.trim();
+            if !leaf.is_empty() {
+                let full_path = match &state.parent_path {
+                    Some(parent) => format!("{parent}{}{leaf}", state.delimiter),
+                    None => leaf.to_owned(),
+                };
+                match self.create_folder_action(
+                    ui,
+                    state.account_id,
+                    full_path,
+                    state.delimiter,
+                    FolderRole::Other,
+                ) {
+                    Ok(()) => {
+                        ui.close_dialog(CREATE_FOLDER_DIALOG);
+                        return;
+                    }
+                    Err(err) => {
+                        ui.toast(format!("创建文件夹失败：{err}")).danger();
+                    }
+                }
+            }
+        }
+        if cancel {
+            ui.close_dialog(CREATE_FOLDER_DIALOG);
+        } else if !ui.dialog_dismissed(CREATE_FOLDER_DIALOG) {
+            self.pending_create_folder = Some(state);
+        }
+    }
+
+    pub(super) fn rename_folder_dialog(&mut self, ui: &mut Ui<'_>) {
+        let Some(mut state) = self.pending_rename_folder.take() else {
+            return;
+        };
+        let mut submit = false;
+        let mut cancel = false;
+        let reduced = self.reduced_motion;
+
+        ui.dialog(RENAME_FOLDER_DIALOG)
+            .title("重命名文件夹")
+            .children(|ui| {
+                ui.column().w(380).gap(12).children(|ui| {
+                    ui.field("新名称").children(|ui| {
+                        let resp = ui
+                            .text_input(&mut state.new_leaf_name)
+                            .placeholder("输入新的文件夹名称")
+                            .w_fill()
+                            .response();
+                        if !state.focus_requested {
+                            state.focus_requested = true;
+                            ui.focus(&resp);
+                        }
+                        if resp.submitted() {
+                            submit = true;
+                        }
+                    });
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.spacer();
+                        if motion::animated_action(
+                            ui,
+                            "rename-folder-cancel",
+                            false,
+                            reduced,
+                            |ui| ui.button("取消").ghost().response(),
+                        )
+                        .clicked()
+                        {
+                            cancel = true;
+                        }
+                        if motion::animated_action(ui, "rename-folder-save", false, reduced, |ui| {
+                            ui.button("保存")
+                                .icon(IconName::Check)
+                                .primary()
+                                .disabled(state.new_leaf_name.trim().is_empty())
+                                .response()
+                        })
+                        .clicked()
+                        {
+                            submit = true;
+                        }
+                    });
+                });
+            });
+
+        if submit {
+            let leaf = state.new_leaf_name.trim();
+            if !leaf.is_empty() {
+                let next_path = match &state.parent_prefix {
+                    Some(prefix) => format!("{prefix}{leaf}"),
+                    None => leaf.to_owned(),
+                };
+                match self.rename_folder_action(
+                    ui,
+                    state.folder_id,
+                    state.account_id,
+                    &state.old_path,
+                    &next_path,
+                ) {
+                    Ok(()) => {
+                        ui.close_dialog(RENAME_FOLDER_DIALOG);
+                        return;
+                    }
+                    Err(err) => {
+                        ui.toast(format!("重命名文件夹失败：{err}")).danger();
+                    }
+                }
+            }
+        }
+        if cancel {
+            ui.close_dialog(RENAME_FOLDER_DIALOG);
+        } else if !ui.dialog_dismissed(RENAME_FOLDER_DIALOG) {
+            self.pending_rename_folder = Some(state);
+        }
+    }
+
+    pub(super) fn delete_folder_dialog(&mut self, ui: &mut Ui<'_>) {
+        let Some(state) = self.pending_delete_folder.clone() else {
+            return;
+        };
+        let confirmed = ui
+            .alert_dialog(
+                DELETE_FOLDER_DIALOG,
+                format!("删除文件夹「{}」？", state.display_name),
+            )
+            .description(format!(
+                "路径「{}」及其在本地缓存的邮件记录将被移除，并同步在邮件服务器上删除该文件夹，操作不可撤销。",
+                state.path
+            ))
+            .cancel("取消")
+            .confirm("删除文件夹")
+            .danger()
+            .confirmed();
+        if confirmed {
+            self.pending_delete_folder = None;
+            self.delete_folder_action(ui, state.folder_id, state.account_id);
+        } else if ui.dialog_dismissed(DELETE_FOLDER_DIALOG) {
+            self.pending_delete_folder = None;
+        }
+    }
+
     pub(super) fn any_main_dialog_open(&self, ui: &Ui<'_>) -> bool {
         ui.is_dialog_open(crate::settings::DIALOG_KEY)
             || ui.is_dialog_open(crate::wizard::DIALOG_KEY)
@@ -660,6 +984,10 @@ impl MailApp {
             || ui.is_dialog_open(EDIT_ACCOUNT_NOTE_DIALOG)
             || ui.is_dialog_open(DELETE_ACCOUNT_DIALOG)
             || ui.is_dialog_open(PERMANENT_DELETE_DIALOG)
+            || ui.is_dialog_open(BATCH_PERMANENT_DELETE_DIALOG)
+            || ui.is_dialog_open(CREATE_FOLDER_DIALOG)
+            || ui.is_dialog_open(RENAME_FOLDER_DIALOG)
+            || ui.is_dialog_open(DELETE_FOLDER_DIALOG)
             || ui.is_dialog_open(RESET_VAULT_DIALOG)
             || ui.is_dialog_open(REBUILD_STORAGE_DIALOG)
             || ui.is_dialog_open(DISCARD_DRAFT_DIALOG)
@@ -753,21 +1081,36 @@ pub(super) fn visible_folder_tree<'a>(
     walk.out
 }
 
+/// 文件夹右键菜单动作。
+pub(super) enum FolderContextAction {
+    MarkAllSeen(FolderId),
+    CreateSubfolder(Folder),
+    Rename(Folder),
+    Delete(Folder),
+}
+
+/// 侧栏文件夹行一帧内的交互结果。
+#[derive(Default)]
+pub(super) struct FolderRowEvents {
+    pub(super) toggled: bool,
+    pub(super) dropped: Option<(DraggedMessages, FolderId)>,
+    pub(super) context: Option<FolderContextAction>,
+}
+
 /// 侧栏文件夹树的一行：祖先竖线 + 接到父文件夹的拐角 + 文件夹项；展开的父文件夹从图标下方伸出竖线。
-/// 返回是否点了折叠箭头。
 pub(super) fn folder_tree_row(
     ui: &mut Ui<'_>,
     node: &FolderTreeRow<'_>,
     current: &mut FolderId,
     chevron: Option<bool>,
     subdued: cpui::Theme,
-) -> bool {
+) -> FolderRowEvents {
     let t = ui.theme();
     let line = t.border;
     // 竖线落在文件夹图标正中的下方（取整到像素，避免半像素发虚）。
     let icon = t.font_size + 2.0;
     let line_x = (SIDEBAR_ITEM_PAD + icon / 2.0 - 0.5).round();
-    let mut toggled = false;
+    let mut events = FolderRowEvents::default();
     ui.row().w_fill().pl(FOLDER_ROW_PL).children(|ui| {
         for &through in &node.rails {
             ui.row().w(TREE_INDENT).self_stretch().children(|ui| {
@@ -792,7 +1135,7 @@ pub(super) fn folder_tree_row(
         }
         ui.stack().w_fill().children(|ui| {
             ui.column().w_fill().pb(1).children(|ui| {
-                toggled = folder_item(ui, node.folder, current, chevron, subdued);
+                events = folder_item(ui, node.folder, current, chevron, subdued);
             });
             if chevron == Some(false) {
                 // 展开的父文件夹：从图标下方一路画到行底，接上第一个子项的连线。
@@ -805,83 +1148,144 @@ pub(super) fn folder_tree_row(
             }
         });
     });
-    toggled
+    events
 }
 
-/// 文件夹项：图标 + 名称 + 未读数。`chevron` 为 `Some(已折叠)` 时名称右边紧跟折叠箭头。
-/// 返回是否点了折叠箭头。
+/// 文件夹项：图标 + 名称 + 未读数 + 拖拽投放目标 + 右键管理菜单。
 pub(super) fn folder_item(
     ui: &mut Ui<'_>,
     f: &Folder,
     current: &mut FolderId,
     chevron: Option<bool>,
     subdued: cpui::Theme,
-) -> bool {
+) -> FolderRowEvents {
     let name = f.display_name();
     // 收件箱未读用高辨识度的强调色徽标；垃圾邮件 / 已删除的未读弱化对比度，不与收件箱争抢注意力。
     let pill = f.role == FolderRole::Inbox && f.unread > 0;
     let dim = matches!(f.role, FolderRole::Junk | FolderRole::Trash) && f.unread > 0;
     let theme = if dim { subdued } else { ui.theme() };
-    let mut toggled = false;
-    ui.with_theme(theme, |ui| {
-        let Some(collapsed) = chevron else {
-            if pill {
-                ui.stack().w_fill().items_center().children(|ui| {
-                    ui.sidebar_item(current, f.id, name).icon(folder_icon(f));
-                    ui.row()
-                        .justify_self_end()
-                        .pr(8)
-                        .children(|ui| unread_pill(ui, f.unread));
-                });
-            } else {
-                ui.sidebar_item(current, f.id, name)
-                    .icon(folder_icon(f))
-                    .when(f.unread > 0, |item| item.badge(f.unread));
-            }
-            return;
-        };
-        // 有子文件夹：sidebar_item 只画图标与选中底色（无障碍名称照旧），名称、折叠箭头、
-        // 未读数叠在上层一行，箭头紧跟名称；名称过长时先截断名称，箭头始终可见。
-        let t = ui.theme();
-        let text_x = SIDEBAR_ITEM_PAD * 2.0 + t.font_size + 2.0;
-        ui.stack().w_fill().items_center().children(|ui| {
-            ui.sidebar_item(current, f.id, "")
-                .icon(folder_icon(f))
-                .aria_label(name);
-            ui.row()
-                .w_fill()
-                .pl(text_x)
-                .pr(8)
-                .gap(2)
-                .items_center()
-                .children(|ui| {
-                    ui.text(name).text_color(t.foreground).truncate();
-                    let (icon, tip) = if collapsed {
-                        (IconName::ChevronRight, "展开子文件夹")
-                    } else {
-                        (IconName::ChevronDown, "收起子文件夹")
-                    };
-                    let mut tiny = t;
-                    tiny.control_height_sm = TREE_CHEVRON_W;
-                    toggled = ui.with_theme(tiny, |ui| {
-                        ui.button(format!("{tip} {name}"))
-                            .icon(icon)
-                            .small()
-                            .ghost()
-                            .icon_only()
-                            .tooltip(tip)
-                            .clicked()
-                    });
-                    ui.spacer();
+    let mut events = FolderRowEvents::default();
+    let is_system = matches!(
+        f.role,
+        FolderRole::Inbox
+            | FolderRole::Sent
+            | FolderRole::Drafts
+            | FolderRole::Trash
+            | FolderRole::Junk
+    );
+    let was_drop_hovered = ui.local(("folder-drop-hov", f.id), || false);
+    let accent = ui.theme().accent;
+    let drop_ring_bg = accent.alpha(if ui.theme().is_dark() { 0.20 } else { 0.12 });
+
+    let (_, container_resp) = ui.with_theme(theme, |ui| {
+        ui.column()
+            .w_fill()
+            .rounded_md()
+            .when(was_drop_hovered && f.selectable, |c| {
+                c.bg(drop_ring_bg).border(1, accent)
+            })
+            .children_with_response(|ui| {
+                let Some(collapsed) = chevron else {
                     if pill {
-                        unread_pill(ui, f.unread);
-                    } else if f.unread > 0 {
-                        ui.text(f.unread).text_sm().muted();
+                        ui.stack().w_fill().items_center().children(|ui| {
+                            ui.sidebar_item(current, f.id, name).icon(folder_icon(f));
+                            ui.row()
+                                .justify_self_end()
+                                .pr(8)
+                                .children(|ui| unread_pill(ui, f.unread));
+                        });
+                    } else {
+                        ui.sidebar_item(current, f.id, name)
+                            .icon(folder_icon(f))
+                            .when(f.unread > 0, |item| item.badge(f.unread));
                     }
+                    return;
+                };
+                // 有子文件夹：sidebar_item 只画图标与选中底色（无障碍名称照旧），名称、折叠箭头、
+                // 未读数叠在上层一行，箭头紧跟名称；名称过长时先截断名称，箭头始终可见。
+                let t = ui.theme();
+                let text_x = SIDEBAR_ITEM_PAD * 2.0 + t.font_size + 2.0;
+                ui.stack().w_fill().items_center().children(|ui| {
+                    ui.sidebar_item(current, f.id, "")
+                        .icon(folder_icon(f))
+                        .aria_label(name);
+                    ui.row()
+                        .w_fill()
+                        .pl(text_x)
+                        .pr(8)
+                        .gap(2)
+                        .items_center()
+                        .children(|ui| {
+                            ui.text(name).text_color(t.foreground).truncate();
+                            let (icon, tip) = if collapsed {
+                                (IconName::ChevronRight, "展开子文件夹")
+                            } else {
+                                (IconName::ChevronDown, "收起子文件夹")
+                            };
+                            let mut tiny = t;
+                            tiny.control_height_sm = TREE_CHEVRON_W;
+                            events.toggled = ui.with_theme(tiny, |ui| {
+                                ui.button(format!("{tip} {name}"))
+                                    .icon(icon)
+                                    .small()
+                                    .ghost()
+                                    .icon_only()
+                                    .tooltip(tip)
+                                    .clicked()
+                            });
+                            ui.spacer();
+                            if pill {
+                                unread_pill(ui, f.unread);
+                            } else if f.unread > 0 {
+                                ui.text(f.unread).text_sm().muted();
+                            }
+                        });
                 });
-        });
+            })
     });
-    toggled
+
+    // 支持把列表中的单封/多封邮件拖放到该文件夹。
+    let mut hovered_now = false;
+    if f.selectable {
+        let mut target = ui.drop_target::<DraggedMessages>(&container_resp);
+        hovered_now = target.hovered();
+        if let Some(dragged) = target.drop()
+            && dragged.account_id == f.account_id
+            && dragged.from_folder != f.id
+        {
+            events.dropped = Some((dragged, f.id));
+        }
+    }
+    ui.local_mut(("folder-drop-hov", f.id), || false, |v| *v = hovered_now);
+
+    ui.context_menu(&container_resp).children(|ui| {
+        if f.unread > 0 && ui.menu_item("全部标为已读").icon(IconName::Check).clicked() {
+            events.context = Some(FolderContextAction::MarkAllSeen(f.id));
+        }
+        if ui
+            .menu_item("新建子文件夹…")
+            .icon(IconName::FolderPlus)
+            .clicked()
+        {
+            events.context = Some(FolderContextAction::CreateSubfolder(f.clone()));
+        }
+        if !is_system {
+            ui.menu_separator();
+            if ui.menu_item("重命名…").icon(IconName::Edit).clicked() {
+                events.context = Some(FolderContextAction::Rename(f.clone()));
+            }
+            if ui
+                .menu_item("删除文件夹…")
+                .icon(IconName::Trash)
+                .danger()
+                .clicked()
+            {
+                events.context = Some(FolderContextAction::Delete(f.clone()));
+            }
+        }
+    });
+
+    events
 }
 
 /// 收件箱未读数的强调色圆角徽标。
@@ -942,6 +1346,8 @@ pub(super) fn account_status_dot(ui: &mut Ui<'_>, account_id: AccountId, state: 
 pub(super) enum AccountMenu {
     ToggleCollapse,
     Sync,
+    CreateFolder,
+    CreateArchive,
     EditNote,
     Reauth,
     Remove,
@@ -954,6 +1360,7 @@ pub(super) fn account_header(
     state: Option<&AccountSyncState>,
     unread: u32,
     collapsed: bool,
+    offer_create_archive: bool,
 ) -> Option<AccountMenu> {
     let mut action = None;
     let note = account.normalized_note();
@@ -1036,6 +1443,21 @@ pub(super) fn account_header(
             ui.dropdown_menu(&trigger).children(|ui| {
                 if ui.menu_item("立即收取").icon(IconName::Refresh).clicked() {
                     action = Some(AccountMenu::Sync);
+                }
+                if ui
+                    .menu_item("新建文件夹…")
+                    .icon(IconName::FolderPlus)
+                    .clicked()
+                {
+                    action = Some(AccountMenu::CreateFolder);
+                }
+                if offer_create_archive
+                    && ui
+                        .menu_item("创建「归档」文件夹")
+                        .icon(IconName::Archive)
+                        .clicked()
+                {
+                    action = Some(AccountMenu::CreateArchive);
                 }
                 if ui.menu_item("修改备注…").icon(IconName::Edit).clicked() {
                     action = Some(AccountMenu::EditNote);

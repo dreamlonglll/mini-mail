@@ -151,7 +151,7 @@ fn reply_draft_honors_reply_to_and_preserves_references_chain() {
         sender_auth_aligned: true,
         sender_auth_failed: false,
     };
-    let draft = reply_draft(&msg, "正文", "me@example.com", "", true);
+    let draft = reply_draft(&msg, "正文", None, "me@example.com", "", true);
     assert_eq!(draft.to.to_raw(), "support@example.com");
     assert_eq!(draft.cc.to_raw(), "peer@example.com, cc@example.com");
     assert_eq!(draft.in_reply_to.as_deref(), Some("leaf@example.com"));
@@ -1010,4 +1010,190 @@ fn sync_error_and_auth_failed_states_render_actionable_banners_and_empty_states(
         AccountSyncState::Error("离线：服务器连接超时".into()),
     );
     ctx.frame(&mut target, &mut app);
+}
+
+#[test]
+fn threaded_list_entries_group_by_subject_and_references_and_show_counts() {
+    use mail_core::model::Flags;
+    assert_eq!(
+        normalize_thread_subject("Re: 回复：Fwd: 方案评审"),
+        "方案评审"
+    );
+
+    let now = chrono::Utc::now().timestamp();
+    let make = |id: i64, subj: &str, mid: &str, irt: Option<&str>, date: i64| MessageSummary {
+        id,
+        account_id: 1,
+        folder_id: 1,
+        uid: id as u32,
+        message_id: Some(mid.into()),
+        subject: subj.into(),
+        from: None,
+        reply_to: vec![],
+        to: vec![],
+        cc: vec![],
+        date,
+        preview: String::new(),
+        flags: Flags::default(),
+        has_attachments: false,
+        size: 0,
+        in_reply_to: irt.map(str::to_owned),
+        references: None,
+        sender_auth_aligned: true,
+        sender_auth_failed: false,
+    };
+    let list = vec![
+        make(3, "回复：方案评审", "m3@ex", Some("m2@ex"), now - 60),
+        make(2, "Re: 方案评审", "m2@ex", Some("m1@ex"), now - 300),
+        make(4, "独立通知", "m4@ex", None, now - 500),
+        make(1, "方案评审", "m1@ex", None, now - 900),
+    ];
+    let (entries, counts) = build_list_entries_threaded(&list, ListFilter::All);
+    let msg_indices: Vec<usize> = entries
+        .iter()
+        .filter_map(|e| match *e {
+            ListRowItem::Message(i) => Some(i),
+            ListRowItem::Group(_) => None,
+        })
+        .collect();
+    assert_eq!(msg_indices, vec![0, 2], "同会话 3 封应折叠为最新代表 m3");
+    assert_eq!(counts.get(&3), Some(&3));
+    assert!(!counts.contains_key(&4));
+}
+
+#[test]
+fn multi_selection_batch_actions_and_thread_view_render_cleanly() {
+    let mut app = MailApp::new(None, false, true);
+    let ids = app.visible_message_ids();
+    assert!(ids.len() >= 3);
+
+    // 1. 多选与 Shift 范围连选。
+    app.selection_anchor = Some(ids[0]);
+    app.select_range_to(ids[2]);
+    assert!(app.selection_mode);
+    assert_eq!(app.selected_ids.len(), 3);
+
+    // 2. 开启会话视图与多选批量条后离屏渲染无异常。
+    app.settings.thread_view = true;
+    app.select_message(ids[0]);
+    let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).expect("创建离屏画布失败");
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+    ctx.frame(&mut target, &mut app);
+
+    // 3. 退出多选后状态清空。
+    app.clear_multi_selection();
+    assert!(!app.selection_mode);
+    assert!(app.selected_ids.is_empty());
+
+    // 4. 自定义文件夹创建 / 重命名 / 删除在本地库同步刷新。
+    let acc_id = app.accounts[0].id;
+    let created = app
+        .store
+        .create_folder(acc_id, "自定义测试夹", Some('/'), FolderRole::Other)
+        .unwrap();
+    app.refresh_folders_and_unread();
+    assert!(app.folders.iter().any(|f| f.id == created.id));
+    app.store.rename_folder(created.id, "自定义改名夹").unwrap();
+    app.refresh_folders_and_unread();
+    assert_eq!(app.folder_by_id(created.id).unwrap().path, "自定义改名夹");
+    app.store.delete_folder(created.id).unwrap();
+    app.refresh_folders_and_unread();
+    assert!(app.folder_by_id(created.id).is_none());
+}
+
+#[test]
+fn reply_and_forward_preserve_sanitized_html_and_allow_plain_fallback() {
+    use mail_core::model::{Address, Flags};
+    let msg = MessageSummary {
+        id: 88,
+        account_id: 1,
+        folder_id: 1,
+        uid: 88,
+        message_id: Some("orig88@ex.com".into()),
+        subject: "季度汇报".into(),
+        from: Some(Address::new("王芳", "wang@ex.com")),
+        reply_to: vec![],
+        to: vec![Address::new("我", "me@ex.com")],
+        cc: vec![],
+        date: 1_765_700_000,
+        preview: "表格正文".into(),
+        flags: Flags::default(),
+        has_attachments: false,
+        size: 256,
+        in_reply_to: None,
+        references: None,
+        sender_auth_aligned: true,
+        sender_auth_failed: false,
+    };
+    let raw_html = r#"<div><table><tr><td>Q4 营收</td></tr></table><script>evil()</script></div>"#;
+    let mut reply = reply_draft(&msg, "Q4 营收", Some(raw_html), "me@ex.com", "-- 我", false);
+    assert!(reply.preserve_html_quote);
+    assert!(
+        reply
+            .quoted_html
+            .as_deref()
+            .is_some_and(|h| h.contains("<table>") && !h.contains("<script"))
+    );
+    let saved = reply.to_saved_draft(1);
+    assert!(saved.body_html.is_some());
+    let restored = ComposeState::from_saved_draft(saved);
+    assert!(restored.preserve_html_quote);
+
+    reply.preserve_html_quote = false;
+    assert!(reply.to_saved_draft(1).body_html.is_none());
+
+    let fwd = forward_draft(&msg, "Q4 营收", Some(raw_html), "", vec![]);
+    assert!(fwd.preserve_html_quote);
+    assert!(fwd.quote_header.contains("转发的邮件"));
+}
+
+#[test]
+fn reader_find_in_body_highlights_steps_and_clears_selection() {
+    let mut app = MailApp::new(None, false, true);
+    let msg_id = app.list[0].id;
+    app.select_message(msg_id);
+
+    let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).expect("创建离屏画布失败");
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut app);
+    }
+    let sample_text = app.body.as_ref().expect("正文应已加载").plain_text();
+    let needle: String = sample_text
+        .split_whitespace()
+        .find(|w| w.chars().count() >= 2)
+        .unwrap_or("的")
+        .chars()
+        .take(2)
+        .collect();
+
+    app.body_find_open = true;
+    app.body_find_query = needle.clone();
+    app.refresh_body_find_matches();
+    assert!(
+        !app.body_find_matches.is_empty(),
+        "正文内查找应至少命中 1 处（needle={needle}）"
+    );
+    assert!(app.body.as_ref().unwrap().has_selection());
+    assert!(app.body_find_scroll_target.is_some());
+    ctx.frame(&mut target, &mut app);
+
+    if app.body_find_matches.len() > 1 {
+        app.step_body_find(1);
+        assert_eq!(app.body_find_index, 1);
+        app.step_body_find(-1);
+        assert_eq!(app.body_find_index, 0);
+    }
+
+    // 切到纯文本视图同样可渲染查找高亮。
+    app.prefer_plain_text = true;
+    app.refresh_body_find_matches();
+    assert!(app.body_find_plain_count >= 1);
+    ctx.frame(&mut target, &mut app);
+
+    app.close_body_find();
+    assert!(!app.body_find_open);
+    assert!(!app.body.as_ref().unwrap().has_selection());
 }

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use anyrender::{AntiAliasing, ImageRenderer, PaintScene};
 use anyrender_vello_cpu::VelloCpuImageRenderer;
-use blitz_dom::{DocumentConfig, UserAgentStylesheet, local_name};
+use blitz_dom::{DocumentConfig, NodeId, UserAgentStylesheet, local_name};
 use blitz_html::HtmlDocument;
 use blitz_paint::paint_scene;
 use blitz_traits::shell::{ColorScheme, Viewport};
@@ -56,6 +56,16 @@ pub struct Pixels {
 pub struct LinkHit {
     pub href: String,
     pub text: String,
+}
+
+/// 正文内查找命中的单个位置（`y` 与 `height` 为阅读区展示坐标逻辑像素）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct FindMatch {
+    pub y: f32,
+    pub height: f32,
+    node_id: NodeId,
+    start: usize,
+    end: usize,
 }
 
 /// 一封 HTML 正文。
@@ -350,6 +360,194 @@ impl HtmlView {
             .map(|root| root.text_content())
             .unwrap_or_default()
     }
+
+    /// 在展示坐标 `(x, y)` 开始一次文本划词选区（鼠标按下时调用）。
+    pub fn start_selection(&mut self, x: f32, y: f32) -> bool {
+        let eff = self.effective_zoom();
+        if let Some((node, offset)) = self.doc.find_text_position(x / eff, y / eff) {
+            self.doc.set_text_selection(node, offset, node, offset);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 将当前文本划词选区延伸至展示坐标 `(x, y)`（鼠标拖拽时调用）。
+    pub fn extend_selection(&mut self, x: f32, y: f32) -> bool {
+        let eff = self.effective_zoom();
+        self.doc.extend_text_selection_to_point(x / eff, y / eff)
+    }
+
+    /// 一次性按起止展示坐标设置文本选区（适合拖拽与双击选词）。
+    pub fn select_range(
+        &mut self,
+        anchor_x: f32,
+        anchor_y: f32,
+        focus_x: f32,
+        focus_y: f32,
+    ) -> bool {
+        let eff = self.effective_zoom();
+        let Some((an, ao)) = self.doc.find_text_position(anchor_x / eff, anchor_y / eff) else {
+            return false;
+        };
+        let Some((fn_, fo)) = self.doc.find_text_position(focus_x / eff, focus_y / eff) else {
+            return false;
+        };
+        self.doc.set_text_selection(an, ao, fn_, fo);
+        an != fn_ || ao != fo
+    }
+
+    /// 清除当前文本选区，返回清除前是否存在活动选区。
+    pub fn clear_selection(&mut self) -> bool {
+        let had = self.doc.has_text_selection();
+        self.doc.clear_text_selection();
+        had
+    }
+
+    /// 当前是否存在非空文本选区。
+    pub fn has_selection(&self) -> bool {
+        self.doc.has_text_selection()
+    }
+
+    /// 提取当前划词选中的纯文本内容。
+    pub fn selected_text(&self) -> Option<String> {
+        self.doc.get_selected_text()
+    }
+
+    /// 在已排版的 HTML 正文中查找所有不区分大小写的匹配项，返回按视觉布局顺序排列的命中位置。
+    pub fn find_matches(&self, query: &str) -> Vec<FindMatch> {
+        let needle = query.trim();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let Some(root) = self.doc.try_root_element() else {
+            return Vec::new();
+        };
+        let eff = self.effective_zoom();
+        let mut matches = Vec::new();
+        let mut visited = std::collections::HashSet::new();
+        collect_matches_in_layout_tree(&self.doc, root.id, needle, eff, &mut visited, &mut matches);
+        matches
+    }
+
+    /// 将指定查找命中项设为当前文本高亮选区（借助 Blitz 原生选区绘制高亮底色）。
+    pub fn highlight_match(&mut self, matched: &FindMatch) -> bool {
+        if self.doc.get_node(matched.node_id).is_none() {
+            return false;
+        }
+        self.doc
+            .set_text_selection(matched.node_id, matched.start, matched.node_id, matched.end);
+        true
+    }
+}
+
+/// 沿布局树（包含 `layout_children` 中的匿名块节点）先序收集所有文本匹配，确保混合块/行内内容也能被完整查找到。
+fn collect_matches_in_layout_tree(
+    doc: &blitz_dom::BaseDocument,
+    node_id: NodeId,
+    needle: &str,
+    eff: f32,
+    visited: &mut std::collections::HashSet<NodeId>,
+    out: &mut Vec<FindMatch>,
+) {
+    if !visited.insert(node_id) {
+        return;
+    }
+    let Some(node) = doc.get_node(node_id) else {
+        return;
+    };
+    if let Some(el) = node.element_data()
+        && let Some(inline) = el.inline_layout_data.as_ref()
+    {
+        let text = inline.text.as_str();
+        if !text.is_empty() {
+            let ranges = find_all_ci_ranges(text, needle);
+            if !ranges.is_empty() {
+                let node_y = node_absolute_y(doc, node_id);
+                let node_h = node.final_layout().size.height.max(16.0);
+                let text_len = text.len().max(1) as f32;
+                for (start, end) in ranges {
+                    let ratio = (start as f32 / text_len).clamp(0.0, 0.95);
+                    let est_y = (node_y + ratio * (node_h - 16.0).max(0.0)) * eff;
+                    out.push(FindMatch {
+                        y: est_y.max(0.0),
+                        height: (20.0 * eff).max(16.0),
+                        node_id,
+                        start,
+                        end,
+                    });
+                }
+            }
+        }
+    }
+    let layout_kids: Vec<NodeId> = node
+        .layout_children
+        .borrow()
+        .as_ref()
+        .map(|kids| kids.iter().copied().collect())
+        .unwrap_or_default();
+    if !layout_kids.is_empty() {
+        for child_id in layout_kids {
+            collect_matches_in_layout_tree(doc, child_id, needle, eff, visited, out);
+        }
+    } else {
+        let dom_kids: Vec<NodeId> = node.children.to_vec();
+        for child_id in dom_kids {
+            collect_matches_in_layout_tree(doc, child_id, needle, eff, visited, out);
+        }
+    }
+}
+
+fn node_absolute_y(doc: &blitz_dom::BaseDocument, mut node_id: NodeId) -> f32 {
+    let mut y = 0.0f32;
+    let mut guard = 0usize;
+    while let Some(node) = doc.get_node(node_id) {
+        y += node.final_layout().location.y;
+        match node.layout_parent.get().or(node.parent) {
+            Some(parent) if guard < 256 => {
+                node_id = parent;
+                guard += 1;
+            }
+            _ => break,
+        }
+    }
+    y
+}
+
+fn find_all_ci_ranges(haystack: &str, needle: &str) -> Vec<(usize, usize)> {
+    let needle_chars: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+    if needle_chars.is_empty() {
+        return Vec::new();
+    }
+    // 展开 haystack 的小写字符流，同时记录每个小写字符对应的原始 UTF-8 字节起止偏移。
+    let mut folded: Vec<(char, usize, usize)> = Vec::with_capacity(haystack.len());
+    for (byte_idx, ch) in haystack.char_indices() {
+        let next_idx = byte_idx + ch.len_utf8();
+        for lc in ch.to_lowercase() {
+            folded.push((lc, byte_idx, next_idx));
+        }
+    }
+    let nlen = needle_chars.len();
+    if folded.len() < nlen {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + nlen <= folded.len() {
+        if folded[i..i + nlen]
+            .iter()
+            .zip(needle_chars.iter())
+            .all(|(&(c, _, _), &nc)| c == nc)
+        {
+            let start = folded[i].1;
+            let end = folded[i + nlen - 1].2;
+            out.push((start, end));
+            i += nlen;
+        } else {
+            i += 1;
+        }
+    }
+    out
 }
 
 fn physical(logical: f32, scale: f32) -> u32 {
@@ -603,5 +801,35 @@ mod tests {
             red_pixels >= 32 * 32 * 3 - 64,
             "3 张 32x32 红色远程图片（含无尺寸 img、固定尺寸 img 与 background-image）均应在 poll 后渲染出来，实际红色像素={red_pixels}"
         );
+    }
+
+    #[test]
+    fn find_matches_locates_and_highlights_case_insensitive_and_cjk_terms() {
+        let html = r#"<!DOCTYPE html><html><body style="margin:0;padding:8px;">
+            <p style="margin:0 0 80px 0;">Hello World，这是第一段项目方案。</p>
+            <p style="margin:0;">第二段包含 HELLO 和另一份方案摘要。</p>
+        </body></html>"#;
+        let mut view = HtmlView::new(
+            html,
+            Arc::new(Resources::new()),
+            480.0,
+            1.0,
+            Appearance::Light,
+        );
+
+        let en = view.find_matches("hello");
+        assert_eq!(en.len(), 2, "英文查找应忽略大小写");
+        assert!(en[1].y > en[0].y, "第二段匹配项的 Y 坐标应大于第一段");
+
+        let zh = view.find_matches("方案");
+        assert_eq!(zh.len(), 2, "中文查找应命中两处");
+
+        assert!(view.highlight_match(&zh[0]));
+        assert!(view.has_selection());
+        assert_eq!(view.selected_text().as_deref(), Some("方案"));
+
+        assert!(view.clear_selection());
+        assert!(!view.has_selection());
+        assert!(view.selected_text().is_none());
     }
 }

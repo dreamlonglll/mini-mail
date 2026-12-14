@@ -649,6 +649,57 @@ impl ImapClient {
         Ok(())
     }
 
+    /// 在服务器上创建新文件夹（RFC 3501 `CREATE`，自动进行 Modified UTF-7 编码）。
+    pub async fn create_folder(&mut self, path: &str) -> Result<()> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Err(anyhow!("文件夹名称不能为空"));
+        }
+        let encoded = encode_mutf7(trimmed);
+        let cmd = format!("CREATE {}", imap_quote(&encoded));
+        self.command(&cmd)
+            .await
+            .with_context(|| format!("创建文件夹「{trimmed}」失败"))?;
+        Ok(())
+    }
+
+    /// 重命名服务器上的文件夹（RFC 3501 `RENAME`）。
+    pub async fn rename_folder(&mut self, old_path: &str, new_path: &str) -> Result<()> {
+        let old_trimmed = old_path.trim();
+        let new_trimmed = new_path.trim();
+        if old_trimmed.is_empty() || new_trimmed.is_empty() {
+            return Err(anyhow!("文件夹名称不能为空"));
+        }
+        let old_enc = encode_mutf7(old_trimmed);
+        let new_enc = encode_mutf7(new_trimmed);
+        let cmd = format!("RENAME {} {}", imap_quote(&old_enc), imap_quote(&new_enc));
+        self.command(&cmd)
+            .await
+            .with_context(|| format!("重命名文件夹「{old_trimmed}」为「{new_trimmed}」失败"))?;
+        if self.selected.as_deref() == Some(old_trimmed) {
+            self.selected = Some(new_trimmed.to_owned());
+        }
+        Ok(())
+    }
+
+    /// 删除服务器上的自定义文件夹（RFC 3501 `DELETE`；若当前正选中该文件夹会先发送 `CLOSE`）。
+    pub async fn delete_folder(&mut self, path: &str) -> Result<()> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Err(anyhow!("文件夹名称不能为空"));
+        }
+        if self.selected.as_deref() == Some(trimmed) {
+            let _ = self.command("CLOSE").await;
+            self.selected = None;
+        }
+        let encoded = encode_mutf7(trimmed);
+        let cmd = format!("DELETE {}", imap_quote(&encoded));
+        self.command(&cmd)
+            .await
+            .with_context(|| format!("删除文件夹「{trimmed}」失败"))?;
+        Ok(())
+    }
+
     /// 进入 RFC 2177 `IDLE` 实时推送状态，等待服务器变化、`wake` 通知或超时重续。
     pub async fn idle(&mut self, max_wait: Duration, wake: &Notify) -> Result<IdleOutcome> {
         let tag = self.alloc_tag();

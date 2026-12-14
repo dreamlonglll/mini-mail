@@ -47,6 +47,8 @@ pub struct OutgoingMessage {
     pub bcc: Vec<Address>,
     pub subject: String,
     pub body_text: String,
+    /// 可选的 HTML 正文；非空时自动构造 `multipart/alternative`（同时携带 `text/plain` 与 `text/html`）。
+    pub body_html: Option<String>,
     pub in_reply_to: Option<String>,
     pub references: Option<String>,
     pub attachments: Vec<OutgoingAttachment>,
@@ -194,20 +196,46 @@ pub fn build_mime_message(msg: &OutgoingMessage) -> Result<SentReceipt> {
     raw.push_str("X-Mailer: mini-mail/0.1\r\n");
 
     let normalized_body = msg.body_text.replace("\r\n", "\n").replace('\n', "\r\n");
+    let normalized_html = msg
+        .body_html
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace("\r\n", "\n").replace('\n', "\r\n"));
+
+    let write_body_part = |out: &mut String, plain: &str, html: Option<&str>| {
+        if let Some(html) = html {
+            let alt_boundary = format!("----=_mini_mail_alt_{}", random_hex(12));
+            out.push_str(&format!(
+                "Content-Type: multipart/alternative; boundary=\"{alt_boundary}\"\r\n\r\n"
+            ));
+            out.push_str(&format!("--{alt_boundary}\r\n"));
+            out.push_str("Content-Type: text/plain; charset=utf-8\r\n");
+            out.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+            out.push_str(&wrap_base64(plain.as_bytes()));
+            out.push_str("\r\n");
+            out.push_str(&format!("--{alt_boundary}\r\n"));
+            out.push_str("Content-Type: text/html; charset=utf-8\r\n");
+            out.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+            out.push_str(&wrap_base64(html.as_bytes()));
+            out.push_str("\r\n");
+            out.push_str(&format!("--{alt_boundary}--\r\n"));
+        } else {
+            out.push_str("Content-Type: text/plain; charset=utf-8\r\n");
+            out.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+            out.push_str(&wrap_base64(plain.as_bytes()));
+        }
+    };
 
     if msg.attachments.is_empty() {
-        raw.push_str("Content-Type: text/plain; charset=utf-8\r\n");
-        raw.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
-        raw.push_str(&wrap_base64(normalized_body.as_bytes()));
+        write_body_part(&mut raw, &normalized_body, normalized_html.as_deref());
     } else {
         let boundary = format!("----=_mini_mail_{}", random_hex(12));
         raw.push_str(&format!(
             "Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n"
         ));
         raw.push_str(&format!("--{boundary}\r\n"));
-        raw.push_str("Content-Type: text/plain; charset=utf-8\r\n");
-        raw.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
-        raw.push_str(&wrap_base64(normalized_body.as_bytes()));
+        write_body_part(&mut raw, &normalized_body, normalized_html.as_deref());
         raw.push_str("\r\n");
 
         for att in &msg.attachments {
@@ -237,6 +265,322 @@ pub fn build_mime_message(msg: &OutgoingMessage) -> Result<SentReceipt> {
         message_id,
         raw_rfc5322: raw.into_bytes(),
     })
+}
+
+/// 转义纯文本中的 HTML 特殊字符。
+fn escape_html_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// 清洗被引用/转发的原邮件 HTML：
+/// - 若存在 `<body>...</body>` 仅提取正文内部片段，避免嵌套 `<html>/<head>`；
+/// - 剥离 `<script>`、`<iframe>`、`<object>`、`<embed>`、`<applet>`、`<form>`、`<base>`、`<meta>`、`<link>`；
+/// - 移除所有 `on*` 事件属性与 `javascript:` / `vbscript:` / `data:text/html` 危险协议链接。
+pub fn sanitize_quoted_html(raw: &str) -> String {
+    let body_slice = extract_body_inner(raw);
+    let lower_bytes = body_slice.as_bytes();
+    let mut out = String::with_capacity(body_slice.len());
+    let mut i = 0usize;
+    let mut skip_until_tag: Option<&'static str> = None;
+
+    while i < body_slice.len() {
+        if let Some(end_tag) = skip_until_tag {
+            if let Some(rel) = find_ascii_ci(&body_slice[i..], end_tag) {
+                let after = i + rel + end_tag.len();
+                if let Some(gt) = body_slice[after..].find('>') {
+                    i = after + gt + 1;
+                } else {
+                    i = body_slice.len();
+                }
+                skip_until_tag = None;
+            } else {
+                break;
+            }
+            continue;
+        }
+        if lower_bytes[i] != b'<' {
+            let next_lt = body_slice[i..]
+                .find('<')
+                .map_or(body_slice.len(), |p| i + p);
+            out.push_str(&body_slice[i..next_lt]);
+            i = next_lt;
+            continue;
+        }
+        // HTML 注释直接跳过
+        if body_slice[i..].starts_with("<!--") {
+            if let Some(end) = body_slice[i + 4..].find("-->") {
+                i = i + 4 + end + 3;
+            } else {
+                break;
+            }
+            continue;
+        }
+        let Some(tag_end_rel) = find_tag_end(&body_slice[i..]) else {
+            break;
+        };
+        let tag_raw = &body_slice[i..i + tag_end_rel + 1];
+        i += tag_end_rel + 1;
+
+        let inner = tag_raw[1..tag_raw.len() - 1].trim();
+        if inner.is_empty() || inner.starts_with('!') || inner.starts_with('?') {
+            continue;
+        }
+        let is_closing = inner.starts_with('/');
+        let name_start = if is_closing { 1 } else { 0 };
+        let rest = inner[name_start..].trim_start();
+        let name_end = rest
+            .find(|c: char| c.is_ascii_whitespace() || c == '/')
+            .unwrap_or(rest.len());
+        let tag_name = rest[..name_end].to_ascii_lowercase();
+        let attrs_raw = &rest[name_end..];
+
+        match tag_name.as_str() {
+            "script" => {
+                if !is_closing {
+                    skip_until_tag = Some("</script");
+                }
+                continue;
+            }
+            "iframe" => {
+                if !is_closing {
+                    skip_until_tag = Some("</iframe");
+                }
+                continue;
+            }
+            "object" => {
+                if !is_closing {
+                    skip_until_tag = Some("</object");
+                }
+                continue;
+            }
+            "applet" => {
+                if !is_closing {
+                    skip_until_tag = Some("</applet");
+                }
+                continue;
+            }
+            "head" | "title" => {
+                if !is_closing {
+                    skip_until_tag = Some(if tag_name == "head" {
+                        "</head"
+                    } else {
+                        "</title"
+                    });
+                }
+                continue;
+            }
+            "embed" | "form" | "input" | "button" | "textarea" | "select" | "meta" | "base"
+            | "link" | "html" | "body" => {
+                continue;
+            }
+            _ => {}
+        }
+
+        if is_closing {
+            out.push_str("</");
+            out.push_str(&tag_name);
+            out.push('>');
+        } else {
+            let self_closing = attrs_raw.trim_end().ends_with('/');
+            let attr_part = if self_closing {
+                attrs_raw.trim_end().trim_end_matches('/')
+            } else {
+                attrs_raw
+            };
+            let cleaned_attrs = sanitize_tag_attrs(attr_part);
+            out.push('<');
+            out.push_str(&tag_name);
+            if !cleaned_attrs.is_empty() {
+                out.push(' ');
+                out.push_str(&cleaned_attrs);
+            }
+            if self_closing {
+                out.push_str(" />");
+            } else {
+                out.push('>');
+            }
+        }
+    }
+    out
+}
+
+/// 将用户输入的纯文本回复/转发说明与清洗后的原邮件 HTML 组合成完整 HTML 正文。
+pub fn build_reply_html(reply_text: &str, quote_header: &str, original_html: &str) -> String {
+    let mut html = String::with_capacity(reply_text.len() + original_html.len() + 320);
+    html.push_str("<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body>");
+    html.push_str("<div style=\"font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei', sans-serif; font-size: 14px; line-height: 1.6;\">");
+    for (idx, line) in reply_text.replace("\r\n", "\n").split('\n').enumerate() {
+        if idx > 0 {
+            html.push_str("<br>");
+        }
+        html.push_str(&escape_html_text(line));
+    }
+    html.push_str("</div>");
+    let cleaned = sanitize_quoted_html(original_html);
+    if !cleaned.trim().is_empty() {
+        html.push_str("<div style=\"margin-top: 16px; color: #57606a; font-size: 12px;\">");
+        for (idx, line) in quote_header.replace("\r\n", "\n").split('\n').enumerate() {
+            if idx > 0 {
+                html.push_str("<br>");
+            }
+            html.push_str(&escape_html_text(line));
+        }
+        html.push_str("</div>");
+        html.push_str(
+            "<blockquote style=\"margin: 8px 0 0 0; padding: 0 0 0 12px; border-left: 3px solid #d0d7de;\">",
+        );
+        html.push_str(&cleaned);
+        html.push_str("</blockquote>");
+    }
+    html.push_str("</body></html>");
+    html
+}
+
+fn extract_body_inner(raw: &str) -> &str {
+    let Some(body_open) = find_ascii_ci(raw, "<body") else {
+        return raw;
+    };
+    let Some(gt_rel) = find_tag_end(&raw[body_open..]) else {
+        return raw;
+    };
+    let start = body_open + gt_rel + 1;
+    let end = find_ascii_ci(&raw[start..], "</body").map_or(raw.len(), |p| start + p);
+    &raw[start..end]
+}
+
+fn find_ascii_ci(haystack: &str, needle_lower: &str) -> Option<usize> {
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() || haystack.len() < nb.len() {
+        return None;
+    }
+    let hb = haystack.as_bytes();
+    for i in 0..=hb.len() - nb.len() {
+        if hb[i..i + nb.len()]
+            .iter()
+            .zip(nb.iter())
+            .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+            && haystack.is_char_boundary(i)
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn find_tag_end(s: &str) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    for (idx, b) in s.bytes().enumerate() {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(idx),
+            None => {}
+        }
+    }
+    None
+}
+
+fn sanitize_tag_attrs(attrs: &str) -> String {
+    let bytes = attrs.as_bytes();
+    let mut i = 0usize;
+    let mut out = Vec::new();
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let name = &attrs[name_start..i];
+        if name.is_empty() {
+            i += 1;
+            continue;
+        }
+        let name_lower = name.to_ascii_lowercase();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let value = if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let q = bytes[i];
+                i += 1;
+                let vstart = i;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                let val = &attrs[vstart..i];
+                if i < bytes.len() {
+                    i += 1;
+                }
+                Some((Some(q as char), val))
+            } else {
+                let vstart = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                Some((None, &attrs[vstart..i]))
+            }
+        } else {
+            None
+        };
+
+        // 剥离所有 on* 事件属性（onclick/onload/onerror 等）与 srcdoc。
+        if name_lower.starts_with("on") || name_lower == "srcdoc" {
+            continue;
+        }
+        if let Some((q, val)) = value {
+            let compact: String = val
+                .chars()
+                .filter(|c| !c.is_ascii_control() && !c.is_whitespace())
+                .collect::<String>()
+                .to_ascii_lowercase();
+            let is_url_attr = matches!(
+                name_lower.as_str(),
+                "href" | "src" | "xlink:href" | "action" | "formaction" | "poster" | "background"
+            );
+            if is_url_attr
+                && (compact.starts_with("javascript:")
+                    || compact.starts_with("vbscript:")
+                    || compact.starts_with("data:text/html"))
+            {
+                continue;
+            }
+            if name_lower == "style"
+                && (compact.contains("expression(") || compact.contains("javascript:"))
+            {
+                continue;
+            }
+            let quote_char = q.unwrap_or('"');
+            out.push(format!("{name}={quote_char}{val}{quote_char}"));
+        } else {
+            out.push(name.to_owned());
+        }
+    }
+    out.join(" ")
 }
 
 /// 在后台独立线程上同步调用的发信入口（密码/授权码认证）。
@@ -739,6 +1083,7 @@ mod tests {
             bcc: vec![Address::new("", "secret@example.com")],
             subject: "Re: 项目进度与附件".into(),
             body_text: "你好，\n.这一行以句点开头\n请查收附件。".into(),
+            body_html: None,
             in_reply_to: Some("orig-1@example.com".into()),
             references: Some("<orig-1@example.com>".into()),
             attachments: vec![OutgoingAttachment {
@@ -953,5 +1298,66 @@ mod tests {
             "DATA 结束等待确认超时应提示可能已发送，实际：{err2:#}"
         );
         srv2.abort();
+    }
+
+    #[test]
+    fn builds_multipart_alternative_html_with_and_without_attachments_and_sanitizes_quote() {
+        let dirty = r#"<html><head><title>x</title></head><body><p onclick="evil()">你好 <b>世界</b></p><script>alert(1)</script><iframe src="https://evil.test"></iframe><a href="javascript:alert(2)">坏链</a><a href="https://example.com">好链</a></body></html>"#;
+        let html = build_reply_html("收到，谢谢！\n明天见", "2026-12-14 李雷 写道：", dirty);
+        assert!(html.contains("收到，谢谢！<br>明天见"));
+        assert!(html.contains("<b>世界</b>"));
+        assert!(html.contains("https://example.com"));
+        assert!(!html.contains("<script"));
+        assert!(!html.contains("<iframe"));
+        assert!(!html.contains("onclick"));
+        assert!(!html.contains("javascript:"));
+
+        // 1. 不带附件时生成 multipart/alternative。
+        let msg = OutgoingMessage {
+            from: Address::new("我", "me@example.com"),
+            to: vec![Address::new("李雷", "lilei@example.com")],
+            subject: "Re: 方案评审".into(),
+            body_text: "收到，谢谢！".into(),
+            body_html: Some(html.clone()),
+            ..OutgoingMessage::default()
+        };
+        let receipt = build_mime_message(&msg).unwrap();
+        let (_, parsed, _, _) = parse_message_full(&receipt.raw_rfc5322);
+        assert!(
+            parsed
+                .text
+                .as_deref()
+                .unwrap_or("")
+                .contains("收到，谢谢！")
+        );
+        assert!(parsed.html.as_deref().unwrap_or("").contains("<b>世界</b>"));
+
+        // 2. 带附件时外层为 multipart/mixed，内层嵌套 multipart/alternative。
+        let msg_att = OutgoingMessage {
+            attachments: vec![OutgoingAttachment {
+                filename: "方案.pdf".into(),
+                mime_type: "application/pdf".into(),
+                data: b"%PDF-1.4".to_vec(),
+            }],
+            ..msg
+        };
+        let receipt_att = build_mime_message(&msg_att).unwrap();
+        let (_, parsed_att, _, _) = parse_message_full(&receipt_att.raw_rfc5322);
+        assert!(
+            parsed_att
+                .text
+                .as_deref()
+                .unwrap_or("")
+                .contains("收到，谢谢！")
+        );
+        assert!(
+            parsed_att
+                .html
+                .as_deref()
+                .unwrap_or("")
+                .contains("<b>世界</b>")
+        );
+        assert_eq!(parsed_att.attachments.len(), 1);
+        assert_eq!(parsed_att.attachments[0].filename, "方案.pdf");
     }
 }

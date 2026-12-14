@@ -45,7 +45,7 @@ use mail_core::update::{
     ReleaseInfo, compare_versions, resolve_include_prerelease, should_announce,
 };
 use mail_core::vault::{Credential, Vault};
-use mail_html::{Appearance as BodyAppearance, BodyScheme, LinkHit};
+use mail_html::{Appearance as BodyAppearance, BodyScheme, FindMatch, LinkHit};
 
 use crate::body::{BODY_TAG, BodyView, render_fallback_body};
 use crate::compose::{ComposeAction, ComposeCommand, ComposeFocus, ComposeState, SendOutcome};
@@ -97,6 +97,10 @@ const FILTER_CHIP_GAP: f32 = 4.0;
 const EDIT_ACCOUNT_NOTE_DIALOG: &str = "edit-account-note";
 const DELETE_ACCOUNT_DIALOG: &str = "delete-account";
 const PERMANENT_DELETE_DIALOG: &str = "permanent-delete-message";
+const BATCH_PERMANENT_DELETE_DIALOG: &str = "batch-permanent-delete-messages";
+const CREATE_FOLDER_DIALOG: &str = "create-folder";
+const RENAME_FOLDER_DIALOG: &str = "rename-folder";
+const DELETE_FOLDER_DIALOG: &str = "delete-folder";
 const RESET_VAULT_DIALOG: &str = "confirm-reset-vault";
 const REBUILD_STORAGE_DIALOG: &str = "confirm-rebuild-storage";
 const DISCARD_DRAFT_DIALOG: &str = "confirm-discard-draft";
@@ -146,6 +150,7 @@ cpui::actions! {
         Fetch = "fetch",
         Delete = "delete",
         Find = "find",
+        FindInBody = "find-in-body",
         Settings = "settings",
         PageDown = "page-down",
         PageUp = "page-up",
@@ -178,6 +183,7 @@ pub fn keymap() -> Keymap {
         .bind("f5", Command::Fetch)
         .bind("delete", Command::Delete)
         .bind("mod-f", Command::Find)
+        .bind("mod-shift-h", Command::FindInBody)
         .bind("mod-,", Command::Settings)
         .bind("pagedown", Command::PageDown)
         .bind("pageup", Command::PageUp)
@@ -221,6 +227,7 @@ enum ReaderAction {
     TogglePlainText,
     /// 深色主题下在“深色呈现”与“邮件原样”之间切换。
     ToggleOriginalColors,
+    ToggleFindInBody,
     CopyBody,
     ZoomIn,
     ZoomOut,
@@ -415,13 +422,15 @@ impl Default for ParsedQueryCache {
     }
 }
 
-/// 邮件列表扁平分组条目、未读计数与本地化短时间缓存，只在列表版本/筛选条件/本地日期变化时重算。
+/// 邮件列表扁平分组条目、未读计数与本地化短时间缓存，只在列表版本/筛选条件/会话开关/本地日期变化时重算。
 struct ListEntriesCache {
     valid: bool,
     list_revision: u64,
     filter: ListFilter,
+    thread_view: bool,
     today: NaiveDate,
     entries: Vec<ListRowItem>,
+    thread_counts: HashMap<MessageId, usize>,
     visible_count: usize,
     unread_count: usize,
     date_labels: Vec<String>,
@@ -433,13 +442,53 @@ impl Default for ListEntriesCache {
             valid: false,
             list_revision: 0,
             filter: ListFilter::All,
+            thread_view: false,
             today: NaiveDate::MIN,
             entries: Vec::new(),
+            thread_counts: HashMap::new(),
             visible_count: 0,
             unread_count: 0,
             date_labels: Vec::new(),
         }
     }
+}
+
+/// 拖拽邮件到侧栏文件夹时携带的载荷。
+#[derive(Clone, Debug)]
+struct DraggedMessages {
+    account_id: AccountId,
+    from_folder: FolderId,
+    ids: Vec<MessageId>,
+}
+
+/// 新建文件夹 / 子文件夹弹窗草稿。
+#[derive(Clone, Debug)]
+struct CreateFolderState {
+    account_id: AccountId,
+    parent_path: Option<String>,
+    delimiter: char,
+    name: String,
+    focus_requested: bool,
+}
+
+/// 重命名自定义文件夹弹窗草稿。
+#[derive(Clone, Debug)]
+struct RenameFolderState {
+    folder_id: FolderId,
+    account_id: AccountId,
+    old_path: String,
+    parent_prefix: Option<String>,
+    new_leaf_name: String,
+    focus_requested: bool,
+}
+
+/// 删除自定义文件夹二次确认状态。
+#[derive(Clone, Debug)]
+struct DeleteFolderState {
+    folder_id: FolderId,
+    account_id: AccountId,
+    display_name: String,
+    path: String,
 }
 
 /// 文件夹角色与账户移动目标缓存，避免每帧在列表中重建多个 HashMap。
@@ -536,6 +585,10 @@ pub struct MailApp {
 
     folder: Option<FolderId>,
     selected: Option<MessageId>,
+    /// 多选批量操作状态：是否显式开启多选模式、已勾选邮件集合及 Shift 连选锚点。
+    selection_mode: bool,
+    selected_ids: HashSet<MessageId>,
+    selection_anchor: Option<MessageId>,
     pending_scroll_to_selected: bool,
     reset_reader_scroll: bool,
     query: String,
@@ -556,6 +609,9 @@ pub struct MailApp {
 
     body: Option<BodyView>,
     opened_cache: Option<OpenedMessageCache>,
+    /// 阅读区会话视图缓存 `(当前选中邮件 id, 列表版本, 同会话按时间升序邮件列表)` 与已展开历史邮件集合。
+    cached_thread: Option<(MessageId, u64, Vec<MessageSummary>)>,
+    expanded_thread_ids: HashSet<MessageId>,
     header_details_expanded: bool,
     body_zoom: f32,
     /// 后台远程图片下载器（用户放行远程图片或信任发件人后按需初始化）。
@@ -579,6 +635,18 @@ pub struct MailApp {
     /// 上一帧阅读区滚动视口与正文区域在窗口里的位置，用来算该渲染哪几块。
     reader_viewport: Option<Rect>,
     body_rect: Option<Rect>,
+    /// HTML 正文鼠标划词选区拖拽状态。
+    body_selecting: bool,
+    body_select_origin: Option<(f32, f32)>,
+    /// 阅读区正文内查找状态（支持 HTML 与纯文本后备视图）。
+    body_find_open: bool,
+    body_find_query: String,
+    body_find_applied_query: String,
+    body_find_focus_requested: bool,
+    body_find_matches: Vec<FindMatch>,
+    body_find_plain_count: usize,
+    body_find_index: usize,
+    body_find_scroll_target: Option<f32>,
     /// 阅读区底色：绘制正文时用它修圆白底“信纸”的四角（深色主题下才看得出来）。
     reader_background: Color,
 
@@ -590,6 +658,12 @@ pub struct MailApp {
     pending_delete_account: Option<(AccountId, String)>,
     /// 等待二次确认永久删除的邮件 `(id, subject)`。
     pending_permanent_delete: Option<(MessageId, String)>,
+    /// 等待二次确认批量永久删除的邮件 id 列表。
+    pending_batch_permanent_delete: Option<Vec<MessageId>>,
+    /// 新建/重命名/删除自定义文件夹的弹窗状态。
+    pending_create_folder: Option<CreateFolderState>,
+    pending_rename_folder: Option<RenameFolderState>,
+    pending_delete_folder: Option<DeleteFolderState>,
     /// 等待二次确认重置凭据文件。
     pending_reset_vault: bool,
     /// 等待二次确认重建本地数据库。
@@ -712,6 +786,9 @@ impl MailApp {
             inbox_unread: 0,
             folder: None,
             selected: None,
+            selection_mode: false,
+            selected_ids: HashSet::new(),
+            selection_anchor: None,
             pending_scroll_to_selected: false,
             reset_reader_scroll: false,
             query: String::new(),
@@ -731,6 +808,8 @@ impl MailApp {
             list_width: 380.0,
             body: None,
             opened_cache: None,
+            cached_thread: None,
+            expanded_thread_ids: HashSet::new(),
             header_details_expanded: false,
             body_zoom: 1.0,
             remote_loader: None,
@@ -744,12 +823,26 @@ impl MailApp {
             hovered_link: None,
             reader_viewport: None,
             body_rect: None,
+            body_selecting: false,
+            body_select_origin: None,
+            body_find_open: false,
+            body_find_query: String::new(),
+            body_find_applied_query: String::new(),
+            body_find_focus_requested: false,
+            body_find_matches: Vec::new(),
+            body_find_plain_count: 0,
+            body_find_index: 0,
+            body_find_scroll_target: None,
             reader_background: Color::hex(0xffffff),
             wizard: AccountWizard::default(),
             reauth_dialog: ReauthDialog::default(),
             pending_edit_note: None,
             pending_delete_account: None,
             pending_permanent_delete: None,
+            pending_batch_permanent_delete: None,
+            pending_create_folder: None,
+            pending_rename_folder: None,
+            pending_delete_folder: None,
             pending_reset_vault: false,
             pending_rebuild_storage: false,
             pending_discard_draft: None,
@@ -829,6 +922,7 @@ impl MailApp {
         ui.set_action_enabled(Command::ToggleFlag, has_selection);
         ui.set_action_enabled(Command::ToggleSeen, has_selection);
         ui.set_action_enabled(Command::TogglePlainText, has_selection);
+        ui.set_action_enabled(Command::FindInBody, has_selection);
         ui.set_action_enabled(Command::Undo, self.pending_undo.is_some());
         ui.set_action_enabled(
             Command::ZoomIn,
@@ -893,33 +987,28 @@ impl MailApp {
         if ui.action(Command::ZoomReset) && has_selection {
             self.body_zoom = 1.0;
         }
+        if ui.action(Command::FindInBody) && has_selection {
+            self.body_find_open = true;
+            self.body_find_focus_requested = true;
+            self.body_find_applied_query.clear();
+        }
         if ui.action(Command::Reply)
             && can_reply_or_forward
             && let Some(message) = selected_msg.as_ref()
         {
-            let full = self.current_plain_text(message);
-            let (self_email, sig) = self.account_email_and_signature(message.account_id);
-            let draft = reply_draft(message, &full, &self_email, &sig, false);
-            self.open_compose(ui, draft);
+            self.open_reply(ui, message, false);
         }
         if ui.action(Command::ReplyAll)
             && can_reply_or_forward
             && let Some(message) = selected_msg.as_ref()
         {
-            let full = self.current_plain_text(message);
-            let (self_email, sig) = self.account_email_and_signature(message.account_id);
-            let draft = reply_draft(message, &full, &self_email, &sig, true);
-            self.open_compose(ui, draft);
+            self.open_reply(ui, message, true);
         }
         if ui.action(Command::Forward)
             && can_reply_or_forward
             && let Some(message) = selected_msg.as_ref()
         {
-            let full = self.current_plain_text(message);
-            let (_, sig) = self.account_email_and_signature(message.account_id);
-            let attachments = self.forwardable_attachments(message.id);
-            let draft = forward_draft(message, &full, &sig, attachments);
-            self.open_compose(ui, draft);
+            self.open_forward(ui, message);
         }
         if ui.action(Command::Archive)
             && let Some(message) = selected_msg.as_ref()
@@ -1027,6 +1116,10 @@ impl MailApp {
         self.edit_account_note_dialog(ui);
         self.delete_account_dialog(ui);
         self.permanent_delete_dialog(ui);
+        self.batch_permanent_delete_dialog(ui);
+        self.create_folder_dialog(ui);
+        self.rename_folder_dialog(ui);
+        self.delete_folder_dialog(ui);
         self.confirm_reset_vault_dialog(ui);
         self.confirm_rebuild_storage_dialog(ui);
         self.confirm_discard_draft_dialog(ui);
