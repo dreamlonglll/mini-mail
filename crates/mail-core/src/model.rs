@@ -337,6 +337,8 @@ pub struct SavedDraft {
     pub bcc: String,
     pub subject: String,
     pub body: String,
+    /// 可选的 HTML 引用正文（回复/转发保留原邮件格式时保存）。
+    pub body_html: Option<String>,
     pub in_reply_to: Option<String>,
     pub references: Option<String>,
     /// 若是回复邮件，记录原邮件 id（发送成功后标为 `\Answered`）。
@@ -381,6 +383,9 @@ pub struct AppSettings {
     /// 邮件列表是否使用紧凑行高（隐藏预览行）。
     #[serde(default)]
     pub compact_list: bool,
+    /// 邮件列表与阅读区是否启用按主题会话串聚合视图。
+    #[serde(default)]
+    pub thread_view: bool,
     /// 是否接收预览版更新（`None` 表示跟随当前运行版本：正式版默认关、预览版默认开）。
     #[serde(default)]
     pub include_prerelease_updates: Option<bool>,
@@ -403,6 +408,7 @@ impl Default for AppSettings {
             notifications_enabled: true,
             default_plain_text: false,
             compact_list: false,
+            thread_view: false,
             include_prerelease_updates: None,
             ignored_update_version: None,
             update_download_url: None,

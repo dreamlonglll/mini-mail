@@ -190,6 +190,19 @@ enum EngineCommand {
         folder_id: FolderId,
         uid: u32,
     },
+    CreateFolder {
+        account_id: AccountId,
+        path: String,
+    },
+    RenameFolder {
+        account_id: AccountId,
+        old_path: String,
+        new_path: String,
+    },
+    DeleteFolder {
+        account_id: AccountId,
+        path: String,
+    },
     Shutdown,
 }
 
@@ -238,6 +251,16 @@ enum AccountCmd {
     DeleteMessage {
         folder_id: FolderId,
         uid: u32,
+    },
+    CreateFolder {
+        path: String,
+    },
+    RenameFolder {
+        old_path: String,
+        new_path: String,
+    },
+    DeleteFolder {
+        path: String,
     },
 }
 
@@ -467,6 +490,29 @@ impl SyncEngine {
             uid,
         });
     }
+
+    /// 异步在 IMAP 服务器创建新文件夹并刷新文件夹列表。
+    pub fn create_folder(&self, account_id: AccountId, path: String) {
+        let _ = self
+            .cmd_tx
+            .send(EngineCommand::CreateFolder { account_id, path });
+    }
+
+    /// 异步在 IMAP 服务器重命名文件夹并刷新文件夹列表。
+    pub fn rename_folder(&self, account_id: AccountId, old_path: String, new_path: String) {
+        let _ = self.cmd_tx.send(EngineCommand::RenameFolder {
+            account_id,
+            old_path,
+            new_path,
+        });
+    }
+
+    /// 异步在 IMAP 服务器删除自定义文件夹并刷新文件夹列表。
+    pub fn delete_folder(&self, account_id: AccountId, path: String) {
+        let _ = self
+            .cmd_tx
+            .send(EngineCommand::DeleteFolder { account_id, path });
+    }
 }
 
 impl Drop for SyncEngine {
@@ -682,6 +728,21 @@ async fn coordinator(
                 account_id,
                 AccountCmd::DeleteMessage { folder_id, uid },
             ),
+            EngineCommand::CreateFolder { account_id, path } => {
+                dispatch(&workers, account_id, AccountCmd::CreateFolder { path });
+            }
+            EngineCommand::RenameFolder {
+                account_id,
+                old_path,
+                new_path,
+            } => dispatch(
+                &workers,
+                account_id,
+                AccountCmd::RenameFolder { old_path, new_path },
+            ),
+            EngineCommand::DeleteFolder { account_id, path } => {
+                dispatch(&workers, account_id, AccountCmd::DeleteFolder { path });
+            }
         }
     }
 }
@@ -1781,6 +1842,95 @@ async fn handle_account_cmd(
                 }
             }
         }
+        AccountCmd::CreateFolder { path } => match client.create_folder(&path).await {
+            Ok(()) => {
+                let remote_folders = client.list_folders().await?;
+                let acc_id = account.id;
+                store
+                    .run(move |s| s.reconcile_folders(acc_id, &remote_folders).map(|_| ()))
+                    .await?;
+                emitter.send(SyncEvent::FoldersUpdated {
+                    account_id: account.id,
+                });
+            }
+            Err(err) if imap::is_command_rejected(&err) => {
+                if let Ok(remote_folders) = client.list_folders().await {
+                    let acc_id = account.id;
+                    let _ = store
+                        .run(move |s| s.reconcile_folders(acc_id, &remote_folders).map(|_| ()))
+                        .await;
+                }
+                emitter.send(SyncEvent::FoldersUpdated {
+                    account_id: account.id,
+                });
+                emitter.send(SyncEvent::OperationFailed {
+                    account_id: account.id,
+                    folder_id: None,
+                    message: format!("创建文件夹「{path}」失败：{err}"),
+                });
+            }
+            Err(err) => return Err(err),
+        },
+        AccountCmd::RenameFolder { old_path, new_path } => {
+            match client.rename_folder(&old_path, &new_path).await {
+                Ok(()) => {
+                    let remote_folders = client.list_folders().await?;
+                    let acc_id = account.id;
+                    store
+                        .run(move |s| s.reconcile_folders(acc_id, &remote_folders).map(|_| ()))
+                        .await?;
+                    emitter.send(SyncEvent::FoldersUpdated {
+                        account_id: account.id,
+                    });
+                }
+                Err(err) if imap::is_command_rejected(&err) => {
+                    if let Ok(remote_folders) = client.list_folders().await {
+                        let acc_id = account.id;
+                        let _ = store
+                            .run(move |s| s.reconcile_folders(acc_id, &remote_folders).map(|_| ()))
+                            .await;
+                    }
+                    emitter.send(SyncEvent::FoldersUpdated {
+                        account_id: account.id,
+                    });
+                    emitter.send(SyncEvent::OperationFailed {
+                        account_id: account.id,
+                        folder_id: None,
+                        message: format!("重命名文件夹失败：{err}"),
+                    });
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        AccountCmd::DeleteFolder { path } => match client.delete_folder(&path).await {
+            Ok(()) => {
+                let remote_folders = client.list_folders().await?;
+                let acc_id = account.id;
+                store
+                    .run(move |s| s.reconcile_folders(acc_id, &remote_folders).map(|_| ()))
+                    .await?;
+                emitter.send(SyncEvent::FoldersUpdated {
+                    account_id: account.id,
+                });
+            }
+            Err(err) if imap::is_command_rejected(&err) => {
+                if let Ok(remote_folders) = client.list_folders().await {
+                    let acc_id = account.id;
+                    let _ = store
+                        .run(move |s| s.reconcile_folders(acc_id, &remote_folders).map(|_| ()))
+                        .await;
+                }
+                emitter.send(SyncEvent::FoldersUpdated {
+                    account_id: account.id,
+                });
+                emitter.send(SyncEvent::OperationFailed {
+                    account_id: account.id,
+                    folder_id: None,
+                    message: format!("删除文件夹「{path}」失败：{err}"),
+                });
+            }
+            Err(err) => return Err(err),
+        },
         AccountCmd::Reconnect
         | AccountCmd::FlushPendingOps
         | AccountCmd::SetSeen { .. }
