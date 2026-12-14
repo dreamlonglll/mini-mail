@@ -95,6 +95,9 @@ const FILTER_CHIP_GAP: f32 = 4.0;
 const EDIT_ACCOUNT_NOTE_DIALOG: &str = "edit-account-note";
 const DELETE_ACCOUNT_DIALOG: &str = "delete-account";
 const PERMANENT_DELETE_DIALOG: &str = "permanent-delete-message";
+const RESET_VAULT_DIALOG: &str = "confirm-reset-vault";
+const REBUILD_STORAGE_DIALOG: &str = "confirm-rebuild-storage";
+const DISCARD_DRAFT_DIALOG: &str = "confirm-discard-draft";
 const SAVE_ATTACHMENT_DIALOG: &str = "save-attachment";
 const SAVE_ALL_ATTACHMENTS_DIALOG: &str = "save-all-attachments";
 const DANGEROUS_ATTACHMENT_DIALOG: &str = "confirm-dangerous-attachment";
@@ -142,7 +145,12 @@ cpui::actions! {
         PageUp = "page-up",
         NextMessage = "next-message",
         PrevMessage = "prev-message",
+        Reply = "reply",
         ReplyAll = "reply-all",
+        Forward = "forward",
+        Archive = "archive",
+        ToggleFlag = "toggle-flag",
+        ToggleSeen = "toggle-seen",
         TogglePlainText = "toggle-plain-text",
         Undo = "undo",
         ZoomIn = "zoom-in",
@@ -162,7 +170,6 @@ pub fn keymap() -> Keymap {
     Keymap::new()
         .bind("mod-n", Command::Compose)
         .bind("f5", Command::Fetch)
-        .bind("mod-r", Command::Fetch)
         .bind("delete", Command::Delete)
         .bind("mod-f", Command::Find)
         .bind("mod-,", Command::Settings)
@@ -170,7 +177,12 @@ pub fn keymap() -> Keymap {
         .bind("pageup", Command::PageUp)
         .bind("alt-down", Command::NextMessage)
         .bind("alt-up", Command::PrevMessage)
+        .bind("mod-r", Command::Reply)
         .bind("mod-shift-r", Command::ReplyAll)
+        .bind("mod-shift-f", Command::Forward)
+        .bind("mod-e", Command::Archive)
+        .bind("mod-shift-s", Command::ToggleFlag)
+        .bind("mod-u", Command::ToggleSeen)
         .bind("mod-l", Command::TogglePlainText)
         .bind("mod-z", Command::Undo)
         .bind("mod-=", Command::ZoomIn)
@@ -468,6 +480,12 @@ pub struct MailApp {
     pending_delete_account: Option<(AccountId, String)>,
     /// 等待二次确认永久删除的邮件 `(id, subject)`。
     pending_permanent_delete: Option<(MessageId, String)>,
+    /// 等待二次确认重置凭据文件。
+    pending_reset_vault: bool,
+    /// 等待二次确认重建本地数据库。
+    pending_rebuild_storage: bool,
+    /// 等待二次确认丢弃的草稿 `(id, subject)`。
+    pending_discard_draft: Option<(MessageId, String)>,
     /// 5 秒撤销窗口内挂起的移动/软删除操作。
     pending_undo: Option<PendingUndo>,
 
@@ -579,6 +597,9 @@ impl MailApp {
             pending_edit_note: None,
             pending_delete_account: None,
             pending_permanent_delete: None,
+            pending_reset_vault: false,
+            pending_rebuild_storage: false,
+            pending_discard_draft: None,
             pending_undo: None,
             compose: ComposeState::default(),
             compose_open: false,
@@ -1630,9 +1651,29 @@ impl MailApp {
             (false, false) => "mini-mail".to_owned(),
         };
         ui.set_title(title);
+        if unread > 0 {
+            if unread > 99 {
+                ui.set_badge("99+");
+            } else {
+                ui.set_badge(unread);
+            }
+        } else {
+            ui.clear_badge();
+        }
 
         let has_accounts = !self.accounts.is_empty();
-        let has_selection = self.selected.is_some();
+        let selected_msg = self.selected.and_then(|id| self.message_by_id(id));
+        let has_selection = selected_msg.is_some();
+        let can_reply_or_forward = selected_msg.as_ref().is_some_and(|m| {
+            !m.flags.draft
+                && !self
+                    .folder_by_id(m.folder_id)
+                    .is_some_and(|f| f.role == FolderRole::Drafts)
+        });
+        let can_archive = selected_msg.as_ref().is_some_and(|m| {
+            self.archive_folder_for(m.account_id)
+                .is_some_and(|dest| dest != m.folder_id)
+        });
         self.flush_expired_undo();
         if let Some(undo) = &self.pending_undo {
             let remaining = undo.expires_at.saturating_duration_since(Instant::now());
@@ -1645,7 +1686,12 @@ impl MailApp {
         ui.set_action_enabled(Command::Delete, has_selection);
         ui.set_action_enabled(Command::NextMessage, !self.list.is_empty());
         ui.set_action_enabled(Command::PrevMessage, !self.list.is_empty());
-        ui.set_action_enabled(Command::ReplyAll, has_selection);
+        ui.set_action_enabled(Command::Reply, can_reply_or_forward);
+        ui.set_action_enabled(Command::ReplyAll, can_reply_or_forward);
+        ui.set_action_enabled(Command::Forward, can_reply_or_forward);
+        ui.set_action_enabled(Command::Archive, can_archive);
+        ui.set_action_enabled(Command::ToggleFlag, has_selection);
+        ui.set_action_enabled(Command::ToggleSeen, has_selection);
         ui.set_action_enabled(Command::TogglePlainText, has_selection);
         ui.set_action_enabled(Command::Undo, self.pending_undo.is_some());
         ui.set_action_enabled(
@@ -1711,14 +1757,51 @@ impl MailApp {
         if ui.action(Command::ZoomReset) && has_selection {
             self.body_zoom = 1.0;
         }
-        if ui.action(Command::ReplyAll)
-            && let Some(id) = self.selected
-            && let Some(message) = self.message_by_id(id)
+        if ui.action(Command::Reply)
+            && can_reply_or_forward
+            && let Some(message) = selected_msg.as_ref()
         {
-            let full = self.current_plain_text(&message);
+            let full = self.current_plain_text(message);
             let (self_email, sig) = self.account_email_and_signature(message.account_id);
-            let draft = reply_draft(&message, &full, &self_email, &sig, true);
+            let draft = reply_draft(message, &full, &self_email, &sig, false);
             self.open_compose(ui, draft);
+        }
+        if ui.action(Command::ReplyAll)
+            && can_reply_or_forward
+            && let Some(message) = selected_msg.as_ref()
+        {
+            let full = self.current_plain_text(message);
+            let (self_email, sig) = self.account_email_and_signature(message.account_id);
+            let draft = reply_draft(message, &full, &self_email, &sig, true);
+            self.open_compose(ui, draft);
+        }
+        if ui.action(Command::Forward)
+            && can_reply_or_forward
+            && let Some(message) = selected_msg.as_ref()
+        {
+            let full = self.current_plain_text(message);
+            let (_, sig) = self.account_email_and_signature(message.account_id);
+            let attachments = self.forwardable_attachments(message.id);
+            let draft = forward_draft(message, &full, &sig, attachments);
+            self.open_compose(ui, draft);
+        }
+        if ui.action(Command::Archive)
+            && let Some(message) = selected_msg.as_ref()
+            && let Some(dest_id) = self
+                .archive_folder_for(message.account_id)
+                .filter(|&fid| fid != message.folder_id)
+        {
+            self.move_message_with_undo(ui, message.id, dest_id);
+        }
+        if ui.action(Command::ToggleFlag)
+            && let Some(id) = self.selected
+        {
+            self.toggle_flag_for(ui, id);
+        }
+        if ui.action(Command::ToggleSeen)
+            && let Some(id) = self.selected
+        {
+            self.toggle_seen_for(ui, id);
         }
 
         // 不再有横跨整窗的工具栏：三栏各自带一条等高（PANE_HEADER_H）的标题栏，底边对齐成一条线；
@@ -1808,6 +1891,9 @@ impl MailApp {
         self.edit_account_note_dialog(ui);
         self.delete_account_dialog(ui);
         self.permanent_delete_dialog(ui);
+        self.confirm_reset_vault_dialog(ui);
+        self.confirm_rebuild_storage_dialog(ui);
+        self.confirm_discard_draft_dialog(ui);
         self.confirm_dangerous_attachment_dialog(ui);
         self.confirm_link_dialog(ui);
         self.poll_attachment_dialogs(ui);
@@ -1876,11 +1962,19 @@ impl MailApp {
                         {
                             open_dir = true;
                         }
-                        if ui
-                            .button("备份旧文件并重建数据库")
-                            .icon(IconName::Refresh)
-                            .primary()
-                            .clicked()
+                        if motion::animated_action(
+                            ui,
+                            "storage-rebuild-btn",
+                            false,
+                            self.reduced_motion,
+                            |ui| {
+                                ui.button("备份旧文件并重建数据库")
+                                    .icon(IconName::Refresh)
+                                    .primary()
+                                    .response()
+                            },
+                        )
+                        .clicked()
                         {
                             rebuild = true;
                         }
@@ -1896,10 +1990,8 @@ impl MailApp {
             ui.toast(format!("打开数据目录失败：{err}")).danger();
         }
         if rebuild {
-            match self.backup_and_rebuild_storage() {
-                Ok(()) => ui.toast("已备份旧数据库并新建本地库").success(),
-                Err(err) => ui.toast(format!("重建数据库失败：{err:#}")).danger(),
-            };
+            self.pending_rebuild_storage = true;
+            ui.open_dialog(REBUILD_STORAGE_DIALOG);
         }
         if try_demo {
             self.enter_demo_mode();
@@ -2552,21 +2644,24 @@ impl MailApp {
                     ui.toast(format!("已取消信任 {email}"));
                 }
             }
-            SettingsAction::SaveAccountProfile {
-                account_id,
-                note,
-                display_name,
-                signature,
+            SettingsAction::SaveAccountSettings {
+                account,
+                server_changed,
             } => {
-                let saved = self
-                    .store
-                    .update_account_profile(account_id, &display_name, &signature)
-                    .and_then(|()| self.store.update_account_note(account_id, &note));
-                if let Err(err) = saved {
+                if let Err(err) = self.store.update_account(&account) {
                     ui.toast(format!("保存账户信息失败：{err}")).danger();
                 } else {
                     self.refresh_snapshot();
-                    ui.toast("已保存账户备注、发件人名称与签名").success();
+                    if server_changed && !self.demo_mode {
+                        self.ensure_sync_engine();
+                        if let Some(engine) = &self.sync_engine {
+                            engine.reload_accounts();
+                            engine.reconnect_account(account.id);
+                        }
+                        ui.toast("已保存账户与服务器设置，正在重新连接…").success();
+                    } else {
+                        ui.toast("已保存账户备注、发件人名称与签名").success();
+                    }
                 }
             }
             SettingsAction::CheckUpdate => {
@@ -3048,7 +3143,16 @@ impl MailApp {
                                     .font_semibold()
                                     .text_color(t.warning);
                                 ui.text(vault_err).text_sm().muted().truncate();
-                                if ui.button("备份并重置凭据文件").small().outline().clicked()
+                                if motion::animated_action(
+                                    ui,
+                                    "sidebar-reset-vault",
+                                    false,
+                                    self.reduced_motion,
+                                    |ui| {
+                                        ui.button("备份并重置凭据文件").small().outline().response()
+                                    },
+                                )
+                                .clicked()
                                 {
                                     reset_vault = true;
                                 }
@@ -3229,12 +3333,8 @@ impl MailApp {
             }
         }
         if reset_vault {
-            match self.backup_and_reset_vault() {
-                Ok(()) => ui
-                    .toast("已备份旧凭据并重置，请为账户重新输入密码或授权")
-                    .success(),
-                Err(err) => ui.toast(format!("重置凭据文件失败：{err:#}")).danger(),
-            };
+            self.pending_reset_vault = true;
+            ui.open_dialog(RESET_VAULT_DIALOG);
         }
         if let Some(acc) = edit_note_account {
             self.open_edit_account_note(ui, &acc);
@@ -3411,6 +3511,87 @@ impl MailApp {
         }
     }
 
+    fn confirm_reset_vault_dialog(&mut self, ui: &mut Ui<'_>) {
+        if !self.pending_reset_vault {
+            return;
+        }
+        let confirmed = ui
+            .alert_dialog(RESET_VAULT_DIALOG, "备份并重置凭据文件？")
+            .description("原 vault.bin 会备份到数据目录并清空已保存的账户密码与 OAuth2 令牌，之后需要为各账户重新登录或授权。")
+            .cancel("取消")
+            .confirm("备份并重置")
+            .danger()
+            .confirmed();
+        if confirmed {
+            self.pending_reset_vault = false;
+            match self.backup_and_reset_vault() {
+                Ok(()) => ui
+                    .toast("已备份旧凭据并重置，请为账户重新输入密码或授权")
+                    .success(),
+                Err(err) => ui.toast(format!("重置凭据文件失败：{err:#}")).danger(),
+            };
+        } else if ui.dialog_dismissed(RESET_VAULT_DIALOG) {
+            self.pending_reset_vault = false;
+        }
+    }
+
+    fn confirm_rebuild_storage_dialog(&mut self, ui: &mut Ui<'_>) {
+        if !self.pending_rebuild_storage {
+            return;
+        }
+        let confirmed = ui
+            .alert_dialog(REBUILD_STORAGE_DIALOG, "备份旧文件并重建本地数据库？")
+            .description("当前受损数据库文件会被备份并新建空白本地缓存，本地未同步草稿不会自动迁移，之后需重新添加或同步账户。")
+            .cancel("取消")
+            .confirm("确认重建")
+            .danger()
+            .confirmed();
+        if confirmed {
+            self.pending_rebuild_storage = false;
+            match self.backup_and_rebuild_storage() {
+                Ok(()) => ui.toast("已备份旧数据库并新建本地库").success(),
+                Err(err) => ui.toast(format!("重建数据库失败：{err:#}")).danger(),
+            };
+        } else if ui.dialog_dismissed(REBUILD_STORAGE_DIALOG) {
+            self.pending_rebuild_storage = false;
+        }
+    }
+
+    fn confirm_discard_draft_dialog(&mut self, ui: &mut Ui<'_>) {
+        let Some((id, subject)) = self.pending_discard_draft.clone() else {
+            return;
+        };
+        let shown = if subject.trim().is_empty() {
+            "（无主题草稿）".to_owned()
+        } else {
+            subject
+        };
+        let confirmed = ui
+            .alert_dialog(DISCARD_DRAFT_DIALOG, "丢弃这封草稿？")
+            .description(format!("「{shown}」将被立即删除且无法撤销。"))
+            .cancel("取消")
+            .confirm("丢弃草稿")
+            .danger()
+            .confirmed();
+        if confirmed {
+            self.pending_discard_draft = None;
+            let next = self.next_after_removal(id);
+            if let Err(err) = self.store.delete_draft(id) {
+                ui.toast(format!("丢弃草稿失败：{err:#}")).danger();
+            } else {
+                if self.selected == Some(id) {
+                    self.finish_removal(next);
+                } else {
+                    self.refresh_snapshot();
+                    self.reload_list();
+                }
+                ui.toast("草稿已丢弃");
+            }
+        } else if ui.dialog_dismissed(DISCARD_DRAFT_DIALOG) {
+            self.pending_discard_draft = None;
+        }
+    }
+
     fn any_main_dialog_open(&self, ui: &Ui<'_>) -> bool {
         ui.is_dialog_open(crate::settings::DIALOG_KEY)
             || ui.is_dialog_open(crate::wizard::DIALOG_KEY)
@@ -3418,6 +3599,9 @@ impl MailApp {
             || ui.is_dialog_open(EDIT_ACCOUNT_NOTE_DIALOG)
             || ui.is_dialog_open(DELETE_ACCOUNT_DIALOG)
             || ui.is_dialog_open(PERMANENT_DELETE_DIALOG)
+            || ui.is_dialog_open(RESET_VAULT_DIALOG)
+            || ui.is_dialog_open(REBUILD_STORAGE_DIALOG)
+            || ui.is_dialog_open(DISCARD_DRAFT_DIALOG)
             || ui.is_dialog_open(DANGEROUS_ATTACHMENT_DIALOG)
             || ui.is_dialog_open(CONFIRM_LINK_DIALOG)
     }
@@ -4218,14 +4402,19 @@ impl MailApp {
                             action = Some(ReaderAction::EditDraft);
                         }
                     } else {
-                        if primary(ui, "回复", IconName::Rollback, "回复发件人") {
+                        if primary(ui, "回复", IconName::Rollback, "回复发件人 (Ctrl+R)") {
                             action = Some(ReaderAction::Reply);
                         }
                         if primary(ui, "全部回复", IconName::Users, "回复全部 (Ctrl+Shift+R)")
                         {
                             action = Some(ReaderAction::ReplyAll);
                         }
-                        if primary(ui, "转发", IconName::ArrowUpRight, "转发这封邮件") {
+                        if primary(
+                            ui,
+                            "转发",
+                            IconName::ArrowUpRight,
+                            "转发这封邮件 (Ctrl+Shift+F)",
+                        ) {
                             action = Some(ReaderAction::Forward);
                         }
                     }
@@ -4233,7 +4422,7 @@ impl MailApp {
 
                     // 外层只保留高频整理动作：归档、移动、星标、删除；视图切换、已读切换、复制全文收进「⋯」。
                     if archive_target.is_some()
-                        && tool(ui, "归档", IconName::Archive, "归档到「归档」")
+                        && tool(ui, "归档", IconName::Archive, "归档到「归档」(Ctrl+E)")
                     {
                         action = Some(ReaderAction::Archive);
                     }
@@ -4272,9 +4461,9 @@ impl MailApp {
                         th
                     };
                     let (star, star_tip) = if flagged {
-                        ("取消星标", "取消星标")
+                        ("取消星标", "取消星标 (Ctrl+Shift+S)")
                     } else {
-                        ("星标", "加星标")
+                        ("星标", "加星标 (Ctrl+Shift+S)")
                     };
                     if ui.with_theme(star_theme, |ui| tool(ui, star, IconName::Star, star_tip)) {
                         action = Some(ReaderAction::ToggleFlag);
@@ -4301,7 +4490,12 @@ impl MailApp {
                         } else {
                             "标为已读"
                         };
-                        if ui.menu_item(seen_label).icon(IconName::Mail).clicked() {
+                        if ui
+                            .menu_item(seen_label)
+                            .icon(IconName::Mail)
+                            .shortcut(Shortcut::command('u'))
+                            .clicked()
+                        {
                             action = Some(ReaderAction::ToggleSeen);
                         }
                         ui.menu_separator();
@@ -5393,18 +5587,8 @@ impl MailApp {
                 }
             },
             RowAction::DiscardDraft => {
-                let next = self.next_after_removal(id);
-                if let Err(err) = self.store.delete_draft(id) {
-                    ui.toast(format!("丢弃草稿失败：{err:#}")).danger();
-                } else {
-                    if self.selected == Some(id) {
-                        self.finish_removal(next);
-                    } else {
-                        self.refresh_snapshot();
-                        self.reload_list();
-                    }
-                    ui.toast("草稿已丢弃");
-                }
+                self.pending_discard_draft = Some((id, message.subject.clone()));
+                ui.open_dialog(DISCARD_DRAFT_DIALOG);
             }
             RowAction::Reply => {
                 let full_text = self.plain_text_for(&message);
@@ -7314,15 +7498,31 @@ mod tests {
     #[test]
     fn keymap_has_valid_unique_bindings() {
         use cpui::Action;
+        use std::collections::HashSet;
 
         let map = keymap();
+        let mut seen = HashSet::new();
         for &cmd in Command::all() {
+            let keys: Vec<_> = map.keys(cmd).collect();
             assert!(
-                map.keys(cmd).next().is_some(),
+                !keys.is_empty(),
                 "command `{}` should have at least one valid shortcut",
                 cmd.name()
             );
+            for k in keys {
+                assert!(
+                    seen.insert(k),
+                    "shortcut {:?} is bound to more than one Command (conflict on `{}`)",
+                    k,
+                    cmd.name()
+                );
+            }
         }
+        assert_eq!(
+            map.keys(Command::Reply).next(),
+            Some(cpui::Shortcut::command('r')),
+            "Ctrl+R 应绑定为回复而非收取"
+        );
         for &cmd in ComposeCommand::all() {
             assert!(
                 map.keys(cmd).next().is_some(),

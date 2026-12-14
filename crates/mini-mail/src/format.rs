@@ -1,6 +1,6 @@
 //! 时间等显示格式。
 
-use chrono::{DateTime, Datelike, Local, TimeZone};
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone};
 
 const WEEKDAYS: [&str; 7] = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
 
@@ -58,18 +58,28 @@ pub fn compact_date(ts: i64) -> String {
     }
 }
 
-/// 列表时间分组标签：今天 / 昨天 / 本周 / 更早。
+/// 列表时间分组标签：今天 / 昨天 / 本周（当前自然周，以周一为起点） / 更早。
 pub fn date_group(ts: i64) -> &'static str {
     let Some(date) = local(ts) else {
         return "更早";
     };
-    let now = Local::now();
-    let days = (now.date_naive() - date.date_naive()).num_days();
-    match days {
-        ..=0 => "今天",
-        1 => "昨天",
-        2..=6 => "本周",
-        _ => "更早",
+    date_group_at(date.date_naive(), Local::now().date_naive())
+}
+
+/// 按指定“今天”日期计算自然周分组标签，便于精确测试周一/周末边界。
+pub fn date_group_at(date: NaiveDate, today: NaiveDate) -> &'static str {
+    let days = (today - date).num_days();
+    if days <= 0 {
+        return "今天";
+    }
+    if days == 1 {
+        return "昨天";
+    }
+    let week_start = today - Duration::days(i64::from(today.weekday().num_days_from_monday()));
+    if date >= week_start {
+        "本周"
+    } else {
+        "更早"
     }
 }
 
@@ -83,5 +93,37 @@ pub fn size(bytes: usize) -> String {
         format!("{:.1} KB", b / KB)
     } else {
         format!("{:.1} MB", b / KB / KB)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ymd(y: i32, m: u32, d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    }
+
+    #[test]
+    fn date_group_follows_calendar_week_from_monday() {
+        // 2026-12-14 是周一：昨天（12-13 周日）归「昨天」，上周六（12-12）和上周四（12-10）归「更早」，绝不误算进「本周」。
+        let mon = ymd(2026, 12, 14);
+        assert_eq!(date_group_at(ymd(2026, 12, 14), mon), "今天");
+        assert_eq!(date_group_at(ymd(2026, 12, 13), mon), "昨天");
+        assert_eq!(date_group_at(ymd(2026, 12, 12), mon), "更早");
+        assert_eq!(date_group_at(ymd(2026, 12, 10), mon), "更早");
+
+        // 2026-12-16 是周三：周一（12-14）归「本周」，上周日（12-13）归「更早」。
+        let wed = ymd(2026, 12, 16);
+        assert_eq!(date_group_at(ymd(2026, 12, 16), wed), "今天");
+        assert_eq!(date_group_at(ymd(2026, 12, 15), wed), "昨天");
+        assert_eq!(date_group_at(ymd(2026, 12, 14), wed), "本周");
+        assert_eq!(date_group_at(ymd(2026, 12, 13), wed), "更早");
+
+        // 2026-12-20 是周日：周一到周五归「本周」，周六归「昨天」，上周日归「更早」。
+        let sun = ymd(2026, 12, 20);
+        assert_eq!(date_group_at(ymd(2026, 12, 19), sun), "昨天");
+        assert_eq!(date_group_at(ymd(2026, 12, 14), sun), "本周");
+        assert_eq!(date_group_at(ymd(2026, 12, 13), sun), "更早");
     }
 }

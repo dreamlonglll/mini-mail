@@ -128,6 +128,9 @@ pub enum SyncEvent {
 enum EngineCommand {
     ReloadAccounts,
     ReconnectAll,
+    ReconnectAccount {
+        account_id: AccountId,
+    },
     SyncNow {
         account_id: Option<AccountId>,
     },
@@ -333,6 +336,13 @@ impl SyncEngine {
     /// 强制断开并重建全部账户连接（网络切换或系统唤醒时调用）。
     pub fn reconnect_all(&self) {
         let _ = self.cmd_tx.send(EngineCommand::ReconnectAll);
+    }
+
+    /// 断开并重建指定账户的连接（例如修改 IMAP 服务器配置后立即生效）。
+    pub fn reconnect_account(&self, account_id: AccountId) {
+        let _ = self
+            .cmd_tx
+            .send(EngineCommand::ReconnectAccount { account_id });
     }
 
     /// 立即同步指定账户或全部账户（会立刻打断 IDLE 或退避等待）。
@@ -552,6 +562,9 @@ async fn coordinator(
                 for id in workers.keys().copied().collect::<Vec<_>>() {
                     dispatch(&workers, id, AccountCmd::Reconnect);
                 }
+            }
+            EngineCommand::ReconnectAccount { account_id } => {
+                dispatch(&workers, account_id, AccountCmd::Reconnect);
             }
             EngineCommand::SyncNow { account_id } => match account_id {
                 Some(id) => dispatch(&workers, id, AccountCmd::SyncAll),
