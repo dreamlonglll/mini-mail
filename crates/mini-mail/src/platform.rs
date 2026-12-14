@@ -1,6 +1,6 @@
 //! 少量系统接口：用默认程序打开链接/目录/安全附件、带 Mark-of-the-Web 写附件、开机自启。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use mail_core::security::inspect_link;
 
@@ -88,6 +88,17 @@ pub fn write_file_with_motw(path: &Path, data: &[u8]) -> std::io::Result<()> {
     std::fs::write(path, data)?;
     imp::attach_motw(path);
     Ok(())
+}
+
+/// 规避 `cpui 0.3.0` 在 Windows `GetSaveFileNameW` 返回路径时的缓冲区残留缺陷：
+///
+/// `cpui` 会把初始 `file_name` 预填进 `lpstrFile` 缓冲区，但 `GetSaveFileNameW`（无
+/// `OFN_ALLOWMULTISELECT`）返回时只写入 `<最终路径>\0` 单个终止符，不清理后续字节。
+/// 当用户重命名为更短的名字且最终完整路径的 UTF-16 长度比初始 `file_name` 至少短 2 个码元时，
+/// 缓冲区会残留 `<最终路径>\0<原文件名尾巴>\0\0`；`cpui` 的 `selected(&buffer)` 会按多选协议
+/// 拼接成 `<最终路径>\<原文件名尾巴>`，导致写入时报「系统找不到指定的路径」(os error 3)。
+pub fn normalize_save_dialog_path(chosen: &Path, initial_file_name: &str) -> PathBuf {
+    imp::normalize_save_dialog_path(chosen, initial_file_name)
 }
 
 /// 开机自启的注册表值名。
@@ -312,6 +323,43 @@ mod imp {
         }
     }
 
+    /// 与 `cpui 0.3.0` Windows `GetSaveFileNameW` 对话框一致的 `lpstrFile` 缓冲区上限（UTF-16 码元数）。
+    const CPUI_FILE_DIALOG_BUFFER: usize = 32 * 1024;
+
+    pub fn normalize_save_dialog_path(chosen: &Path, initial_file_name: &str) -> PathBuf {
+        let Some(parent) = chosen.parent() else {
+            return chosen.to_path_buf();
+        };
+        let Some(tail) = chosen.file_name() else {
+            return chosen.to_path_buf();
+        };
+        // 正常保存对话框启用了 OFN_PATHMUSTEXIST，合法结果的 parent 必为已存在的目录。
+        // 仅当 parent 不是目录且其上级目录存在时，才可能是 cpui 将真实文件路径误当目录拼上了残留尾巴。
+        if parent.is_dir() || !parent.parent().is_some_and(Path::is_dir) {
+            return chosen.to_path_buf();
+        }
+        let initial_wide: Vec<u16> = initial_file_name
+            .encode_utf16()
+            .take(CPUI_FILE_DIALOG_BUFFER - 1)
+            .collect();
+        let parent_len = parent.as_os_str().encode_wide().count();
+        let Some(expected_tail) = parent_len
+            .checked_add(1)
+            .and_then(|start| initial_wide.get(start..))
+        else {
+            return chosen.to_path_buf();
+        };
+        if expected_tail.is_empty() {
+            return chosen.to_path_buf();
+        }
+        let actual_tail: Vec<u16> = tail.encode_wide().collect();
+        if actual_tail == expected_tail {
+            parent.to_path_buf()
+        } else {
+            chosen.to_path_buf()
+        }
+    }
+
     fn open_run_key(access: u32) -> Result<HKEY, String> {
         let path = wide(RUN_KEY);
         let mut key: HKEY = null_mut();
@@ -446,6 +494,10 @@ mod imp {
     }
 
     pub fn attach_motw(_path: &Path) {}
+
+    pub fn normalize_save_dialog_path(chosen: &Path, _initial_file_name: &str) -> PathBuf {
+        chosen.to_path_buf()
+    }
 
     #[cfg(target_os = "macos")]
     fn autostart_file_path() -> Option<PathBuf> {
@@ -586,5 +638,112 @@ mod tests {
         );
         assert!(mac.contains("<string>--background</string>"));
         assert!(mac.contains("<key>RunAtLoad</key>"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn normalize_save_dialog_path_recovers_cpui_getsavefilename_leftover_tail() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+        // 严格复刻 cpui 0.3.0 Windows `file()` + `selected(&buffer)` 行为：
+        // 1. 先把 initial_file_name 写入 32K UTF-16 缓冲区；
+        // 2. GetSaveFileNameW（单选）写入最终路径 + 单个 '\0'，不清零后续残留；
+        // 3. cpui::selected(&buffer) 按多选 '\0' 拆分并 directory.join(name)。
+        fn simulate_cpui_save_dialog(initial_name: &str, chosen_path: &Path) -> PathBuf {
+            let mut buffer = vec![0u16; 32 * 1024];
+            let init: Vec<u16> = initial_name.encode_utf16().take(buffer.len() - 1).collect();
+            buffer[..init.len()].copy_from_slice(&init);
+
+            let out: Vec<u16> = chosen_path.as_os_str().encode_wide().collect();
+            buffer[..out.len()].copy_from_slice(&out);
+            buffer[out.len()] = 0;
+
+            let parts: Vec<PathBuf> = buffer
+                .split(|&c| c == 0)
+                .take_while(|part| !part.is_empty())
+                .map(|part| PathBuf::from(OsString::from_wide(part)))
+                .collect();
+            match parts.split_first() {
+                Some((dir, names)) if !names.is_empty() => dir.join(&names[0]),
+                _ => parts.into_iter().next().unwrap(),
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("mm-save-norm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. 长中文文件名重命名为短名（触发残留尾巴拼接）：应还原为真实目标路径。
+        let target = dir.join("1.pdf");
+        let target_len = target.as_os_str().encode_wide().count();
+        let long_chinese = format!(
+            "{}上海某某科技电子普通发票.pdf",
+            "0".repeat(target_len.saturating_sub(2))
+        );
+        let corrupted = simulate_cpui_save_dialog(&long_chinese, &target);
+        assert_ne!(
+            corrupted, target,
+            "前置条件：模拟路径必须已触发 cpui 尾巴拼接"
+        );
+        assert_eq!(
+            normalize_save_dialog_path(&corrupted, &long_chinese),
+            target
+        );
+
+        // 2. 精确边界：chosen 长度 == initial_name 长度 - 2（仅残留最后 1 个 UTF-16 码元）。
+        let boundary_target = dir.join("a.pdf");
+        let b_len = boundary_target.as_os_str().encode_wide().count();
+        let boundary_init = format!("{}Z", "x".repeat(b_len + 1));
+        let boundary_corrupted = simulate_cpui_save_dialog(&boundary_init, &boundary_target);
+        assert_eq!(boundary_corrupted, boundary_target.join("Z"));
+        assert_eq!(
+            normalize_save_dialog_path(&boundary_corrupted, &boundary_init),
+            boundary_target
+        );
+
+        // 3. 覆盖已存在的同名普通文件（parent 是普通文件而非目录）：仍应正确还原。
+        let existing_file = dir.join("old.pdf");
+        std::fs::write(&existing_file, b"old").unwrap();
+        let existing_len = existing_file.as_os_str().encode_wide().count();
+        let existing_init = format!("{}tail.pdf", "k".repeat(existing_len + 2));
+        let existing_corrupted = simulate_cpui_save_dialog(&existing_init, &existing_file);
+        assert_eq!(
+            normalize_save_dialog_path(&existing_corrupted, &existing_init),
+            existing_file
+        );
+
+        // 4. Emoji 代理对恰好被 '\0' 拦腰截断（残留尾巴首码元为未配对低代理）：按 UTF-16 码元仍能精确还原。
+        let emoji_target = dir.join("e.pdf");
+        let e_len = emoji_target.as_os_str().encode_wide().count();
+        let emoji_init = format!("{}😀tail.pdf", "m".repeat(e_len));
+        let emoji_corrupted = simulate_cpui_save_dialog(&emoji_init, &emoji_target);
+        assert_ne!(emoji_corrupted, emoji_target);
+        assert_eq!(
+            normalize_save_dialog_path(&emoji_corrupted, &emoji_init),
+            emoji_target
+        );
+
+        // 5. 真实子目录巧合：用户真正在已存在的子目录下保存了恰好等于尾巴的文件名，不得误伤。
+        let real_subdir = dir.join("sub");
+        std::fs::create_dir_all(&real_subdir).unwrap();
+        let sub_len = real_subdir.as_os_str().encode_wide().count();
+        let coincidental_init = format!("{}pdf", "p".repeat(sub_len + 1));
+        let genuine_file = real_subdir.join("pdf");
+        assert_eq!(
+            normalize_save_dialog_path(&genuine_file, &coincidental_init),
+            genuine_file
+        );
+
+        // 6. 未触发 bug 的正常路径（含不重命名 / 重命名为更长路径）：原样透传。
+        let normal_target = dir.join(&long_chinese);
+        let normal_out = simulate_cpui_save_dialog(&long_chinese, &normal_target);
+        assert_eq!(normal_out, normal_target);
+        assert_eq!(
+            normalize_save_dialog_path(&normal_out, &long_chinese),
+            normal_target
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

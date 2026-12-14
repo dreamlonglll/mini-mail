@@ -147,23 +147,21 @@ impl MailApp {
 
     pub(super) fn poll_attachment_dialogs(&mut self, ui: &mut Ui<'_>) {
         match ui.file_dialog_outcome(SAVE_ATTACHMENT_DIALOG) {
-            Some(FileDialogOutcome::Chosen([path])) => {
-                if let Some((msg_id, idx, fallback_name)) = self.pending_save_attachment.take() {
-                    match self.store.attachment_data(msg_id, idx) {
-                        Ok(Some(data)) => match platform::write_file_with_motw(path, &data.data) {
-                            Ok(()) => {
-                                ui.toast(format!("已保存附件：{}", data.filename)).success();
-                            }
-                            Err(err) => {
-                                ui.toast(format!("保存附件失败：{err}")).danger();
-                            }
-                        },
-                        Ok(None) => {
-                            ui.toast(format!("本地未找到附件「{fallback_name}」的数据"))
+            Some(FileDialogOutcome::Chosen([path, ..])) => {
+                if let Some((msg_id, idx, initial_name)) = self.pending_save_attachment.take() {
+                    match save_attachment_to_path(&self.store, msg_id, idx, &initial_name, path) {
+                        Ok(saved_name) => {
+                            ui.toast(format!("已保存附件：{saved_name}")).success();
+                        }
+                        Err(SaveAttachmentError::MissingData) => {
+                            ui.toast(format!("本地未找到附件「{initial_name}」的数据"))
                                 .danger();
                         }
-                        Err(err) => {
+                        Err(SaveAttachmentError::Read(err)) => {
                             ui.toast(format!("读取附件失败：{err:#}")).danger();
+                        }
+                        Err(SaveAttachmentError::Write(err)) => {
+                            ui.toast(format!("保存附件失败：{err}")).danger();
                         }
                     }
                 }
@@ -227,6 +225,35 @@ impl MailApp {
             _ => {}
         }
     }
+}
+
+pub(super) enum SaveAttachmentError {
+    MissingData,
+    Read(anyhow::Error),
+    Write(std::io::Error),
+}
+
+pub(super) fn save_attachment_to_path(
+    store: &Store,
+    msg_id: MessageId,
+    idx: usize,
+    initial_name: &str,
+    chosen: &Path,
+) -> Result<String, SaveAttachmentError> {
+    let data = match store.attachment_data(msg_id, idx) {
+        Ok(Some(data)) => data,
+        Ok(None) => return Err(SaveAttachmentError::MissingData),
+        Err(err) => return Err(SaveAttachmentError::Read(err)),
+    };
+    let target = platform::normalize_save_dialog_path(chosen, initial_name);
+    platform::write_file_with_motw(&target, &data.data).map_err(SaveAttachmentError::Write)?;
+    let saved_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or(&data.filename)
+        .to_owned();
+    Ok(saved_name)
 }
 
 pub(super) fn is_previewable_image(filename: &str, mime_type: &str) -> bool {

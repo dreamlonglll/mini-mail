@@ -2591,3 +2591,112 @@ fn dialog_exit_animation_retains_fade_without_blocking_background_clicks() {
         "弹窗退场结束后应释放快照缓存并停止重绘"
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn save_attachment_succeeds_when_renamed_shorter_triggers_cpui_windows_buffer_tail() {
+    use mail_core::model::AttachmentData;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    let mut app = MailApp::new(None, false, true);
+    let msg_id = app
+        .list
+        .iter()
+        .find(|m| m.has_attachments)
+        .expect("演示模式应包含带附件的邮件")
+        .id;
+
+    let dir = std::env::temp_dir().join(format!("mm-att-rename-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let renamed_target = dir.join("1.pdf");
+    let renamed_len = renamed_target.as_os_str().encode_wide().count();
+    let long_orig_name = format!(
+        "{}_电子普通发票_终版.pdf",
+        "2026".repeat((renamed_len / 4) + 2)
+    );
+    let payload = b"%PDF-1.4\nrenamed-attachment-payload\n";
+    app.store
+        .save_attachments(
+            msg_id,
+            &[AttachmentData {
+                index: 99,
+                filename: long_orig_name.clone(),
+                mime_type: "application/pdf".into(),
+                content_id: None,
+                inline: false,
+                data: payload.to_vec(),
+            }],
+        )
+        .unwrap();
+
+    // 精确复现 cpui 0.3.0 在 Windows GetSaveFileNameW 后调用 selected(&buffer) 返回的畸形路径。
+    let safe_name = sanitize_filename(&long_orig_name);
+    let mut buffer = vec![0u16; 32 * 1024];
+    let init: Vec<u16> = safe_name.encode_utf16().collect();
+    buffer[..init.len()].copy_from_slice(&init);
+    let out: Vec<u16> = renamed_target.as_os_str().encode_wide().collect();
+    buffer[..out.len()].copy_from_slice(&out);
+    buffer[out.len()] = 0;
+
+    let parts: Vec<PathBuf> = buffer
+        .split(|&c| c == 0)
+        .take_while(|p| !p.is_empty())
+        .map(|p| PathBuf::from(OsString::from_wide(p)))
+        .collect();
+    assert_eq!(parts.len(), 2, "复现前提：缓冲区应残留原文件名尾巴");
+    let cpui_corrupted_path = parts[0].join(&parts[1]);
+
+    // 通过 MailApp 的真实 FileDialog 回调路径驱动 poll_attachment_dialogs。
+    struct SaveDialogHarness {
+        app: MailApp,
+        trigger: Option<(MessageId, usize, String)>,
+    }
+    impl App for SaveDialogHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            if let Some((mid, idx, safe)) = self.trigger.take() {
+                self.app.pending_save_attachment = Some((mid, idx, safe.clone()));
+                let dialog = FileDialog::save_file().title("保存附件").file_name(safe);
+                ui.show_file_dialog(SAVE_ATTACHMENT_DIALOG, dialog);
+            }
+            self.app.poll_attachment_dialogs(ui);
+        }
+    }
+
+    let mut harness = SaveDialogHarness {
+        app,
+        trigger: Some((msg_id, 99, safe_name.clone())),
+    };
+    let mut target = cpui::Offscreen::new(800.0, 600.0, 1.0).unwrap();
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+
+    let out1 = ctx.frame(&mut target, &mut harness);
+    let (dialog_id, _) = out1.file_dialog.expect("应发出 SAVE_ATTACHMENT_DIALOG");
+
+    ctx.input.file_dialog = Some((dialog_id, vec![cpui_corrupted_path.clone()]));
+    ctx.frame(&mut target, &mut harness);
+
+    assert!(
+        renamed_target.is_file(),
+        "重命名后的附件应实际写入到 {}",
+        renamed_target.display()
+    );
+    assert_eq!(std::fs::read(&renamed_target).unwrap(), payload);
+    assert!(harness.app.pending_save_attachment.is_none());
+
+    // 覆盖已有文件时也应返回重命名后的实际文件名并成功覆写。
+    let saved_name = save_attachment_to_path(
+        &harness.app.store,
+        msg_id,
+        99,
+        &safe_name,
+        &cpui_corrupted_path,
+    )
+    .ok()
+    .expect("覆写已存在的重命名文件也应成功");
+    assert_eq!(saved_name, "1.pdf");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
