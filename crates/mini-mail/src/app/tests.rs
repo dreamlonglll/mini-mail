@@ -1542,30 +1542,47 @@ fn clicking_account_header_opens_inbox_and_expands_collapsed_account() {
         "账户标题区矩形应有效：{gmail_rect:?}"
     );
 
-    // 模拟鼠标左键点击 Gmail 账户标题区域中心。
+    // 模拟鼠标左键单击 Gmail 账户行：切换侧栏自定义文件夹归属账户，不打断当前列表浏览。
     let center = (
         gmail_rect.x + gmail_rect.w * 0.5,
         gmail_rect.y + gmail_rect.h * 0.5,
     );
-    ctx.input.pointer = Some(center);
-    ctx.input.pressed = true;
-    ctx.input.down = true;
-    ctx.frame(&mut target, &mut harness);
-    ctx.input.pressed = false;
-    ctx.input.down = false;
-    ctx.input.released = true;
-    ctx.frame(&mut target, &mut harness);
-    ctx.input.released = false;
-    ctx.frame(&mut target, &mut harness);
+    let click_once =
+        |ctx: &mut cpui::Context, target: &mut cpui::Offscreen, harness: &mut MainHarness| {
+            ctx.input.pointer = Some(center);
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            ctx.frame(target, harness);
+            ctx.input.pressed = false;
+            ctx.input.down = false;
+            ctx.input.released = true;
+            ctx.frame(target, harness);
+            ctx.input.released = false;
+            ctx.frame(target, harness);
+        };
+    click_once(&mut ctx, &mut target, &mut harness);
 
     assert_eq!(
+        harness.app.sidebar_account,
+        Some(gmail_id),
+        "单击 Accounts 中的账户应切换侧栏自定义文件夹归属邮箱"
+    );
+    assert_eq!(
         harness.app.folder,
-        Some(gmail_inbox),
-        "点击账户标题行应立即打开对应邮箱的收件箱"
+        Some(qq_inbox),
+        "多账户模式下单击账户只切自定义文件夹，不应打断当前邮件列表"
     );
     assert!(
         !harness.app.collapsed_accounts.contains(&gmail_id),
-        "点击折叠中的账户标题行后应自动展开该账户的文件夹列表"
+        "单击账户后应自动展开该账户的文件夹列表"
+    );
+
+    // 紧接着第二次点击（双击）：直达 Gmail 单账户收件箱。
+    click_once(&mut ctx, &mut target, &mut harness);
+    assert_eq!(
+        harness.app.folder,
+        Some(gmail_inbox),
+        "双击账户标题行应立即打开对应邮箱的收件箱"
     );
 }
 

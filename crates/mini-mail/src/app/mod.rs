@@ -679,6 +679,8 @@ pub struct MailApp {
     folder: Option<FolderId>,
     /// 统一视图（全部邮箱聚合的 5 个标准文件夹）；与 `folder` 互斥。
     unified_role: Option<FolderRole>,
+    /// 顶部 `Accounts` 块当前选中的账户：控制紧接「已删除」下方展示哪个邮箱自己的自定义/扩展文件夹。
+    sidebar_account: Option<AccountId>,
     selected: Option<MessageId>,
     /// 多选批量操作状态：是否显式开启多选模式、已勾选邮件集合及 Shift 连选锚点。
     selection_mode: bool,
@@ -910,6 +912,7 @@ impl MailApp {
             inbox_unread: 0,
             folder: None,
             unified_role: None,
+            sidebar_account: None,
             selected: None,
             selection_mode: false,
             selected_ids: HashSet::new(),

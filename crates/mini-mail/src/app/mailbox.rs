@@ -557,6 +557,7 @@ impl MailApp {
 
     /// 快捷打开指定账户的收件箱（若无收件箱则回退到首个可选文件夹），并自动展开该账户的文件夹树。
     pub(super) fn open_account_inbox(&mut self, account_id: AccountId) -> bool {
+        self.sidebar_account = Some(account_id);
         self.collapsed_accounts.remove(&account_id);
         if let Some(gid) = self
             .accounts
@@ -628,6 +629,9 @@ impl MailApp {
     pub(super) fn select_folder(&mut self, folder: FolderId) {
         self.unified_role = None;
         self.folder = Some(folder);
+        if let Some(acc_id) = self.folder_by_id(folder).map(|f| f.account_id) {
+            self.sidebar_account = Some(acc_id);
+        }
         self.list_page_limit = DEFAULT_LIST_PAGE_LIMIT;
         self.list_has_more_local = false;
         self.search_dirty_at = None;
