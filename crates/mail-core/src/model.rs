@@ -403,6 +403,34 @@ pub enum MotionPreference {
     Reduced,
 }
 
+/// 本地 MCP 服务配置（默认关闭，仅监听本机回环并按账户粒度授权，绝不静默发信）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpSettings {
+    /// 是否启用本地 MCP 服务（默认关闭）。
+    pub enabled: bool,
+    /// 本机 Streamable HTTP 监听端口（固定绑定 `127.0.0.1`）。
+    pub port: u16,
+    /// 本机 HTTP 鉴权 Bearer Token（CSPRNG 64 位十六进制随机串）。
+    pub auth_token: String,
+    /// 授权给 MCP 访问的账户 ID 列表；未授权账户彻底不可见。
+    pub allowed_account_ids: Vec<AccountId>,
+    /// 是否允许 MCP 修改已读/星标状态（独立开关，默认关闭）。
+    pub allow_modify_flags: bool,
+}
+
+impl Default for McpSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: 19725,
+            auth_token: String::new(),
+            allowed_account_ids: Vec::new(),
+            allow_modify_flags: false,
+        }
+    }
+}
+
 /// 持久化在本地 SQLite 的应用设置。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -441,6 +469,9 @@ pub struct AppSettings {
     /// 点击发送后延迟投递的撤销缓冲秒数（0 表示关闭，直接发送；默认 5 秒）。
     #[serde(default = "default_undo_send_secs")]
     pub undo_send_secs: u32,
+    /// 可选的本地 MCP 服务设置（默认关闭）。
+    #[serde(default)]
+    pub mcp: McpSettings,
     /// 可选的自定义更新包镜像地址模板（支持 `{tag}` 与 `{asset}`；为空时直连 GitHub）。
     /// 安全红线：期望的 SHA256 绝不经过自定义镜像，始终直连官方 GitHub 获取。
     #[serde(default)]
@@ -464,6 +495,7 @@ impl Default for AppSettings {
             include_prerelease_updates: None,
             ignored_update_version: None,
             undo_send_secs: default_undo_send_secs(),
+            mcp: McpSettings::default(),
             update_download_url: None,
         }
     }

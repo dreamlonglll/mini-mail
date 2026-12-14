@@ -6,6 +6,7 @@
 //! - 分页切换使用 200ms 方向感知平移（`motion::slide()`，减弱动效折叠为纯淡入），随时可打断。
 
 use cpui::{IconName, Scrollbar, Theme, Ui};
+use mail_core::mcp::{McpServerStatus, generate_mcp_token};
 use mail_core::model::{
     Account, AccountId, AppSettings, AuthMethod, ComposeFormat, MotionPreference, OAuthProvider,
     Security, ServerConfig, ThemeMode,
@@ -41,6 +42,7 @@ pub(crate) enum SettingsTab {
     General,
     Reading,
     Accounts,
+    Mcp,
     Shortcuts,
     About,
 }
@@ -51,8 +53,9 @@ impl SettingsTab {
             SettingsTab::General => 0,
             SettingsTab::Reading => 1,
             SettingsTab::Accounts => 2,
-            SettingsTab::Shortcuts => 3,
-            SettingsTab::About => 4,
+            SettingsTab::Mcp => 3,
+            SettingsTab::Shortcuts => 4,
+            SettingsTab::About => 5,
         }
     }
 }
@@ -104,6 +107,9 @@ pub struct SettingsDialog {
     pending_unsaved: Option<PendingUnsavedAction>,
     edit_mirror_url: String,
     mirror_dirty: bool,
+    edit_mcp_port: String,
+    mcp_port_dirty: bool,
+    show_mcp_token: bool,
     #[cfg(test)]
     last_layout: Option<LayoutMetrics>,
 }
@@ -117,15 +123,29 @@ struct LayoutMetrics {
 }
 
 impl SettingsDialog {
-    /// 打开设置弹窗并同步当前选中的账户编辑草稿与更新镜像配置。
+    /// 打开设置弹窗并同步当前选中的账户编辑草稿与更新镜像 / MCP 配置。
     pub fn open(&mut self, ui: &mut Ui<'_>, accounts: &[Account], settings: &AppSettings) {
-        self.tab = SettingsTab::General;
+        self.open_tab(ui, SettingsTab::General, accounts, settings);
+    }
+
+    /// 打开设置弹窗并直接定位到指定分页。
+    pub fn open_tab(
+        &mut self,
+        ui: &mut Ui<'_>,
+        tab: SettingsTab,
+        accounts: &[Account],
+        settings: &AppSettings,
+    ) {
+        self.tab = tab;
         self.tab_direction = 1;
         self.server_editor_expanded = false;
         self.pending_unsaved = None;
         self.sync_selected_account(accounts, true);
         self.edit_mirror_url = settings.update_download_url.clone().unwrap_or_default();
         self.mirror_dirty = false;
+        self.edit_mcp_port = settings.mcp.port.to_string();
+        self.mcp_port_dirty = false;
+        self.show_mcp_token = false;
         ui.open_dialog(DIALOG_KEY);
     }
 
@@ -220,6 +240,7 @@ impl SettingsDialog {
         trusted_senders: &[String],
         accounts: &[Account],
         updater: &UpdaterService,
+        mcp_status: &McpServerStatus,
         demo_mode: bool,
         reduced_motion: bool,
     ) -> SettingsAction {
@@ -238,6 +259,7 @@ impl SettingsDialog {
                             group.item(SettingsTab::General, "常规");
                             group.item(SettingsTab::Reading, "阅读与隐私");
                             group.item(SettingsTab::Accounts, "账户与签名");
+                            group.item(SettingsTab::Mcp, "MCP 服务");
                             group.item(SettingsTab::Shortcuts, "快捷键");
                             group.item(SettingsTab::About, "关于");
                         });
@@ -305,6 +327,17 @@ impl SettingsDialog {
                                                 demo_mode,
                                                 reduced_motion,
                                                 inner_h,
+                                                &mut action,
+                                            );
+                                        }
+                                        SettingsTab::Mcp => {
+                                            self.tab_mcp(
+                                                ui,
+                                                settings,
+                                                accounts,
+                                                mcp_status,
+                                                demo_mode,
+                                                reduced_motion,
                                                 &mut action,
                                             );
                                         }
@@ -1013,6 +1046,346 @@ impl SettingsDialog {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn tab_mcp(
+        &mut self,
+        ui: &mut Ui<'_>,
+        settings: &AppSettings,
+        accounts: &[Account],
+        mcp_status: &McpServerStatus,
+        demo_mode: bool,
+        reduced_motion: bool,
+        action: &mut SettingsAction,
+    ) {
+        let mut next = settings.clone();
+        let t = ui.theme();
+
+        if self.edit_mcp_port.is_empty() && !self.mcp_port_dirty {
+            self.edit_mcp_port = settings.mcp.port.to_string();
+        }
+
+        // 顶部安全边界说明。
+        ui.row()
+            .w_fill()
+            .px(12)
+            .py(9)
+            .gap(8)
+            .items_center()
+            .rounded_md()
+            .bg(t.accent.alpha(if t.is_dark() { 0.16 } else { 0.08 }))
+            .border(1, t.accent.alpha(0.28))
+            .children(|ui| {
+                ui.icon(IconName::ShieldCheck).text_color(t.accent);
+                ui.text("仅监听 127.0.0.1 本机回环 · 按账户粒度授权 · 绝不暴露凭据与静默发信（AI 仅可建本地草稿）。")
+                    .text_sm()
+                    .muted();
+            });
+
+        if demo_mode {
+            ui.alert("演示模式下不启动本地 MCP 监听；切换到真实数据目录后即可启用。");
+        }
+
+        let mut regen_token = false;
+        let mut copy_token = false;
+        let mut toggle_show_token = false;
+        let mut apply_port = false;
+        let mut select_all_accounts = false;
+        let mut clear_all_accounts = false;
+        let mut copy_http_cfg = false;
+        let mut copy_stdio_cfg = false;
+
+        let parsed_port = parse_port(&self.edit_mcp_port);
+        settings_group(ui, |ui| {
+            setting_row(
+                ui,
+                "启用本地 MCP 服务",
+                "关闭时不监听任何端口，--mcp 入口也会拒绝工具调用",
+                |ui| {
+                    ui.segmented(&mut next.mcp.enabled)
+                        .small()
+                        .aria_label("启用本地 MCP 服务")
+                        .children(|g| {
+                            g.item(false, "关闭");
+                            g.item(true, "开启");
+                        });
+                },
+            );
+            ui.separator();
+            ui.row()
+                .w_fill()
+                .py(8)
+                .gap(10)
+                .items_center()
+                .children(|ui| {
+                    ui.text("运行状态").text_sm();
+                    ui.spacer();
+                    match mcp_status {
+                        McpServerStatus::Running { port } => {
+                            ui.badge(format!("运行中 · http://127.0.0.1:{port}/mcp"))
+                                .success();
+                        }
+                        McpServerStatus::Stopped => {
+                            ui.badge("未启动");
+                        }
+                        McpServerStatus::Error(err) => {
+                            ui.badge("启动失败").danger();
+                            ui.text(err).text_sm().text_color(t.danger).truncate();
+                        }
+                    }
+                });
+            ui.separator();
+            ui.row()
+                .w_fill()
+                .py(8)
+                .gap(8)
+                .items_center()
+                .children(|ui| {
+                    ui.column().w_fill().gap(2).children(|ui| {
+                        ui.text("本机端口（127.0.0.1）");
+                        ui.text("Streamable HTTP 端点为 http://127.0.0.1:<端口>/mcp")
+                            .text_sm()
+                            .muted();
+                    });
+                    let port_res = ui
+                        .text_input(&mut self.edit_mcp_port)
+                        .aria_label("MCP 监听端口")
+                        .mono()
+                        .w(88)
+                        .small()
+                        .response();
+                    if port_res.changed() {
+                        self.mcp_port_dirty = true;
+                    }
+                    if motion::animated_action(ui, "mcp-apply-port", false, reduced_motion, |ui| {
+                        ui.button("应用")
+                            .small()
+                            .outline()
+                            .disabled(!self.mcp_port_dirty || parsed_port.is_none())
+                            .response()
+                    })
+                    .clicked()
+                    {
+                        apply_port = true;
+                    }
+                });
+            ui.separator();
+            ui.column().w_fill().py(8).gap(6).children(|ui| {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.text("访问令牌（Bearer Token）");
+                    ui.spacer();
+                    if ui
+                        .button(if self.show_mcp_token {
+                            "隐藏"
+                        } else {
+                            "显示"
+                        })
+                        .small()
+                        .ghost()
+                        .disabled(settings.mcp.auth_token.is_empty())
+                        .clicked()
+                    {
+                        toggle_show_token = true;
+                    }
+                    if motion::animated_action(ui, "mcp-copy-token", false, reduced_motion, |ui| {
+                        ui.button("复制")
+                            .icon(IconName::Copy)
+                            .small()
+                            .outline()
+                            .disabled(settings.mcp.auth_token.is_empty())
+                            .response()
+                    })
+                    .clicked()
+                    {
+                        copy_token = true;
+                    }
+                    if motion::animated_action(ui, "mcp-regen-token", false, reduced_motion, |ui| {
+                        ui.button("重置令牌")
+                            .icon(IconName::Refresh)
+                            .small()
+                            .outline()
+                            .response()
+                    })
+                    .clicked()
+                    {
+                        regen_token = true;
+                    }
+                });
+                let shown_token = if settings.mcp.auth_token.is_empty() {
+                    "首次开启 MCP 服务时自动生成".to_owned()
+                } else if self.show_mcp_token {
+                    settings.mcp.auth_token.clone()
+                } else {
+                    let prefix: String = settings.mcp.auth_token.chars().take(8).collect();
+                    format!("{prefix}••••••••••••••••••••••••••••••••")
+                };
+                ui.text(shown_token).text_sm().mono().muted().truncate();
+            });
+        });
+
+        settings_group(ui, |ui| {
+            setting_row(
+                ui,
+                "允许 AI 标记已读 / 星标",
+                "关闭时 MCP 仅允许检索阅读与创建本地草稿，禁止修改邮件状态",
+                |ui| {
+                    ui.segmented(&mut next.mcp.allow_modify_flags)
+                        .small()
+                        .aria_label("允许 AI 修改邮件标记")
+                        .children(|g| {
+                            g.item(false, "禁止");
+                            g.item(true, "允许");
+                        });
+                },
+            );
+            ui.separator();
+            ui.column().w_fill().py(8).gap(6).children(|ui| {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.text("授权访问的邮箱账户").font_medium();
+                    ui.spacer();
+                    if !accounts.is_empty() {
+                        if ui.button("全选").small().ghost().clicked() {
+                            select_all_accounts = true;
+                        }
+                        if ui.button("清空").small().ghost().clicked() {
+                            clear_all_accounts = true;
+                        }
+                    }
+                });
+                if accounts.is_empty() {
+                    ui.text("尚未添加邮箱账户。").text_sm().muted();
+                } else {
+                    for acc in accounts {
+                        let mut allowed = next.mcp.allowed_account_ids.contains(&acc.id);
+                        let prev = allowed;
+                        ui.key(("mcp-acc", acc.id), |ui| {
+                            ui.checkbox(&mut allowed, acc.title_label());
+                        });
+                        if allowed != prev {
+                            if allowed {
+                                if !next.mcp.allowed_account_ids.contains(&acc.id) {
+                                    next.mcp.allowed_account_ids.push(acc.id);
+                                }
+                            } else {
+                                next.mcp.allowed_account_ids.retain(|&id| id != acc.id);
+                            }
+                        }
+                    }
+                }
+            });
+        });
+
+        settings_group(ui, |ui| {
+            ui.column().w_fill().py(8).gap(8).children(|ui| {
+                ui.text("客户端快速接入（Claude Code / Cursor / Antigravity）")
+                    .font_medium();
+                ui.text("复制配置片段后粘贴到 AI 工具的 mcpServers 配置中即可使用。")
+                    .text_sm()
+                    .muted();
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    if motion::animated_action(
+                        ui,
+                        "mcp-copy-http-cfg",
+                        false,
+                        reduced_motion,
+                        |ui| {
+                            ui.button("复制 HTTP 配置")
+                                .icon(IconName::Copy)
+                                .small()
+                                .primary()
+                                .disabled(settings.mcp.auth_token.is_empty())
+                                .response()
+                        },
+                    )
+                    .clicked()
+                    {
+                        copy_http_cfg = true;
+                    }
+                    if motion::animated_action(
+                        ui,
+                        "mcp-copy-stdio-cfg",
+                        false,
+                        reduced_motion,
+                        |ui| {
+                            ui.button("复制 Stdio 配置 (--mcp)")
+                                .icon(IconName::Copy)
+                                .small()
+                                .outline()
+                                .response()
+                        },
+                    )
+                    .clicked()
+                    {
+                        copy_stdio_cfg = true;
+                    }
+                });
+            });
+        });
+
+        if toggle_show_token {
+            self.show_mcp_token = !self.show_mcp_token;
+        }
+        if copy_token && !settings.mcp.auth_token.is_empty() {
+            ui.copy_text(&settings.mcp.auth_token);
+            ui.toast("已复制 MCP Bearer Token").success();
+        }
+        if copy_http_cfg {
+            let cfg = serde_json::json!({
+                "mcpServers": {
+                    "mini-mail": {
+                        "url": format!("http://127.0.0.1:{}/mcp", settings.mcp.port),
+                        "headers": {
+                            "Authorization": format!("Bearer {}", settings.mcp.auth_token)
+                        }
+                    }
+                }
+            });
+            if let Ok(s) = serde_json::to_string_pretty(&cfg) {
+                ui.copy_text(&s);
+                ui.toast("已复制 Streamable HTTP MCP 配置").success();
+            }
+        }
+        if copy_stdio_cfg {
+            let exe = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.to_str().map(str::to_owned))
+                .unwrap_or_else(|| "mini-mail".to_owned());
+            let cfg = serde_json::json!({
+                "mcpServers": {
+                    "mini-mail": {
+                        "command": exe,
+                        "args": ["--mcp"]
+                    }
+                }
+            });
+            if let Ok(s) = serde_json::to_string_pretty(&cfg) {
+                ui.copy_text(&s);
+                ui.toast("已复制 Stdio (--mcp) 配置").success();
+            }
+        }
+
+        if next.mcp.enabled && next.mcp.auth_token.is_empty() {
+            next.mcp.auth_token = generate_mcp_token();
+        }
+        if regen_token {
+            next.mcp.auth_token = generate_mcp_token();
+            self.show_mcp_token = true;
+        }
+        if apply_port && let Some(p) = parsed_port {
+            next.mcp.port = p;
+            self.mcp_port_dirty = false;
+        }
+        if select_all_accounts {
+            next.mcp.allowed_account_ids = accounts.iter().map(|a| a.id).collect();
+        }
+        if clear_all_accounts {
+            next.mcp.allowed_account_ids.clear();
+        }
+
+        if next != *settings {
+            *action = SettingsAction::UpdateSettings(next);
+        }
+    }
+
     fn tab_about(
         &mut self,
         ui: &mut Ui<'_>,
@@ -1484,6 +1857,7 @@ mod tests {
                 &self.trusted_senders,
                 &self.accounts,
                 &self.updater,
+                &McpServerStatus::Stopped,
                 true,
                 true,
             );
@@ -1585,6 +1959,7 @@ mod tests {
             SettingsTab::General,
             SettingsTab::Reading,
             SettingsTab::Accounts,
+            SettingsTab::Mcp,
             SettingsTab::Shortcuts,
             SettingsTab::About,
         ];

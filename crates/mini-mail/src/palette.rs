@@ -15,6 +15,7 @@ pub enum PaletteAction {
     Compose,
     FetchAll,
     OpenSettings,
+    OpenMcpSettings,
     SetTheme(ThemeMode),
     ToggleThreadView,
     ToggleCompactList,
@@ -527,6 +528,16 @@ pub fn build_palette_items(ctx: &PaletteContext<'_>, query: &str) -> Vec<Palette
         shortcut: None,
         keywords: "theme system auto 主题 跟随系统".into(),
         action: PaletteAction::SetTheme(ThemeMode::System),
+    });
+    all.push(PaletteItem {
+        id: "act-mcp-settings".into(),
+        category: "视图与设置",
+        title: "打开 MCP 服务设置".into(),
+        subtitle: Some("启用本地 AI 助手只读检索与安全起草（支持按账户授权）".into()),
+        icon: IconName::Code,
+        shortcut: None,
+        keywords: "mcp ai claude cursor antigravity 本地服务 助手 授权".into(),
+        action: PaletteAction::OpenMcpSettings,
     });
     all.push(PaletteItem {
         id: "act-settings".into(),

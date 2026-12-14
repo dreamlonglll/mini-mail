@@ -21,6 +21,7 @@ anyhow.workspace = true
 chrono.workspace = true
 log.workspace = true
 env_logger.workspace = true
+serde_json.workspace = true
 zeroize.workspace = true
 
 # 打开链接（ShellExecuteW）与开机自启（HKCU\…\Run）。与 cpui 用同一个版本，不多拉 crate。

@@ -741,6 +741,9 @@ impl MailApp {
         match demo::store() {
             Ok(store) => {
                 self.sync_engine = None;
+                self.mcp_server = None;
+                self.mcp_events_rx = None;
+                self.mcp_status = McpServerStatus::Stopped;
                 self.account_states.clear();
                 self.loading_bodies.clear();
                 self.body_errors.clear();
@@ -791,6 +794,7 @@ impl MailApp {
         self.pick_default_folder();
         self.reload_list();
         self.ensure_sync_engine();
+        self.sync_mcp_server();
         if let Some(engine) = &self.sync_engine {
             engine.reload_accounts();
         }
@@ -823,6 +827,7 @@ impl MailApp {
         self.pick_default_folder();
         self.reload_list();
         self.ensure_sync_engine();
+        self.sync_mcp_server();
         if let Some(engine) = &self.sync_engine {
             engine.reload_accounts();
         }
@@ -880,6 +885,7 @@ impl MailApp {
         self.clear_opened_body();
         self.reload_list();
         self.ensure_sync_engine();
+        self.sync_mcp_server();
         if let Some(engine) = &self.sync_engine {
             engine.reload_accounts();
         }

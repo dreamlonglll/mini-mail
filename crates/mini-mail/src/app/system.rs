@@ -281,6 +281,98 @@ impl MailApp {
         );
     }
 
+    /// 按设置同步内嵌本机 Streamable HTTP MCP 服务的启停与监听端口。
+    pub(super) fn sync_mcp_server(&mut self) {
+        if self.demo_mode || self.storage_error.is_some() || !self.settings.mcp.enabled {
+            self.mcp_server = None;
+            self.mcp_events_rx = None;
+            self.mcp_status = McpServerStatus::Stopped;
+            return;
+        }
+        if self.settings.mcp.auth_token.trim().is_empty() {
+            self.settings.mcp.auth_token = generate_mcp_token();
+            let _ = self.store.save_settings(&self.settings);
+        }
+        let target_port = self.settings.mcp.port;
+        if self
+            .mcp_server
+            .as_ref()
+            .is_some_and(|h| h.port() == target_port)
+        {
+            self.mcp_status = McpServerStatus::Running { port: target_port };
+            return;
+        }
+        // 先释放旧端口再绑定新端口。
+        self.mcp_server = None;
+        self.mcp_events_rx = None;
+        let (tx, rx) = mpsc::channel::<McpEvent>();
+        let waker = self.waker.clone();
+        let db_path = self.data_dir.join("mail.db");
+        match McpHttpHandle::start(
+            db_path,
+            target_port,
+            Arc::new(move |ev| {
+                let _ = tx.send(ev);
+                if let Some(w) = &waker {
+                    w.wake();
+                }
+            }),
+        ) {
+            Ok(handle) => {
+                self.mcp_server = Some(handle);
+                self.mcp_events_rx = Some(rx);
+                self.mcp_status = McpServerStatus::Running { port: target_port };
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                log::warn!("启动本地 MCP 服务失败：{msg}");
+                self.mcp_status = McpServerStatus::Error(msg);
+            }
+        }
+    }
+
+    /// 消费本地 MCP 服务产出的草稿创建 / 状态更新事件，实时刷新界面并触发 IMAP 回写。
+    pub(super) fn drain_mcp_events(&mut self) {
+        let events: Vec<McpEvent> = match &self.mcp_events_rx {
+            Some(rx) => rx.try_iter().collect(),
+            None => return,
+        };
+        if events.is_empty() {
+            return;
+        }
+        let mut need_refresh = false;
+        let mut flush_accounts = HashSet::new();
+        for ev in events {
+            match ev {
+                McpEvent::DraftCreated { subject, .. } => {
+                    need_refresh = true;
+                    let title = if subject.trim().is_empty() {
+                        "（无主题）".to_owned()
+                    } else {
+                        subject
+                    };
+                    self.push_main_toast(
+                        format!("MCP 已创建草稿「{title}」，请在草稿箱核对后手动发送"),
+                        true,
+                    );
+                }
+                McpEvent::FlagsUpdated { account_id } => {
+                    need_refresh = true;
+                    flush_accounts.insert(account_id);
+                }
+            }
+        }
+        if need_refresh {
+            self.refresh_folders_and_unread();
+            self.reload_list();
+        }
+        if let Some(engine) = &self.sync_engine {
+            for acc_id in flush_accounts {
+                engine.flush_pending_ops(acc_id);
+            }
+        }
+    }
+
     pub(super) fn handle_settings_action(&mut self, ui: &mut Ui<'_>, action: SettingsAction) {
         match action {
             SettingsAction::None => {}
@@ -291,6 +383,7 @@ impl MailApp {
                 let prerelease_changed =
                     next.include_prerelease_updates != self.settings.include_prerelease_updates;
                 let mirror_changed = next.update_download_url != self.settings.update_download_url;
+                let mcp_changed = next.mcp != self.settings.mcp;
                 self.settings = next.clone();
                 if !self.settings.notifications_enabled || !self.settings.custom_notifications {
                     self.notify_popup.clear();
@@ -332,6 +425,9 @@ impl MailApp {
                 if poll_changed && !self.demo_mode && self.sync_engine.is_some() {
                     self.sync_engine = None;
                     self.ensure_sync_engine();
+                }
+                if mcp_changed {
+                    self.sync_mcp_server();
                 }
             }
             SettingsAction::SetAutostart(enable) => match platform::set_autostart(enable) {

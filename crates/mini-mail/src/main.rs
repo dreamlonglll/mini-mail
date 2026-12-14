@@ -3,6 +3,7 @@
 //! 启动参数：
 //! - `--background`：只出托盘图标、不开窗口（开机自启用）。
 //! - `--demo`：以内存演示邮箱启动，不读写本地数据库与凭据文件（供试用与 E2E 测试）。
+//! - `--mcp`：以 MCP stdio 服务器模式运行（不启动界面、不占单实例锁，受设置中的 MCP 开关与账户授权约束）。
 //! - `--quit`：经单实例通道请求正在运行的正式实例优雅退出（供安装器升级/卸载清场用）；
 //!   若当前没有正在运行的实例则直接退出。
 
@@ -39,15 +40,16 @@ use crate::app::{APP_ID, MailApp};
 const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_LOG_FILES: usize = 3;
 
-/// 按大小滚动的本地文件日志器（写入 `data_dir/logs/mini-mail.log`，debug 模式同时输出到 stderr）。
+/// 按大小滚动的本地文件日志器（写入 `data_dir/logs/mini-mail.log`，debug 模式非 MCP 时同时输出到 stderr）。
 struct RollingFileLogger {
     level: log::LevelFilter,
     log_path: Option<PathBuf>,
+    echo_stderr: bool,
     file_lock: Mutex<()>,
 }
 
 impl RollingFileLogger {
-    fn init(demo_mode: bool) {
+    fn init(demo_mode: bool, mcp_mode: bool) {
         let level = std::env::var("RUST_LOG")
             .ok()
             .and_then(|v| v.parse::<log::LevelFilter>().ok())
@@ -65,6 +67,7 @@ impl RollingFileLogger {
         let logger = Box::new(RollingFileLogger {
             level,
             log_path,
+            echo_stderr: !mcp_mode,
             file_lock: Mutex::new(()),
         });
         if log::set_boxed_logger(logger).is_ok() {
@@ -107,7 +110,7 @@ impl log::Log for RollingFileLogger {
             record.args()
         );
         #[cfg(debug_assertions)]
-        {
+        if self.echo_stderr {
             let _ = std::io::stderr().write_all(line.as_bytes());
         }
         if let Some(path) = &self.log_path {
@@ -146,16 +149,26 @@ fn main() -> Result<(), cpui::Error> {
     let mut background = false;
     let mut demo_mode = false;
     let mut quit_running = false;
+    let mut mcp_stdio = false;
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--background" => background = true,
             "--demo" => demo_mode = true,
             "--quit" => quit_running = true,
+            "--mcp" => mcp_stdio = true,
             _ => {}
         }
     }
 
-    RollingFileLogger::init(demo_mode);
+    RollingFileLogger::init(demo_mode, mcp_stdio);
+
+    if mcp_stdio {
+        let db_path = default_data_dir().join("mail.db");
+        if let Err(err) = mail_core::mcp::run_stdio_server(&db_path) {
+            log::error!("MCP stdio 服务异常退出：{err:#}");
+        }
+        return Ok(());
+    }
 
     let data_dir_env = std::env::var("MINI_MAIL_DATA_DIR").ok();
     let instance_id = single_instance_id(data_dir_env.as_deref());

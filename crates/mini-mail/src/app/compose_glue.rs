@@ -605,6 +605,15 @@ impl MailApp {
                 self.settings_dialog
                     .open(ui, &self.accounts, &self.settings);
             }
+            PaletteAction::OpenMcpSettings => {
+                self.autostart_cached = platform::autostart_enabled();
+                self.settings_dialog.open_tab(
+                    ui,
+                    crate::settings::SettingsTab::Mcp,
+                    &self.accounts,
+                    &self.settings,
+                );
+            }
             PaletteAction::SetTheme(mode) => {
                 self.settings.theme = mode;
                 self.applied_theme = None;

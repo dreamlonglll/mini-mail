@@ -2315,6 +2315,7 @@ dependencies = [
  "log",
  "mail-core",
  "mail-html",
+ "serde_json",
  "windows-sys 0.59.0",
  "winresource",
  "zeroize",

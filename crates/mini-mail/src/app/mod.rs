@@ -25,6 +25,7 @@ use cpui::{
 };
 use cpui_desktop::{SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
 use cpui_notify::{Notification, Notifications};
+use mail_core::mcp::{McpEvent, McpHttpHandle, McpServerStatus, generate_mcp_token};
 use mail_core::model::{
     Account, AccountGroup, AccountGroupId, AccountId, Address, AppSettings, Attachment, Folder,
     FolderId, FolderRole, MessageId, MessageSummary, MotionPreference, ThemeMode,
@@ -796,6 +797,10 @@ pub struct MailApp {
     incoming: u32,
     updater: UpdaterService,
     update_dialog_release: Option<ReleaseInfo>,
+    /// 可选启用的本机 Streamable HTTP MCP 服务句柄、状态与事件通道。
+    mcp_server: Option<McpHttpHandle>,
+    mcp_status: McpServerStatus,
+    mcp_events_rx: Option<mpsc::Receiver<McpEvent>>,
 }
 
 mod actions;
@@ -994,6 +999,9 @@ impl MailApp {
             incoming: 0,
             updater: UpdaterService::new(),
             update_dialog_release: None,
+            mcp_server: None,
+            mcp_status: McpServerStatus::Stopped,
+            mcp_events_rx: None,
         };
         if start_hidden && !app.demo_mode {
             // `--background` 托盘启动时只读账户与未读数，列表与联系人延后到主窗口首次打开时再加载。
@@ -1161,6 +1169,7 @@ impl MailApp {
         // 不再有横跨整窗的工具栏：三栏各自带一条等高（PANE_HEADER_H）的标题栏，底边对齐成一条线；
         // 写邮件 / 添加账户 / 设置在侧栏，收取与搜索在邮件列表，邮件操作在阅读区。
         self.poll_pending_and_inflight_sends(Some(ui));
+        self.drain_mcp_events();
         ui.column().fill().children(|ui| {
             ui.column().fill().children(|ui| {
                 if self.storage_error.is_some() {
@@ -1253,6 +1262,7 @@ impl MailApp {
             &self.trusted_senders_cache,
             &self.accounts,
             &self.updater,
+            &self.mcp_status,
             self.demo_mode,
             self.reduced_motion,
         );
@@ -1522,6 +1532,7 @@ impl App for MailApp {
                 }
             };
             self.ensure_sync_engine();
+            self.sync_mcp_server();
             self.updater.set_waker(app.waker());
             self.updater
                 .set_download_template(self.settings.update_download_url.clone());
@@ -1546,6 +1557,7 @@ impl App for MailApp {
         self.compose_open = app.windows().contains(&compose_window());
         self.flush_expired_undo();
         self.poll_pending_and_inflight_sends(None);
+        self.drain_mcp_events();
         self.drain_sync_events();
         self.drain_local_search_results();
         if let Some(outcome) = self.compose.poll_send() {
@@ -1642,6 +1654,8 @@ impl App for MailApp {
         if self.quit_requested {
             self.flush_pending_undo();
             self.flush_pending_sends_to_drafts_on_quit();
+            self.mcp_server = None;
+            self.mcp_status = McpServerStatus::Stopped;
             self.sync_engine = None;
             app.quit();
         }
