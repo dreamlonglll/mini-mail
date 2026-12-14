@@ -12,10 +12,19 @@ use mail_core::probe::{ProbeConfig, ProbeReport, probe_account_blocking};
 use mail_core::vault::Credential;
 use zeroize::Zeroize;
 
+use crate::motion;
 use crate::platform;
 
 pub const DIALOG_KEY: &str = "reauth-account";
 const REAUTH_DIALOG_KEY: &str = DIALOG_KEY;
+
+/// 关闭退场期只读展示快照（仅保留非敏感 UI 文案，绝不缓存密码或 Client Secret）。
+#[derive(Clone)]
+struct ReauthClosingSnapshot {
+    title: String,
+    auth: AuthMethod,
+    error: Option<String>,
+}
 
 #[derive(Default)]
 pub struct ReauthDialog {
@@ -83,8 +92,83 @@ impl ReauthDialog {
     }
 
     /// 渲染更新凭据弹窗；成功获取并验证新凭据时返回 `Some((account_id, credential))`。
-    pub fn show(&mut self, ui: &mut Ui<'_>) -> Option<(AccountId, Credential)> {
-        let account = self.account.clone()?;
+    pub fn show(
+        &mut self,
+        ui: &mut Ui<'_>,
+        reduced_motion: bool,
+    ) -> Option<(AccountId, Credential)> {
+        let Some(account) = self.account.clone() else {
+            motion::render_closing_dialog::<ReauthClosingSnapshot>(
+                ui,
+                REAUTH_DIALOG_KEY,
+                |s| s.title.clone(),
+                |ui, snap| {
+                    let mut dummy_secret = String::new();
+                    let mut dummy_cid = String::new();
+                    let mut dummy_csec = String::new();
+                    ui.column().w(420).gap(12).children(|ui| {
+                        if let Some(err) = &snap.error {
+                            ui.alert(err).danger();
+                        }
+                        match snap.auth {
+                            AuthMethod::Password => {
+                                ui.text("请输入新的密码或邮箱客户端授权码：")
+                                    .text_sm()
+                                    .muted();
+                                ui.field("密码 / 授权码").children(|ui| {
+                                    ui.text_input(&mut dummy_secret)
+                                        .placeholder("请输入新密码或授权码")
+                                        .password()
+                                        .w_fill();
+                                });
+                                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                    ui.spacer();
+                                    let _ = ui.button("取消").ghost();
+                                    let _ = ui.button("仅保存").outline().disabled(true);
+                                    let _ = ui.button("验证并保存").primary().disabled(true);
+                                });
+                            }
+                            AuthMethod::OAuth2(provider) => {
+                                ui.text("OAuth2 授权已失效或需要重新登录，请在浏览器中完成授权：")
+                                    .text_sm()
+                                    .muted();
+                                ui.field("OAuth2 Client ID").children(|ui| {
+                                    ui.text_input(&mut dummy_cid)
+                                        .placeholder("填写桌面应用 Client ID（或环境变量预设）")
+                                        .w_fill();
+                                });
+                                let (secret_label, secret_placeholder) = match provider {
+                                    OAuthProvider::Google => (
+                                        "OAuth2 Client Secret",
+                                        "Google 桌面应用必填（或环境变量预设）",
+                                    ),
+                                    OAuthProvider::Microsoft => (
+                                        "OAuth2 Client Secret（选填）",
+                                        "公共桌面应用可留空（或环境变量预设）",
+                                    ),
+                                };
+                                ui.field(secret_label).children(|ui| {
+                                    ui.text_input(&mut dummy_csec)
+                                        .placeholder(secret_placeholder)
+                                        .password()
+                                        .w_fill();
+                                });
+                                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                    ui.spacer();
+                                    let _ = ui.button("取消").ghost();
+                                    let _ = ui
+                                        .button("在浏览器中重新授权")
+                                        .icon(IconName::ExternalLink)
+                                        .primary()
+                                        .disabled(true);
+                                });
+                            }
+                        }
+                    });
+                },
+            );
+            return None;
+        };
         let mut completed: Option<(AccountId, Credential)> = None;
         let mut close_now = false;
 
@@ -142,12 +226,27 @@ impl ReauthDialog {
         let mut start_oauth = false;
         let mut cancel_oauth = false;
 
-        ui.dialog(REAUTH_DIALOG_KEY)
-            .title(format!("更新账户凭据 · {}", account.title_label()))
-            .children(|ui| {
+        let title = format!("更新账户凭据 · {}", account.title_label());
+        ui.key(REAUTH_DIALOG_KEY, |ui| {
+            ui.dialog(REAUTH_DIALOG_KEY).title(&title).children(|ui| {
                 ui.column().w(420).gap(12).children(|ui| {
                     if let Some(err) = &self.error {
-                        ui.alert(err).danger();
+                        let rev = motion::enter_on_change(
+                            ui,
+                            "reauth-err-reveal",
+                            err.clone(),
+                            0.0,
+                            motion::fast(),
+                            reduced_motion,
+                        );
+                        let dy = -motion::settle_offset(4.0, rev, reduced_motion);
+                        ui.column()
+                            .w_fill()
+                            .opacity(rev)
+                            .offset(0.0, dy)
+                            .children(|ui| {
+                                ui.alert(err).danger();
+                            });
                     }
 
                     match account.auth {
@@ -163,27 +262,51 @@ impl ReauthDialog {
                             });
                             ui.row().w_fill().gap(8).items_center().children(|ui| {
                                 ui.spacer();
-                                if ui.button("取消").ghost().clicked() {
+                                if motion::animated_action(
+                                    ui,
+                                    "reauth-cancel",
+                                    false,
+                                    reduced_motion,
+                                    |ui| ui.button("取消").ghost().response(),
+                                )
+                                .clicked()
+                                {
                                     close_now = true;
                                 }
-                                if ui
-                                    .button("仅保存")
-                                    .outline()
-                                    .disabled(self.secret.is_empty() || self.probing)
-                                    .clicked()
+                                if motion::animated_action(
+                                    ui,
+                                    "reauth-save-only",
+                                    false,
+                                    reduced_motion,
+                                    |ui| {
+                                        ui.button("仅保存")
+                                            .outline()
+                                            .disabled(self.secret.is_empty() || self.probing)
+                                            .response()
+                                    },
+                                )
+                                .clicked()
                                 {
                                     save_direct = true;
                                 }
-                                if ui
-                                    .button(if self.probing {
-                                        "验证中…"
-                                    } else {
-                                        "验证并保存"
-                                    })
-                                    .primary()
-                                    .loading(self.probing)
-                                    .disabled(self.secret.is_empty() || self.probing)
-                                    .clicked()
+                                if motion::animated_action(
+                                    ui,
+                                    "reauth-probe-save",
+                                    false,
+                                    reduced_motion,
+                                    |ui| {
+                                        ui.button(if self.probing {
+                                            "验证中…"
+                                        } else {
+                                            "验证并保存"
+                                        })
+                                        .primary()
+                                        .loading(self.probing)
+                                        .disabled(self.secret.is_empty() || self.probing)
+                                        .response()
+                                    },
+                                )
+                                .clicked()
                                 {
                                     start_probe = true;
                                 }
@@ -217,25 +340,50 @@ impl ReauthDialog {
                             ui.row().w_fill().gap(8).items_center().children(|ui| {
                                 ui.spacer();
                                 if self.oauth_busy {
-                                    if ui.button("取消授权").outline().clicked() {
-                                        cancel_oauth = true;
-                                    }
-                                } else if ui.button("取消").ghost().clicked() {
-                                    close_now = true;
-                                }
-                                if ui
-                                    .button(if self.oauth_busy {
-                                        "等待浏览器授权…"
-                                    } else {
-                                        "在浏览器中重新授权"
-                                    })
-                                    .icon(IconName::ExternalLink)
-                                    .primary()
-                                    .loading(self.oauth_busy)
-                                    .disabled(
-                                        self.oauth_busy || self.oauth_client_id.trim().is_empty(),
+                                    if motion::animated_action(
+                                        ui,
+                                        "reauth-cancel-oauth",
+                                        false,
+                                        reduced_motion,
+                                        |ui| ui.button("取消授权").outline().response(),
                                     )
                                     .clicked()
+                                    {
+                                        cancel_oauth = true;
+                                    }
+                                } else if motion::animated_action(
+                                    ui,
+                                    "reauth-cancel",
+                                    false,
+                                    reduced_motion,
+                                    |ui| ui.button("取消").ghost().response(),
+                                )
+                                .clicked()
+                                {
+                                    close_now = true;
+                                }
+                                if motion::animated_action(
+                                    ui,
+                                    "reauth-start-oauth",
+                                    false,
+                                    reduced_motion,
+                                    |ui| {
+                                        ui.button(if self.oauth_busy {
+                                            "等待浏览器授权…"
+                                        } else {
+                                            "在浏览器中重新授权"
+                                        })
+                                        .icon(IconName::ExternalLink)
+                                        .primary()
+                                        .loading(self.oauth_busy)
+                                        .disabled(
+                                            self.oauth_busy
+                                                || self.oauth_client_id.trim().is_empty(),
+                                        )
+                                        .response()
+                                    },
+                                )
+                                .clicked()
                                 {
                                     start_oauth = true;
                                 }
@@ -244,6 +392,16 @@ impl ReauthDialog {
                     }
                 });
             });
+        });
+        motion::cache_dialog_snapshot(
+            ui,
+            REAUTH_DIALOG_KEY,
+            &ReauthClosingSnapshot {
+                title,
+                auth: account.auth,
+                error: self.error.clone(),
+            },
+        );
 
         if start_probe {
             self.error = None;
@@ -317,6 +475,7 @@ impl ReauthDialog {
 
         if close_now || ui.dialog_dismissed(REAUTH_DIALOG_KEY) {
             ui.close_dialog(REAUTH_DIALOG_KEY);
+            ui.request_repaint();
             self.reset();
         }
 

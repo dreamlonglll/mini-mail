@@ -231,10 +231,17 @@ impl AccountWizard {
                                 steps.item("验证并完成");
                             });
 
-                            // 屏内进度条滑移（33% ↔ 66% ↔ 100%）：已存在元素在屏内变形，用强 ease-in-out。
+                            // 屏内进度条滑移（33% ↔ 66% ↔ 100%）：已存在元素在屏内变形，用强 ease-in-out；减弱动效下直接落位。
                             let target_ratio = (self.step + 1) as f32 / 3.0;
-                            let ratio =
-                                ui.animate_with("wizard-progress", target_ratio, motion::glide());
+                            let ratio = ui.animate_with(
+                                "wizard-progress",
+                                target_ratio,
+                                if reduced_motion {
+                                    cpui::Motion::new(0.0)
+                                } else {
+                                    motion::glide()
+                                },
+                            );
                             let theme = ui.theme();
                             ui.canvas(cpui::Sizing::FILL, 3).paint(|p| {
                                 let (w, h) = p.size();
@@ -707,7 +714,22 @@ impl AccountWizard {
         }
 
         if let Some(error) = &self.error {
-            ui.alert(error).danger();
+            let rev = motion::enter_on_change(
+                ui,
+                "wizard-err-reveal",
+                error.clone(),
+                0.0,
+                motion::fast(),
+                reduced_motion,
+            );
+            let dy = -motion::settle_offset(4.0, rev, reduced_motion);
+            ui.column()
+                .w_fill()
+                .opacity(rev)
+                .offset(0.0, dy)
+                .children(|ui| {
+                    ui.alert(error).danger();
+                });
         }
 
         ui.row().w_fill().gap(8).children(|ui| {
@@ -861,7 +883,22 @@ impl AccountWizard {
         }
 
         if let Some(error) = &self.error {
-            ui.alert(error).danger();
+            let rev = motion::enter_on_change(
+                ui,
+                "wizard-err-reveal",
+                error.clone(),
+                0.0,
+                motion::fast(),
+                reduced_motion,
+            );
+            let dy = -motion::settle_offset(4.0, rev, reduced_motion);
+            ui.column()
+                .w_fill()
+                .opacity(rev)
+                .offset(0.0, dy)
+                .children(|ui| {
+                    ui.alert(error).danger();
+                });
         }
 
         let passed = matches!(&self.probe, ProbeState::Done(r) if r.all_ok());
@@ -1138,13 +1175,8 @@ impl Widget for ProviderCard {
             if self.selected { 1.0 } else { 0.0 },
             motion::fast(),
         );
-        let was_hovered = ui.local(("provider-hov-flag", key), || false);
-        let was_pressed = ui.local(("provider-prs-flag", key), || false);
-        let hov = ui.animate_with(
-            ("provider-hov", key),
-            if was_hovered { 1.0 } else { 0.0 },
-            motion::fast(),
-        );
+        let (was_hovered, was_pressed) = motion::read_interaction(ui, ("provider", key));
+        let hov = motion::hover_fade(ui, ("provider-hov", key), was_hovered);
         let prs = ui.animate_with(
             ("provider-prs", key),
             if was_pressed { 1.0 } else { 0.0 },
@@ -1155,6 +1187,7 @@ impl Widget for ProviderCard {
         let base_bg = t.surface.mix(t.muted, hov * 0.85).mix(selected_bg, sel);
         let bg = base_bg.mix(t.foreground, prs * 0.04);
         let border = t.border.mix(t.border_strong, hov).mix(t.accent, sel);
+        let dy = motion::press_offset(prs * 0.5, self.reduced_motion);
 
         let (_, response) = ui
             .row()
@@ -1166,6 +1199,7 @@ impl Widget for ProviderCard {
             .bg(bg)
             .border(1, border)
             .rounded_md()
+            .offset(0.0, dy)
             .children_with_response(|ui| {
                 let icon_color = t.muted_foreground.mix(t.accent, sel);
                 let icon = match self.preset.id {
@@ -1191,20 +1225,7 @@ impl Widget for ProviderCard {
                 });
             });
 
-        ui.local_mut(
-            ("provider-hov-flag", key),
-            || false,
-            |v| {
-                *v = response.hovered();
-            },
-        );
-        ui.local_mut(
-            ("provider-prs-flag", key),
-            || false,
-            |v| {
-                *v = response.pressed();
-            },
-        );
+        motion::sync_interaction(ui, ("provider", key), &response);
         response
     }
 }

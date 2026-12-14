@@ -92,51 +92,56 @@ impl MailApp {
     }
 
     pub(super) fn confirm_dangerous_attachment_dialog(&mut self, ui: &mut Ui<'_>) {
-        let Some(pending) = self.pending_dangerous_attachment.clone() else {
-            return;
-        };
-        let (title, desc) = match &pending {
-            PendingDangerousSave::Single { safe_name, .. } => (
-                format!("确认保存高风险附件「{safe_name}」？"),
-                "此附件扩展名属于可执行程序、脚本或含宏文档，来自邮件的此类文件可能包含恶意代码。保存后将附加系统互联网来源标记（MOTW），请仅在完全确认发件人可信时保存。".to_owned(),
-            ),
-            PendingDangerousSave::All { dangerous_names, .. } => (
-                "附件中包含高风险文件，确定全部保存？".to_owned(),
-                format!(
-                    "检测到以下可执行程序或脚本类附件：{}。请仅在确认发件人可信时保存。",
-                    dangerous_names.join("、")
+        let spec = self.pending_dangerous_attachment.as_ref().map(|pending| {
+            let (title, description) = match pending {
+                PendingDangerousSave::Single { safe_name, .. } => (
+                    format!("确认保存高风险附件「{safe_name}」？"),
+                    "此附件扩展名属于可执行程序、脚本或含宏文档，来自邮件的此类文件可能包含恶意代码。保存后将附加系统互联网来源标记（MOTW），请仅在完全确认发件人可信时保存。".to_owned(),
                 ),
-            ),
-        };
-        let confirmed = ui
-            .alert_dialog(DANGEROUS_ATTACHMENT_DIALOG, title)
-            .description(desc)
-            .cancel("取消")
-            .confirm("仍然保存")
-            .danger()
-            .confirmed();
-        if confirmed {
-            self.pending_dangerous_attachment = None;
-            match pending {
-                PendingDangerousSave::Single {
-                    message_id,
-                    index,
-                    safe_name,
-                } => {
-                    self.pending_save_attachment = Some((message_id, index, safe_name.clone()));
-                    let dialog = FileDialog::save_file()
-                        .title("保存附件")
-                        .file_name(safe_name);
-                    ui.show_file_dialog(SAVE_ATTACHMENT_DIALOG, dialog);
-                }
-                PendingDangerousSave::All { message_id, .. } => {
-                    self.pending_save_all = Some(message_id);
-                    let dialog = FileDialog::open_folder().title("选择附件保存目录");
-                    ui.show_file_dialog(SAVE_ALL_ATTACHMENTS_DIALOG, dialog);
+                PendingDangerousSave::All { dangerous_names, .. } => (
+                    "附件中包含高风险文件，确定全部保存？".to_owned(),
+                    format!(
+                        "检测到以下可执行程序或脚本类附件：{}。请仅在确认发件人可信时保存。",
+                        dangerous_names.join("、")
+                    ),
+                ),
+            };
+            motion::AlertDialogSpec {
+                title,
+                description,
+                confirm: "仍然保存".to_owned(),
+                cancel: "取消".to_owned(),
+                danger: true,
+            }
+        });
+        match motion::retained_alert_dialog(ui, DANGEROUS_ATTACHMENT_DIALOG, spec) {
+            motion::AlertOutcome::Confirmed => {
+                if let Some(pending) = self.pending_dangerous_attachment.take() {
+                    match pending {
+                        PendingDangerousSave::Single {
+                            message_id,
+                            index,
+                            safe_name,
+                        } => {
+                            self.pending_save_attachment =
+                                Some((message_id, index, safe_name.clone()));
+                            let dialog = FileDialog::save_file()
+                                .title("保存附件")
+                                .file_name(safe_name);
+                            ui.show_file_dialog(SAVE_ATTACHMENT_DIALOG, dialog);
+                        }
+                        PendingDangerousSave::All { message_id, .. } => {
+                            self.pending_save_all = Some(message_id);
+                            let dialog = FileDialog::open_folder().title("选择附件保存目录");
+                            ui.show_file_dialog(SAVE_ALL_ATTACHMENTS_DIALOG, dialog);
+                        }
+                    }
                 }
             }
-        } else if ui.dialog_dismissed(DANGEROUS_ATTACHMENT_DIALOG) {
-            self.pending_dangerous_attachment = None;
+            motion::AlertOutcome::Dismissed => {
+                self.pending_dangerous_attachment = None;
+            }
+            motion::AlertOutcome::None => {}
         }
     }
 

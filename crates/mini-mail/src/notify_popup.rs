@@ -31,6 +31,8 @@ pub const OTP_CARD_TTL: Duration = Duration::from_secs(30);
 pub const NORMAL_CARD_TTL: Duration = Duration::from_secs(10);
 /// 点击「复制」后保留「已复制」反馈的收尾时长。
 pub const COPIED_DISMISS_DELAY: Duration = Duration::from_millis(1200);
+/// 卡片关闭/到期时的滑出淡出收尾时长（180ms 强 ease-out，绝不突兀瞬消）。
+const CARD_EXIT_DURATION: Duration = Duration::from_millis(180);
 
 /// 自定义通知弹窗的固定窗口标识。
 pub fn popup_window() -> Window {
@@ -91,6 +93,8 @@ pub struct PopupCard {
     pub remaining: Duration,
     last_tick: Instant,
     hovered: bool,
+    /// 进入退场动画的起始时刻（`Some` 时卡片禁止交互并平滑右滑淡出，播完后移除）。
+    closing_at: Option<Instant>,
 }
 
 impl PopupCard {
@@ -114,6 +118,7 @@ impl PopupCard {
             remaining: ttl,
             last_tick: now,
             hovered: false,
+            closing_at: None,
         }
     }
 
@@ -132,7 +137,17 @@ impl PopupCard {
             remaining: NORMAL_CARD_TTL,
             last_tick: now,
             hovered: false,
+            closing_at: None,
         }
+    }
+
+    fn exit_progress(&self, now: Instant) -> f32 {
+        let Some(start) = self.closing_at else {
+            return 0.0;
+        };
+        let total = CARD_EXIT_DURATION.as_secs_f32().max(0.001);
+        let raw = (now.saturating_duration_since(start).as_secs_f32() / total).clamp(0.0, 1.0);
+        motion::EASE_OUT.at(raw)
     }
 
     /// 倒计时剩余比例（`0.0..=1.0`）。
@@ -261,6 +276,7 @@ impl NotifyPopupState {
             };
             existing.remaining = existing.ttl;
             existing.last_tick = now;
+            existing.closing_at = None;
             return;
         }
         self.next_key = self.next_key.wrapping_add(1);
@@ -279,25 +295,37 @@ impl NotifyPopupState {
         }
     }
 
-    /// 推进所有卡片的倒计时并移除已到期卡片。返回是否仍有活跃卡片。
+    /// 推进所有卡片的倒计时与退场动画，移除已播完退场的卡片。返回是否仍有活跃或退场中的卡片。
     pub fn tick(&mut self, now: Instant) -> bool {
         let before = self.cards.len();
         for card in &mut self.cards {
-            let elapsed = now.saturating_duration_since(card.last_tick);
+            let prev_tick = card.last_tick;
+            let elapsed = now.saturating_duration_since(prev_tick);
             card.last_tick = now;
-            if !card.hovered {
-                card.remaining = card.remaining.saturating_sub(elapsed);
+            if card.closing_at.is_none() && !card.hovered {
+                let prev_rem = card.remaining;
+                card.remaining = prev_rem.saturating_sub(elapsed);
+                if card.remaining.is_zero() {
+                    let expired_at = prev_tick.checked_add(prev_rem).unwrap_or(now).min(now);
+                    card.closing_at = Some(expired_at);
+                }
             }
         }
-        self.cards.retain(|c| !c.remaining.is_zero());
+        self.cards.retain(|c| match c.closing_at {
+            Some(start) => now.saturating_duration_since(start) < CARD_EXIT_DURATION,
+            None => true,
+        });
         if self.cards.len() != before {
             self.measured_height = None;
         }
         !self.cards.is_empty()
     }
 
-    /// 计算下次倒计时到期前最晚需要唤醒的时间间隔（悬停中返回 `None`）。
+    /// 计算下次倒计时到期前最晚需要唤醒的时间间隔（退场动画期间 16ms 刷新，全悬停返回 `None`）。
     pub fn next_wake_delay(&self) -> Option<Duration> {
+        if self.cards.iter().any(|c| c.closing_at.is_some()) {
+            return Some(Duration::from_millis(16));
+        }
         let mut min_rem: Option<Duration> = None;
         for card in &self.cards {
             if card.hovered {
@@ -382,17 +410,24 @@ impl NotifyPopupState {
                         ("notify-card-enter", key),
                         key,
                         0.0,
-                        motion::standard(),
+                        cpui::Motion::new(0.24).easing(motion::EASE_DRAWER),
                         reduced_motion,
                     );
-                    let enter_dy = motion::settle_offset(8.0, enter, reduced_motion);
+                    let exit = card.exit_progress(now);
+                    let opacity = (enter * (1.0 - exit)).clamp(0.0, 1.0);
+                    // 从右下角屏幕边缘平滑滑入（+16px → 0），关闭/到期时再沿原方向柔和滑出（0 → +16px）。
+                    let enter_dx = motion::settle_offset(16.0, enter, reduced_motion);
+                    let exit_dx = if reduced_motion { 0.0 } else { 16.0 * exit };
+                    let offset_dx = enter_dx + exit_dx;
+                    let closing = card.closing_at.is_some();
 
                     let card_res = ui.key(("notify-card", key), |ui| {
                         render_card(
                             ui,
                             card,
-                            enter,
-                            enter_dy,
+                            opacity,
+                            offset_dx,
+                            closing,
                             reduced_motion,
                             &mut dismiss_keys,
                             &mut copied_key,
@@ -401,8 +436,9 @@ impl NotifyPopupState {
                         )
                     });
                     let rect = card_res.rect();
-                    card.hovered =
-                        rect.w > 0.0 && pointer.is_some_and(|(px, py)| rect.contains(px, py));
+                    card.hovered = !closing
+                        && rect.w > 0.0
+                        && pointer.is_some_and(|(px, py)| rect.contains(px, py));
                 }
             });
 
@@ -442,13 +478,21 @@ impl NotifyPopupState {
             actions.push(PopupAction::OpenMessage(msg_id));
         }
         if !dismiss_keys.is_empty() {
-            self.cards.retain(|c| !dismiss_keys.contains(&c.key));
-            self.measured_height = None;
+            for card in &mut self.cards {
+                if dismiss_keys.contains(&card.key) && card.closing_at.is_none() {
+                    card.closing_at = Some(now);
+                    card.remaining = Duration::ZERO;
+                    card.hovered = false;
+                }
+            }
+            ui.request_repaint();
         }
 
         if self.cards.is_empty() {
             ui.close_window();
             self.reset_geometry();
+        } else if self.cards.iter().any(|c| c.closing_at.is_some()) {
+            ui.request_repaint();
         } else if let Some(delay) = self.next_wake_delay() {
             ui.request_repaint_after(delay);
         }
@@ -472,8 +516,9 @@ fn primary_work_area(ui: &Ui<'_>) -> Option<Rect> {
 fn render_card(
     ui: &mut Ui<'_>,
     card: &PopupCard,
-    enter: f32,
-    enter_dy: f32,
+    opacity: f32,
+    offset_dx: f32,
+    closing: bool,
     reduced_motion: bool,
     dismiss_keys: &mut Vec<u64>,
     copied_key: &mut Option<(u64, Option<MessageId>, String)>,
@@ -513,8 +558,9 @@ fn render_card(
         .border(1, border_color)
         .rounded(12)
         .shadow(12, 3, shadow_color)
-        .opacity(enter)
-        .offset(0.0, enter_dy)
+        .opacity(opacity)
+        .offset(offset_dx, 0.0)
+        .disabled(closing)
         .children_with_response(|ui| {
             // 顶部发件人栏 + 验证码徽标 + 关闭按钮
             ui.row()
@@ -655,10 +701,10 @@ fn render_card(
                                     .truncate();
                             }
                         });
-                    if body_res.hovered() {
+                    if !closing && body_res.hovered() {
                         ui.set_cursor(CursorIcon::Pointer);
                     }
-                    if body_res.clicked() {
+                    if !closing && body_res.clicked() {
                         *open_key = Some((card.key, card.message_id));
                     }
                 }
@@ -670,23 +716,39 @@ fn render_card(
                     } else {
                         "打开收件箱"
                     };
-                    if ui
-                        .button(open_label)
-                        .icon(IconName::Mail)
-                        .small()
-                        .ghost()
-                        .clicked()
+                    if motion::animated_action(
+                        ui,
+                        ("notify-open", card.key),
+                        false,
+                        reduced_motion,
+                        |ui| {
+                            ui.button(open_label)
+                                .icon(IconName::Mail)
+                                .small()
+                                .ghost()
+                                .response()
+                        },
+                    )
+                    .clicked()
                     {
                         *open_key = Some((card.key, card.message_id));
                     }
                     if card.unread
                         && let Some(msg_id) = card.message_id
-                        && ui
-                            .button("标为已读")
-                            .icon(IconName::Check)
-                            .small()
-                            .ghost()
-                            .clicked()
+                        && motion::animated_action(
+                            ui,
+                            ("notify-mark-read", card.key),
+                            false,
+                            reduced_motion,
+                            |ui| {
+                                ui.button("标为已读")
+                                    .icon(IconName::Check)
+                                    .small()
+                                    .ghost()
+                                    .response()
+                            },
+                        )
+                        .clicked()
                     {
                         *mark_read_key = Some((card.key, msg_id));
                     }
@@ -824,10 +886,20 @@ mod tests {
         assert!(popup.tick(t0 + Duration::from_secs(20)));
         assert_eq!(popup.cards[0].remaining, NORMAL_CARD_TTL);
 
-        // 移开后经过 TTL 自动消失。
+        // 移开后经过 TTL 先进入 180ms 退场动画，退场播完后彻底移除。
         popup.cards[0].hovered = false;
         assert!(popup.tick(t0 + Duration::from_secs(25)));
         assert_eq!(popup.cards[0].remaining, Duration::from_secs(5));
+        assert!(
+            popup.tick(t0 + Duration::from_secs(30) + Duration::from_millis(60)),
+            "TTL 到期后 60ms 时卡片应处于 180ms 退场滑出动画中，不应瞬消"
+        );
+        assert!(popup.cards[0].closing_at.is_some());
+        assert!(
+            popup.cards[0].exit_progress(t0 + Duration::from_secs(30) + Duration::from_millis(90))
+                > 0.5
+        );
+        assert_eq!(popup.next_wake_delay(), Some(Duration::from_millis(16)));
         assert!(!popup.tick(t0 + Duration::from_secs(31)));
         assert!(popup.is_empty());
     }

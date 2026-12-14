@@ -1571,12 +1571,19 @@ impl ComposeState {
                     });
             });
 
+            let drop_p = ui.animate_with(
+                "compose-file-drop",
+                if hovering_files { 1.0 } else { 0.0 },
+                motion::fast(),
+            );
             if hovering_files {
-                // 拖入文件悬停提示层：虚线边框卡片，松开即添加为附件。
+                // 拖入文件悬停提示层：虚线边框卡片，平滑淡入微上浮，松开即添加为附件。
+                let drop_dy = motion::settle_offset(6.0, drop_p, reduced_motion);
                 ui.column()
                     .fill()
                     .center()
-                    .bg(t.background.alpha(0.76))
+                    .bg(t.background.alpha(0.76 * drop_p))
+                    .opacity(drop_p)
                     .children(|ui| {
                         ui.column()
                             .px(28)
@@ -1587,6 +1594,7 @@ impl ComposeState {
                             .bg(t.surface)
                             .border(2, t.accent)
                             .border_dashed()
+                            .offset(0.0, drop_dy)
                             .children(|ui| {
                                 ui.icon(IconName::Paperclip).size(28).text_color(t.accent);
                                 ui.text("松开鼠标添加附件").font_semibold();
@@ -1610,8 +1618,17 @@ impl ComposeState {
         #[cfg(not(test))]
         let _ = &send_resp;
 
-        // 历史联系人自动补全浮层（锚定在当前聚焦收件人行下方）。
+        // 历史联系人自动补全浮层（锚定在当前聚焦收件人行下方，带轻柔触发侧入场动画）。
         let mut picked_contact: Option<(RecipientKind, Address)> = None;
+        let overlay_token = active_overlay.as_ref().map(|(k, _, _)| *k);
+        let ac_enter = motion::enter_on_change(
+            ui,
+            "compose-ac-enter",
+            overlay_token,
+            0.0,
+            motion::popover_in(),
+            reduced_motion,
+        );
         if let Some((kind, anchor, candidates)) = &active_overlay {
             let sel_idx = self
                 .autocomplete_index
@@ -1621,6 +1638,7 @@ impl ComposeState {
             let highlight_bg = t
                 .surface
                 .mix(t.accent, if t.is_dark() { 0.24 } else { 0.12 });
+            let ac_dy = -motion::settle_offset(4.0, ac_enter, reduced_motion);
             ui.overlay(Place::Below(*anchor))
                 .w(width)
                 .p(4)
@@ -1633,6 +1651,8 @@ impl ComposeState {
                     2,
                     cpui::Color::hex(0x000000).alpha(if t.is_dark() { 0.35 } else { 0.12 }),
                 )
+                .opacity(ac_enter)
+                .offset(0.0, ac_dy)
                 .children(|ui| {
                     for (idx, contact) in candidates.iter().enumerate() {
                         let is_selected = idx == sel_idx;
@@ -1851,25 +1871,32 @@ impl ComposeState {
             }
         }
 
-        // 空主题发送二次提醒弹窗。
-        if self.pending_empty_subject_send.is_some() {
-            let confirmed = ui
-                .alert_dialog(EMPTY_SUBJECT_DIALOG, "这封邮件没有主题")
-                .description("主题为空可能会让收件人难以识别邮件内容，确定要继续发送吗？")
-                .cancel("回去填写")
-                .confirm("仍然发送")
-                .confirmed();
-            if confirmed {
+        // 空主题发送二次提醒弹窗（保留 CPUI 退场动画，不瞬闪消失）。
+        let empty_spec =
+            self.pending_empty_subject_send
+                .is_some()
+                .then(|| motion::AlertDialogSpec {
+                    title: "这封邮件没有主题".to_owned(),
+                    description: "主题为空可能会让收件人难以识别邮件内容，确定要继续发送吗？"
+                        .to_owned(),
+                    confirm: "仍然发送".to_owned(),
+                    cancel: "回去填写".to_owned(),
+                    danger: false,
+                });
+        match motion::retained_alert_dialog(ui, EMPTY_SUBJECT_DIALOG, empty_spec) {
+            motion::AlertOutcome::Confirmed => {
                 if let Some((account_id, outgoing)) = self.pending_empty_subject_send.take() {
                     action = ComposeAction::Send {
                         account_id,
                         outgoing,
                     };
                 }
-            } else if ui.dialog_dismissed(EMPTY_SUBJECT_DIALOG) {
+            }
+            motion::AlertOutcome::Dismissed => {
                 self.pending_empty_subject_send = None;
                 self.pending_focus_subject = true;
             }
+            motion::AlertOutcome::None => {}
         }
 
         // 未保存关闭确认弹窗：提供“保存草稿并关闭 / 不保存并关闭 / 继续编辑”三选。
@@ -1886,17 +1913,41 @@ impl ComposeState {
                         .justify_end()
                         .items_center()
                         .children(|ui| {
-                            if ui.button("继续编辑").ghost().clicked() {
+                            if motion::animated_action(
+                                ui,
+                                "compose-close-keep",
+                                false,
+                                reduced_motion,
+                                |ui| ui.button("继续编辑").ghost().response(),
+                            )
+                            .clicked()
+                            {
                                 close_confirm_choice = Some(0);
                             }
-                            if ui.button("不保存并关闭").danger().clicked() {
+                            if motion::animated_action(
+                                ui,
+                                "compose-close-discard",
+                                false,
+                                reduced_motion,
+                                |ui| ui.button("不保存并关闭").danger().response(),
+                            )
+                            .clicked()
+                            {
                                 close_confirm_choice = Some(1);
                             }
-                            if ui
-                                .button("保存草稿并关闭")
-                                .icon(IconName::Save)
-                                .primary()
-                                .clicked()
+                            if motion::animated_action(
+                                ui,
+                                "compose-close-save",
+                                false,
+                                reduced_motion,
+                                |ui| {
+                                    ui.button("保存草稿并关闭")
+                                        .icon(IconName::Save)
+                                        .primary()
+                                        .response()
+                                },
+                            )
+                            .clicked()
                             {
                                 close_confirm_choice = Some(2);
                             }
@@ -1904,7 +1955,10 @@ impl ComposeState {
                 });
             });
         match close_confirm_choice {
-            Some(0) => ui.close_dialog(COMPOSE_CLOSE_DIALOG),
+            Some(0) => {
+                ui.close_dialog(COMPOSE_CLOSE_DIALOG);
+                ui.request_repaint();
+            }
             Some(1) => {
                 ui.close_dialog(COMPOSE_CLOSE_DIALOG);
                 self.allow_close();

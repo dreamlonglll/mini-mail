@@ -268,10 +268,10 @@ impl MailApp {
 
                             if !reduced {
                                 let target_idx = next_filter.index();
-                                let hov = ui.animate_with(
+                                let hov = motion::hover_fade(
+                                    ui,
                                     "filter-pill-hov",
-                                    if chip_hovered[target_idx] { 1.0 } else { 0.0 },
-                                    motion::fast(),
+                                    chip_hovered[target_idx],
                                 );
                                 let prs = ui.animate_with(
                                     "filter-pill-prs",
@@ -867,185 +867,422 @@ impl MailApp {
             let folder_roles = &self.folder_lookup_cache.roles;
             let account_folders = &self.folder_lookup_cache.account_folders;
             let locations = &self.location_badge_cache.badges;
-            // 高频邮件列表绝不做逐行 stagger 入场；行内状态切换（选中/悬停/未读/星标）走 150ms 平滑过渡。
-            let resp = ui.column().fill().opacity(filter_fade).children(|ui| {
-                let mut list_widget = ui.list(entries.len()).estimated_row_height(row_h).fill();
-                if !reduced {
-                    list_widget = list_widget.scroll_smooth();
-                }
-                list_widget
-                    .row_key(|i| match entries[i] {
-                        ListRowItem::Group(label) => (0u8, label, 0i64),
-                        ListRowItem::Message(idx) => (1u8, "", list[idx].id),
+            let list_theme = ui.theme();
+            let is_dragging = ui.is_dragging();
+            let prev_origin = ui.local("msg-list-origin", Rect::default);
+            let prev_hov = ui.local("msg-list-hov", || None::<(MessageId, Rect)>);
+            let prev_visible_rects =
+                ui.local("msg-list-visible-rects", Vec::<(MessageId, Rect)>::new);
+
+            let hover_shuttle_ready = !reduced && !is_dragging && prev_origin.w > 0.0;
+            let sel_shuttle_target = (!reduced && !multi_mode && prev_origin.w > 0.0)
+                .then(|| {
+                    selected.and_then(|sid| {
+                        prev_visible_rects
+                            .iter()
+                            .find(|(id, r)| *id == sid && r.w > 0.0 && r.h > 0.0)
+                            .map(|(_, r)| (sid, *r))
                     })
-                    .show(|ui, i| match entries[i] {
-                        ListRowItem::Group(label) => {
-                            let line = ui.theme().border.alpha(0.45);
-                            ui.row()
-                                .w_fill()
-                                .h(LIST_GROUP_HEADER_H)
-                                .px(14)
-                                .pt(6)
-                                .pb(2)
-                                .gap(8)
-                                .items_center()
-                                .children(|ui| {
-                                    ui.text(label).text_size(11).font_semibold().muted();
-                                    ui.row().w_fill().h(1).bg(line).children(|_| {});
-                                });
-                        }
-                        ListRowItem::Message(idx) => {
-                            let m = &list[idx];
-                            let role = folder_roles.get(&m.folder_id).copied();
-                            let loc = locations
-                                .get(idx)
-                                .and_then(Option::as_ref)
-                                .map(|(s, c)| (s.as_str(), *c));
-                            let date_label =
-                                date_labels.get(idx).map(String::as_str).unwrap_or_default();
-                            let thread_count = thread_counts.get(&m.id).copied().unwrap_or(1);
-                            let checked = selected_ids.contains(&m.id);
-                            let mut quick_action = None;
-                            let row = MessageRow {
-                                message: m,
-                                date_label,
-                                folder_role: role,
-                                location_badge: loc,
-                                selected: selected == Some(m.id),
-                                multi_mode,
-                                checked,
-                                thread_count,
-                                compact: compact_list,
-                                reduced_motion: reduced,
-                                quick_action: &mut quick_action,
-                                highlights,
-                                snippet: snippets.get(&m.id).map(String::as_str),
-                            };
-                            let row = ui
-                                .add(row)
-                                .aria_role(Role::ListBoxOption)
-                                .aria_label(row_label(m, role, date_label))
-                                .response();
-                            let drag_acc = m.account_id;
-                            let drag_folder = m.folder_id;
-                            let drag_id = m.id;
-                            let _ = ui.drag_source(&row, || {
-                                let ids = if selected_ids.contains(&drag_id) {
-                                    list.iter()
-                                        .filter(|item| {
-                                            item.account_id == drag_acc
-                                                && selected_ids.contains(&item.id)
-                                        })
-                                        .map(|item| item.id)
-                                        .collect()
-                                } else {
-                                    vec![drag_id]
-                                };
-                                DraggedMessages {
-                                    account_id: drag_acc,
-                                    from_folder: drag_folder,
-                                    ids,
-                                }
-                            });
-                            let is_draft = m.flags.draft || role == Some(FolderRole::Drafts);
-                            let is_trash = role == Some(FolderRole::Trash);
-                            let targets = account_folders.get(&m.account_id);
-                            let has_archive = targets.is_some_and(|fs| {
-                                fs.iter().any(|(fid, _, _, r)| {
-                                    *r == FolderRole::Archive && *fid != m.folder_id
-                                })
-                            });
-                            ui.context_menu(&row).children(|ui| {
-                                if is_draft {
-                                    if ui.menu_item("继续编辑草稿").icon(IconName::Edit).clicked()
+                })
+                .flatten();
+            let sel_shuttle_active = sel_shuttle_target.is_some();
+
+            let mut hovered_now: Option<(MessageId, Rect)> = None;
+            let mut visible_rects_now: Vec<(MessageId, Rect)> = Vec::new();
+            #[cfg(test)]
+            let mut test_hover_t_now: HashMap<MessageId, f32> = HashMap::new();
+            #[cfg(test)]
+            let mut test_shuttle_now: Option<(Rect, f32)> = None;
+
+            // 高频邮件列表绝不做逐行 stagger 入场；行内状态切换 + 悬停/选中竖向穿梭走 110~170ms 可中断过渡。
+            let (resp, stack_resp) = ui
+                .stack()
+                .fill()
+                .overflow_hidden()
+                .opacity(filter_fade)
+                .children_with_response(|ui| {
+                    // 底层 0：收件箱鼠标悬停竖向穿梭卡片（扫过相邻 A→B→C→D 时丝滑跟随，移出列表后原地柔和淡出）。
+                    ui.key("list-hov-shuttle", |ui| {
+                        if hover_shuttle_ready {
+                            let hov_alpha =
+                                motion::hover_fade(ui, "msg-list-hov-a", prev_hov.is_some());
+                            let last_hov = ui.local_mut(
+                                "msg-list-hov-last",
+                                || None::<(MessageId, Rect)>,
+                                |slot| {
+                                    if let Some(cur) = prev_hov {
+                                        *slot = Some(cur);
+                                    } else if hov_alpha <= 0.01 {
+                                        *slot = None;
+                                    } else if let Some((lid, _)) = *slot
+                                        && let Some((_, fresh)) =
+                                            prev_visible_rects.iter().find(|(id, _)| *id == lid)
                                     {
-                                        pending_row_action = Some((m.id, RowAction::EditDraft));
+                                        *slot = Some((lid, *fresh));
                                     }
-                                    if ui
-                                        .menu_item("丢弃草稿")
-                                        .icon(IconName::Trash)
-                                        .danger()
-                                        .clicked()
-                                    {
-                                        pending_row_action = Some((m.id, RowAction::DiscardDraft));
-                                    }
-                                } else {
-                                    if ui.menu_item("回复").icon(IconName::Rollback).clicked() {
-                                        pending_row_action = Some((m.id, RowAction::Reply));
-                                    }
-                                    if ui.menu_item("全部回复").icon(IconName::Users).clicked()
-                                    {
-                                        pending_row_action = Some((m.id, RowAction::ReplyAll));
-                                    }
-                                    if ui.menu_item("转发").icon(IconName::ArrowUpRight).clicked()
-                                    {
-                                        pending_row_action = Some((m.id, RowAction::Forward));
-                                    }
-                                }
-                                ui.menu_separator();
-                                let seen_label = if m.flags.seen {
-                                    "标为未读"
-                                } else {
-                                    "标为已读"
-                                };
-                                if ui.menu_item(seen_label).icon(IconName::Mail).clicked() {
-                                    pending_row_action = Some((m.id, RowAction::ToggleSeen));
-                                }
-                                let star_label = if m.flags.flagged {
-                                    "取消星标"
-                                } else {
-                                    "加星标"
-                                };
-                                if ui.menu_item(star_label).icon(IconName::Star).clicked() {
-                                    pending_row_action = Some((m.id, RowAction::ToggleFlag));
-                                }
-                                if has_archive
-                                    && ui.menu_item("归档").icon(IconName::Archive).clicked()
+                                    *slot
+                                },
+                            );
+                            if hov_alpha > 0.01
+                                && let Some((hid, raw_rect)) = last_hov
+                                && raw_rect.w > 12.0
+                                && raw_rect.h > 4.0
+                            {
+                                let card = Rect::new(
+                                    raw_rect.x - prev_origin.x + 6.0,
+                                    raw_rect.y - prev_origin.y + 2.0,
+                                    (raw_rect.w - 12.0).max(0.0),
+                                    (raw_rect.h - 4.0).max(0.0),
+                                );
+                                let pill = motion::glide_rect(
+                                    ui,
+                                    "msg-list-hov-track",
+                                    hid,
+                                    card,
+                                    motion::hover_glide(),
+                                    reduced,
+                                );
+                                #[cfg(test)]
                                 {
-                                    pending_row_action = Some((m.id, RowAction::Archive));
+                                    test_shuttle_now = Some((pill, hov_alpha));
                                 }
-                                if let Some(fs) = targets {
-                                    let move_list: Vec<_> = fs
-                                        .iter()
-                                        .filter(|(fid, _, _, _)| *fid != m.folder_id)
-                                        .collect();
-                                    if !move_list.is_empty() {
-                                        ui.submenu("移动到").icon(IconName::FolderOpen).children(
-                                            |ui| {
-                                                for (fid, name, icon, _) in move_list {
-                                                    if ui.menu_item(name).icon(*icon).clicked() {
-                                                        pending_row_action =
-                                                            Some((m.id, RowAction::MoveTo(*fid)));
-                                                    }
-                                                }
-                                            },
-                                        );
-                                    }
-                                }
-                                ui.menu_separator();
-                                let del_label = if is_trash {
-                                    "永久删除…"
-                                } else {
-                                    "删除"
-                                };
-                                if ui
-                                    .menu_item(del_label)
-                                    .icon(IconName::Trash)
-                                    .danger()
-                                    .clicked()
-                                {
-                                    pending_row_action = Some((m.id, RowAction::Delete));
-                                }
-                            });
-                            if let Some(act) = quick_action {
-                                pending_row_action = Some((m.id, act));
-                            } else if row.clicked() {
-                                clicked = Some(m.id);
-                                clicked_modifiers = (ui.input().command, ui.input().shift);
+                                let border_alpha =
+                                    (if list_theme.is_dark() { 0.50 } else { 0.65 }) * hov_alpha;
+                                ui.row()
+                                    .absolute()
+                                    .left(pill.x)
+                                    .top(pill.y)
+                                    .w(pill.w)
+                                    .h(pill.h)
+                                    .rounded(8)
+                                    .bg(list_theme.muted.alpha(hov_alpha))
+                                    .border(1, list_theme.border.alpha(border_alpha))
+                                    .children(|_| {});
+                            } else if prev_hov.is_none() {
+                                motion::reset_rect_track::<MessageId>(ui, "msg-list-hov-track");
                             }
+                        } else {
+                            ui.local_mut(
+                                "msg-list-hov-last",
+                                || None::<(MessageId, Rect)>,
+                                |s| *s = None,
+                            );
+                            motion::reset_rect_track::<MessageId>(ui, "msg-list-hov-track");
                         }
+                    });
+
+                    // 底层 1：单选状态竖向穿梭卡片 + 左侧 3px 强调竖条（非多选模式下切邮件平滑穿梭）。
+                    ui.key("list-sel-shuttle", |ui| {
+                        if let Some((sid, raw_rect)) = sel_shuttle_target {
+                            let card = Rect::new(
+                                raw_rect.x - prev_origin.x + 6.0,
+                                raw_rect.y - prev_origin.y + 2.0,
+                                (raw_rect.w - 12.0).max(0.0),
+                                (raw_rect.h - 4.0).max(0.0),
+                            );
+                            let sel_pill = motion::glide_rect(
+                                ui,
+                                "msg-list-sel-track",
+                                sid,
+                                card,
+                                motion::hover_glide(),
+                                reduced,
+                            );
+                            let is_sel_hov = prev_hov.is_some_and(|(hid, _)| hid == sid);
+                            let sel_hov = motion::hover_fade(ui, "msg-list-sel-hov", is_sel_hov);
+                            let accent_mix = (if list_theme.is_dark() { 0.20 } else { 0.10 })
+                                + sel_hov * if list_theme.is_dark() { 0.06 } else { 0.04 };
+                            let sel_bg = list_theme.background.mix(list_theme.accent, accent_mix);
+                            let sel_border = list_theme.accent.alpha(
+                                (if list_theme.is_dark() { 0.28 } else { 0.18 }) + sel_hov * 0.12,
+                            );
+                            let bar_h = if compact_list { 28.0 } else { 44.0 };
+                            ui.row()
+                                .absolute()
+                                .left(sel_pill.x)
+                                .top(sel_pill.y)
+                                .w(sel_pill.w)
+                                .h(sel_pill.h)
+                                .pl(4)
+                                .items_center()
+                                .rounded(8)
+                                .bg(sel_bg)
+                                .border(1, sel_border)
+                                .children(|ui| {
+                                    ui.row()
+                                        .w(3)
+                                        .h(bar_h)
+                                        .rounded(1.5)
+                                        .bg(list_theme.accent)
+                                        .children(|_| {});
+                                });
+                        } else {
+                            motion::reset_rect_track::<MessageId>(ui, "msg-list-sel-track");
+                        }
+                    });
+
+                    ui.key("list-rows", |ui| {
+                        let mut list_widget =
+                            ui.list(entries.len()).estimated_row_height(row_h).fill();
+                        if !reduced {
+                            list_widget = list_widget.scroll_smooth();
+                        }
+                        list_widget
+                            .row_key(|i| match entries[i] {
+                                ListRowItem::Group(label) => (0u8, label, 0i64),
+                                ListRowItem::Message(idx) => (1u8, "", list[idx].id),
+                            })
+                            .show(|ui, i| match entries[i] {
+                                ListRowItem::Group(label) => {
+                                    let line = ui.theme().border.alpha(0.45);
+                                    ui.row()
+                                        .w_fill()
+                                        .h(LIST_GROUP_HEADER_H)
+                                        .px(14)
+                                        .pt(6)
+                                        .pb(2)
+                                        .gap(8)
+                                        .items_center()
+                                        .children(|ui| {
+                                            ui.text(label).text_size(11).font_semibold().muted();
+                                            ui.row().w_fill().h(1).bg(line).children(|_| {});
+                                        });
+                                }
+                                ListRowItem::Message(idx) => {
+                                    let m = &list[idx];
+                                    let role = folder_roles.get(&m.folder_id).copied();
+                                    let loc = locations
+                                        .get(idx)
+                                        .and_then(Option::as_ref)
+                                        .map(|(s, c)| (s.as_str(), *c));
+                                    let date_label = date_labels
+                                        .get(idx)
+                                        .map(String::as_str)
+                                        .unwrap_or_default();
+                                    let thread_count =
+                                        thread_counts.get(&m.id).copied().unwrap_or(1);
+                                    let checked = selected_ids.contains(&m.id);
+                                    let mut quick_action = None;
+                                    #[cfg(test)]
+                                    let mut row_hov_val = 0.0f32;
+                                    let row = MessageRow {
+                                        message: m,
+                                        date_label,
+                                        folder_role: role,
+                                        location_badge: loc,
+                                        selected: selected == Some(m.id),
+                                        multi_mode,
+                                        checked,
+                                        thread_count,
+                                        compact: compact_list,
+                                        reduced_motion: reduced,
+                                        hover_shuttle_active: hover_shuttle_ready,
+                                        sel_shuttle_active,
+                                        quick_action: &mut quick_action,
+                                        #[cfg(test)]
+                                        out_hover_t: &mut row_hov_val,
+                                        highlights,
+                                        snippet: snippets.get(&m.id).map(String::as_str),
+                                    };
+                                    let row = ui
+                                        .add(row)
+                                        .aria_role(Role::ListBoxOption)
+                                        .aria_label(row_label(m, role, date_label))
+                                        .response();
+                                    let r = row.rect();
+                                    if r.w > 0.0 && r.h > 0.0 {
+                                        visible_rects_now.push((m.id, r));
+                                        if row.hovered() && !is_dragging {
+                                            hovered_now = Some((m.id, r));
+                                        }
+                                    }
+                                    #[cfg(test)]
+                                    {
+                                        test_hover_t_now.insert(m.id, row_hov_val);
+                                    }
+                                    let drag_acc = m.account_id;
+                                    let drag_folder = m.folder_id;
+                                    let drag_id = m.id;
+                                    let _ = ui.drag_source(&row, || {
+                                        let ids = if selected_ids.contains(&drag_id) {
+                                            list.iter()
+                                                .filter(|item| {
+                                                    item.account_id == drag_acc
+                                                        && selected_ids.contains(&item.id)
+                                                })
+                                                .map(|item| item.id)
+                                                .collect()
+                                        } else {
+                                            vec![drag_id]
+                                        };
+                                        DraggedMessages {
+                                            account_id: drag_acc,
+                                            from_folder: drag_folder,
+                                            ids,
+                                        }
+                                    });
+                                    let is_draft =
+                                        m.flags.draft || role == Some(FolderRole::Drafts);
+                                    let is_trash = role == Some(FolderRole::Trash);
+                                    let targets = account_folders.get(&m.account_id);
+                                    let has_archive = targets.is_some_and(|fs| {
+                                        fs.iter().any(|(fid, _, _, r)| {
+                                            *r == FolderRole::Archive && *fid != m.folder_id
+                                        })
+                                    });
+                                    ui.context_menu(&row).children(|ui| {
+                                        if is_draft {
+                                            if ui
+                                                .menu_item("继续编辑草稿")
+                                                .icon(IconName::Edit)
+                                                .clicked()
+                                            {
+                                                pending_row_action =
+                                                    Some((m.id, RowAction::EditDraft));
+                                            }
+                                            if ui
+                                                .menu_item("丢弃草稿")
+                                                .icon(IconName::Trash)
+                                                .danger()
+                                                .clicked()
+                                            {
+                                                pending_row_action =
+                                                    Some((m.id, RowAction::DiscardDraft));
+                                            }
+                                        } else {
+                                            if ui
+                                                .menu_item("回复")
+                                                .icon(IconName::Rollback)
+                                                .clicked()
+                                            {
+                                                pending_row_action = Some((m.id, RowAction::Reply));
+                                            }
+                                            if ui
+                                                .menu_item("全部回复")
+                                                .icon(IconName::Users)
+                                                .clicked()
+                                            {
+                                                pending_row_action =
+                                                    Some((m.id, RowAction::ReplyAll));
+                                            }
+                                            if ui
+                                                .menu_item("转发")
+                                                .icon(IconName::ArrowUpRight)
+                                                .clicked()
+                                            {
+                                                pending_row_action =
+                                                    Some((m.id, RowAction::Forward));
+                                            }
+                                        }
+                                        ui.menu_separator();
+                                        let seen_label = if m.flags.seen {
+                                            "标为未读"
+                                        } else {
+                                            "标为已读"
+                                        };
+                                        if ui.menu_item(seen_label).icon(IconName::Mail).clicked() {
+                                            pending_row_action =
+                                                Some((m.id, RowAction::ToggleSeen));
+                                        }
+                                        let star_label = if m.flags.flagged {
+                                            "取消星标"
+                                        } else {
+                                            "加星标"
+                                        };
+                                        if ui.menu_item(star_label).icon(IconName::Star).clicked() {
+                                            pending_row_action =
+                                                Some((m.id, RowAction::ToggleFlag));
+                                        }
+                                        if has_archive
+                                            && ui
+                                                .menu_item("归档")
+                                                .icon(IconName::Archive)
+                                                .clicked()
+                                        {
+                                            pending_row_action = Some((m.id, RowAction::Archive));
+                                        }
+                                        if let Some(fs) = targets {
+                                            let move_list: Vec<_> = fs
+                                                .iter()
+                                                .filter(|(fid, _, _, _)| *fid != m.folder_id)
+                                                .collect();
+                                            if !move_list.is_empty() {
+                                                ui.submenu("移动到")
+                                                    .icon(IconName::FolderOpen)
+                                                    .children(|ui| {
+                                                        for (fid, name, icon, _) in move_list {
+                                                            if ui
+                                                                .menu_item(name)
+                                                                .icon(*icon)
+                                                                .clicked()
+                                                            {
+                                                                pending_row_action = Some((
+                                                                    m.id,
+                                                                    RowAction::MoveTo(*fid),
+                                                                ));
+                                                            }
+                                                        }
+                                                    });
+                                            }
+                                        }
+                                        ui.menu_separator();
+                                        let del_label = if is_trash {
+                                            "永久删除…"
+                                        } else {
+                                            "删除"
+                                        };
+                                        if ui
+                                            .menu_item(del_label)
+                                            .icon(IconName::Trash)
+                                            .danger()
+                                            .clicked()
+                                        {
+                                            pending_row_action = Some((m.id, RowAction::Delete));
+                                        }
+                                    });
+                                    if let Some(act) = quick_action {
+                                        pending_row_action = Some((m.id, act));
+                                    } else if row.clicked() {
+                                        clicked = Some(m.id);
+                                        clicked_modifiers = (ui.input().command, ui.input().shift);
+                                    }
+                                }
+                            })
                     })
-            });
+                });
+
+            let origin_now = stack_resp.rect();
+            let hov_changed = hovered_now.map(|(id, _)| id) != prev_hov.map(|(id, _)| id);
+            let need_sel_init = !reduced
+                && !multi_mode
+                && !sel_shuttle_active
+                && origin_now.w > 0.0
+                && selected.is_some_and(|sid| {
+                    visible_rects_now
+                        .iter()
+                        .any(|(id, r)| *id == sid && r.w > 0.0)
+                });
+            let first_origin = prev_origin.w <= 0.0 && origin_now.w > 0.0 && hovered_now.is_some();
+            ui.local_mut("msg-list-origin", Rect::default, |v| *v = origin_now);
+            ui.local_mut(
+                "msg-list-hov",
+                || None::<(MessageId, Rect)>,
+                |v| *v = hovered_now,
+            );
+            #[cfg(test)]
+            {
+                self.list_row_rects = visible_rects_now.iter().copied().collect();
+                self.list_hover_t = test_hover_t_now;
+                self.list_hover_shuttle_rect = test_shuttle_now;
+            }
+            ui.local_mut(
+                "msg-list-visible-rects",
+                Vec::<(MessageId, Rect)>::new,
+                |v| *v = visible_rects_now,
+            );
+            if hov_changed || need_sel_init || first_origin {
+                ui.request_repaint();
+            }
             list_resp = Some(resp);
             if can_remote_search && let Some(f) = &current_folder_meta {
                 ui.separator();
@@ -1533,7 +1770,11 @@ pub(super) struct MessageRow<'m> {
     thread_count: usize,
     compact: bool,
     reduced_motion: bool,
+    hover_shuttle_active: bool,
+    sel_shuttle_active: bool,
     quick_action: &'m mut Option<RowAction>,
+    #[cfg(test)]
+    out_hover_t: &'m mut f32,
     /// 搜索高亮关键词（按列表栏位拆分、已转小写、不含排除词）。
     highlights: &'m HighlightTerms,
     /// 关键词只出现在正文、附件名或收件人里时的上下文片段，代替预览显示。
@@ -1554,28 +1795,59 @@ impl cpui::Widget for MessageRow<'_> {
             },
             motion::fast(),
         );
-        let was_hovered = ui.local(("row-hov-flag", id), || false);
-        let was_pressed = ui.local(("row-prs-flag", id), || false);
-        let hov = ui.animate_with(
-            ("row-hov", id),
-            if was_hovered { 1.0 } else { 0.0 },
-            motion::fast(),
-        );
+        let (was_hovered, was_pressed) = motion::read_interaction(ui, ("msg-row", id));
+        let hov = motion::hover_fade(ui, ("row-hov", id), was_hovered);
         let prs = ui.animate_with(
             ("row-prs", id),
             if was_pressed { 1.0 } else { 0.0 },
             motion::press(),
         );
+        #[cfg(test)]
+        {
+            *self.out_hover_t = hov;
+        }
 
-        // 选中用强调色淡底（比灰底更容易一眼找到当前邮件），悬停用 muted，按下再压暗一点。
-        let selected_bg = t
-            .background
-            .mix(t.accent, if t.is_dark() { 0.20 } else { 0.10 });
-        let bg = t
-            .background
-            .mix(t.muted, hov)
-            .mix(selected_bg, sel)
-            .mix(t.foreground, prs * 0.035);
+        // 单选穿梭与悬停穿梭开启时，由列表底层的连续滑移卡片绘制底色，行内保持透明并仅叠加按压微压暗；
+        // 减弱动效或多选模式下回退到逐行柔和混色，选中态悬停时会轻微提亮而非被覆盖。
+        let use_local_sel = !self.sel_shuttle_active || self.multi_mode;
+        let selected_bg = t.background.mix(
+            t.accent,
+            (if t.is_dark() { 0.20 } else { 0.10 }) + hov * if t.is_dark() { 0.06 } else { 0.04 },
+        );
+        let (bg, local_border) = if self.hover_shuttle_active {
+            if use_local_sel && sel > 0.01 {
+                let fill = selected_bg.alpha(sel).mix(t.foreground, prs * 0.035);
+                let border = Some(
+                    t.accent
+                        .alpha(((if t.is_dark() { 0.28 } else { 0.18 }) + hov * 0.10) * sel),
+                );
+                (fill, border)
+            } else if prs > 0.01 {
+                (t.foreground.alpha(prs * 0.04), None)
+            } else {
+                (t.background.alpha(0.0), None)
+            }
+        } else {
+            let fill = t
+                .background
+                .mix(t.muted, hov)
+                .mix(selected_bg, sel)
+                .mix(t.foreground, prs * 0.035);
+            let border = if sel > 0.01 {
+                Some(
+                    t.accent
+                        .alpha(((if t.is_dark() { 0.28 } else { 0.18 }) + hov * 0.10) * sel),
+                )
+            } else if hov > 0.01 {
+                Some(
+                    t.border
+                        .alpha((if t.is_dark() { 0.50 } else { 0.65 }) * hov),
+                )
+            } else {
+                None
+            };
+            (fill, border)
+        };
 
         let quick_action = self.quick_action;
         let row_h = if self.compact {
@@ -1593,6 +1865,7 @@ impl cpui::Widget for MessageRow<'_> {
             if is_dragged { 0.42 } else { 1.0 },
             motion::fast(),
         );
+        let dy = motion::press_offset(prs * 0.45, self.reduced_motion);
         // 外层整行（含行间留白）都可点击；内层是带圆角的卡片，四周留 6px / 2px 让选中态浮起来。
         let (_, response) = ui
             .row()
@@ -1612,12 +1885,16 @@ impl cpui::Widget for MessageRow<'_> {
                     .items_start()
                     .rounded(8)
                     .bg(bg)
+                    .when(local_border.is_some(), |c| {
+                        c.border(1, local_border.unwrap_or(t.background.alpha(0.0)))
+                    })
+                    .offset(0.0, dy)
                     .children(|ui| {
-                        // 左侧 3px 圆角选中指示条：在独立 canvas 中绘制，不触发布局抖动。
+                        // 左侧 3px 圆角选中指示条：单选穿梭开启时由底层穿梭卡片统一绘制，此处仅保留等宽占位防抖动。
                         let accent = t.accent;
                         let reduced = self.reduced_motion;
                         ui.canvas(3, bar_slot_h).paint(|p| {
-                            if sel > 0.01 {
+                            if use_local_sel && sel > 0.01 {
                                 let bar_h = if reduced {
                                     bar_max_h
                                 } else {
@@ -1646,20 +1923,7 @@ impl cpui::Widget for MessageRow<'_> {
                     });
             });
 
-        ui.local_mut(
-            ("row-hov-flag", id),
-            || false,
-            |v| {
-                *v = response.hovered();
-            },
-        );
-        ui.local_mut(
-            ("row-prs-flag", id),
-            || false,
-            |v| {
-                *v = response.pressed();
-            },
-        );
+        motion::sync_interaction(ui, ("msg-row", id), &response);
         response
     }
 }
@@ -1812,98 +2076,118 @@ pub(super) fn message_row(
                         });
                 }
                 ui.spacer();
-                if hover_t > 0.08 {
-                    // 悬停时在时间位置平滑淡入星标 / 已读未读 / 删除三个快捷按钮。
-                    let mut compact_theme = theme;
-                    compact_theme.control_height_sm = 22.0;
-                    let star_color_now = if m.flags.flagged {
-                        star_color(&theme)
-                    } else {
-                        theme.muted_foreground
-                    };
-                    let inactive = hover_t < 0.35;
-                    ui.with_theme(compact_theme, |ui| {
+                // 悬停时让时间信息与快捷操作按钮在同位交叉淡入淡出，避免硬切闪烁。
+                let meta_alpha = (1.0 - hover_t).clamp(0.0, 1.0);
+                let meta_dx = if reduced_motion {
+                    0.0
+                } else {
+                    -3.0 * hover_t.clamp(0.0, 1.0)
+                };
+                let actions_dx = motion::settle_offset(4.0, hover_t, reduced_motion);
+                ui.stack().h(22).items_center().children(|ui| {
+                    if meta_alpha > 0.03 {
                         ui.row()
-                            .gap(2)
+                            .justify_self_end()
+                            .gap(6)
                             .items_center()
-                            .opacity(hover_t)
+                            .opacity(meta_alpha)
+                            .offset(meta_dx, 0.0)
                             .children(|ui| {
-                                let mut star_th = ui.theme();
-                                star_th.foreground = star_color_now;
-                                let star_tip = if m.flags.flagged {
-                                    "取消星标"
-                                } else {
-                                    "加星标"
-                                };
-                                if ui.with_theme(star_th, |ui| {
-                                    ui.button(star_tip)
-                                        .icon(IconName::Star)
+                                if m.has_attachments {
+                                    ui.icon(IconName::Paperclip)
+                                        .text_color(theme.muted_foreground);
+                                }
+                                if star_t > 0.01 {
+                                    ui.icon(IconName::Star)
+                                        .text_color(star_color(&theme).alpha(star_t));
+                                }
+                                // 未读邮件的时间用强调色，与左侧未读圆点呼应。
+                                let time_color = theme.muted_foreground.mix(accent, unread_t);
+                                ui.text(date_label)
+                                    .text_sm()
+                                    .tabular_nums(true)
+                                    .text_color(time_color);
+                            });
+                    }
+                    if hover_t > 0.04 {
+                        let mut compact_theme = theme;
+                        compact_theme.control_height_sm = 22.0;
+                        let star_color_now = if m.flags.flagged {
+                            star_color(&theme)
+                        } else {
+                            theme.muted_foreground
+                        };
+                        let inactive = hover_t < 0.25;
+                        ui.with_theme(compact_theme, |ui| {
+                            ui.row()
+                                .justify_self_end()
+                                .gap(2)
+                                .items_center()
+                                .opacity(hover_t.clamp(0.0, 1.0))
+                                .offset(actions_dx, 0.0)
+                                .children(|ui| {
+                                    let mut star_th = ui.theme();
+                                    star_th.foreground = star_color_now;
+                                    let star_tip = if m.flags.flagged {
+                                        "取消星标"
+                                    } else {
+                                        "加星标"
+                                    };
+                                    if ui.with_theme(star_th, |ui| {
+                                        ui.button(star_tip)
+                                            .icon(IconName::Star)
+                                            .small()
+                                            .ghost()
+                                            .icon_only()
+                                            .disabled(inactive)
+                                            .tooltip(star_tip)
+                                            .clicked()
+                                    }) {
+                                        *quick_action = Some(RowAction::ToggleFlag);
+                                    }
+                                    let seen_tip = if m.flags.seen {
+                                        "标为未读"
+                                    } else {
+                                        "标为已读"
+                                    };
+                                    let seen_icon = if m.flags.seen {
+                                        IconName::Mail
+                                    } else {
+                                        IconName::Check
+                                    };
+                                    if ui
+                                        .button(seen_tip)
+                                        .icon(seen_icon)
                                         .small()
                                         .ghost()
                                         .icon_only()
                                         .disabled(inactive)
-                                        .tooltip(star_tip)
+                                        .tooltip(seen_tip)
                                         .clicked()
-                                }) {
-                                    *quick_action = Some(RowAction::ToggleFlag);
-                                }
-                                let seen_tip = if m.flags.seen {
-                                    "标为未读"
-                                } else {
-                                    "标为已读"
-                                };
-                                let seen_icon = if m.flags.seen {
-                                    IconName::Mail
-                                } else {
-                                    IconName::Check
-                                };
-                                if ui
-                                    .button(seen_tip)
-                                    .icon(seen_icon)
-                                    .small()
-                                    .ghost()
-                                    .icon_only()
-                                    .disabled(inactive)
-                                    .tooltip(seen_tip)
-                                    .clicked()
-                                {
-                                    *quick_action = Some(RowAction::ToggleSeen);
-                                }
-                                let del_tip = if folder_role == Some(FolderRole::Trash) {
-                                    "永久删除"
-                                } else {
-                                    "删除"
-                                };
-                                if ui
-                                    .button(del_tip)
-                                    .icon(IconName::Trash)
-                                    .small()
-                                    .ghost()
-                                    .icon_only()
-                                    .disabled(inactive)
-                                    .tooltip(del_tip)
-                                    .clicked()
-                                {
-                                    *quick_action = Some(RowAction::Delete);
-                                }
-                            });
-                    });
-                } else {
-                    if m.has_attachments {
-                        ui.icon(IconName::Paperclip)
-                            .text_color(theme.muted_foreground);
+                                    {
+                                        *quick_action = Some(RowAction::ToggleSeen);
+                                    }
+                                    let del_tip = if folder_role == Some(FolderRole::Trash) {
+                                        "永久删除"
+                                    } else {
+                                        "删除"
+                                    };
+                                    if ui
+                                        .button(del_tip)
+                                        .icon(IconName::Trash)
+                                        .small()
+                                        .ghost()
+                                        .icon_only()
+                                        .disabled(inactive)
+                                        .tooltip(del_tip)
+                                        .clicked()
+                                    {
+                                        *quick_action = Some(RowAction::Delete);
+                                    }
+                                });
+                        });
                     }
-                    if star_t > 0.01 {
-                        ui.icon(IconName::Star)
-                            .text_color(star_color(&theme).alpha(star_t));
-                    }
-                    // 未读邮件的时间用强调色，与左侧未读圆点呼应。
-                    let time_color = theme.muted_foreground.mix(accent, unread_t);
-                    ui.text(date_label)
-                        .text_sm()
-                        .tabular_nums(true)
-                        .text_color(time_color);
-                }
+                });
             });
         let subject = if m.subject.is_empty() {
             "（无主题）"

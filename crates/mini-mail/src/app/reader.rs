@@ -1998,27 +1998,30 @@ impl MailApp {
     }
 
     pub(super) fn confirm_link_dialog(&mut self, ui: &mut Ui<'_>) {
-        let Some(link) = self.pending_confirm_link.clone() else {
-            return;
-        };
-        let warning = link
-            .warning_reason()
-            .unwrap_or_else(|| "请确认是否打开该外部链接。".into());
-        let desc = format!("{warning}\n\n实际将打开的地址：\n{}", link.normalized_url);
-        let confirmed = ui
-            .alert_dialog(CONFIRM_LINK_DIALOG, "确认打开外部链接？")
-            .description(desc)
-            .cancel("取消")
-            .confirm("仍然打开")
-            .danger()
-            .confirmed();
-        if confirmed {
-            self.pending_confirm_link = None;
-            if let Err(err) = platform::open_url(&link.normalized_url) {
-                ui.toast(err).danger();
+        let spec = self.pending_confirm_link.as_ref().map(|link| {
+            let warning = link
+                .warning_reason()
+                .unwrap_or_else(|| "请确认是否打开该外部链接。".into());
+            motion::AlertDialogSpec {
+                title: "确认打开外部链接？".to_owned(),
+                description: format!("{warning}\n\n实际将打开的地址：\n{}", link.normalized_url),
+                confirm: "仍然打开".to_owned(),
+                cancel: "取消".to_owned(),
+                danger: true,
             }
-        } else if ui.dialog_dismissed(CONFIRM_LINK_DIALOG) {
-            self.pending_confirm_link = None;
+        });
+        match motion::retained_alert_dialog(ui, CONFIRM_LINK_DIALOG, spec) {
+            motion::AlertOutcome::Confirmed => {
+                if let Some(link) = self.pending_confirm_link.take()
+                    && let Err(err) = platform::open_url(&link.normalized_url)
+                {
+                    ui.toast(err).danger();
+                }
+            }
+            motion::AlertOutcome::Dismissed => {
+                self.pending_confirm_link = None;
+            }
+            motion::AlertOutcome::None => {}
         }
     }
 

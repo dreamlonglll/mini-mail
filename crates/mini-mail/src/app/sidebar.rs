@@ -206,113 +206,193 @@ impl MailApp {
                             ui.text("Accounts").text_size(11).font_semibold().muted();
                         });
 
-                    if self.account_groups.is_empty() {
-                        ui.column().w_fill().gap(2).children(|ui| {
-                            for account in &self.accounts {
-                                self.render_sidebar_account(
+                    let prev_acc_origin = ui.local("sb-acc-origin", Rect::default);
+                    let prev_acc_rects = ui.local("sb-acc-rects", Vec::<(AccountId, Rect)>::new);
+                    let acc_shuttle_target = (!self.reduced_motion && prev_acc_origin.w > 0.0)
+                        .then(|| {
+                            selected_account_id.and_then(|aid| {
+                                prev_acc_rects
+                                    .iter()
+                                    .find(|(id, r)| *id == aid && r.w > 0.0 && r.h > 0.0)
+                                    .map(|(_, r)| {
+                                        (
+                                            aid,
+                                            Rect::new(
+                                                r.x - prev_acc_origin.x,
+                                                r.y - prev_acc_origin.y,
+                                                r.w,
+                                                r.h,
+                                            ),
+                                        )
+                                    })
+                            })
+                        })
+                        .flatten();
+                    let acc_shuttle_active = acc_shuttle_target.is_some();
+                    let mut measured_acc_rects: Vec<(AccountId, Rect)> =
+                        Vec::with_capacity(self.accounts.len());
+
+                    let (_, acc_stack_resp) = ui.stack().w_fill().children_with_response(|ui| {
+                        ui.key("acc-shuttle", |ui| {
+                            if let Some((aid, target_rect)) = acc_shuttle_target {
+                                let pill = motion::glide_rect(
                                     ui,
-                                    account,
-                                    selected_account_id == Some(account.id),
-                                    active_account_drag.as_ref(),
-                                    pane_bg,
-                                    &mut actions,
+                                    "sb-acc-shuttle",
+                                    aid,
+                                    target_rect,
+                                    motion::glide(),
+                                    self.reduced_motion,
                                 );
+                                let pill_bg =
+                                    pane_bg.mix(t.accent, if t.is_dark() { 0.20 } else { 0.10 });
+                                let bar_h = (pill.h - 12.0).clamp(14.0, 20.0);
+                                ui.row()
+                                    .absolute()
+                                    .left(pill.x)
+                                    .top(pill.y)
+                                    .w(pill.w)
+                                    .h(pill.h)
+                                    .pl(4)
+                                    .items_center()
+                                    .rounded(7)
+                                    .bg(pill_bg)
+                                    .children(|ui| {
+                                        ui.row()
+                                            .w(3)
+                                            .h(bar_h)
+                                            .rounded(1.5)
+                                            .bg(t.accent)
+                                            .children(|_| {});
+                                    });
+                            } else {
+                                motion::reset_rect_track::<AccountId>(ui, "sb-acc-shuttle");
                             }
                         });
-                    } else {
-                        let group_count = self.account_groups.len();
-                        ui.column().w_fill().gap(4).children(|ui| {
-                            for (g_idx, group) in self.account_groups.iter().enumerate() {
-                                let member_indices = &grouped_indices[g_idx];
-                                let group_unread: u32 = member_indices
-                                    .iter()
-                                    .map(|&i| self.account_unread_count(self.accounts[i].id))
-                                    .sum();
-                                let group_has_active_folder =
-                                    selected_account_id.is_some_and(|aid| {
-                                        member_indices.iter().any(|&i| self.accounts[i].id == aid)
-                                    });
-                                let any_member_collapsed = member_indices.iter().any(|&i| {
-                                    self.collapsed_accounts.contains(&self.accounts[i].id)
-                                });
-                                let any_member_expanded = member_indices.iter().any(|&i| {
-                                    !self.collapsed_accounts.contains(&self.accounts[i].id)
-                                });
 
-                                let can_accept_account_drop = active_account_drag
-                                    .as_ref()
-                                    .is_some_and(|d| d.from_group != Some(group.id));
-
-                                ui.key(("account-group", group.id), |ui| {
-                                    let was_drop_hovered = ui
-                                        .local(("group-drop-hov", group.id), || false)
-                                        && can_accept_account_drop;
-                                    let drop_t = ui.animate_with(
-                                        ("group-drop-t", group.id),
-                                        if was_drop_hovered { 1.0 } else { 0.0 },
-                                        motion::fast(),
-                                    );
-                                    let cand_t = ui.animate_with(
-                                        ("group-drop-cand", group.id),
-                                        if can_accept_account_drop { 1.0 } else { 0.0 },
-                                        motion::fast(),
-                                    );
-                                    let is_group_being_dragged = active_group_drag
-                                        .as_ref()
-                                        .is_some_and(|d| d.group_id == group.id);
-                                    let group_opacity = ui.animate_with(
-                                        ("group-drag-dim", group.id),
-                                        if is_group_being_dragged { 0.38 } else { 1.0 },
-                                        motion::fast(),
-                                    );
-                                    let prev_reorder_edge = ui
-                                        .local(("group-reorder-edge", group.id), || None::<bool>)
-                                        .filter(|_| active_group_drag.is_some());
-                                    let has_border = drop_t > 0.01 || cand_t > 0.01;
-                                    let border_color = t
-                                        .accent
-                                        .alpha((0.24 * cand_t + 0.76 * drop_t).clamp(0.0, 1.0));
-                                    let group_bg = if drop_t > 0.01 {
-                                        pane_bg.mix(drop_ring_bg, drop_t)
-                                    } else {
-                                        pane_bg.alpha(0.0)
-                                    };
-
-                                    if prev_reorder_edge == Some(true) {
-                                        ui.row().w_fill().h(2).bg(t.accent).children(|_| {});
+                        ui.key("acc-items", |ui| {
+                            if self.account_groups.is_empty() {
+                                ui.column().w_fill().gap(2).children(|ui| {
+                                    for account in &self.accounts {
+                                        let row_rect = self.render_sidebar_account(
+                                            ui,
+                                            account,
+                                            selected_account_id == Some(account.id),
+                                            acc_shuttle_active,
+                                            active_account_drag.as_ref(),
+                                            pane_bg,
+                                            &mut actions,
+                                        );
+                                        if row_rect.w > 0.0 {
+                                            measured_acc_rects.push((account.id, row_rect));
+                                        }
                                     }
-                                    let (_, group_resp) = ui
-                                        .column()
-                                        .w_fill()
-                                        .rounded(7)
-                                        .bg(group_bg)
-                                        .when(has_border, |c| c.border(1, border_color))
-                                        .opacity(group_opacity)
-                                        .children_with_response(|ui| {
-                                            let (ev, hdr_rect) = group_header(
-                                                ui,
-                                                group,
-                                                member_indices.len(),
-                                                group_unread,
-                                                group_has_active_folder,
-                                                drop_t,
-                                                g_idx > 0,
-                                                g_idx + 1 < group_count,
-                                                any_member_collapsed,
-                                                any_member_expanded,
-                                                pane_bg,
-                                                self.reduced_motion,
-                                            );
-                                            #[cfg(test)]
-                                            actions.group_rects.insert(group.id, hdr_rect);
-                                            #[cfg(not(test))]
-                                            let _ = hdr_rect;
-                                            if let Some(ev) = ev {
-                                                actions.group_action = Some(ev);
-                                            }
+                                });
+                            } else {
+                                let group_count = self.account_groups.len();
+                                ui.column().w_fill().gap(4).children(|ui| {
+                                    for (g_idx, group) in self.account_groups.iter().enumerate() {
+                                        let member_indices = &grouped_indices[g_idx];
+                                        let group_unread: u32 = member_indices
+                                            .iter()
+                                            .map(|&i| {
+                                                self.account_unread_count(self.accounts[i].id)
+                                            })
+                                            .sum();
+                                        let group_has_active_folder = selected_account_id
+                                            .is_some_and(|aid| {
+                                                member_indices
+                                                    .iter()
+                                                    .any(|&i| self.accounts[i].id == aid)
+                                            });
+                                        let any_member_collapsed =
+                                            member_indices.iter().any(|&i| {
+                                                self.collapsed_accounts
+                                                    .contains(&self.accounts[i].id)
+                                            });
+                                        let any_member_expanded = member_indices.iter().any(|&i| {
+                                            !self.collapsed_accounts.contains(&self.accounts[i].id)
+                                        });
 
-                                            if !group.collapsed {
-                                                ui.column()
+                                        let can_accept_account_drop = active_account_drag
+                                            .as_ref()
+                                            .is_some_and(|d| d.from_group != Some(group.id));
+
+                                        ui.key(("account-group", group.id), |ui| {
+                                            let was_drop_hovered = ui
+                                                .local(("group-drop-hov", group.id), || false)
+                                                && can_accept_account_drop;
+                                            let drop_t = ui.animate_with(
+                                                ("group-drop-t", group.id),
+                                                if was_drop_hovered { 1.0 } else { 0.0 },
+                                                motion::fast(),
+                                            );
+                                            let cand_t = ui.animate_with(
+                                                ("group-drop-cand", group.id),
+                                                if can_accept_account_drop { 1.0 } else { 0.0 },
+                                                motion::fast(),
+                                            );
+                                            let is_group_being_dragged = active_group_drag
+                                                .as_ref()
+                                                .is_some_and(|d| d.group_id == group.id);
+                                            let group_opacity = ui.animate_with(
+                                                ("group-drag-dim", group.id),
+                                                if is_group_being_dragged { 0.38 } else { 1.0 },
+                                                motion::fast(),
+                                            );
+                                            let prev_reorder_edge = ui
+                                                .local(("group-reorder-edge", group.id), || {
+                                                    None::<bool>
+                                                })
+                                                .filter(|_| active_group_drag.is_some());
+                                            let has_border = drop_t > 0.01 || cand_t > 0.01;
+                                            let border_color = t.accent.alpha(
+                                                (0.24 * cand_t + 0.76 * drop_t).clamp(0.0, 1.0),
+                                            );
+                                            let group_bg = if drop_t > 0.01 {
+                                                pane_bg.mix(drop_ring_bg, drop_t)
+                                            } else {
+                                                pane_bg.alpha(0.0)
+                                            };
+
+                                            if prev_reorder_edge == Some(true) {
+                                                ui.row()
+                                                    .w_fill()
+                                                    .h(2)
+                                                    .bg(t.accent)
+                                                    .children(|_| {});
+                                            }
+                                            let (_, group_resp) = ui
+                                                .column()
+                                                .w_fill()
+                                                .rounded(7)
+                                                .bg(group_bg)
+                                                .when(has_border, |c| c.border(1, border_color))
+                                                .opacity(group_opacity)
+                                                .children_with_response(|ui| {
+                                                    let (ev, hdr_rect) = group_header(
+                                                        ui,
+                                                        group,
+                                                        member_indices.len(),
+                                                        group_unread,
+                                                        group_has_active_folder,
+                                                        drop_t,
+                                                        g_idx > 0,
+                                                        g_idx + 1 < group_count,
+                                                        any_member_collapsed,
+                                                        any_member_expanded,
+                                                        pane_bg,
+                                                        self.reduced_motion,
+                                                    );
+                                                    #[cfg(test)]
+                                                    actions.group_rects.insert(group.id, hdr_rect);
+                                                    #[cfg(not(test))]
+                                                    let _ = hdr_rect;
+                                                    if let Some(ev) = ev {
+                                                        actions.group_action = Some(ev);
+                                                    }
+
+                                                    if !group.collapsed {
+                                                        ui.column()
                                                     .w_fill()
                                                     .pl(GROUP_ACCOUNT_INDENT)
                                                     .gap(2)
@@ -338,169 +418,210 @@ impl MailApp {
                                                         } else {
                                                             for &acc_idx in member_indices {
                                                                 let acc = &self.accounts[acc_idx];
-                                                                self.render_sidebar_account(
-                                                                    ui,
-                                                                    acc,
-                                                                    selected_account_id
-                                                                        == Some(acc.id),
-                                                                    active_account_drag.as_ref(),
-                                                                    pane_bg,
-                                                                    &mut actions,
-                                                                );
+                                                                let row_rect = self
+                                                                    .render_sidebar_account(
+                                                                        ui,
+                                                                        acc,
+                                                                        selected_account_id
+                                                                            == Some(acc.id),
+                                                                        acc_shuttle_active,
+                                                                        active_account_drag
+                                                                            .as_ref(),
+                                                                        pane_bg,
+                                                                        &mut actions,
+                                                                    );
+                                                                if row_rect.w > 0.0 {
+                                                                    measured_acc_rects
+                                                                        .push((acc.id, row_rect));
+                                                                }
                                                             }
                                                         }
                                                     });
-                                            }
-                                        });
-                                    if prev_reorder_edge == Some(false) {
-                                        ui.row().w_fill().h(2).bg(t.accent).children(|_| {});
-                                    }
-
-                                    let mut target = ui.drop_target::<DraggedAccount>(&group_resp);
-                                    let hovered_now = target.hovered() && can_accept_account_drop;
-                                    if hovered_now {
-                                        actions.hovered_account_target =
-                                            Some(AccountDropTarget::Group(group.name.clone()));
-                                    }
-                                    if let Some(dragged) = target.drop()
-                                        && dragged.from_group != Some(group.id)
-                                    {
-                                        actions.move_account_group =
-                                            Some((dragged.account_id, Some(group.id)));
-                                    }
-                                    ui.local_mut(
-                                        ("group-drop-hov", group.id),
-                                        || false,
-                                        |v| *v = hovered_now,
-                                    );
-
-                                    let mut grp_target =
-                                        ui.drop_target::<DraggedGroup>(&group_resp);
-                                    let mut reorder_edge_now = None;
-                                    if let Some(dragged) = grp_target.payload().cloned()
-                                        && let Some((_, ry)) = grp_target.pointer_relative()
-                                    {
-                                        let before = ry < 0.5;
-                                        if compute_reordered_group_ids(
-                                            &group_ids,
-                                            dragged.group_id,
-                                            group.id,
-                                            before,
-                                        )
-                                        .is_some()
-                                        {
-                                            reorder_edge_now = Some(before);
-                                        }
-                                    }
-                                    if let Some(dragged) = grp_target.drop() {
-                                        let before = prev_reorder_edge.unwrap_or(false);
-                                        if let Some(next_ids) = compute_reordered_group_ids(
-                                            &group_ids,
-                                            dragged.group_id,
-                                            group.id,
-                                            before,
-                                        ) {
-                                            actions.reorder_groups = Some(next_ids);
-                                        }
-                                    }
-                                    ui.local_mut(
-                                        ("group-reorder-edge", group.id),
-                                        || None::<bool>,
-                                        |v| *v = reorder_edge_now,
-                                    );
-                                });
-                            }
-
-                            if !ungrouped_indices.is_empty() {
-                                let can_accept_drop = active_account_drag
-                                    .as_ref()
-                                    .is_some_and(|d| d.from_group.is_some());
-                                let was_drop_hovered =
-                                    ui.local("ungrouped-drop-hov", || false) && can_accept_drop;
-                                let drop_t = ui.animate_with(
-                                    "ungrouped-drop-t",
-                                    if was_drop_hovered { 1.0 } else { 0.0 },
-                                    motion::fast(),
-                                );
-                                let cand_t = ui.animate_with(
-                                    "ungrouped-drop-cand",
-                                    if can_accept_drop { 1.0 } else { 0.0 },
-                                    motion::fast(),
-                                );
-                                let has_border = drop_t > 0.01 || cand_t > 0.01;
-                                let border_color = t
-                                    .accent
-                                    .alpha((0.24 * cand_t + 0.76 * drop_t).clamp(0.0, 1.0));
-                                let zone_bg = if drop_t > 0.01 {
-                                    pane_bg.mix(drop_ring_bg, drop_t)
-                                } else {
-                                    pane_bg.alpha(0.0)
-                                };
-
-                                let (_, ungrouped_resp) = ui
-                                    .column()
-                                    .w_fill()
-                                    .gap(2)
-                                    .rounded(7)
-                                    .bg(zone_bg)
-                                    .when(has_border, |c| c.border(1, border_color))
-                                    .children_with_response(|ui| {
-                                        ui.row()
-                                            .w_fill()
-                                            .px(8)
-                                            .pt(4)
-                                            .pb(2)
-                                            .gap(6)
-                                            .items_center()
-                                            .children(|ui| {
-                                                ui.text("未分组")
-                                                    .text_size(11)
-                                                    .font_semibold()
-                                                    .text_color(
-                                                        t.muted_foreground.mix(t.accent, drop_t),
-                                                    );
+                                                    }
+                                                });
+                                            if prev_reorder_edge == Some(false) {
                                                 ui.row()
                                                     .w_fill()
-                                                    .h(1)
-                                                    .bg(t
-                                                        .border
-                                                        .alpha(0.55)
-                                                        .mix(t.accent, drop_t * 0.5))
+                                                    .h(2)
+                                                    .bg(t.accent)
                                                     .children(|_| {});
-                                                if drop_t > 0.15 {
-                                                    ui.text("松手移出")
-                                                        .text_size(10)
-                                                        .font_semibold()
-                                                        .text_color(t.accent.alpha(drop_t));
+                                            }
+
+                                            let mut target =
+                                                ui.drop_target::<DraggedAccount>(&group_resp);
+                                            let hovered_now =
+                                                target.hovered() && can_accept_account_drop;
+                                            if hovered_now {
+                                                actions.hovered_account_target = Some(
+                                                    AccountDropTarget::Group(group.name.clone()),
+                                                );
+                                            }
+                                            if let Some(dragged) = target.drop()
+                                                && dragged.from_group != Some(group.id)
+                                            {
+                                                actions.move_account_group =
+                                                    Some((dragged.account_id, Some(group.id)));
+                                            }
+                                            motion::sync_flag(
+                                                ui,
+                                                ("group-drop-hov", group.id),
+                                                hovered_now,
+                                            );
+
+                                            let mut grp_target =
+                                                ui.drop_target::<DraggedGroup>(&group_resp);
+                                            let mut reorder_edge_now = None;
+                                            if let Some(dragged) = grp_target.payload().cloned()
+                                                && let Some((_, ry)) = grp_target.pointer_relative()
+                                            {
+                                                let before = ry < 0.5;
+                                                if compute_reordered_group_ids(
+                                                    &group_ids,
+                                                    dragged.group_id,
+                                                    group.id,
+                                                    before,
+                                                )
+                                                .is_some()
+                                                {
+                                                    reorder_edge_now = Some(before);
+                                                }
+                                            }
+                                            if let Some(dragged) = grp_target.drop() {
+                                                let before = prev_reorder_edge.unwrap_or(false);
+                                                if let Some(next_ids) = compute_reordered_group_ids(
+                                                    &group_ids,
+                                                    dragged.group_id,
+                                                    group.id,
+                                                    before,
+                                                ) {
+                                                    actions.reorder_groups = Some(next_ids);
+                                                }
+                                            }
+                                            ui.local_mut(
+                                                ("group-reorder-edge", group.id),
+                                                || None::<bool>,
+                                                |v| *v = reorder_edge_now,
+                                            );
+                                        });
+                                    }
+
+                                    if !ungrouped_indices.is_empty() {
+                                        let can_accept_drop = active_account_drag
+                                            .as_ref()
+                                            .is_some_and(|d| d.from_group.is_some());
+                                        let was_drop_hovered = ui
+                                            .local("ungrouped-drop-hov", || false)
+                                            && can_accept_drop;
+                                        let drop_t = ui.animate_with(
+                                            "ungrouped-drop-t",
+                                            if was_drop_hovered { 1.0 } else { 0.0 },
+                                            motion::fast(),
+                                        );
+                                        let cand_t = ui.animate_with(
+                                            "ungrouped-drop-cand",
+                                            if can_accept_drop { 1.0 } else { 0.0 },
+                                            motion::fast(),
+                                        );
+                                        let has_border = drop_t > 0.01 || cand_t > 0.01;
+                                        let border_color = t
+                                            .accent
+                                            .alpha((0.24 * cand_t + 0.76 * drop_t).clamp(0.0, 1.0));
+                                        let zone_bg = if drop_t > 0.01 {
+                                            pane_bg.mix(drop_ring_bg, drop_t)
+                                        } else {
+                                            pane_bg.alpha(0.0)
+                                        };
+
+                                        let (_, ungrouped_resp) = ui
+                                            .column()
+                                            .w_fill()
+                                            .gap(2)
+                                            .rounded(7)
+                                            .bg(zone_bg)
+                                            .when(has_border, |c| c.border(1, border_color))
+                                            .children_with_response(|ui| {
+                                                ui.row()
+                                                    .w_fill()
+                                                    .px(8)
+                                                    .pt(4)
+                                                    .pb(2)
+                                                    .gap(6)
+                                                    .items_center()
+                                                    .children(|ui| {
+                                                        ui.text("未分组")
+                                                            .text_size(11)
+                                                            .font_semibold()
+                                                            .text_color(
+                                                                t.muted_foreground
+                                                                    .mix(t.accent, drop_t),
+                                                            );
+                                                        ui.row()
+                                                            .w_fill()
+                                                            .h(1)
+                                                            .bg(t
+                                                                .border
+                                                                .alpha(0.55)
+                                                                .mix(t.accent, drop_t * 0.5))
+                                                            .children(|_| {});
+                                                        if drop_t > 0.15 {
+                                                            ui.text("松手移出")
+                                                                .text_size(10)
+                                                                .font_semibold()
+                                                                .text_color(t.accent.alpha(drop_t));
+                                                        }
+                                                    });
+                                                for &acc_idx in &ungrouped_indices {
+                                                    let acc = &self.accounts[acc_idx];
+                                                    let row_rect = self.render_sidebar_account(
+                                                        ui,
+                                                        acc,
+                                                        selected_account_id == Some(acc.id),
+                                                        acc_shuttle_active,
+                                                        active_account_drag.as_ref(),
+                                                        pane_bg,
+                                                        &mut actions,
+                                                    );
+                                                    if row_rect.w > 0.0 {
+                                                        measured_acc_rects.push((acc.id, row_rect));
+                                                    }
                                                 }
                                             });
-                                        for &acc_idx in &ungrouped_indices {
-                                            let acc = &self.accounts[acc_idx];
-                                            self.render_sidebar_account(
-                                                ui,
-                                                acc,
-                                                selected_account_id == Some(acc.id),
-                                                active_account_drag.as_ref(),
-                                                pane_bg,
-                                                &mut actions,
-                                            );
-                                        }
-                                    });
 
-                                let mut target = ui.drop_target::<DraggedAccount>(&ungrouped_resp);
-                                let hovered_now = target.hovered() && can_accept_drop;
-                                if hovered_now {
-                                    actions.hovered_account_target =
-                                        Some(AccountDropTarget::Ungrouped);
-                                }
-                                if let Some(dragged) = target.drop()
-                                    && dragged.from_group.is_some()
-                                {
-                                    actions.move_account_group = Some((dragged.account_id, None));
-                                }
-                                ui.local_mut("ungrouped-drop-hov", || false, |v| *v = hovered_now);
+                                        let mut target =
+                                            ui.drop_target::<DraggedAccount>(&ungrouped_resp);
+                                        let hovered_now = target.hovered() && can_accept_drop;
+                                        if hovered_now {
+                                            actions.hovered_account_target =
+                                                Some(AccountDropTarget::Ungrouped);
+                                        }
+                                        if let Some(dragged) = target.drop()
+                                            && dragged.from_group.is_some()
+                                        {
+                                            actions.move_account_group =
+                                                Some((dragged.account_id, None));
+                                        }
+                                        motion::sync_flag(ui, "ungrouped-drop-hov", hovered_now);
+                                    }
+                                });
                             }
                         });
+                    });
+
+                    let acc_origin_now = acc_stack_resp.rect();
+                    let need_acc_shuttle_init = !self.reduced_motion
+                        && !acc_shuttle_active
+                        && acc_origin_now.w > 0.0
+                        && selected_account_id.is_some_and(|aid| {
+                            measured_acc_rects
+                                .iter()
+                                .any(|(id, r)| *id == aid && r.w > 0.0)
+                        });
+                    ui.local_mut("sb-acc-origin", Rect::default, |v| *v = acc_origin_now);
+                    ui.local_mut("sb-acc-rects", Vec::<(AccountId, Rect)>::new, |v| {
+                        *v = measured_acc_rects
+                    });
+                    if need_acc_shuttle_init {
+                        ui.request_repaint();
                     }
 
                     // 拖拽分组辅助投放区（位于 Accounts 块下方）。
@@ -562,9 +683,9 @@ impl MailApp {
                             {
                                 actions.create_group_for = Some(Some((acc.id, acc.title_label())));
                             }
-                            ui.local_mut("new-group-drop-hov", || false, |v| *v = hovered_now);
+                            motion::sync_flag(ui, "new-group-drop-hov", hovered_now);
                         } else {
-                            ui.local_mut("new-group-drop-hov", || false, |v| *v = false);
+                            motion::sync_flag(ui, "new-group-drop-hov", false);
                         }
                     } else if ungrouped_indices.is_empty()
                         && active_account_drag
@@ -623,9 +744,9 @@ impl MailApp {
                         {
                             actions.move_account_group = Some((dragged.account_id, None));
                         }
-                        ui.local_mut("ungrouped-drop-hov", || false, |v| *v = hovered_now);
+                        motion::sync_flag(ui, "ungrouped-drop-hov", hovered_now);
                     } else if ungrouped_indices.is_empty() {
-                        ui.local_mut("ungrouped-drop-hov", || false, |v| *v = false);
+                        motion::sync_flag(ui, "ungrouped-drop-hov", false);
                     }
 
                     // 连续文件夹列表：5 项统一标准目录（收件箱～已删除）+ 紧接其后的当前选中邮箱自定义文件夹（无卡片包裹）。
@@ -635,6 +756,7 @@ impl MailApp {
                     self.render_folders_continuous_list(
                         ui,
                         selected_account_id,
+                        pane_bg,
                         subdued_badge_theme,
                         &mut actions,
                     );
@@ -1007,107 +1129,233 @@ impl MailApp {
         &self,
         ui: &mut Ui<'_>,
         selected_account_id: Option<AccountId>,
+        pane_bg: Color,
         subdued_badge_theme: cpui::Theme,
         actions: &mut SidebarFrameActions,
     ) {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum FolderShuttleKey {
+            Unified(FolderRole),
+            Folder(FolderId),
+        }
+
         let is_multi_account = self.accounts.len() > 1;
         let mut active_slot = self.unified_role.unwrap_or(FolderRole::Other);
+        let active_key = if is_multi_account {
+            self.unified_role
+                .map(FolderShuttleKey::Unified)
+                .or_else(|| self.folder.map(FolderShuttleKey::Folder))
+        } else {
+            self.folder.map(FolderShuttleKey::Folder)
+        };
 
-        ui.column().w_fill().gap(1).children(|ui| {
-            if is_multi_account {
-                for role in STANDARD_ROLES {
-                    let label = role.label().unwrap_or("文件夹");
-                    let unread: u32 = self
-                        .folders
+        let t = ui.theme();
+        let prev_origin = ui.local("sb-folder-origin", Rect::default);
+        let prev_rects = ui.local("sb-folder-rects", Vec::<(FolderShuttleKey, Rect)>::new);
+        let shuttle_target = (!self.reduced_motion && prev_origin.w > 0.0)
+            .then(|| {
+                active_key.and_then(|key| {
+                    prev_rects
                         .iter()
-                        .filter(|f| f.role == role)
-                        .map(|f| f.unread)
-                        .sum();
-                    let pill = role == FolderRole::Inbox && unread > 0;
-                    let subdued = matches!(
-                        role,
-                        FolderRole::Junk | FolderRole::Trash | FolderRole::Drafts
-                    );
-                    let badge_text = if role == FolderRole::Drafts {
-                        let total: u32 = self
-                            .folders
-                            .iter()
-                            .filter(|f| f.role == FolderRole::Drafts)
-                            .map(|f| f.total)
-                            .sum();
-                        (total > 0).then(|| total.to_string())
-                    } else if !pill {
-                        (unread > 0).then(|| unread.to_string())
-                    } else {
-                        None
-                    };
-                    let mut build_item = |ui: &mut Ui<'_>| {
-                        if pill {
-                            let (resp, _) = ui
-                                .stack()
-                                .w_fill()
-                                .items_center()
-                                .children_with_response(|ui| {
-                                    let r = ui
-                                        .sidebar_item(&mut active_slot, role, label)
-                                        .icon(role_icon(role))
-                                        .response();
-                                    ui.row()
-                                        .justify_self_end()
-                                        .pr(8)
-                                        .children(|ui| unread_pill(ui, unread));
-                                    r
-                                });
-                            resp
-                        } else {
-                            let mut item = ui
-                                .sidebar_item(&mut active_slot, role, label)
-                                .icon(role_icon(role));
-                            if let Some(b) = &badge_text {
-                                item = item.badge(b);
-                            }
-                            item.response()
-                        }
-                    };
-                    let resp = if subdued {
-                        ui.with_theme(subdued_badge_theme, build_item)
-                    } else {
-                        build_item(ui)
-                    };
-                    #[cfg(test)]
-                    actions.unified_rects.insert(role, resp.rect());
-                    if unread > 0 {
-                        ui.context_menu(&resp).children(|ui| {
-                            if ui.menu_item("全部标为已读").icon(IconName::Check).clicked() {
-                                actions.unified_mark_all_seen = Some(role);
-                            }
-                        });
-                    }
-                }
-            } else if let Some(account_id) = selected_account_id {
-                let (standard, _) = self.split_account_folders(account_id);
-                for f in standard {
-                    ui.key(("std-folder", f.id), |ui| {
-                        let ev = folder_item(ui, f, &mut actions.folder, None, subdued_badge_theme);
-                        if let Some((dragged, dest_id)) = ev.dropped {
-                            actions.dropped_move = Some((dragged.ids, dest_id));
-                        }
-                        if let Some(ctx) = ev.context {
-                            actions.folder_ctx_action = Some(ctx);
-                        }
-                    });
-                }
-            }
+                        .find(|(k, r)| *k == key && r.w > 0.0 && r.h > 0.0)
+                        .map(|(_, r)| {
+                            (
+                                key,
+                                Rect::new(r.x - prev_origin.x, r.y - prev_origin.y, r.w, r.h),
+                            )
+                        })
+                })
+            })
+            .flatten();
+        let shuttle_active = shuttle_target.is_some();
+        let hover_tint = t.foreground.alpha(if t.is_dark() { 0.06 } else { 0.045 });
+        let mut measured_rects: Vec<(FolderShuttleKey, Rect)> = Vec::new();
 
-            // 直接续接在「已删除」后面渲染当前选中邮箱自己的扩展与自定义文件夹（无外层卡片包裹）。
-            if let Some(account_id) = selected_account_id {
-                let (_, extra) = self.split_account_folders(account_id);
-                if !extra.is_empty() {
-                    let tree_rows = visible_folder_tree(&extra, &self.collapsed_folders);
-                    self.render_folder_tree_rows(ui, &tree_rows, subdued_badge_theme, actions);
+        let (_, stack_resp) = ui.stack().w_fill().children_with_response(|ui| {
+            ui.key("folder-shuttle", |ui| {
+                if let Some((key, target_rect)) = shuttle_target {
+                    let pill = motion::glide_rect(
+                        ui,
+                        "sb-folder-shuttle",
+                        key,
+                        target_rect,
+                        motion::glide(),
+                        self.reduced_motion,
+                    );
+                    let pill_bg = pane_bg.mix(t.accent, if t.is_dark() { 0.24 } else { 0.12 });
+                    let bar_h = (pill.h - 12.0).clamp(12.0, 20.0);
+                    ui.row()
+                        .absolute()
+                        .left(pill.x)
+                        .top(pill.y)
+                        .w(pill.w)
+                        .h(pill.h)
+                        .pl(1)
+                        .items_center()
+                        .rounded(t.radius_sm)
+                        .bg(pill_bg)
+                        .children(|ui| {
+                            ui.row()
+                                .w(3)
+                                .h(bar_h)
+                                .rounded(1.5)
+                                .bg(t.accent)
+                                .children(|_| {});
+                        });
+                } else {
+                    motion::reset_rect_track::<FolderShuttleKey>(ui, "sb-folder-shuttle");
                 }
-            }
+            });
+
+            ui.key("folder-items", |ui| {
+                ui.column().w_fill().gap(1).children(|ui| {
+                    if is_multi_account {
+                        for role in STANDARD_ROLES {
+                            let label = role.label().unwrap_or("文件夹");
+                            let unread: u32 = self
+                                .folders
+                                .iter()
+                                .filter(|f| f.role == role)
+                                .map(|f| f.unread)
+                                .sum();
+                            let pill = role == FolderRole::Inbox && unread > 0;
+                            let subdued = matches!(
+                                role,
+                                FolderRole::Junk | FolderRole::Trash | FolderRole::Drafts
+                            );
+                            let badge_text = if role == FolderRole::Drafts {
+                                let total: u32 = self
+                                    .folders
+                                    .iter()
+                                    .filter(|f| f.role == FolderRole::Drafts)
+                                    .map(|f| f.total)
+                                    .sum();
+                                (total > 0).then(|| total.to_string())
+                            } else if !pill {
+                                (unread > 0).then(|| unread.to_string())
+                            } else {
+                                None
+                            };
+                            let mut item_theme = if subdued { subdued_badge_theme } else { t };
+                            if shuttle_active {
+                                item_theme.muted = t.background.alpha(0.0);
+                            }
+                            let is_cur = active_slot == role;
+                            let mut build_item = |ui: &mut Ui<'_>| {
+                                if pill {
+                                    let (resp, _) =
+                                        ui.stack().w_fill().items_center().children_with_response(
+                                            |ui| {
+                                                let r = ui
+                                                    .sidebar_item(&mut active_slot, role, label)
+                                                    .icon(role_icon(role))
+                                                    .response();
+                                                ui.row()
+                                                    .justify_self_end()
+                                                    .pr(8)
+                                                    .children(|ui| unread_pill(ui, unread));
+                                                r
+                                            },
+                                        );
+                                    resp
+                                } else {
+                                    let mut item = ui
+                                        .sidebar_item(&mut active_slot, role, label)
+                                        .icon(role_icon(role));
+                                    if let Some(b) = &badge_text {
+                                        item = item.badge(b);
+                                    }
+                                    item.response()
+                                }
+                            };
+                            // 始终使用相同外层行结构，保持控件 ID 与测量矩形跨帧稳定，避免穿梭首帧翻转振荡。
+                            let (resp, wrap_resp) = ui
+                                .row()
+                                .w_fill()
+                                .rounded(t.radius_sm)
+                                .when(shuttle_active && !is_cur, |c| c.hover(|s| s.bg(hover_tint)))
+                                .children_with_response(|ui| {
+                                    ui.with_theme(item_theme, &mut build_item)
+                                });
+                            if wrap_resp.rect().w > 0.0 {
+                                measured_rects
+                                    .push((FolderShuttleKey::Unified(role), wrap_resp.rect()));
+                            }
+                            #[cfg(test)]
+                            actions.unified_rects.insert(role, resp.rect());
+                            if unread > 0 {
+                                ui.context_menu(&resp).children(|ui| {
+                                    if ui.menu_item("全部标为已读").icon(IconName::Check).clicked()
+                                    {
+                                        actions.unified_mark_all_seen = Some(role);
+                                    }
+                                });
+                            }
+                        }
+                    } else if let Some(account_id) = selected_account_id {
+                        let (standard, _) = self.split_account_folders(account_id);
+                        for f in standard {
+                            ui.key(("std-folder", f.id), |ui| {
+                                let ev = folder_item(
+                                    ui,
+                                    f,
+                                    &mut actions.folder,
+                                    None,
+                                    subdued_badge_theme,
+                                    shuttle_active,
+                                );
+                                if ev.rect.w > 0.0 {
+                                    measured_rects.push((FolderShuttleKey::Folder(f.id), ev.rect));
+                                }
+                                if let Some((dragged, dest_id)) = ev.dropped {
+                                    actions.dropped_move = Some((dragged.ids, dest_id));
+                                }
+                                if let Some(ctx) = ev.context {
+                                    actions.folder_ctx_action = Some(ctx);
+                                }
+                            });
+                        }
+                    }
+
+                    // 直接续接在「已删除」后面渲染当前选中邮箱自己的扩展与自定义文件夹（无外层卡片包裹）。
+                    if let Some(account_id) = selected_account_id {
+                        let (_, extra) = self.split_account_folders(account_id);
+                        if !extra.is_empty() {
+                            let tree_rows = visible_folder_tree(&extra, &self.collapsed_folders);
+                            let mut tree_rects: Vec<(FolderId, Rect)> =
+                                Vec::with_capacity(tree_rows.len());
+                            self.render_folder_tree_rows(
+                                ui,
+                                &tree_rows,
+                                subdued_badge_theme,
+                                shuttle_active,
+                                &mut tree_rects,
+                                actions,
+                            );
+                            for (fid, rect) in tree_rects {
+                                measured_rects.push((FolderShuttleKey::Folder(fid), rect));
+                            }
+                        }
+                    }
+                });
+            });
         });
+
+        let origin_now = stack_resp.rect();
+        let need_shuttle_init = !self.reduced_motion
+            && !shuttle_active
+            && origin_now.w > 0.0
+            && active_key
+                .is_some_and(|key| measured_rects.iter().any(|(k, r)| *k == key && r.w > 0.0));
+        ui.local_mut("sb-folder-origin", Rect::default, |v| *v = origin_now);
+        ui.local_mut(
+            "sb-folder-rects",
+            Vec::<(FolderShuttleKey, Rect)>::new,
+            |v| *v = measured_rects,
+        );
+        if need_shuttle_init {
+            ui.request_repaint();
+        }
 
         if is_multi_account
             && active_slot != FolderRole::Other
@@ -1122,6 +1370,8 @@ impl MailApp {
         ui: &mut Ui<'_>,
         tree_rows: &[FolderTreeRow<'_>],
         subdued_badge_theme: cpui::Theme,
+        shuttle_active: bool,
+        measured: &mut Vec<(FolderId, Rect)>,
         actions: &mut SidebarFrameActions,
     ) {
         ui.column().w_fill().children(|ui| {
@@ -1137,7 +1387,11 @@ impl MailApp {
                         &mut actions.folder,
                         chevron,
                         subdued_badge_theme,
+                        shuttle_active,
                     );
+                    if ev.rect.w > 0.0 {
+                        measured.push((f.id, ev.rect));
+                    }
                     if ev.toggled {
                         actions.toggle_folder = Some(f.id);
                     }
@@ -1159,10 +1413,12 @@ impl MailApp {
         ui: &mut Ui<'_>,
         account: &Account,
         is_active: bool,
+        shuttle_active: bool,
         active_account_drag: Option<&DraggedAccount>,
         card_bg: Color,
         actions: &mut SidebarFrameActions,
-    ) {
+    ) -> Rect {
+        let mut measured_row_rect = Rect::default();
         let sync_state = self.account_states.get(&account.id).cloned();
         let acc_folders = self.folders_of(account.id);
         let account_unread: u32 = acc_folders
@@ -1193,18 +1449,20 @@ impl MailApp {
                 .w_fill()
                 .opacity(drag_opacity)
                 .children_with_response(|ui| {
-                    let (action, hdr_rect) = account_header(
+                    let (action, hdr_rect, full_row_rect) = account_header(
                         ui,
                         account,
                         &self.account_groups,
                         (!self.demo_mode).then_some(sync_state.as_ref()).flatten(),
                         account_unread,
                         is_active,
+                        shuttle_active,
                         self.accounts.len() > 1,
                         !account_has_archive,
                         card_bg,
                         self.reduced_motion,
                     );
+                    measured_row_rect = full_row_rect;
                     #[cfg(test)]
                     actions.account_rects.insert(account.id, hdr_rect);
                     #[cfg(not(test))]
@@ -1362,6 +1620,7 @@ impl MailApp {
                 |v| *v = reorder_edge_now,
             );
         });
+        measured_row_rect
     }
 
     pub(crate) fn open_create_group_dialog(
@@ -1571,61 +1830,97 @@ impl MailApp {
     }
 
     pub(super) fn edit_account_note_dialog(&mut self, ui: &mut Ui<'_>) {
+        let reduced = self.reduced_motion;
+        let render_body = |ui: &mut Ui<'_>,
+                           state: &mut EditAccountNoteState,
+                           save: &mut bool,
+                           clear_note: &mut bool,
+                           close_now: &mut bool| {
+            let t = ui.theme();
+            ui.column().w(400).gap(12).children(|ui| {
+                ui.row()
+                    .w_fill()
+                    .px(10)
+                    .py(8)
+                    .gap(8)
+                    .items_center()
+                    .bg(t.muted)
+                    .rounded_md()
+                    .children(|ui| {
+                        ui.icon(IconName::Mail).text_color(t.accent);
+                        ui.text(&state.email).font_semibold().truncate();
+                    });
+                ui.field("备注").children(|ui| {
+                    let resp = ui
+                        .text_input(&mut state.note)
+                        .placeholder("例如：工作邮箱、个人主号（留空则清除备注）")
+                        .w_fill()
+                        .response();
+                    if !state.focus_requested {
+                        state.focus_requested = true;
+                        ui.focus(&resp);
+                    }
+                    if resp.submitted() {
+                        *save = true;
+                    }
+                });
+                ui.text("备注仅在本地界面展示，不会影响发信时的发件人名称。")
+                    .text_sm()
+                    .muted();
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    if state.had_note
+                        && motion::animated_action(ui, "edit-note-clear", false, reduced, |ui| {
+                            ui.button("清除备注").ghost().response()
+                        })
+                        .clicked()
+                    {
+                        *clear_note = true;
+                    }
+                    ui.spacer();
+                    if motion::animated_action(ui, "edit-note-cancel", false, reduced, |ui| {
+                        ui.button("取消").ghost().response()
+                    })
+                    .clicked()
+                    {
+                        *close_now = true;
+                    }
+                    if motion::animated_action(ui, "edit-note-save", false, reduced, |ui| {
+                        ui.button("保存").icon(IconName::Check).primary().response()
+                    })
+                    .clicked()
+                    {
+                        *save = true;
+                    }
+                });
+            });
+        };
+
         let Some(mut state) = self.pending_edit_note.take() else {
+            motion::render_closing_dialog::<EditAccountNoteState>(
+                ui,
+                EDIT_ACCOUNT_NOTE_DIALOG,
+                |_| "修改账户备注".to_owned(),
+                |ui, snap| {
+                    let mut dummy = snap.clone();
+                    dummy.focus_requested = true;
+                    let (mut s, mut c, mut cl) = (false, false, false);
+                    render_body(ui, &mut dummy, &mut s, &mut c, &mut cl);
+                },
+            );
             return;
         };
         let mut save = false;
         let mut clear_note = false;
         let mut close_now = false;
 
-        ui.dialog(EDIT_ACCOUNT_NOTE_DIALOG)
-            .title("修改账户备注")
-            .children(|ui| {
-                let t = ui.theme();
-                ui.column().w(400).gap(12).children(|ui| {
-                    ui.row()
-                        .w_fill()
-                        .px(10)
-                        .py(8)
-                        .gap(8)
-                        .items_center()
-                        .bg(t.muted)
-                        .rounded_md()
-                        .children(|ui| {
-                            ui.icon(IconName::Mail).text_color(t.accent);
-                            ui.text(&state.email).font_semibold().truncate();
-                        });
-                    ui.field("备注").children(|ui| {
-                        let resp = ui
-                            .text_input(&mut state.note)
-                            .placeholder("例如：工作邮箱、个人主号（留空则清除备注）")
-                            .w_fill()
-                            .response();
-                        if !state.focus_requested {
-                            state.focus_requested = true;
-                            ui.focus(&resp);
-                        }
-                        if resp.submitted() {
-                            save = true;
-                        }
-                    });
-                    ui.text("备注仅在本地界面展示，不会影响发信时的发件人名称。")
-                        .text_sm()
-                        .muted();
-                    ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        if state.had_note && ui.button("清除备注").ghost().clicked() {
-                            clear_note = true;
-                        }
-                        ui.spacer();
-                        if ui.button("取消").ghost().clicked() {
-                            close_now = true;
-                        }
-                        if ui.button("保存").icon(IconName::Check).primary().clicked() {
-                            save = true;
-                        }
-                    });
+        ui.key(EDIT_ACCOUNT_NOTE_DIALOG, |ui| {
+            ui.dialog(EDIT_ACCOUNT_NOTE_DIALOG)
+                .title("修改账户备注")
+                .children(|ui| {
+                    render_body(ui, &mut state, &mut save, &mut clear_note, &mut close_now);
                 });
-            });
+        });
+        motion::cache_dialog_snapshot(ui, EDIT_ACCOUNT_NOTE_DIALOG, &state);
 
         if clear_note {
             state.note.clear();
@@ -1644,6 +1939,7 @@ impl MailApp {
                         ui.toast(format!("已更新账户备注为「{cleaned}」")).success();
                     }
                     ui.close_dialog(EDIT_ACCOUNT_NOTE_DIALOG);
+                    ui.request_repaint();
                     return;
                 }
                 Err(err) => {
@@ -1653,181 +1949,188 @@ impl MailApp {
         }
         if close_now {
             ui.close_dialog(EDIT_ACCOUNT_NOTE_DIALOG);
-        } else if !ui.dialog_dismissed(EDIT_ACCOUNT_NOTE_DIALOG) {
+            ui.request_repaint();
+        } else if ui.dialog_dismissed(EDIT_ACCOUNT_NOTE_DIALOG) {
+            ui.request_repaint();
+        } else {
             self.pending_edit_note = Some(state);
         }
     }
 
     pub(super) fn delete_account_dialog(&mut self, ui: &mut Ui<'_>) {
-        let Some((id, email)) = self.pending_delete_account.clone() else {
-            return;
-        };
-        let confirmed = ui
-            .alert_dialog(DELETE_ACCOUNT_DIALOG, format!("移除账户 {email}？"))
-            .description("这将清除该账户在本地缓存的文件夹、邮件以及加密保存的凭据，不会删除邮件服务器上的邮件。")
-            .cancel("取消")
-            .confirm("移除账户")
-            .danger()
-            .confirmed();
-        if confirmed {
-            self.pending_delete_account = None;
-            match self.remove_account(id) {
-                Ok(()) => {
-                    ui.toast(format!("已移除账户 {email}"));
-                }
-                Err(error) => {
-                    ui.toast(format!("移除账户失败：{error}")).danger();
+        let pending = self.pending_delete_account.clone();
+        let spec = pending.as_ref().map(|(_, email)| motion::AlertDialogSpec {
+            title: format!("移除账户 {email}？"),
+            description: "这将清除该账户在本地缓存的文件夹、邮件以及加密保存的凭据，不会删除邮件服务器上的邮件。".to_owned(),
+            confirm: "移除账户".to_owned(),
+            cancel: "取消".to_owned(),
+            danger: true,
+        });
+        match motion::retained_alert_dialog(ui, DELETE_ACCOUNT_DIALOG, spec) {
+            motion::AlertOutcome::Confirmed => {
+                if let Some((id, email)) = self.pending_delete_account.take() {
+                    match self.remove_account(id) {
+                        Ok(()) => {
+                            ui.toast(format!("已移除账户 {email}"));
+                        }
+                        Err(error) => {
+                            ui.toast(format!("移除账户失败：{error}")).danger();
+                        }
+                    }
                 }
             }
-        } else if ui.dialog_dismissed(DELETE_ACCOUNT_DIALOG) {
-            self.pending_delete_account = None;
+            motion::AlertOutcome::Dismissed => {
+                self.pending_delete_account = None;
+            }
+            motion::AlertOutcome::None => {}
         }
     }
 
     pub(super) fn permanent_delete_dialog(&mut self, ui: &mut Ui<'_>) {
-        let Some((id, subject)) = self.pending_permanent_delete.clone() else {
-            return;
-        };
-        let shown_subject = if subject.trim().is_empty() {
-            "（无主题）".to_owned()
-        } else {
-            subject
-        };
-        let confirmed = ui
-            .alert_dialog(PERMANENT_DELETE_DIALOG, "永久删除这封邮件？")
-            .description(format!(
-                "「{shown_subject}」将从本地与服务器彻底删除，无法撤销。"
-            ))
-            .cancel("取消")
-            .confirm("永久删除")
-            .danger()
-            .confirmed();
-        if confirmed {
-            self.pending_permanent_delete = None;
-            self.delete_permanently(ui, id);
-        } else if ui.dialog_dismissed(PERMANENT_DELETE_DIALOG) {
-            self.pending_permanent_delete = None;
+        let spec = self.pending_permanent_delete.as_ref().map(|(_, subject)| {
+            let shown_subject = if subject.trim().is_empty() {
+                "（无主题）".to_owned()
+            } else {
+                subject.clone()
+            };
+            motion::AlertDialogSpec {
+                title: "永久删除这封邮件？".to_owned(),
+                description: format!("「{shown_subject}」将从本地与服务器彻底删除，无法撤销。"),
+                confirm: "永久删除".to_owned(),
+                cancel: "取消".to_owned(),
+                danger: true,
+            }
+        });
+        match motion::retained_alert_dialog(ui, PERMANENT_DELETE_DIALOG, spec) {
+            motion::AlertOutcome::Confirmed => {
+                if let Some((id, _)) = self.pending_permanent_delete.take() {
+                    self.delete_permanently(ui, id);
+                }
+            }
+            motion::AlertOutcome::Dismissed => {
+                self.pending_permanent_delete = None;
+            }
+            motion::AlertOutcome::None => {}
         }
     }
 
     pub(super) fn confirm_reset_vault_dialog(&mut self, ui: &mut Ui<'_>) {
-        if !self.pending_reset_vault {
-            return;
-        }
-        let confirmed = ui
-            .alert_dialog(RESET_VAULT_DIALOG, "备份并重置凭据文件？")
-            .description("原 vault.bin 会备份到数据目录并清空已保存的账户密码与 OAuth2 令牌，之后需要为各账户重新登录或授权。")
-            .cancel("取消")
-            .confirm("备份并重置")
-            .danger()
-            .confirmed();
-        if confirmed {
-            self.pending_reset_vault = false;
-            match self.backup_and_reset_vault() {
-                Ok(()) => ui
-                    .toast("已备份旧凭据并重置，请为账户重新输入密码或授权")
-                    .success(),
-                Err(err) => ui.toast(format!("重置凭据文件失败：{err:#}")).danger(),
-            };
-        } else if ui.dialog_dismissed(RESET_VAULT_DIALOG) {
-            self.pending_reset_vault = false;
+        let spec = self.pending_reset_vault.then(|| motion::AlertDialogSpec {
+            title: "备份并重置凭据文件？".to_owned(),
+            description: "原 vault.bin 会备份到数据目录并清空已保存的账户密码与 OAuth2 令牌，之后需要为各账户重新登录或授权。".to_owned(),
+            confirm: "备份并重置".to_owned(),
+            cancel: "取消".to_owned(),
+            danger: true,
+        });
+        match motion::retained_alert_dialog(ui, RESET_VAULT_DIALOG, spec) {
+            motion::AlertOutcome::Confirmed => {
+                self.pending_reset_vault = false;
+                match self.backup_and_reset_vault() {
+                    Ok(()) => ui
+                        .toast("已备份旧凭据并重置，请为账户重新输入密码或授权")
+                        .success(),
+                    Err(err) => ui.toast(format!("重置凭据文件失败：{err:#}")).danger(),
+                };
+            }
+            motion::AlertOutcome::Dismissed => {
+                self.pending_reset_vault = false;
+            }
+            motion::AlertOutcome::None => {}
         }
     }
 
     pub(super) fn confirm_rebuild_storage_dialog(&mut self, ui: &mut Ui<'_>) {
-        if !self.pending_rebuild_storage {
-            return;
-        }
-        let confirmed = ui
-            .alert_dialog(REBUILD_STORAGE_DIALOG, "备份旧文件并重建本地数据库？")
-            .description("当前受损数据库文件会被备份并新建空白本地缓存，本地未同步草稿不会自动迁移，之后需重新添加或同步账户。")
-            .cancel("取消")
-            .confirm("确认重建")
-            .danger()
-            .confirmed();
-        if confirmed {
-            self.pending_rebuild_storage = false;
-            match self.backup_and_rebuild_storage() {
-                Ok(()) => ui.toast("已备份旧数据库并新建本地库").success(),
-                Err(err) => ui.toast(format!("重建数据库失败：{err:#}")).danger(),
-            };
-        } else if ui.dialog_dismissed(REBUILD_STORAGE_DIALOG) {
-            self.pending_rebuild_storage = false;
+        let spec = self.pending_rebuild_storage.then(|| motion::AlertDialogSpec {
+            title: "备份旧文件并重建本地数据库？".to_owned(),
+            description: "当前受损数据库文件会被备份并新建空白本地缓存，本地未同步草稿不会自动迁移，之后需重新添加或同步账户。".to_owned(),
+            confirm: "确认重建".to_owned(),
+            cancel: "取消".to_owned(),
+            danger: true,
+        });
+        match motion::retained_alert_dialog(ui, REBUILD_STORAGE_DIALOG, spec) {
+            motion::AlertOutcome::Confirmed => {
+                self.pending_rebuild_storage = false;
+                match self.backup_and_rebuild_storage() {
+                    Ok(()) => ui.toast("已备份旧数据库并新建本地库").success(),
+                    Err(err) => ui.toast(format!("重建数据库失败：{err:#}")).danger(),
+                };
+            }
+            motion::AlertOutcome::Dismissed => {
+                self.pending_rebuild_storage = false;
+            }
+            motion::AlertOutcome::None => {}
         }
     }
 
     pub(super) fn confirm_discard_draft_dialog(&mut self, ui: &mut Ui<'_>) {
-        let Some((id, subject)) = self.pending_discard_draft.clone() else {
-            return;
-        };
-        let shown = if subject.trim().is_empty() {
-            "（无主题草稿）".to_owned()
-        } else {
-            subject
-        };
-        let confirmed = ui
-            .alert_dialog(DISCARD_DRAFT_DIALOG, "丢弃这封草稿？")
-            .description(format!("「{shown}」将被立即删除且无法撤销。"))
-            .cancel("取消")
-            .confirm("丢弃草稿")
-            .danger()
-            .confirmed();
-        if confirmed {
-            self.pending_discard_draft = None;
-            let next = self.next_after_removal(id);
-            if let Err(err) = self.store.delete_draft(id) {
-                ui.toast(format!("丢弃草稿失败：{err:#}")).danger();
+        let spec = self.pending_discard_draft.as_ref().map(|(_, subject)| {
+            let shown = if subject.trim().is_empty() {
+                "（无主题草稿）".to_owned()
             } else {
-                if self.selected == Some(id) {
-                    self.finish_removal(next);
-                } else {
-                    self.refresh_folders_and_unread();
-                    self.reload_list();
-                }
-                ui.toast("草稿已丢弃");
+                subject.clone()
+            };
+            motion::AlertDialogSpec {
+                title: "丢弃这封草稿？".to_owned(),
+                description: format!("「{shown}」将被立即删除且无法撤销。"),
+                confirm: "丢弃草稿".to_owned(),
+                cancel: "取消".to_owned(),
+                danger: true,
             }
-        } else if ui.dialog_dismissed(DISCARD_DRAFT_DIALOG) {
-            self.pending_discard_draft = None;
+        });
+        match motion::retained_alert_dialog(ui, DISCARD_DRAFT_DIALOG, spec) {
+            motion::AlertOutcome::Confirmed => {
+                if let Some((id, _)) = self.pending_discard_draft.take() {
+                    let next = self.next_after_removal(id);
+                    if let Err(err) = self.store.delete_draft(id) {
+                        ui.toast(format!("丢弃草稿失败：{err:#}")).danger();
+                    } else {
+                        if self.selected == Some(id) {
+                            self.finish_removal(next);
+                        } else {
+                            self.refresh_folders_and_unread();
+                            self.reload_list();
+                        }
+                        ui.toast("草稿已丢弃");
+                    }
+                }
+            }
+            motion::AlertOutcome::Dismissed => {
+                self.pending_discard_draft = None;
+            }
+            motion::AlertOutcome::None => {}
         }
     }
 
     pub(super) fn batch_permanent_delete_dialog(&mut self, ui: &mut Ui<'_>) {
-        let Some(ids) = self.pending_batch_permanent_delete.clone() else {
-            return;
-        };
-        let count = ids.len();
-        let confirmed = ui
-            .alert_dialog(
-                BATCH_PERMANENT_DELETE_DIALOG,
-                format!("永久删除选中的 {count} 封邮件？"),
-            )
-            .description("这些邮件将从本地与服务器彻底删除，无法撤销。")
-            .cancel("取消")
-            .confirm("永久删除")
-            .danger()
-            .confirmed();
-        if confirmed {
-            self.pending_batch_permanent_delete = None;
-            self.batch_delete_now(ui, &ids, true);
-        } else if ui.dialog_dismissed(BATCH_PERMANENT_DELETE_DIALOG) {
-            self.pending_batch_permanent_delete = None;
+        let spec =
+            self.pending_batch_permanent_delete
+                .as_ref()
+                .map(|ids| motion::AlertDialogSpec {
+                    title: format!("永久删除选中的 {} 封邮件？", ids.len()),
+                    description: "这些邮件将从本地与服务器彻底删除，无法撤销。".to_owned(),
+                    confirm: "永久删除".to_owned(),
+                    cancel: "取消".to_owned(),
+                    danger: true,
+                });
+        match motion::retained_alert_dialog(ui, BATCH_PERMANENT_DELETE_DIALOG, spec) {
+            motion::AlertOutcome::Confirmed => {
+                if let Some(ids) = self.pending_batch_permanent_delete.take() {
+                    self.batch_delete_now(ui, &ids, true);
+                }
+            }
+            motion::AlertOutcome::Dismissed => {
+                self.pending_batch_permanent_delete = None;
+            }
+            motion::AlertOutcome::None => {}
         }
     }
 
     pub(super) fn create_folder_dialog(&mut self, ui: &mut Ui<'_>) {
-        let Some(mut state) = self.pending_create_folder.take() else {
-            return;
-        };
-        let mut submit = false;
-        let mut cancel = false;
         let reduced = self.reduced_motion;
-        let title = if state.parent_path.is_some() {
-            "新建子文件夹"
-        } else {
-            "新建文件夹"
-        };
-
-        ui.dialog(CREATE_FOLDER_DIALOG).title(title).children(|ui| {
+        let render_body = |ui: &mut Ui<'_>,
+                           state: &mut CreateFolderState,
+                           submit: &mut bool,
+                           cancel: &mut bool| {
             let t = ui.theme();
             ui.column().w(380).gap(12).children(|ui| {
                 if let Some(parent) = &state.parent_path {
@@ -1858,7 +2161,7 @@ impl MailApp {
                         ui.focus(&resp);
                     }
                     if resp.submitted() {
-                        submit = true;
+                        *submit = true;
                     }
                 });
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
@@ -1868,7 +2171,7 @@ impl MailApp {
                     })
                     .clicked()
                     {
-                        cancel = true;
+                        *cancel = true;
                     }
                     if motion::animated_action(ui, "create-folder-confirm", false, reduced, |ui| {
                         ui.button("创建")
@@ -1879,11 +2182,46 @@ impl MailApp {
                     })
                     .clicked()
                     {
-                        submit = true;
+                        *submit = true;
                     }
                 });
             });
+        };
+
+        let Some(mut state) = self.pending_create_folder.take() else {
+            motion::render_closing_dialog::<CreateFolderState>(
+                ui,
+                CREATE_FOLDER_DIALOG,
+                |s| {
+                    if s.parent_path.is_some() {
+                        "新建子文件夹".to_owned()
+                    } else {
+                        "新建文件夹".to_owned()
+                    }
+                },
+                |ui, snap| {
+                    let mut dummy = snap.clone();
+                    dummy.focus_requested = true;
+                    let (mut sub, mut can) = (false, false);
+                    render_body(ui, &mut dummy, &mut sub, &mut can);
+                },
+            );
+            return;
+        };
+        let mut submit = false;
+        let mut cancel = false;
+        let title = if state.parent_path.is_some() {
+            "新建子文件夹"
+        } else {
+            "新建文件夹"
+        };
+
+        ui.key(CREATE_FOLDER_DIALOG, |ui| {
+            ui.dialog(CREATE_FOLDER_DIALOG).title(title).children(|ui| {
+                render_body(ui, &mut state, &mut submit, &mut cancel);
+            });
         });
+        motion::cache_dialog_snapshot(ui, CREATE_FOLDER_DIALOG, &state);
 
         if submit {
             let leaf = state.name.trim();
@@ -1901,6 +2239,7 @@ impl MailApp {
                 ) {
                     Ok(()) => {
                         ui.close_dialog(CREATE_FOLDER_DIALOG);
+                        ui.request_repaint();
                         return;
                     }
                     Err(err) => {
@@ -1911,64 +2250,84 @@ impl MailApp {
         }
         if cancel {
             ui.close_dialog(CREATE_FOLDER_DIALOG);
-        } else if !ui.dialog_dismissed(CREATE_FOLDER_DIALOG) {
+            ui.request_repaint();
+        } else if ui.dialog_dismissed(CREATE_FOLDER_DIALOG) {
+            ui.request_repaint();
+        } else {
             self.pending_create_folder = Some(state);
         }
     }
 
     pub(super) fn rename_folder_dialog(&mut self, ui: &mut Ui<'_>) {
+        let reduced = self.reduced_motion;
+        let render_body = |ui: &mut Ui<'_>,
+                           state: &mut RenameFolderState,
+                           submit: &mut bool,
+                           cancel: &mut bool| {
+            ui.column().w(380).gap(12).children(|ui| {
+                ui.field("新名称").children(|ui| {
+                    let resp = ui
+                        .text_input(&mut state.new_leaf_name)
+                        .placeholder("输入新的文件夹名称")
+                        .w_fill()
+                        .response();
+                    if !state.focus_requested {
+                        state.focus_requested = true;
+                        ui.focus(&resp);
+                    }
+                    if resp.submitted() {
+                        *submit = true;
+                    }
+                });
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.spacer();
+                    if motion::animated_action(ui, "rename-folder-cancel", false, reduced, |ui| {
+                        ui.button("取消").ghost().response()
+                    })
+                    .clicked()
+                    {
+                        *cancel = true;
+                    }
+                    if motion::animated_action(ui, "rename-folder-save", false, reduced, |ui| {
+                        ui.button("保存")
+                            .icon(IconName::Check)
+                            .primary()
+                            .disabled(state.new_leaf_name.trim().is_empty())
+                            .response()
+                    })
+                    .clicked()
+                    {
+                        *submit = true;
+                    }
+                });
+            });
+        };
+
         let Some(mut state) = self.pending_rename_folder.take() else {
+            motion::render_closing_dialog::<RenameFolderState>(
+                ui,
+                RENAME_FOLDER_DIALOG,
+                |_| "重命名文件夹".to_owned(),
+                |ui, snap| {
+                    let mut dummy = snap.clone();
+                    dummy.focus_requested = true;
+                    let (mut sub, mut can) = (false, false);
+                    render_body(ui, &mut dummy, &mut sub, &mut can);
+                },
+            );
             return;
         };
         let mut submit = false;
         let mut cancel = false;
-        let reduced = self.reduced_motion;
 
-        ui.dialog(RENAME_FOLDER_DIALOG)
-            .title("重命名文件夹")
-            .children(|ui| {
-                ui.column().w(380).gap(12).children(|ui| {
-                    ui.field("新名称").children(|ui| {
-                        let resp = ui
-                            .text_input(&mut state.new_leaf_name)
-                            .placeholder("输入新的文件夹名称")
-                            .w_fill()
-                            .response();
-                        if !state.focus_requested {
-                            state.focus_requested = true;
-                            ui.focus(&resp);
-                        }
-                        if resp.submitted() {
-                            submit = true;
-                        }
-                    });
-                    ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        ui.spacer();
-                        if motion::animated_action(
-                            ui,
-                            "rename-folder-cancel",
-                            false,
-                            reduced,
-                            |ui| ui.button("取消").ghost().response(),
-                        )
-                        .clicked()
-                        {
-                            cancel = true;
-                        }
-                        if motion::animated_action(ui, "rename-folder-save", false, reduced, |ui| {
-                            ui.button("保存")
-                                .icon(IconName::Check)
-                                .primary()
-                                .disabled(state.new_leaf_name.trim().is_empty())
-                                .response()
-                        })
-                        .clicked()
-                        {
-                            submit = true;
-                        }
-                    });
+        ui.key(RENAME_FOLDER_DIALOG, |ui| {
+            ui.dialog(RENAME_FOLDER_DIALOG)
+                .title("重命名文件夹")
+                .children(|ui| {
+                    render_body(ui, &mut state, &mut submit, &mut cancel);
                 });
-            });
+        });
+        motion::cache_dialog_snapshot(ui, RENAME_FOLDER_DIALOG, &state);
 
         if submit {
             let leaf = state.new_leaf_name.trim();
@@ -1986,6 +2345,7 @@ impl MailApp {
                 ) {
                     Ok(()) => {
                         ui.close_dialog(RENAME_FOLDER_DIALOG);
+                        ui.request_repaint();
                         return;
                     }
                     Err(err) => {
@@ -1996,50 +2356,46 @@ impl MailApp {
         }
         if cancel {
             ui.close_dialog(RENAME_FOLDER_DIALOG);
-        } else if !ui.dialog_dismissed(RENAME_FOLDER_DIALOG) {
+            ui.request_repaint();
+        } else if ui.dialog_dismissed(RENAME_FOLDER_DIALOG) {
+            ui.request_repaint();
+        } else {
             self.pending_rename_folder = Some(state);
         }
     }
 
     pub(super) fn delete_folder_dialog(&mut self, ui: &mut Ui<'_>) {
-        let Some(state) = self.pending_delete_folder.clone() else {
-            return;
-        };
-        let confirmed = ui
-            .alert_dialog(
-                DELETE_FOLDER_DIALOG,
-                format!("删除文件夹「{}」？", state.display_name),
-            )
-            .description(format!(
-                "路径「{}」及其在本地缓存的邮件记录将被移除，并同步在邮件服务器上删除该文件夹，操作不可撤销。",
-                state.path
-            ))
-            .cancel("取消")
-            .confirm("删除文件夹")
-            .danger()
-            .confirmed();
-        if confirmed {
-            self.pending_delete_folder = None;
-            self.delete_folder_action(ui, state.folder_id, state.account_id);
-        } else if ui.dialog_dismissed(DELETE_FOLDER_DIALOG) {
-            self.pending_delete_folder = None;
+        let spec = self.pending_delete_folder.as_ref().map(|state| {
+            motion::AlertDialogSpec {
+                title: format!("删除文件夹「{}」？", state.display_name),
+                description: format!(
+                    "路径「{}」及其在本地缓存的邮件记录将被移除，并同步在邮件服务器上删除该文件夹，操作不可撤销。",
+                    state.path
+                ),
+                confirm: "删除文件夹".to_owned(),
+                cancel: "取消".to_owned(),
+                danger: true,
+            }
+        });
+        match motion::retained_alert_dialog(ui, DELETE_FOLDER_DIALOG, spec) {
+            motion::AlertOutcome::Confirmed => {
+                if let Some(state) = self.pending_delete_folder.take() {
+                    self.delete_folder_action(ui, state.folder_id, state.account_id);
+                }
+            }
+            motion::AlertOutcome::Dismissed => {
+                self.pending_delete_folder = None;
+            }
+            motion::AlertOutcome::None => {}
         }
     }
 
     pub(super) fn create_group_dialog(&mut self, ui: &mut Ui<'_>) {
-        let Some(mut state) = self.pending_create_group.take() else {
-            return;
-        };
-        let mut submit = false;
-        let mut cancel = false;
         let reduced = self.reduced_motion;
-        let title = if state.assign_account.is_some() {
-            "新建分组并移入"
-        } else {
-            "新建账户分组"
-        };
-
-        ui.dialog(CREATE_GROUP_DIALOG).title(title).children(|ui| {
+        let render_body = |ui: &mut Ui<'_>,
+                           state: &mut CreateGroupState,
+                           submit: &mut bool,
+                           cancel: &mut bool| {
             let t = ui.theme();
             ui.column().w(380).gap(12).children(|ui| {
                 if let Some((_, label)) = &state.assign_account {
@@ -2070,7 +2426,7 @@ impl MailApp {
                         ui.focus(&resp);
                     }
                     if resp.submitted() {
-                        submit = true;
+                        *submit = true;
                     }
                 });
                 ui.text("分组仅用于整理左侧邮箱列表，不会影响邮件服务器。")
@@ -2083,7 +2439,7 @@ impl MailApp {
                     })
                     .clicked()
                     {
-                        cancel = true;
+                        *cancel = true;
                     }
                     if motion::animated_action(ui, "create-group-confirm", false, reduced, |ui| {
                         ui.button("创建")
@@ -2094,11 +2450,46 @@ impl MailApp {
                     })
                     .clicked()
                     {
-                        submit = true;
+                        *submit = true;
                     }
                 });
             });
+        };
+
+        let Some(mut state) = self.pending_create_group.take() else {
+            motion::render_closing_dialog::<CreateGroupState>(
+                ui,
+                CREATE_GROUP_DIALOG,
+                |s| {
+                    if s.assign_account.is_some() {
+                        "新建分组并移入".to_owned()
+                    } else {
+                        "新建账户分组".to_owned()
+                    }
+                },
+                |ui, snap| {
+                    let mut dummy = snap.clone();
+                    dummy.focus_requested = true;
+                    let (mut sub, mut can) = (false, false);
+                    render_body(ui, &mut dummy, &mut sub, &mut can);
+                },
+            );
+            return;
+        };
+        let mut submit = false;
+        let mut cancel = false;
+        let title = if state.assign_account.is_some() {
+            "新建分组并移入"
+        } else {
+            "新建账户分组"
+        };
+
+        ui.key(CREATE_GROUP_DIALOG, |ui| {
+            ui.dialog(CREATE_GROUP_DIALOG).title(title).children(|ui| {
+                render_body(ui, &mut state, &mut submit, &mut cancel);
+            });
         });
+        motion::cache_dialog_snapshot(ui, CREATE_GROUP_DIALOG, &state);
 
         if submit {
             let trimmed = state.name.trim();
@@ -2123,6 +2514,7 @@ impl MailApp {
                             ui.toast(format!("已创建分组「{}」", group.name)).success();
                         }
                         ui.close_dialog(CREATE_GROUP_DIALOG);
+                        ui.request_repaint();
                         return;
                     }
                     Err(err) => {
@@ -2133,64 +2525,84 @@ impl MailApp {
         }
         if cancel {
             ui.close_dialog(CREATE_GROUP_DIALOG);
-        } else if !ui.dialog_dismissed(CREATE_GROUP_DIALOG) {
+            ui.request_repaint();
+        } else if ui.dialog_dismissed(CREATE_GROUP_DIALOG) {
+            ui.request_repaint();
+        } else {
             self.pending_create_group = Some(state);
         }
     }
 
     pub(super) fn rename_group_dialog(&mut self, ui: &mut Ui<'_>) {
+        let reduced = self.reduced_motion;
+        let render_body = |ui: &mut Ui<'_>,
+                           state: &mut RenameGroupState,
+                           submit: &mut bool,
+                           cancel: &mut bool| {
+            ui.column().w(380).gap(12).children(|ui| {
+                ui.field("分组名称").children(|ui| {
+                    let resp = ui
+                        .text_input(&mut state.name)
+                        .placeholder("输入新的分组名称")
+                        .w_fill()
+                        .response();
+                    if !state.focus_requested {
+                        state.focus_requested = true;
+                        ui.focus(&resp);
+                    }
+                    if resp.submitted() {
+                        *submit = true;
+                    }
+                });
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.spacer();
+                    if motion::animated_action(ui, "rename-group-cancel", false, reduced, |ui| {
+                        ui.button("取消").ghost().response()
+                    })
+                    .clicked()
+                    {
+                        *cancel = true;
+                    }
+                    if motion::animated_action(ui, "rename-group-save", false, reduced, |ui| {
+                        ui.button("保存")
+                            .icon(IconName::Check)
+                            .primary()
+                            .disabled(state.name.trim().is_empty())
+                            .response()
+                    })
+                    .clicked()
+                    {
+                        *submit = true;
+                    }
+                });
+            });
+        };
+
         let Some(mut state) = self.pending_rename_group.take() else {
+            motion::render_closing_dialog::<RenameGroupState>(
+                ui,
+                RENAME_GROUP_DIALOG,
+                |_| "重命名分组".to_owned(),
+                |ui, snap| {
+                    let mut dummy = snap.clone();
+                    dummy.focus_requested = true;
+                    let (mut sub, mut can) = (false, false);
+                    render_body(ui, &mut dummy, &mut sub, &mut can);
+                },
+            );
             return;
         };
         let mut submit = false;
         let mut cancel = false;
-        let reduced = self.reduced_motion;
 
-        ui.dialog(RENAME_GROUP_DIALOG)
-            .title("重命名分组")
-            .children(|ui| {
-                ui.column().w(380).gap(12).children(|ui| {
-                    ui.field("分组名称").children(|ui| {
-                        let resp = ui
-                            .text_input(&mut state.name)
-                            .placeholder("输入新的分组名称")
-                            .w_fill()
-                            .response();
-                        if !state.focus_requested {
-                            state.focus_requested = true;
-                            ui.focus(&resp);
-                        }
-                        if resp.submitted() {
-                            submit = true;
-                        }
-                    });
-                    ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        ui.spacer();
-                        if motion::animated_action(
-                            ui,
-                            "rename-group-cancel",
-                            false,
-                            reduced,
-                            |ui| ui.button("取消").ghost().response(),
-                        )
-                        .clicked()
-                        {
-                            cancel = true;
-                        }
-                        if motion::animated_action(ui, "rename-group-save", false, reduced, |ui| {
-                            ui.button("保存")
-                                .icon(IconName::Check)
-                                .primary()
-                                .disabled(state.name.trim().is_empty())
-                                .response()
-                        })
-                        .clicked()
-                        {
-                            submit = true;
-                        }
-                    });
+        ui.key(RENAME_GROUP_DIALOG, |ui| {
+            ui.dialog(RENAME_GROUP_DIALOG)
+                .title("重命名分组")
+                .children(|ui| {
+                    render_body(ui, &mut state, &mut submit, &mut cancel);
                 });
-            });
+        });
+        motion::cache_dialog_snapshot(ui, RENAME_GROUP_DIALOG, &state);
 
         if submit {
             let trimmed = state.name.trim();
@@ -2200,6 +2612,7 @@ impl MailApp {
                         self.refresh_accounts_and_folders();
                         ui.toast(format!("已将分组重命名为「{cleaned}」")).success();
                         ui.close_dialog(RENAME_GROUP_DIALOG);
+                        ui.request_repaint();
                         return;
                     }
                     Err(err) => {
@@ -2210,43 +2623,50 @@ impl MailApp {
         }
         if cancel {
             ui.close_dialog(RENAME_GROUP_DIALOG);
-        } else if !ui.dialog_dismissed(RENAME_GROUP_DIALOG) {
+            ui.request_repaint();
+        } else if ui.dialog_dismissed(RENAME_GROUP_DIALOG) {
+            ui.request_repaint();
+        } else {
             self.pending_rename_group = Some(state);
         }
     }
 
     pub(super) fn delete_group_dialog(&mut self, ui: &mut Ui<'_>) {
-        let Some(state) = self.pending_delete_group.clone() else {
-            return;
-        };
-        let description = if state.account_count > 0 {
-            format!(
-                "该分组下有 {} 个邮箱账户，删除分组不会移除这些邮箱，它们将自动移回「未分组」。",
-                state.account_count
-            )
-        } else {
-            "确认删除这个空分组？".to_owned()
-        };
-        let confirmed = ui
-            .alert_dialog(DELETE_GROUP_DIALOG, format!("删除分组「{}」？", state.name))
-            .description(description)
-            .cancel("取消")
-            .confirm("删除分组")
-            .danger()
-            .confirmed();
-        if confirmed {
-            self.pending_delete_group = None;
-            match self.store.delete_account_group(state.group_id) {
-                Ok(()) => {
-                    self.refresh_accounts_and_folders();
-                    ui.toast(format!("已删除分组「{}」", state.name)).success();
-                }
-                Err(err) => {
-                    ui.toast(format!("删除分组失败：{err}")).danger();
+        let spec = self.pending_delete_group.as_ref().map(|state| {
+            let description = if state.account_count > 0 {
+                format!(
+                    "该分组下有 {} 个邮箱账户，删除分组不会移除这些邮箱，它们将自动移回「未分组」。",
+                    state.account_count
+                )
+            } else {
+                "确认删除这个空分组？".to_owned()
+            };
+            motion::AlertDialogSpec {
+                title: format!("删除分组「{}」？", state.name),
+                description,
+                confirm: "删除分组".to_owned(),
+                cancel: "取消".to_owned(),
+                danger: true,
+            }
+        });
+        match motion::retained_alert_dialog(ui, DELETE_GROUP_DIALOG, spec) {
+            motion::AlertOutcome::Confirmed => {
+                if let Some(state) = self.pending_delete_group.take() {
+                    match self.store.delete_account_group(state.group_id) {
+                        Ok(()) => {
+                            self.refresh_accounts_and_folders();
+                            ui.toast(format!("已删除分组「{}」", state.name)).success();
+                        }
+                        Err(err) => {
+                            ui.toast(format!("删除分组失败：{err}")).danger();
+                        }
+                    }
                 }
             }
-        } else if ui.dialog_dismissed(DELETE_GROUP_DIALOG) {
-            self.pending_delete_group = None;
+            motion::AlertOutcome::Dismissed => {
+                self.pending_delete_group = None;
+            }
+            motion::AlertOutcome::None => {}
         }
     }
 
@@ -2371,6 +2791,7 @@ pub(super) struct FolderRowEvents {
     pub(super) toggled: bool,
     pub(super) dropped: Option<(DraggedMessages, FolderId)>,
     pub(super) context: Option<FolderContextAction>,
+    pub(super) rect: Rect,
 }
 
 /// 侧栏文件夹树的一行：祖先竖线 + 接到父文件夹的拐角 + 文件夹项；展开的父文件夹从图标下方伸出竖线。
@@ -2380,6 +2801,7 @@ pub(super) fn folder_tree_row(
     current: &mut FolderId,
     chevron: Option<bool>,
     subdued: cpui::Theme,
+    shuttle_active: bool,
 ) -> FolderRowEvents {
     let t = ui.theme();
     let line = t.border;
@@ -2411,7 +2833,7 @@ pub(super) fn folder_tree_row(
         }
         ui.stack().w_fill().children(|ui| {
             ui.column().w_fill().pb(1).children(|ui| {
-                events = folder_item(ui, node.folder, current, chevron, subdued);
+                events = folder_item(ui, node.folder, current, chevron, subdued, shuttle_active);
             });
             if chevron == Some(false) {
                 // 展开的父文件夹：从图标下方一路画到行底，接上第一个子项的连线。
@@ -2434,6 +2856,7 @@ pub(super) fn folder_item(
     current: &mut FolderId,
     chevron: Option<bool>,
     subdued: cpui::Theme,
+    shuttle_active: bool,
 ) -> FolderRowEvents {
     let name = f.display_name();
     // 收件箱未读用高辨识度的强调色徽标；草稿箱展示草稿总数；垃圾邮件 / 已删除的未读弱化对比度。
@@ -2449,7 +2872,15 @@ pub(super) fn folder_item(
         f.role,
         FolderRole::Junk | FolderRole::Trash | FolderRole::Drafts
     ) && count_badge.is_some();
-    let theme = if dim { subdued } else { ui.theme() };
+    let base_t = ui.theme();
+    let mut theme = if dim { subdued } else { base_t };
+    if shuttle_active {
+        theme.muted = base_t.background.alpha(0.0);
+    }
+    let is_selected = *current == f.id;
+    let hover_tint = base_t
+        .foreground
+        .alpha(if base_t.is_dark() { 0.06 } else { 0.045 });
     let mut events = FolderRowEvents::default();
     let is_system = matches!(
         f.role,
@@ -2469,13 +2900,16 @@ pub(super) fn folder_item(
         if was_drop_hovered { 1.0 } else { 0.0 },
         motion::fast(),
     );
-    let accent = ui.theme().accent;
-    let drop_ring_bg = accent.alpha(if ui.theme().is_dark() { 0.20 } else { 0.12 });
+    let accent = base_t.accent;
+    let drop_ring_bg = accent.alpha(if base_t.is_dark() { 0.20 } else { 0.12 });
 
     let (_, container_resp) = ui.with_theme(theme, |ui| {
         ui.column()
             .w_fill()
-            .rounded_md()
+            .rounded(base_t.radius_sm)
+            .when(shuttle_active && !is_selected && drop_t <= 0.01, |c| {
+                c.hover(|s| s.bg(hover_tint))
+            })
             .when(drop_t > 0.01, |c| {
                 c.bg(drop_ring_bg.alpha(drop_ring_bg.a * drop_t))
                     .border(1, accent.alpha(drop_t))
@@ -2542,6 +2976,7 @@ pub(super) fn folder_item(
             })
     });
 
+    events.rect = container_resp.rect();
     // 支持把列表中的单封/多封邮件拖放到该文件夹。
     let mut hovered_now = false;
     if f.selectable {
@@ -2554,7 +2989,7 @@ pub(super) fn folder_item(
             events.dropped = Some((dragged, f.id));
         }
     }
-    ui.local_mut(("folder-drop-hov", f.id), || false, |v| *v = hovered_now);
+    motion::sync_flag(ui, ("folder-drop-hov", f.id), hovered_now);
 
     ui.context_menu(&container_resp).children(|ui| {
         if f.unread > 0 && ui.menu_item("全部标为已读").icon(IconName::Check).clicked() {
@@ -2811,13 +3246,8 @@ impl cpui::Widget for GroupHeaderButton<'_> {
     fn show(self, ui: &mut Ui<'_>) -> cpui::Response {
         let t = ui.theme();
         let key = self.group.id;
-        let was_hovered = ui.local(("group-hdr-hov-flag", key), || false);
-        let was_pressed = ui.local(("group-hdr-prs-flag", key), || false);
-        let hov = ui.animate_with(
-            ("group-hdr-hov", key),
-            if was_hovered { 1.0 } else { 0.0 },
-            motion::fast(),
-        );
+        let (was_hovered, was_pressed) = motion::read_interaction(ui, ("group-hdr", key));
+        let hov = motion::hover_fade(ui, ("group-hdr-hov", key), was_hovered);
         let prs = ui.animate_with(
             ("group-hdr-prs", key),
             if was_pressed { 1.0 } else { 0.0 },
@@ -2920,20 +3350,7 @@ impl cpui::Widget for GroupHeaderButton<'_> {
         if resp.hovered() && !ui.is_dragging() {
             ui.set_cursor(CursorIcon::Pointer);
         }
-        ui.local_mut(
-            ("group-hdr-hov-flag", key),
-            || false,
-            |v| {
-                *v = resp.hovered();
-            },
-        );
-        ui.local_mut(
-            ("group-hdr-prs-flag", key),
-            || false,
-            |v| {
-                *v = resp.pressed();
-            },
-        );
+        motion::sync_interaction(ui, ("group-hdr", key), &resp);
         resp
     }
 }
@@ -3116,6 +3533,7 @@ pub(super) enum AccountMenu {
 struct AccountHeaderButton<'a> {
     account: &'a Account,
     active: bool,
+    shuttle_active: bool,
     pane_bg: Color,
     reduced_motion: bool,
 }
@@ -3125,13 +3543,8 @@ impl cpui::Widget for AccountHeaderButton<'_> {
         let t = ui.theme();
         let key = self.account.id;
         let note = self.account.normalized_note();
-        let was_hovered = ui.local(("acc-hdr-hov-flag", key), || false);
-        let was_pressed = ui.local(("acc-hdr-prs-flag", key), || false);
-        let hov = ui.animate_with(
-            ("acc-hdr-hov", key),
-            if was_hovered { 1.0 } else { 0.0 },
-            motion::fast(),
-        );
+        let (was_hovered, was_pressed) = motion::read_interaction(ui, ("acc-hdr", key));
+        let hov = motion::hover_fade(ui, ("acc-hdr-hov", key), was_hovered);
         let prs = ui.animate_with(
             ("acc-hdr-prs", key),
             if was_pressed { 1.0 } else { 0.0 },
@@ -3142,20 +3555,32 @@ impl cpui::Widget for AccountHeaderButton<'_> {
             if self.active { 1.0 } else { 0.0 },
             motion::fast(),
         );
-        let active_bg = self
-            .pane_bg
-            .mix(t.accent, if t.is_dark() { 0.20 } else { 0.10 });
-        let hover_bg = self
-            .pane_bg
-            .mix(t.foreground, if t.is_dark() { 0.07 } else { 0.04 });
-        let bg = self
-            .pane_bg
-            .mix(hover_bg, hov)
-            .mix(active_bg, sel)
-            .mix(t.foreground, prs * 0.03);
+        let bg = if self.shuttle_active {
+            // 穿梭底卡已由外层 stack 统一绘制，行内保持透明底，只叠加悬停与按压微透色，避免遮挡滑移胶囊。
+            let hover_alpha = hov * if t.is_dark() { 0.07 } else { 0.045 };
+            let press_alpha = prs * 0.035;
+            let total = (hover_alpha + press_alpha).min(0.14);
+            if total > 0.002 {
+                t.foreground.alpha(total)
+            } else {
+                self.pane_bg.alpha(0.0)
+            }
+        } else {
+            let active_bg = self
+                .pane_bg
+                .mix(t.accent, if t.is_dark() { 0.20 } else { 0.10 });
+            let hover_bg = self
+                .pane_bg
+                .mix(t.foreground, if t.is_dark() { 0.07 } else { 0.04 });
+            self.pane_bg
+                .mix(hover_bg, hov)
+                .mix(active_bg, sel)
+                .mix(t.foreground, prs * 0.03)
+        };
         let dy = motion::press_offset(prs * 0.5, self.reduced_motion);
         let accent = t.accent;
         let reduced = self.reduced_motion;
+        let show_local_bar = !self.shuttle_active;
 
         let (_, resp) = ui
             .row()
@@ -3170,7 +3595,7 @@ impl cpui::Widget for AccountHeaderButton<'_> {
             .offset(0.0, dy)
             .children_with_response(|ui| {
                 ui.canvas(3, 22).paint(|p| {
-                    if sel > 0.01 {
+                    if show_local_bar && sel > 0.01 {
                         let h = if reduced { 18.0 } else { 8.0 + 10.0 * sel };
                         let y = (22.0 - h) * 0.5;
                         p.rounded(Rect::new(0.0, y, 3.0, h), 1.5, accent.alpha(sel));
@@ -3178,11 +3603,12 @@ impl cpui::Widget for AccountHeaderButton<'_> {
                 });
                 sender_avatar(ui, self.account.avatar_name(), &self.account.email, 24.0);
                 ui.column().w_fill().gap(1).children(|ui| {
+                    let title_color = t.foreground.mix(accent, sel);
                     if let Some(note) = note {
                         ui.text(note)
                             .text_sm()
                             .font_semibold()
-                            .text_color(if self.active { accent } else { t.foreground })
+                            .text_color(title_color)
                             .truncate();
                         ui.text(&self.account.email)
                             .text_size(11)
@@ -3192,7 +3618,7 @@ impl cpui::Widget for AccountHeaderButton<'_> {
                         ui.text(&self.account.email)
                             .text_sm()
                             .font_medium()
-                            .text_color(if self.active { accent } else { t.foreground })
+                            .text_color(title_color)
                             .truncate();
                     }
                 });
@@ -3201,20 +3627,7 @@ impl cpui::Widget for AccountHeaderButton<'_> {
         if resp.hovered() && !ui.is_dragging() {
             ui.set_cursor(CursorIcon::Pointer);
         }
-        ui.local_mut(
-            ("acc-hdr-hov-flag", key),
-            || false,
-            |v| {
-                *v = resp.hovered();
-            },
-        );
-        ui.local_mut(
-            ("acc-hdr-prs-flag", key),
-            || false,
-            |v| {
-                *v = resp.pressed();
-            },
-        );
+        motion::sync_interaction(ui, ("acc-hdr", key), &resp);
         resp
     }
 }
@@ -3319,32 +3732,35 @@ pub(super) fn account_header(
     state: Option<&AccountSyncState>,
     unread: u32,
     is_active: bool,
+    shuttle_active: bool,
     multi_account: bool,
     offer_create_archive: bool,
     pane_bg: Color,
     reduced_motion: bool,
-) -> (Option<AccountMenu>, Rect) {
+) -> (Option<AccountMenu>, Rect, Rect) {
     let mut action = None;
     let mut target_rect = Rect::default();
     let note = account.normalized_note();
     let t = ui.theme();
-    let row_bg = if is_active {
+    let row_bg = if is_active && !shuttle_active {
         pane_bg.mix(t.accent, if t.is_dark() { 0.20 } else { 0.10 })
     } else {
         pane_bg.alpha(0.0)
     };
-    ui.row()
+    let (_, row_resp) = ui
+        .row()
         .w_fill()
         .items_center()
         .pr(4)
         .gap(2)
         .rounded(7)
         .bg(row_bg)
-        .children(|ui| {
+        .children_with_response(|ui| {
             let target_resp = ui
                 .add(AccountHeaderButton {
                     account,
                     active: is_active,
+                    shuttle_active,
                     pane_bg,
                     reduced_motion,
                 })
@@ -3426,7 +3842,7 @@ pub(super) fn account_header(
                 account_menu_items(ui, account, groups, offer_create_archive, &mut action);
             });
         });
-    (action, target_rect)
+    (action, target_rect, row_resp.rect())
 }
 
 /// 侧栏底色：在背景上叠一层很淡的 muted，与右侧邮件列表区分开。

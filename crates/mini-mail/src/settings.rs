@@ -253,16 +253,7 @@ impl SettingsDialog {
             let ((body_res, done_res), content_res) =
                 ui.column().w_fill().gap(14).children_with_response(|ui| {
                     let prev_tab = self.tab;
-                    ui.segmented(&mut self.tab)
-                        .aria_label("设置分类")
-                        .children(|group| {
-                            group.item(SettingsTab::General, "常规");
-                            group.item(SettingsTab::Reading, "阅读与隐私");
-                            group.item(SettingsTab::Accounts, "账户与签名");
-                            group.item(SettingsTab::Mcp, "MCP 服务");
-                            group.item(SettingsTab::Shortcuts, "快捷键");
-                            group.item(SettingsTab::About, "关于");
-                        });
+                    settings_tab_bar(ui, &mut self.tab, reduced_motion);
                     if self.tab != prev_tab {
                         self.tab_direction = if self.tab.index() >= prev_tab.index() {
                             1
@@ -478,11 +469,11 @@ impl SettingsDialog {
                             self.tab = SettingsTab::Accounts;
                         }
                     }
-                    let done_res = ui
-                        .row()
-                        .w_fill()
-                        .justify_end()
-                        .children(|ui| ui.button("完成").primary().response());
+                    let done_res = ui.row().w_fill().justify_end().children(|ui| {
+                        motion::animated_action(ui, "settings-done", false, reduced_motion, |ui| {
+                            ui.button("完成").primary().response()
+                        })
+                    });
                     if done_res.clicked() {
                         if self.profile_dirty {
                             self.pending_unsaved = Some(PendingUnsavedAction::CloseDialog);
@@ -507,6 +498,7 @@ impl SettingsDialog {
 
         if close {
             ui.close_dialog(DIALOG_KEY);
+            ui.request_repaint();
         }
         action
     }
@@ -1760,6 +1752,150 @@ fn tab_shortcuts(ui: &mut Ui<'_>) {
                 });
         }
     });
+}
+
+/// 设置弹窗顶部分类横向穿梭导航栏：高度与 `theme.control_height` 严格一致，
+/// 切换分类时背景浮卡与底部强调微条按 `motion::glide()`（240ms 强 `ease-in-out`）平滑穿梭，
+/// 减弱动效下回退为 160ms 柔和底色/文字色淡入淡出。
+fn settings_tab_bar(ui: &mut Ui<'_>, current: &mut SettingsTab, reduced_motion: bool) {
+    const TABS: [(SettingsTab, &str); 6] = [
+        (SettingsTab::General, "常规"),
+        (SettingsTab::Reading, "阅读与隐私"),
+        (SettingsTab::Accounts, "账户与签名"),
+        (SettingsTab::Mcp, "MCP 服务"),
+        (SettingsTab::Shortcuts, "快捷键"),
+        (SettingsTab::About, "关于"),
+    ];
+    let t = ui.theme();
+    let inset = 3.0;
+    let bar_h = t.control_height;
+    let pill_h = (bar_h - inset * 2.0).max(20.0);
+    let prev_tab = *current;
+    let mut next_tab = prev_tab;
+    let prev_slots = ui.local("settings-tab-slots", || [(0.0f32, 0.0f32); TABS.len()]);
+    let shuttle_ready = !reduced_motion && prev_slots.iter().all(|&(_, w)| w > 0.0);
+    let mut rects = [cpui::Rect::default(); TABS.len()];
+
+    let mut btn_th = t;
+    btn_th.control_height_sm = pill_h;
+    let active_card_bg = if t.is_dark() {
+        t.surface.mix(t.foreground, 0.07)
+    } else {
+        t.surface
+    };
+
+    ui.with_theme(btn_th, |ui| {
+        ui.stack()
+            .h(bar_h)
+            .p(inset)
+            .rounded(t.radius)
+            .bg(t.muted)
+            .children(|ui| {
+                ui.key("tab-pill", |ui| {
+                    if shuttle_ready {
+                        let cur_slot = prev_slots[prev_tab.index()];
+                        let (pill_x, pill_w) = motion::glide_span(
+                            ui,
+                            "settings-tab-pill",
+                            (prev_tab, cur_slot.0, cur_slot.1),
+                            prev_tab,
+                            cur_slot.0,
+                            cur_slot.1,
+                            motion::glide(),
+                            reduced_motion,
+                        );
+                        let bar_w = (pill_w - 18.0).clamp(14.0, 36.0);
+                        ui.stack()
+                            .absolute()
+                            .left(pill_x + inset)
+                            .top(inset)
+                            .w(pill_w)
+                            .h(pill_h)
+                            .rounded((t.radius - 2.0).max(4.0))
+                            .bg(active_card_bg)
+                            .border(1, t.border.alpha(if t.is_dark() { 0.65 } else { 0.85 }))
+                            .shadow(4, 1, t.shadow)
+                            .children(|ui| {
+                                ui.row()
+                                    .w_fill()
+                                    .h_fill()
+                                    .items_end()
+                                    .justify_center()
+                                    .pb(1)
+                                    .children(|ui| {
+                                        ui.row()
+                                            .w(bar_w)
+                                            .h(2)
+                                            .rounded(1)
+                                            .bg(t.accent.alpha(0.85))
+                                            .children(|_| {});
+                                    });
+                            });
+                    }
+                });
+
+                ui.key("tab-btns", |ui| {
+                    ui.row().h(pill_h).gap(2).items_center().children(|ui| {
+                        for (i, (tab, label)) in TABS.into_iter().enumerate() {
+                            let active = prev_tab == tab;
+                            let sel = ui.animate_with(
+                                ("settings-tab-sel", i),
+                                if active { 1.0 } else { 0.0 },
+                                motion::fast(),
+                            );
+                            let resp = if shuttle_ready {
+                                let mut item_th = ui.theme();
+                                item_th.foreground = t.muted_foreground.mix(t.foreground, sel);
+                                item_th.muted = if active {
+                                    t.background.alpha(0.0)
+                                } else {
+                                    t.foreground.alpha(if t.is_dark() { 0.06 } else { 0.05 })
+                                };
+                                ui.with_theme(item_th, |ui| {
+                                    ui.button(label).small().ghost().response()
+                                })
+                            } else if sel > 0.01 {
+                                let mut act_th = ui.theme();
+                                act_th.secondary = t.muted.mix(active_card_bg, sel);
+                                act_th.secondary_foreground =
+                                    t.muted_foreground.mix(t.foreground, sel);
+                                ui.with_theme(act_th, |ui| ui.button(label).small().response())
+                            } else {
+                                let mut item_th = ui.theme();
+                                item_th.foreground = t.muted_foreground;
+                                item_th.muted =
+                                    t.foreground.alpha(if t.is_dark() { 0.06 } else { 0.05 });
+                                ui.with_theme(item_th, |ui| {
+                                    ui.button(label).small().ghost().response()
+                                })
+                            };
+                            rects[i] = resp.rect();
+                            if resp.clicked() {
+                                next_tab = tab;
+                            }
+                        }
+                    });
+                });
+            });
+    });
+
+    if rects.iter().all(|r| r.w > 0.0) {
+        let origin_x = rects[0].x;
+        let mut slots = [(0.0f32, 0.0f32); TABS.len()];
+        for i in 0..TABS.len() {
+            slots[i] = (rects[i].x - origin_x, rects[i].w);
+        }
+        let need_init = !reduced_motion && !shuttle_ready;
+        ui.local_mut(
+            "settings-tab-slots",
+            || [(0.0f32, 0.0f32); TABS.len()],
+            |s| *s = slots,
+        );
+        if need_init {
+            ui.request_repaint();
+        }
+    }
+    *current = next_tab;
 }
 
 /// 一组设置项：浅底圆角卡片，组内各项用细线分隔（Windows 11 / macOS 设置页的版式）。

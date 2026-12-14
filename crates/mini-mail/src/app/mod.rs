@@ -699,6 +699,12 @@ pub struct MailApp {
     sidebar_group_rects: HashMap<AccountGroupId, Rect>,
     #[cfg(test)]
     sidebar_unified_rects: HashMap<FolderRole, Rect>,
+    #[cfg(test)]
+    list_row_rects: HashMap<MessageId, Rect>,
+    #[cfg(test)]
+    list_hover_t: HashMap<MessageId, f32>,
+    #[cfg(test)]
+    list_hover_shuttle_rect: Option<(Rect, f32)>,
     list_filter: ListFilter,
     filter_pill_paint: FilterPillPaint,
     collapsed_accounts: HashSet<AccountId>,
@@ -929,6 +935,12 @@ impl MailApp {
             sidebar_group_rects: HashMap::new(),
             #[cfg(test)]
             sidebar_unified_rects: HashMap::new(),
+            #[cfg(test)]
+            list_row_rects: HashMap::new(),
+            #[cfg(test)]
+            list_hover_t: HashMap::new(),
+            #[cfg(test)]
+            list_hover_shuttle_rect: None,
             list_filter: ListFilter::All,
             filter_pill_paint: FilterPillPaint::default(),
             collapsed_accounts: HashSet::new(),
@@ -1207,7 +1219,7 @@ impl MailApp {
                 }
             }
         }
-        if let Some((acc_id, cred)) = self.reauth_dialog.show(ui) {
+        if let Some((acc_id, cred)) = self.reauth_dialog.show(ui, self.reduced_motion) {
             match self.vault.set(acc_id, cred) {
                 Ok(()) => {
                     self.vault_error = None;
@@ -1241,8 +1253,12 @@ impl MailApp {
             .as_ref()
             .map(|r| self.updater.stage_for(&r.version))
             .unwrap_or(UpdateStage::Idle);
-        let update_action =
-            update_dialog::show(ui, self.update_dialog_release.as_ref(), &update_stage);
+        let update_action = update_dialog::show(
+            ui,
+            self.update_dialog_release.as_ref(),
+            &update_stage,
+            self.reduced_motion,
+        );
         self.handle_update_dialog_action(ui, update_action);
         self.drain_updater_events(ui);
         self.edit_account_note_dialog(ui);

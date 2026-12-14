@@ -2330,3 +2330,264 @@ fn undo_send_queues_restores_dispatches_and_protects_on_quit() {
         "退出保护应将待发邮件转为草稿"
     );
 }
+
+#[test]
+fn inbox_hover_activates_every_adjacent_row_across_idle_boundaries() {
+    for reduced in [false, true] {
+        let mut app = MailApp::new(None, false, true);
+        app.reduced_motion = reduced;
+        let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).expect("创建离屏画布失败");
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        ctx.set_keymap(keymap());
+        let mut now = Instant::now();
+
+        for _ in 0..40 {
+            step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+        }
+        let idle = step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+        assert!(!idle.repaint, "reduced={reduced}: 预热静止后不应持续重绘");
+
+        let mut visible: Vec<(MessageId, Rect)> =
+            app.list_row_rects.iter().map(|(&id, &r)| (id, r)).collect();
+        visible.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
+        assert!(
+            visible.len() >= 4,
+            "演示收件箱至少应有 4 条可见相邻邮件（A/B/C/D），实际={}",
+            visible.len()
+        );
+        let rows = &visible[..4];
+
+        let mut prev: Option<(MessageId, Rect)> = None;
+        for (idx, &(id, rect)) in rows.iter().enumerate() {
+            // 移入行中偏左位置（避开右侧快捷按钮区），模拟真实扫过 A → B → C → D。
+            ctx.input.pointer = Some((rect.x + rect.w * 0.35, rect.y + rect.h * 0.5));
+            let first = step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+            assert!(
+                first.repaint,
+                "reduced={reduced}: 从空闲态移入第 {idx} 封邮件（id={id}）时必须触发重绘，不能隔行丢悬停"
+            );
+
+            if !reduced && let Some((_, prev_rect)) = prev {
+                // 穿梭中段（约 32ms）：悬停穿梭卡片应处于前一行与当前行之间平滑移动。
+                step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+                step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+                let (mid_pill, mid_alpha) = app
+                    .list_hover_shuttle_rect
+                    .expect("标准动效下应渲染收件箱悬停穿梭卡片");
+                assert!(mid_alpha > 0.5, "连续在相邻行间移动时穿梭卡片不应闪烁消失");
+                let moved_y = mid_pill.y;
+                assert!(
+                    moved_y > 0.0 && (prev_rect.y - rect.y).abs() > 10.0,
+                    "应从相邻上一行平滑过渡到当前行"
+                );
+            }
+
+            // 推进至动效完全落定，验证本行悬停充分点亮、上一行彻底消退，且再次回到空闲态。
+            for _ in 0..25 {
+                step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+            }
+            let cur_hov = app.list_hover_t.get(&id).copied().unwrap_or(0.0);
+            assert!(
+                cur_hov > 0.98,
+                "reduced={reduced}: 第 {idx} 封邮件（id={id}）悬停进度应落定到 1.0，实际={cur_hov}"
+            );
+            if let Some((prev_id, _)) = prev {
+                let prev_hov = app.list_hover_t.get(&prev_id).copied().unwrap_or(0.0);
+                assert!(
+                    prev_hov < 0.02,
+                    "reduced={reduced}: 上一行（id={prev_id}）在移入第 {idx} 行后应彻底淡出，实际={prev_hov}"
+                );
+            }
+            if !reduced {
+                let (_, alpha) = app
+                    .list_hover_shuttle_rect
+                    .expect("落定后应显示悬停穿梭卡片");
+                assert!(alpha > 0.98);
+            } else {
+                assert!(
+                    app.list_hover_shuttle_rect.is_none(),
+                    "减弱动效下不应绘制位移穿梭卡片"
+                );
+            }
+
+            let settled = step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+            assert!(
+                !settled.repaint,
+                "reduced={reduced}: 第 {idx} 行悬停落定后应回到空闲 0 重绘"
+            );
+            prev = Some((id, rect));
+        }
+
+        // 指针离开列表后应平滑淡出并回到空闲。
+        ctx.input.pointer = None;
+        let leave = step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+        assert!(leave.repaint, "reduced={reduced}: 离开列表时应触发淡出重绘");
+        for _ in 0..25 {
+            step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+        }
+        assert!(
+            app.list_hover_shuttle_rect.is_none(),
+            "离开列表并淡出后应释放悬停穿梭卡片"
+        );
+        let final_idle = step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+        assert!(!final_idle.repaint, "离开列表淡出完毕后应回到空闲态");
+    }
+}
+
+#[test]
+fn vertical_sidebar_folder_and_account_shuttles_glide_and_settle_cleanly() {
+    let mut app = MailApp::new(None, false, true);
+    app.reduced_motion = false;
+    let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).expect("创建离屏画布失败");
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+    let mut now = Instant::now();
+
+    for _ in 0..40 {
+        step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+    }
+    assert!(
+        !step_frame(&mut ctx, &mut target, &mut app, &mut now, 16).repaint,
+        "初始空闲态不应重绘"
+    );
+
+    // 1. 竖向切换侧栏标准文件夹（收件箱 → 已删除）：应触发 240ms 穿梭动效并在结束后归于静止。
+    let trash_rect = app.sidebar_unified_rects[&FolderRole::Trash];
+    ctx.input.pointer = Some((
+        trash_rect.x + trash_rect.w * 0.5,
+        trash_rect.y + trash_rect.h * 0.5,
+    ));
+    ctx.input.pressed = true;
+    step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+    ctx.input.pressed = false;
+    ctx.input.released = true;
+    step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+    ctx.input.released = false;
+    ctx.input.pointer = None;
+    assert_eq!(app.unified_role, Some(FolderRole::Trash));
+
+    // 80ms 处仍在 240ms 穿梭途中。
+    for _ in 0..4 {
+        step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+    }
+    let mid_folder = step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+    assert!(mid_folder.repaint, "侧栏文件夹竖向切换中应处于穿梭重绘态");
+
+    for _ in 0..25 {
+        step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+    }
+    assert!(
+        !step_frame(&mut ctx, &mut target, &mut app, &mut now, 16).repaint,
+        "侧栏文件夹穿梭结束后应停止重绘"
+    );
+
+    // 2. 竖向切换侧栏 Accounts 列表（账户 1 → 账户 2）：同样触发穿梭并归于静止。
+    let second_acc_id = app.accounts[1].id;
+    let acc_rect = app.sidebar_account_rects[&second_acc_id];
+    ctx.input.pointer = Some((acc_rect.x + acc_rect.w * 0.5, acc_rect.y + acc_rect.h * 0.5));
+    ctx.input.pressed = true;
+    step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+    ctx.input.pressed = false;
+    ctx.input.released = true;
+    step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+    ctx.input.released = false;
+    ctx.input.pointer = None;
+    assert_eq!(app.sidebar_account, Some(second_acc_id));
+
+    for _ in 0..4 {
+        step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+    }
+    assert!(
+        step_frame(&mut ctx, &mut target, &mut app, &mut now, 16).repaint,
+        "侧栏账户竖向切换中应处于穿梭重绘态"
+    );
+    for _ in 0..25 {
+        step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+    }
+    assert!(
+        !step_frame(&mut ctx, &mut target, &mut app, &mut now, 16).repaint,
+        "侧栏账户穿梭结束后应停止重绘"
+    );
+}
+
+#[test]
+fn dialog_exit_animation_retains_fade_without_blocking_background_clicks() {
+    struct DialogExitHarness {
+        app: MailApp,
+        open_note: Option<Account>,
+    }
+    impl App for DialogExitHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            if let Some(acc) = self.open_note.take() {
+                self.app.open_edit_account_note(ui, &acc);
+            }
+            self.app.main_window(ui);
+        }
+        fn paint(&mut self, tag: u32, frame: &mut Frame<'_>, rect: Rect) {
+            self.app.paint(tag, frame, rect);
+        }
+    }
+
+    let mut app = MailApp::new(None, false, true);
+    app.reduced_motion = false;
+    let acc = app.accounts[0].clone();
+    let mut harness = DialogExitHarness {
+        app,
+        open_note: Some(acc),
+    };
+    let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).expect("创建离屏画布失败");
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+    let mut now = Instant::now();
+
+    let mut step = |ctx: &mut cpui::Context,
+                    target: &mut cpui::Offscreen,
+                    h: &mut DialogExitHarness,
+                    dt_ms: u64| {
+        now += Duration::from_millis(dt_ms);
+        ctx.input.time = Some(now);
+        ctx.frame(target, h)
+    };
+
+    // 打开弹窗并等入场淡入落定。
+    for _ in 0..30 {
+        step(&mut ctx, &mut target, &mut harness, 16);
+    }
+    assert!(harness.app.pending_edit_note.is_some());
+
+    // 按 Esc 关闭弹窗：业务状态当帧清零，同时保留 CPUI 退场动画（后续帧继续重绘而非瞬消）。
+    ctx.input.keys.push(Key::Escape);
+    let close_out = step(&mut ctx, &mut target, &mut harness, 16);
+    assert!(
+        harness.app.pending_edit_note.is_none(),
+        "关闭弹窗当帧应立即释放业务状态"
+    );
+    assert!(close_out.repaint, "关闭弹窗当帧应启动退场淡出重绘");
+
+    // 退场中段（32ms）仍处于平滑淡出，且底层按钮立即可点（不吞点击）。
+    let mid_exit = step(&mut ctx, &mut target, &mut harness, 16);
+    assert!(mid_exit.repaint, "弹窗退场 32ms 时应仍在播放淡出动画");
+    let unread_pos = find_button_center(&ctx, "未读");
+    ctx.input.pointer = Some(unread_pos);
+    ctx.input.pressed = true;
+    step(&mut ctx, &mut target, &mut harness, 16);
+    ctx.input.pressed = false;
+    ctx.input.released = true;
+    step(&mut ctx, &mut target, &mut harness, 16);
+    ctx.input.released = false;
+    ctx.input.pointer = None;
+    assert_eq!(
+        harness.app.list_filter,
+        ListFilter::Unread,
+        "弹窗退场淡出期间应已 inert，不能阻挡底层筛选按钮点击"
+    );
+
+    // 推过 320ms 后退场与筛选胶囊均应完全落定，回归空闲 0 重绘。
+    for _ in 0..25 {
+        step(&mut ctx, &mut target, &mut harness, 16);
+    }
+    assert!(
+        !step(&mut ctx, &mut target, &mut harness, 16).repaint,
+        "弹窗退场结束后应释放快照缓存并停止重绘"
+    );
+}

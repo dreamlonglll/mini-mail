@@ -104,6 +104,7 @@ impl MailApp {
                 if filter_btn.clicked() {
                     self.search_filter_form = SearchFilterForm::from_query(&self.query);
                     self.search_filter_error = None;
+                    ui.local_mut("search-pop-gen", || 0u64, |g| *g = g.wrapping_add(1));
                 }
 
                 let pop_open = ui
@@ -146,174 +147,326 @@ impl MailApp {
     /// 高级筛选 Popover 表单内容；点「应用」或「清空」时返回新的搜索串并关闭浮层。
     pub(super) fn search_filter_popover_body(&mut self, ui: &mut Ui<'_>) -> Option<String> {
         let t = ui.theme();
+        let reduced = self.reduced_motion;
+        let pop_gen = ui.local("search-pop-gen", || 0u64);
+        let pop_enter = motion::enter_on_change(
+            ui,
+            "search-pop-enter",
+            pop_gen,
+            0.0,
+            motion::popover_in(),
+            reduced,
+        );
+        // 从上方触发按钮轻柔下落 5px 落位，强化与触发器的空间锚定感。
+        let pop_dy = -motion::settle_offset(5.0, pop_enter, reduced);
         let active_bg = t
             .background
             .mix(t.accent, if t.is_dark() { 0.28 } else { 0.14 });
         let mut submit = false;
         let mut clear_and_apply = false;
 
-        ui.column().w_fill().gap(10).children(|ui| {
-            ui.row().w_fill().gap(6).items_center().children(|ui| {
-                ui.icon(IconName::Filter).size(14).text_color(t.accent);
-                ui.text("高级筛选").font_semibold();
-                ui.spacer();
-                if ui
-                    .button("重置")
-                    .small()
-                    .ghost()
-                    .disabled(!self.search_filter_form.has_any())
-                    .clicked()
-                {
-                    self.search_filter_form.clear();
-                    self.search_filter_error = None;
-                }
-            });
-
-            ui.separator();
-
-            let mut field_row = |ui: &mut Ui<'_>, label: &str, val: &mut String, ph: &str| {
-                ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    ui.row().w(48).children(|ui| {
-                        ui.text(label).text_sm().muted();
-                    });
-                    let r = ui
-                        .text_input(val)
-                        .placeholder(ph)
-                        .aria_label(label)
-                        .w_fill()
-                        .response();
-                    if r.submitted() {
-                        submit = true;
+        ui.column()
+            .w_fill()
+            .gap(10)
+            .offset(0.0, pop_dy)
+            .children(|ui| {
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    ui.icon(IconName::Filter).size(14).text_color(t.accent);
+                    ui.text("高级筛选").font_semibold();
+                    ui.spacer();
+                    if ui
+                        .button("重置")
+                        .small()
+                        .ghost()
+                        .disabled(!self.search_filter_form.has_any())
+                        .clicked()
+                    {
+                        self.search_filter_form.clear();
+                        self.search_filter_error = None;
                     }
                 });
-            };
-            field_row(
-                ui,
-                "发件人",
-                &mut self.search_filter_form.from,
-                "姓名或邮箱",
-            );
-            field_row(
-                ui,
-                "收件人",
-                &mut self.search_filter_form.to,
-                "收件人或抄送",
-            );
-            field_row(
-                ui,
-                "主题",
-                &mut self.search_filter_form.subject,
-                "主题关键词",
-            );
-            field_row(
-                ui,
-                "附件名",
-                &mut self.search_filter_form.filename,
-                "如 pdf、电子发票",
-            );
-            field_row(
-                ui,
-                "不包含",
-                &mut self.search_filter_form.exclude,
-                "排除词，空格分隔",
-            );
 
-            // 时间范围快捷预设
-            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                ui.row().w(48).children(|ui| {
-                    ui.text("时间").text_sm().muted();
-                });
-                let presets = [
-                    (DatePreset::Any, "不限"),
-                    (DatePreset::Last7Days, "7 天"),
-                    (DatePreset::Last30Days, "30 天"),
-                    (DatePreset::Last90Days, "90 天"),
-                    (DatePreset::Custom, "自定义"),
-                ];
-                let mut chip_th = t;
-                chip_th.control_height_sm = 24.0;
-                ui.with_theme(chip_th, |ui| {
-                    ui.row().w_fill().gap(2).items_center().children(|ui| {
-                        for (preset, label) in presets {
-                            let active = self.search_filter_form.date_preset == preset;
-                            let clicked = if active {
-                                let mut act_th = ui.theme();
-                                act_th.secondary = active_bg;
-                                act_th.secondary_foreground = t.accent;
-                                ui.with_theme(act_th, |ui| ui.button(label).small().clicked())
-                            } else {
-                                ui.button(label).small().ghost().clicked()
-                            };
-                            if clicked {
-                                self.search_filter_form.date_preset = preset;
-                                self.search_filter_error = None;
+                ui.separator();
+
+                let mut field_row = |ui: &mut Ui<'_>, label: &str, val: &mut String, ph: &str| {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.row().w(48).children(|ui| {
+                            ui.text(label).text_sm().muted();
+                        });
+                        let r = ui
+                            .text_input(val)
+                            .placeholder(ph)
+                            .aria_label(label)
+                            .w_fill()
+                            .response();
+                        if r.submitted() {
+                            submit = true;
+                        }
+                    });
+                };
+                field_row(
+                    ui,
+                    "发件人",
+                    &mut self.search_filter_form.from,
+                    "姓名或邮箱",
+                );
+                field_row(
+                    ui,
+                    "收件人",
+                    &mut self.search_filter_form.to,
+                    "收件人或抄送",
+                );
+                field_row(
+                    ui,
+                    "主题",
+                    &mut self.search_filter_form.subject,
+                    "主题关键词",
+                );
+                field_row(
+                    ui,
+                    "附件名",
+                    &mut self.search_filter_form.filename,
+                    "如 pdf、电子发票",
+                );
+                field_row(
+                    ui,
+                    "不包含",
+                    &mut self.search_filter_form.exclude,
+                    "排除词，空格分隔",
+                );
+
+                // 时间范围快捷预设（带横向穿梭胶囊）
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.row().w(48).children(|ui| {
+                        ui.text("时间").text_sm().muted();
+                    });
+                    const PRESETS: [(DatePreset, &str); 5] = [
+                        (DatePreset::Any, "不限"),
+                        (DatePreset::Last7Days, "7 天"),
+                        (DatePreset::Last30Days, "30 天"),
+                        (DatePreset::Last90Days, "90 天"),
+                        (DatePreset::Custom, "自定义"),
+                    ];
+                    let preset_idx = |p: DatePreset| -> usize {
+                        match p {
+                            DatePreset::Any => 0,
+                            DatePreset::Last7Days => 1,
+                            DatePreset::Last30Days => 2,
+                            DatePreset::Last90Days => 3,
+                            DatePreset::Custom => 4,
+                        }
+                    };
+                    let prev_preset = self.search_filter_form.date_preset;
+                    let mut next_preset = prev_preset;
+                    let mut chip_th = t;
+                    chip_th.control_height_sm = 24.0;
+                    let track_bg = t.muted.alpha(if t.is_dark() { 0.55 } else { 0.72 });
+                    ui.with_theme(chip_th, |ui| {
+                        let prev_slots =
+                            ui.local("search-date-slots", || [(0.0f32, 0.0f32); PRESETS.len()]);
+                        let shuttle_ready = !reduced && prev_slots.iter().all(|&(_, w)| w > 0.0);
+                        let mut chip_rects = [Rect::default(); PRESETS.len()];
+
+                        ui.stack().p(2).rounded(8).bg(track_bg).children(|ui| {
+                            ui.key("date-pill", |ui| {
+                                if shuttle_ready {
+                                    let cur_i = preset_idx(prev_preset);
+                                    let slot = prev_slots[cur_i];
+                                    let (pill_x, pill_w) = motion::glide_span(
+                                        ui,
+                                        "search-date-pill",
+                                        (prev_preset, slot.0, slot.1),
+                                        prev_preset,
+                                        slot.0,
+                                        slot.1,
+                                        motion::glide(),
+                                        reduced,
+                                    );
+                                    ui.row()
+                                        .absolute()
+                                        .left(pill_x + 2.0)
+                                        .top(2.0)
+                                        .w(pill_w)
+                                        .h(24.0)
+                                        .rounded(6)
+                                        .bg(active_bg)
+                                        .border(
+                                            1,
+                                            t.accent.alpha(if t.is_dark() { 0.36 } else { 0.24 }),
+                                        )
+                                        .children(|_| {});
+                                }
+                            });
+
+                            ui.key("date-btns", |ui| {
+                                ui.row().gap(2).items_center().children(|ui| {
+                                    for (i, (preset, label)) in PRESETS.into_iter().enumerate() {
+                                        let active = prev_preset == preset;
+                                        let sel = ui.animate_with(
+                                            ("search-date-sel", i),
+                                            if active { 1.0 } else { 0.0 },
+                                            motion::fast(),
+                                        );
+                                        let resp = if shuttle_ready {
+                                            let mut btn_th = ui.theme();
+                                            btn_th.foreground = t.foreground.mix(t.accent, sel);
+                                            if active {
+                                                btn_th.muted = t.background.alpha(0.0);
+                                            }
+                                            ui.with_theme(btn_th, |ui| {
+                                                ui.button(label).small().ghost().response()
+                                            })
+                                        } else if sel > 0.01 {
+                                            let mut act_th = ui.theme();
+                                            act_th.secondary = track_bg.mix(active_bg, sel);
+                                            act_th.secondary_foreground =
+                                                t.foreground.mix(t.accent, sel);
+                                            ui.with_theme(act_th, |ui| {
+                                                ui.button(label).small().response()
+                                            })
+                                        } else {
+                                            ui.button(label).small().ghost().response()
+                                        };
+                                        chip_rects[i] = resp.rect();
+                                        if resp.clicked() {
+                                            next_preset = preset;
+                                        }
+                                    }
+                                });
+                            });
+                        });
+
+                        if chip_rects.iter().all(|r| r.w > 0.0) {
+                            let origin_x = chip_rects[0].x;
+                            let mut slots = [(0.0f32, 0.0f32); PRESETS.len()];
+                            for i in 0..PRESETS.len() {
+                                slots[i] = (chip_rects[i].x - origin_x, chip_rects[i].w);
+                            }
+                            let need_init = !reduced && !shuttle_ready;
+                            ui.local_mut(
+                                "search-date-slots",
+                                || [(0.0f32, 0.0f32); PRESETS.len()],
+                                |s| *s = slots,
+                            );
+                            if need_init {
+                                ui.request_repaint();
                             }
                         }
                     });
-                });
-            });
-
-            if self.search_filter_form.date_preset == DatePreset::Custom {
-                ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    ui.row().w(48).children(|ui| {
-                        ui.text("区间").text_sm().muted();
-                    });
-                    let after_r = ui
-                        .text_input(&mut self.search_filter_form.after_date)
-                        .placeholder("起始 YYYY-MM-DD")
-                        .aria_label("起始日期")
-                        .w_fill()
-                        .response();
-                    ui.text("至").text_sm().muted();
-                    let before_r = ui
-                        .text_input(&mut self.search_filter_form.before_date)
-                        .placeholder("早于 YYYY-MM-DD")
-                        .aria_label("早于日期")
-                        .w_fill()
-                        .response();
-                    if after_r.changed() || before_r.changed() {
+                    if next_preset != prev_preset {
+                        self.search_filter_form.date_preset = next_preset;
                         self.search_filter_error = None;
                     }
-                    if after_r.submitted() || before_r.submitted() {
+                });
+
+                if self.search_filter_form.date_preset == DatePreset::Custom {
+                    let reveal = motion::enter_on_change(
+                        ui,
+                        "search-custom-date-reveal",
+                        true,
+                        0.0,
+                        motion::fast(),
+                        reduced,
+                    );
+                    let dy = -motion::settle_offset(4.0, reveal, reduced);
+                    ui.row()
+                        .w_fill()
+                        .gap(8)
+                        .items_center()
+                        .opacity(reveal)
+                        .offset(0.0, dy)
+                        .children(|ui| {
+                            ui.row().w(48).children(|ui| {
+                                ui.text("区间").text_sm().muted();
+                            });
+                            let after_r = ui
+                                .text_input(&mut self.search_filter_form.after_date)
+                                .placeholder("起始 YYYY-MM-DD")
+                                .aria_label("起始日期")
+                                .w_fill()
+                                .response();
+                            ui.text("至").text_sm().muted();
+                            let before_r = ui
+                                .text_input(&mut self.search_filter_form.before_date)
+                                .placeholder("早于 YYYY-MM-DD")
+                                .aria_label("早于日期")
+                                .w_fill()
+                                .response();
+                            if after_r.changed() || before_r.changed() {
+                                self.search_filter_error = None;
+                            }
+                            if after_r.submitted() || before_r.submitted() {
+                                submit = true;
+                            }
+                        });
+                } else {
+                    let _ = motion::enter_on_change(
+                        ui,
+                        "search-custom-date-reveal",
+                        false,
+                        0.0,
+                        motion::fast(),
+                        reduced,
+                    );
+                }
+
+                // 状态复选框
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.row().w(48).children(|ui| {
+                        ui.text("状态").text_sm().muted();
+                    });
+                    ui.row().w_fill().gap(12).items_center().children(|ui| {
+                        ui.checkbox(&mut self.search_filter_form.has_attachment, "有附件");
+                        ui.checkbox(&mut self.search_filter_form.unread_only, "仅未读");
+                        ui.checkbox(&mut self.search_filter_form.flagged_only, "已星标");
+                    });
+                });
+
+                if let Some(err) = &self.search_filter_error {
+                    let reveal = motion::enter_on_change(
+                        ui,
+                        "search-err-reveal",
+                        err.clone(),
+                        0.0,
+                        motion::fast(),
+                        reduced,
+                    );
+                    let dy = -motion::settle_offset(3.0, reveal, reduced);
+                    ui.row()
+                        .w_fill()
+                        .gap(6)
+                        .items_center()
+                        .opacity(reveal)
+                        .offset(0.0, dy)
+                        .children(|ui| {
+                            ui.icon(IconName::Warning).size(13).text_color(t.danger);
+                            ui.text(err).text_size(12).text_color(t.danger);
+                        });
+                }
+
+                ui.separator();
+
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    ui.text(r#"语法: "短语" -排除 after:7d"#)
+                        .text_size(11)
+                        .muted();
+                    ui.spacer();
+                    if motion::animated_action(ui, "search-pop-clear", false, reduced, |ui| {
+                        ui.button("清空").small().ghost().response()
+                    })
+                    .clicked()
+                    {
+                        clear_and_apply = true;
+                    }
+                    if motion::animated_action(ui, "search-pop-apply", false, reduced, |ui| {
+                        ui.button("应用").small().primary().response()
+                    })
+                    .clicked()
+                    {
                         submit = true;
                     }
                 });
-            }
-
-            // 状态复选框
-            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                ui.row().w(48).children(|ui| {
-                    ui.text("状态").text_sm().muted();
-                });
-                ui.row().w_fill().gap(12).items_center().children(|ui| {
-                    ui.checkbox(&mut self.search_filter_form.has_attachment, "有附件");
-                    ui.checkbox(&mut self.search_filter_form.unread_only, "仅未读");
-                    ui.checkbox(&mut self.search_filter_form.flagged_only, "已星标");
-                });
             });
-
-            if let Some(err) = &self.search_filter_error {
-                ui.row().w_fill().gap(6).items_center().children(|ui| {
-                    ui.icon(IconName::Warning).size(13).text_color(t.danger);
-                    ui.text(err).text_size(12).text_color(t.danger);
-                });
-            }
-
-            ui.separator();
-
-            ui.row().w_fill().gap(6).items_center().children(|ui| {
-                ui.text(r#"语法: "短语" -排除 after:7d"#)
-                    .text_size(11)
-                    .muted();
-                ui.spacer();
-                if ui.button("清空").small().ghost().clicked() {
-                    clear_and_apply = true;
-                }
-                if ui.button("应用").small().primary().clicked() {
-                    submit = true;
-                }
-            });
-        });
 
         if clear_and_apply {
             self.search_filter_form.clear();

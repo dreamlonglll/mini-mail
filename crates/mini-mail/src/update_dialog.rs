@@ -10,10 +10,19 @@
 use cpui::{IconName, Ui};
 use mail_core::update::{ReleaseInfo, format_published_at, format_size, match_asset};
 
+use crate::motion;
 use crate::updater::{self, UpdateStage};
 
 /// 「发现新版本」弹窗的 key。
 pub const DIALOG_KEY: &str = "update-notes";
+
+#[derive(Clone)]
+struct UpdateClosingSnapshot {
+    title: String,
+    published: String,
+    prerelease: bool,
+    notes: String,
+}
 
 /// 弹窗本帧产出的操作，交由 `MailApp` 执行。
 pub enum UpdateDialogAction {
@@ -31,8 +40,29 @@ pub fn show(
     ui: &mut Ui<'_>,
     release: Option<&ReleaseInfo>,
     stage: &UpdateStage,
+    reduced_motion: bool,
 ) -> UpdateDialogAction {
     let Some(release) = release else {
+        motion::render_closing_dialog::<UpdateClosingSnapshot>(
+            ui,
+            DIALOG_KEY,
+            |s| s.title.clone(),
+            |ui, snap| {
+                ui.column().w_fill().gap(12).children(|ui| {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.text(&snap.published).text_sm().muted();
+                        if snap.prerelease {
+                            ui.badge("预览版").warning();
+                        }
+                    });
+                    render_release_notes_box(ui, &snap.notes, 240.0);
+                    ui.separator();
+                    ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                        let _ = ui.button("稍后").outline();
+                    });
+                });
+            },
+        );
         return UpdateDialogAction::None;
     };
     let mut action = UpdateDialogAction::None;
@@ -41,148 +71,308 @@ pub fn show(
     let title = format!("发现新版本 {}", release.version);
     let published = format!("发布于 {}", format_published_at(&release.published_at));
     let notes = sanitize_release_notes(&release.body);
+    let stage_token: u8 = match stage {
+        UpdateStage::Idle => 0,
+        UpdateStage::FetchingChecksum => 1,
+        UpdateStage::Downloading { .. } => 2,
+        UpdateStage::Verifying => 3,
+        UpdateStage::Ready { .. } => 4,
+        UpdateStage::Failed(_) => 5,
+    };
 
-    ui.dialog(DIALOG_KEY).title(title).children(|ui| {
-        ui.column().w_fill().gap(12).children(|ui| {
-            // 发布日期 + 预览版徽标
-            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                ui.text(&published).text_sm().muted();
-                if release.is_prerelease() {
-                    ui.badge("预览版").warning();
+    ui.key(DIALOG_KEY, |ui| {
+        ui.dialog(DIALOG_KEY).title(&title).children(|ui| {
+            ui.column().w_fill().gap(12).children(|ui| {
+                // 发布日期 + 预览版徽标
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.text(&published).text_sm().muted();
+                    if release.is_prerelease() {
+                        ui.badge("预览版").warning();
+                    }
+                });
+
+                // 可滚动发布说明（纯文本，绝不发外部请求）
+                render_release_notes_box(ui, &notes, 240.0);
+
+                // 在线更新下载/校验/就绪/失败状态条（阶段变化时柔和淡入落位）
+                if stage_token != 0 {
+                    let st_p = motion::enter_on_change(
+                        ui,
+                        "update-stage-reveal",
+                        stage_token,
+                        0.0,
+                        motion::fast(),
+                        reduced_motion,
+                    );
+                    let st_dy = motion::settle_offset(4.0, st_p, reduced_motion);
+                    ui.column()
+                        .w_fill()
+                        .opacity(st_p)
+                        .offset(0.0, st_dy)
+                        .children(|ui| {
+                            render_update_status(ui, stage);
+                        });
                 }
-            });
 
-            // 可滚动发布说明（纯文本，绝不发外部请求）
-            render_release_notes_box(ui, &notes, 240.0);
+                // 底部提示语
+                let hint = if matches!(stage, UpdateStage::Failed(_)) {
+                    "下载遇阻时，可在「设置 → 关于」配置镜像源模板，或直接前往 GitHub 下载。"
+                } else {
+                    "「忽略此版本」仅跳过当前版本的侧栏提醒，后续发布更新版本仍会提醒。"
+                };
+                ui.text(hint).text_sm().muted();
 
-            // 在线更新下载/校验/就绪/失败状态条
-            render_update_status(ui, stage);
+                ui.separator();
 
-            // 底部提示语
-            let hint = if matches!(stage, UpdateStage::Failed(_)) {
-                "下载遇阻时，可在「设置 → 关于」配置镜像源模板，或直接前往 GitHub 下载。"
-            } else {
-                "「忽略此版本」仅跳过当前版本的侧栏提醒，后续发布更新版本仍会提醒。"
-            };
-            ui.text(hint).text_sm().muted();
-
-            ui.separator();
-
-            // 底部动态按钮行
-            ui.row()
-                .w_fill()
-                .gap(8)
-                .items_center()
-                .children(|ui| match stage {
-                    UpdateStage::Idle => {
-                        if ui.button("忽略此版本").ghost().clicked() {
-                            action = UpdateDialogAction::IgnoreVersion(release.version.clone());
-                            close = true;
-                        }
-                        if let Some(asset) = matched_asset.as_ref() {
-                            if ui
-                                .button("前往 GitHub")
-                                .icon(IconName::ExternalLink)
-                                .ghost()
+                // 底部动态按钮行
+                ui.row()
+                    .w_fill()
+                    .gap(8)
+                    .items_center()
+                    .children(|ui| match stage {
+                        UpdateStage::Idle => {
+                            if motion::animated_action(
+                                ui,
+                                "upd-ignore",
+                                false,
+                                reduced_motion,
+                                |ui| ui.button("忽略此版本").ghost().response(),
+                            )
+                            .clicked()
+                            {
+                                action = UpdateDialogAction::IgnoreVersion(release.version.clone());
+                                close = true;
+                            }
+                            if let Some(asset) = matched_asset.as_ref() {
+                                if motion::animated_action(
+                                    ui,
+                                    "upd-github",
+                                    false,
+                                    reduced_motion,
+                                    |ui| {
+                                        ui.button("前往 GitHub")
+                                            .icon(IconName::ExternalLink)
+                                            .ghost()
+                                            .response()
+                                    },
+                                )
                                 .clicked()
+                                {
+                                    action = UpdateDialogAction::OpenUrl(release.url.clone());
+                                }
+                                ui.spacer();
+                                if motion::animated_action(
+                                    ui,
+                                    "upd-later",
+                                    false,
+                                    reduced_motion,
+                                    |ui| ui.button("稍后").outline().response(),
+                                )
+                                .clicked()
+                                {
+                                    close = true;
+                                }
+                                let label = format!("下载更新（{}）", format_size(asset.size));
+                                if motion::animated_action(
+                                    ui,
+                                    "upd-download",
+                                    false,
+                                    reduced_motion,
+                                    |ui| {
+                                        ui.button(label)
+                                            .icon(IconName::Download)
+                                            .primary()
+                                            .response()
+                                    },
+                                )
+                                .clicked()
+                                {
+                                    action = UpdateDialogAction::StartDownload(release.clone());
+                                }
+                            } else {
+                                ui.spacer();
+                                if motion::animated_action(
+                                    ui,
+                                    "upd-later",
+                                    false,
+                                    reduced_motion,
+                                    |ui| ui.button("稍后").outline().response(),
+                                )
+                                .clicked()
+                                {
+                                    close = true;
+                                }
+                                if motion::animated_action(
+                                    ui,
+                                    "upd-open-dl",
+                                    false,
+                                    reduced_motion,
+                                    |ui| {
+                                        ui.button("前往下载")
+                                            .icon(IconName::ExternalLink)
+                                            .primary()
+                                            .response()
+                                    },
+                                )
+                                .clicked()
+                                {
+                                    action = UpdateDialogAction::OpenUrl(release.url.clone());
+                                    close = true;
+                                }
+                            }
+                        }
+                        UpdateStage::FetchingChecksum
+                        | UpdateStage::Downloading { .. }
+                        | UpdateStage::Verifying => {
+                            if motion::animated_action(
+                                ui,
+                                "upd-cancel-dl",
+                                false,
+                                reduced_motion,
+                                |ui| ui.button("取消下载").outline().response(),
+                            )
+                            .clicked()
+                            {
+                                action = UpdateDialogAction::CancelDownload;
+                            }
+                            ui.spacer();
+                            if motion::animated_action(
+                                ui,
+                                "upd-bg-dl",
+                                false,
+                                reduced_motion,
+                                |ui| ui.button("后台下载").primary().response(),
+                            )
+                            .clicked()
+                            {
+                                close = true;
+                            }
+                        }
+                        UpdateStage::Ready { mode, .. } => {
+                            if motion::animated_action(
+                                ui,
+                                "upd-later",
+                                false,
+                                reduced_motion,
+                                |ui| ui.button("稍后").outline().response(),
+                            )
+                            .clicked()
+                            {
+                                close = true;
+                            }
+                            ui.spacer();
+                            if motion::animated_action(
+                                ui,
+                                "upd-reveal",
+                                false,
+                                reduced_motion,
+                                |ui| {
+                                    ui.button("打开所在文件夹")
+                                        .icon(IconName::FolderOpen)
+                                        .outline()
+                                        .response()
+                                },
+                            )
+                            .clicked()
+                            {
+                                action =
+                                    UpdateDialogAction::RevealDownloaded(release.version.clone());
+                            }
+                            if motion::animated_action(
+                                ui,
+                                "upd-install",
+                                false,
+                                reduced_motion,
+                                |ui| {
+                                    ui.button(updater::ready_action_label(*mode))
+                                        .icon(IconName::Rocket)
+                                        .primary()
+                                        .response()
+                                },
+                            )
+                            .clicked()
+                            {
+                                action = UpdateDialogAction::InstallReady(release.version.clone());
+                                close = true;
+                            }
+                        }
+                        UpdateStage::Failed(_) => {
+                            if motion::animated_action(
+                                ui,
+                                "upd-ignore",
+                                false,
+                                reduced_motion,
+                                |ui| ui.button("忽略此版本").ghost().response(),
+                            )
+                            .clicked()
+                            {
+                                action = UpdateDialogAction::IgnoreVersion(release.version.clone());
+                                close = true;
+                            }
+                            if motion::animated_action(
+                                ui,
+                                "upd-github",
+                                false,
+                                reduced_motion,
+                                |ui| {
+                                    ui.button("前往 GitHub")
+                                        .icon(IconName::ExternalLink)
+                                        .ghost()
+                                        .response()
+                                },
+                            )
+                            .clicked()
                             {
                                 action = UpdateDialogAction::OpenUrl(release.url.clone());
                             }
                             ui.spacer();
-                            if ui.button("稍后").outline().clicked() {
+                            if motion::animated_action(
+                                ui,
+                                "upd-later",
+                                false,
+                                reduced_motion,
+                                |ui| ui.button("稍后").outline().response(),
+                            )
+                            .clicked()
+                            {
                                 close = true;
                             }
-                            let label = format!("下载更新（{}）", format_size(asset.size));
-                            if ui
-                                .button(label)
-                                .icon(IconName::Download)
-                                .primary()
-                                .clicked()
+                            if motion::animated_action(
+                                ui,
+                                "upd-retry",
+                                false,
+                                reduced_motion,
+                                |ui| {
+                                    ui.button("重试下载")
+                                        .icon(IconName::Refresh)
+                                        .primary()
+                                        .response()
+                                },
+                            )
+                            .clicked()
                             {
                                 action = UpdateDialogAction::StartDownload(release.clone());
                             }
-                        } else {
-                            ui.spacer();
-                            if ui.button("稍后").outline().clicked() {
-                                close = true;
-                            }
-                            if ui
-                                .button("前往下载")
-                                .icon(IconName::ExternalLink)
-                                .primary()
-                                .clicked()
-                            {
-                                action = UpdateDialogAction::OpenUrl(release.url.clone());
-                                close = true;
-                            }
                         }
-                    }
-                    UpdateStage::FetchingChecksum
-                    | UpdateStage::Downloading { .. }
-                    | UpdateStage::Verifying => {
-                        if ui.button("取消下载").outline().clicked() {
-                            action = UpdateDialogAction::CancelDownload;
-                        }
-                        ui.spacer();
-                        if ui.button("后台下载").primary().clicked() {
-                            close = true;
-                        }
-                    }
-                    UpdateStage::Ready { mode, .. } => {
-                        if ui.button("稍后").outline().clicked() {
-                            close = true;
-                        }
-                        ui.spacer();
-                        if ui
-                            .button("打开所在文件夹")
-                            .icon(IconName::FolderOpen)
-                            .outline()
-                            .clicked()
-                        {
-                            action = UpdateDialogAction::RevealDownloaded(release.version.clone());
-                        }
-                        if ui
-                            .button(updater::ready_action_label(*mode))
-                            .icon(IconName::Rocket)
-                            .primary()
-                            .clicked()
-                        {
-                            action = UpdateDialogAction::InstallReady(release.version.clone());
-                            close = true;
-                        }
-                    }
-                    UpdateStage::Failed(_) => {
-                        if ui.button("忽略此版本").ghost().clicked() {
-                            action = UpdateDialogAction::IgnoreVersion(release.version.clone());
-                            close = true;
-                        }
-                        if ui
-                            .button("前往 GitHub")
-                            .icon(IconName::ExternalLink)
-                            .ghost()
-                            .clicked()
-                        {
-                            action = UpdateDialogAction::OpenUrl(release.url.clone());
-                        }
-                        ui.spacer();
-                        if ui.button("稍后").outline().clicked() {
-                            close = true;
-                        }
-                        if ui
-                            .button("重试下载")
-                            .icon(IconName::Refresh)
-                            .primary()
-                            .clicked()
-                        {
-                            action = UpdateDialogAction::StartDownload(release.clone());
-                        }
-                    }
-                });
+                    });
+            });
         });
     });
 
+    motion::cache_dialog_snapshot(
+        ui,
+        DIALOG_KEY,
+        &UpdateClosingSnapshot {
+            title,
+            published,
+            prerelease: release.is_prerelease(),
+            notes,
+        },
+    );
+
     if close {
         ui.close_dialog(DIALOG_KEY);
+        ui.request_repaint();
     }
     action
 }

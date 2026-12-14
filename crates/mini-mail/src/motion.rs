@@ -9,7 +9,7 @@
 
 use std::hash::Hash;
 
-use cpui::{Easing, Motion, Response, Ui};
+use cpui::{Easing, Motion, Rect, Response, Ui};
 
 /// 强 ease-out：入场、状态显现、反馈（`cubic-bezier(0.23, 1, 0.32, 1)`）。
 pub const EASE_OUT: Easing = Easing::CubicBezier(0.23, 1.0, 0.32, 1.0);
@@ -18,14 +18,34 @@ pub const EASE_IN_OUT: Easing = Easing::CubicBezier(0.77, 0.0, 0.175, 1.0);
 /// 抽屉 / 面板曲线（`cubic-bezier(0.32, 0.72, 0, 1)`）。
 pub const EASE_DRAWER: Easing = Easing::CubicBezier(0.32, 0.72, 0.0, 1.0);
 
+/// 悬停进入（110ms：指针触达即响应，轻盈无粘滞）。
+pub const HOVER_IN_SEC: f32 = 0.11;
+/// 悬停退出（170ms：柔和淡出，避免突兀闪烁）。
+pub const HOVER_OUT_SEC: f32 = 0.17;
+/// 高频列表悬停/选中穿梭（150ms：快速扫过相邻行也能紧跟指针）。
+pub const HOVER_GLIDE_SEC: f32 = 0.15;
 /// 按压微反馈（140ms）。
 pub const PRESS_SEC: f32 = 0.14;
 /// 列表行悬停/选中、未读点、星标、清除按钮（160ms）。
 pub const FAST_SEC: f32 = 0.16;
+/// 浮层/弹出面板入场（180ms）。
+pub const POPOVER_IN_SEC: f32 = 0.18;
 /// 阅读区切换邮件、向导步骤切换（200ms）。
 pub const STANDARD_SEC: f32 = 0.20;
 /// 状态条、首次欢迎页总编排窗口（280ms）。
 pub const WELCOME_TOTAL_MS: f32 = 280.0;
+
+pub fn hover_in() -> Motion {
+    Motion::new(HOVER_IN_SEC).easing(EASE_OUT)
+}
+
+pub fn hover_out() -> Motion {
+    Motion::new(HOVER_OUT_SEC).easing(EASE_OUT)
+}
+
+pub fn hover_glide() -> Motion {
+    Motion::new(HOVER_GLIDE_SEC).easing(EASE_OUT)
+}
 
 pub fn press() -> Motion {
     Motion::new(PRESS_SEC).easing(EASE_OUT)
@@ -33,6 +53,10 @@ pub fn press() -> Motion {
 
 pub fn fast() -> Motion {
     Motion::new(FAST_SEC).easing(EASE_OUT)
+}
+
+pub fn popover_in() -> Motion {
+    Motion::new(POPOVER_IN_SEC).easing(EASE_OUT)
 }
 
 pub fn standard() -> Motion {
@@ -43,9 +67,63 @@ pub fn slide() -> Motion {
     Motion::new(STANDARD_SEC).easing(EASE_DRAWER)
 }
 
-/// 屏内元素移动/变形（例如向导进度条滑移，240ms 强 ease-in-out）。
+/// 屏内元素移动/变形（菜单穿梭胶囊、向导进度条滑移，240ms 强 ease-in-out）。
 pub fn glide() -> Motion {
     Motion::new(0.24).easing(EASE_IN_OUT)
+}
+
+/// 非对称悬停过渡：移入 110ms 快速点亮，移出 170ms 柔和消退。
+pub fn hover_fade(ui: &mut Ui<'_>, key: impl Hash, hovered: bool) -> f32 {
+    let m = if hovered { hover_in() } else { hover_out() };
+    ui.animate_with(key, if hovered { 1.0 } else { 0.0 }, m)
+}
+
+/// 读取上一帧记录的交互态 `(hovered, pressed)`。
+///
+/// 渲染完组件拿到本帧 `Response` 后必须调用 [`sync_interaction`] 写回并在变化时请求重绘，
+/// 避免 CPUI 在空闲态切换相邻项时少跑一帧导致悬停态“隔行生效”。
+pub fn read_interaction(ui: &mut Ui<'_>, key: impl Hash) -> (bool, bool) {
+    ui.local(("motion-inter", key), || (false, false))
+}
+
+/// 将本帧 `Response` 的 `hovered` / `pressed` 写回局部状态；只要发生翻转就立即请求下一帧重绘。
+pub fn sync_interaction(ui: &mut Ui<'_>, key: impl Hash, resp: &Response) {
+    let hovered = resp.hovered();
+    let pressed = resp.pressed();
+    let changed = ui.local_mut(
+        ("motion-inter", key),
+        || (false, false),
+        |state| {
+            if state.0 != hovered || state.1 != pressed {
+                *state = (hovered, pressed);
+                true
+            } else {
+                false
+            }
+        },
+    );
+    if changed {
+        ui.request_repaint();
+    }
+}
+
+/// 写回单个布尔交互标记（如拖拽悬停目标）；状态变化时主动请求重绘。
+pub fn sync_flag(ui: &mut Ui<'_>, key: impl Hash, now: bool) {
+    let changed = ui.local_mut(
+        key,
+        || false,
+        |flag| {
+            if *flag != now {
+                *flag = now;
+                true
+            } else {
+                false
+            }
+        },
+    );
+    if changed {
+        ui.request_repaint();
+    }
 }
 
 /// 减弱动效下把位移动画折成 0，保留空间稳定；正常模式按 `(1 - progress) * distance` 收敛到 0。
@@ -79,9 +157,8 @@ pub fn animated_action(
     reduced: bool,
     build: impl FnOnce(&mut Ui<'_>) -> Response,
 ) -> Response {
-    let was_hovered = ui.local(("ab-hov-flag", key), || false);
-    let was_pressed = ui.local(("ab-prs-flag", key), || false);
-    let hov = ui.animate_with(("ab-hov", key), if was_hovered { 1.0 } else { 0.0 }, fast());
+    let (was_hovered, was_pressed) = read_interaction(ui, ("ab", key));
+    let hov = hover_fade(ui, ("ab-hov", key), was_hovered);
     let prs = ui.animate_with(
         ("ab-prs", key),
         if was_pressed { 1.0 } else { 0.0 },
@@ -117,20 +194,7 @@ pub fn animated_action(
     let resp = ui.with_theme(th, |ui| {
         ui.row().offset(0.0, dy).items_center().children(build)
     });
-    ui.local_mut(
-        ("ab-hov-flag", key),
-        || false,
-        |flag| {
-            *flag = resp.hovered();
-        },
-    );
-    ui.local_mut(
-        ("ab-prs-flag", key),
-        || false,
-        |flag| {
-            *flag = resp.pressed();
-        },
-    );
+    sync_interaction(ui, ("ab", key), &resp);
     resp
 }
 
@@ -318,6 +382,246 @@ pub fn glide_span<T: PartialEq + Copy + 'static>(
     )
 }
 
+/// 屏内指示胶囊/背景卡片的二维矩形穿梭状态（`x, y, w, h` 同步可中断插值）。
+///
+/// 适用于竖向菜单（侧栏账户/文件夹列表、邮件列表悬停/选中高亮）以及同时包含树缩进偏移的菜单项：
+/// - 目标键变化时从当前视觉 `shown` 平滑启程，半途打断绝不跳回；
+/// - 目标键未变而外部布局变化（滚动、侧栏拖拽调宽、窗口缩放）时：若已落定则立即贴合新矩形，
+///   若仍在飞行途中则按布局位移量同步平移起点与终点，做到滚动零漂移；
+/// - 减弱动效时直接落位，不做空间位移。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RectTrack<T> {
+    target: T,
+    from: Rect,
+    to: Rect,
+    shown: Rect,
+}
+
+impl<T: PartialEq + Copy> RectTrack<T> {
+    pub fn new(target: T, rect: Rect) -> Self {
+        Self {
+            target,
+            from: rect,
+            to: rect,
+            shown: rect,
+        }
+    }
+
+    /// 同步最新目标与测量矩形；返回是否需要重启 `[0, 1]` 进度通道。
+    pub fn sync(&mut self, target: T, target_rect: Rect, reduced: bool) -> bool {
+        if reduced {
+            self.target = target;
+            self.from = target_rect;
+            self.to = target_rect;
+            self.shown = target_rect;
+            return false;
+        }
+        if self.target != target {
+            self.target = target;
+            self.from = self.shown;
+            self.to = target_rect;
+            return true;
+        }
+        let dx = target_rect.x - self.to.x;
+        let dy = target_rect.y - self.to.y;
+        let dw = target_rect.w - self.to.w;
+        let dh = target_rect.h - self.to.h;
+        if dx.abs() > 0.01 || dy.abs() > 0.01 || dw.abs() > 0.01 || dh.abs() > 0.01 {
+            let settled = (self.shown.x - self.to.x).abs() <= 0.01
+                && (self.shown.y - self.to.y).abs() <= 0.01
+                && (self.shown.w - self.to.w).abs() <= 0.01
+                && (self.shown.h - self.to.h).abs() <= 0.01;
+            self.to = target_rect;
+            if settled {
+                self.from = target_rect;
+                self.shown = target_rect;
+            } else {
+                // 飞行中遇到列表滚动或容器平移：同步平移起点，保持相对轨迹连续不漂移。
+                self.from.x += dx;
+                self.from.y += dy;
+                self.shown.x += dx;
+                self.shown.y += dy;
+            }
+        }
+        false
+    }
+
+    pub fn sample(&mut self, progress: f32) -> Rect {
+        let p = progress.clamp(0.0, 1.0);
+        self.shown = Rect::new(
+            self.from.x + (self.to.x - self.from.x) * p,
+            self.from.y + (self.to.y - self.from.y) * p,
+            self.from.w + (self.to.w - self.from.w) * p,
+            self.from.h + (self.to.h - self.from.h) * p,
+        );
+        self.shown
+    }
+}
+
+/// 驱动二维矩形穿梭指示器平滑移动到 `target_rect`，返回当前帧视觉矩形。
+///
+/// 首次调用或调用 [`reset_rect_track`] 后立即贴合目标，不会从 `(0, 0)` 飞入。
+pub fn glide_rect<T: PartialEq + Copy + 'static>(
+    ui: &mut Ui<'_>,
+    key: impl Hash + Copy,
+    target: T,
+    target_rect: Rect,
+    motion: Motion,
+    reduced: bool,
+) -> Rect {
+    let retarget = ui.local_mut(
+        ("rect-track", key),
+        || None::<RectTrack<T>>,
+        |slot| match slot {
+            Some(track) => track.sync(target, target_rect, reduced),
+            None => {
+                *slot = Some(RectTrack::new(target, target_rect));
+                false
+            }
+        },
+    );
+    if reduced {
+        let _ = ui.animate_with(("rect-p", key), 1.0, Motion::new(0.0));
+        return target_rect;
+    }
+    if retarget {
+        let _ = ui.animate_with(("rect-p", key), 0.0, Motion::new(0.0));
+    }
+    let p = ui.animate_with(("rect-p", key), 1.0, motion);
+    ui.local_mut(
+        ("rect-track", key),
+        || Some(RectTrack::new(target, target_rect)),
+        |slot| {
+            slot.get_or_insert_with(|| RectTrack::new(target, target_rect))
+                .sample(p)
+        },
+    )
+}
+
+/// 清空某个二维穿梭轨迹（例如鼠标离开列表、选中项滚出视口或分组折叠），
+/// 避免下次重新出现时从过期的旧坐标飞越屏幕。
+pub fn reset_rect_track<T: PartialEq + Copy + 'static>(ui: &mut Ui<'_>, key: impl Hash + Copy) {
+    ui.local_mut(
+        ("rect-track", key),
+        || None::<RectTrack<T>>,
+        |slot| {
+            *slot = None;
+        },
+    );
+    let _ = ui.animate_with(("rect-p", key), 1.0, Motion::new(0.0));
+}
+
+/// 通用确认弹窗渲染规格，用于配合 [`retained_alert_dialog`] 在关闭后保留退场动画。
+#[derive(Clone, Debug)]
+pub struct AlertDialogSpec {
+    pub title: String,
+    pub description: String,
+    pub confirm: String,
+    pub cancel: String,
+    pub danger: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlertOutcome {
+    None,
+    Confirmed,
+    Dismissed,
+}
+
+/// 渲染 CPUI `alert_dialog`，并在业务状态清空（`spec == None`）后的退场窗口内继续声明该弹窗，
+/// 让 CPUI 的蒙层淡出与 8px 沉降退场动画完整播完（期间弹窗自动 inert，不阻挡底层点击）。
+pub fn retained_alert_dialog(
+    ui: &mut Ui<'_>,
+    key: &'static str,
+    spec: Option<AlertDialogSpec>,
+) -> AlertOutcome {
+    ui.key(("retained-alert", key), |ui| {
+        if let Some(s) = spec {
+            ui.local_mut(
+                ("alert-ret-spec", key),
+                || None::<AlertDialogSpec>,
+                |slot| *slot = Some(s.clone()),
+            );
+            let _ = ui.animate_with(("alert-ret-keep", key), 1.0, Motion::new(0.0));
+            let mut dlg = ui
+                .alert_dialog(key, &s.title)
+                .description(&s.description)
+                .confirm(&s.confirm)
+                .cancel(&s.cancel);
+            if s.danger {
+                dlg = dlg.danger();
+            }
+            if dlg.confirmed() {
+                ui.request_repaint();
+                return AlertOutcome::Confirmed;
+            }
+            if ui.dialog_dismissed(key) {
+                ui.request_repaint();
+                return AlertOutcome::Dismissed;
+            }
+            return AlertOutcome::None;
+        }
+
+        let cached = ui.local(("alert-ret-spec", key), || None::<AlertDialogSpec>);
+        if let Some(s) = cached {
+            // CPUI 的 dialog_shown 退场时长为 theme.motion * REVEAL (默认 0.20s)，保留 0.24s 足够播完；
+            // theme.motion == 0.0（即时动效测试）时 animate_with 首帧即落到 0.0 并立即清理。
+            let keep = ui.animate_with(("alert-ret-keep", key), 0.0, Motion::new(0.24).linear());
+            let mut dlg = ui
+                .alert_dialog(key, &s.title)
+                .description(&s.description)
+                .confirm(&s.confirm)
+                .cancel(&s.cancel);
+            if s.danger {
+                dlg = dlg.danger();
+            }
+            let _ = dlg.confirmed();
+            if keep <= 0.0 {
+                ui.local_mut(
+                    ("alert-ret-spec", key),
+                    || None::<AlertDialogSpec>,
+                    |slot| *slot = None,
+                );
+            }
+        }
+        AlertOutcome::None
+    })
+}
+
+/// 缓存自定义 `ui.dialog` 的展示快照，供关闭后 [`render_closing_dialog`] 播放退场淡出。
+pub fn cache_dialog_snapshot<T: Clone + 'static>(ui: &mut Ui<'_>, key: &'static str, snapshot: &T) {
+    ui.local_mut(
+        ("dlg-ret-snap", key),
+        || None::<T>,
+        |slot| *slot = Some(snapshot.clone()),
+    );
+}
+
+/// 在业务状态已清空（弹窗关闭）后继续调用 `ui.dialog(key)` 绘制只读退场快照，
+/// 直到 CPUI 内部 `shown` 归零不再调用闭包时自动释放缓存。
+pub fn render_closing_dialog<T: Clone + 'static>(
+    ui: &mut Ui<'_>,
+    key: &'static str,
+    title: impl FnOnce(&T) -> String,
+    body: impl FnOnce(&mut Ui<'_>, &T),
+) {
+    let cached = ui.local(("dlg-ret-snap", key), || None::<T>);
+    let Some(snap) = cached else {
+        return;
+    };
+    let mut painted = false;
+    // 用独立 key 隔离退场浮层的顺序 ID，避免影响后续同时打开的兄弟弹窗的焦点分配。
+    ui.key(("closing-dlg", key), |ui| {
+        let _ = ui.dialog(key).title(title(&snap)).children(|ui| {
+            painted = true;
+            body(ui, &snap);
+        });
+    });
+    if !painted {
+        ui.local_mut(("dlg-ret-snap", key), || None::<T>, |slot| *slot = None);
+    }
+}
+
 /// 推动一次性的线性时间线（0..`total_ms`），用于欢迎页等低频场景的编排；到达终点后自动停止重绘。
 pub fn timeline_ms<T: PartialEq + Clone + 'static>(
     ui: &mut Ui<'_>,
@@ -443,5 +747,34 @@ mod tests {
         assert!((press_offset(2.0, false) - 1.2).abs() < 1e-6);
         assert_eq!(press_offset(1.0, true), 0.0);
         assert_eq!(press_offset(0.5, true), 0.0);
+    }
+
+    #[test]
+    fn rect_track_glides_vertically_interrupts_and_tracks_scroll() {
+        let mut track = RectTrack::new(1i64, Rect::new(0.0, 0.0, 200.0, 32.0));
+        // 向下切换到第 4 项并带树缩进偏移 (x=16, y=102, w=184, h=32)。
+        assert!(track.sync(4, Rect::new(16.0, 102.0, 184.0, 32.0), false));
+        let mid = track.sample(0.5);
+        assert!((mid.x - 8.0).abs() < 1e-5);
+        assert!((mid.y - 51.0).abs() < 1e-5);
+        assert!((mid.w - 192.0).abs() < 1e-5);
+
+        // 飞行中遇到列表滚动 dy=-20：应同步平移起点与终点，不跳变不漂移。
+        assert!(!track.sync(4, Rect::new(16.0, 82.0, 184.0, 32.0), false));
+        let scrolled = track.sample(0.5);
+        assert!((scrolled.y - 31.0).abs() < 1e-5);
+
+        // 半途打断切往第 2 项：必须从当前视觉位置启程。
+        assert!(track.sync(2, Rect::new(0.0, 34.0, 200.0, 32.0), false));
+        let start = track.sample(0.0);
+        assert!((start.x - scrolled.x).abs() < 1e-5);
+        assert!((start.y - scrolled.y).abs() < 1e-5);
+
+        let end = track.sample(1.0);
+        assert_eq!(end, Rect::new(0.0, 34.0, 200.0, 32.0));
+
+        // 减弱动效下直接落位，不重启进度。
+        assert!(!track.sync(5, Rect::new(0.0, 136.0, 200.0, 32.0), true));
+        assert_eq!(track.sample(0.0), Rect::new(0.0, 136.0, 200.0, 32.0));
     }
 }
