@@ -148,7 +148,7 @@ impl CommandPalette {
             let dy = motion::settle_offset(4.0, reveal, reduced_motion);
 
             ui.column()
-                .w(520)
+                .w_fill()
                 .gap(10)
                 .opacity(reveal)
                 .offset(0.0, dy)

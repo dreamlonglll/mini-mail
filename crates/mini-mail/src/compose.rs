@@ -2309,6 +2309,7 @@ impl ComposeState {
         };
         let avail_w = self
             .preview_viewport
+            .filter(|r| r.w > 1.0)
             .map(|r| (r.w - 16.0).max(160.0))
             .unwrap_or(360.0);
         self.preview_body = Some(BodyView::new(
@@ -2327,42 +2328,50 @@ impl ComposeState {
         let t = ui.theme();
         let scale = ui.scale_factor();
         let pane_bg = t.background;
-        let (_, scroll_resp) = ui
-            .scroll()
-            .fill()
-            .bg(pane_bg)
-            .scrollbar(Scrollbar::Auto)
-            .children_with_response(|ui| {
-                if let Some(preview) = &mut self.preview_body {
-                    let avail_w = self
-                        .preview_viewport
-                        .map(|r| (r.w - 16.0).max(160.0))
-                        .unwrap_or(360.0);
-                    preview.layout(avail_w, scale, 1.0);
-                    if preview.is_blitz_failed() {
-                        ui.column().w_fill().p(14).children(|ui| {
-                            render_fallback_body(ui, preview.fallback_doc(), None);
-                        });
-                    } else {
-                        let height = preview.height();
-                        let rev = preview.revision();
-                        let area_resp = ui.column().w_fill().px(8).py(8).children(|ui| {
-                            ui.custom_area(COMPOSE_PREVIEW_TAG, Sizing::FILL, height)
-                                .revision(rev)
-                                .response()
-                        });
-                        if let Some(vp) = self.preview_viewport {
-                            let r = area_resp.rect();
-                            if r.h > 0.0 {
-                                preview.ensure_visible(vp.y - r.y, vp.y + vp.h - r.y);
-                            }
+        // 滚动区自己不进命中列表，Response::rect() 恒为空；外面包一层可响应的 column 获取真实视口矩形。
+        let (_, viewport_resp) = ui.column().fill().children_with_response(|ui| {
+            ui.scroll()
+                .fill()
+                .bg(pane_bg)
+                .scrollbar(Scrollbar::Auto)
+                .children(|ui| {
+                    if let Some(preview) = &mut self.preview_body {
+                        let avail_w = self
+                            .preview_viewport
+                            .filter(|r| r.w > 1.0)
+                            .map(|r| (r.w - 16.0).max(160.0))
+                            .unwrap_or(360.0);
+                        preview.layout(avail_w, scale, 1.0);
+                        if preview.is_blitz_failed() {
+                            ui.column().w_fill().p(14).children(|ui| {
+                                render_fallback_body(ui, preview.fallback_doc(), None);
+                            });
                         } else {
-                            preview.ensure_visible(0.0, 800.0);
+                            let height = preview.height();
+                            let rev = preview.revision();
+                            let area_resp = ui.column().w_fill().px(8).py(8).children(|ui| {
+                                ui.custom_area(COMPOSE_PREVIEW_TAG, Sizing::FILL, height)
+                                    .revision(rev)
+                                    .response()
+                            });
+                            if let Some(vp) = self.preview_viewport.filter(|r| r.h > 1.0) {
+                                let r = area_resp.rect();
+                                if r.h > 0.0 {
+                                    preview.ensure_visible(vp.y - r.y, vp.y + vp.h - r.y);
+                                } else {
+                                    preview.ensure_visible(0.0, vp.h.max(800.0));
+                                }
+                            } else {
+                                preview.ensure_visible(0.0, 800.0);
+                            }
                         }
                     }
-                }
-            });
-        self.preview_viewport = Some(scroll_resp.rect());
+                });
+        });
+        let vp = viewport_resp.rect();
+        if vp.w > 1.0 && vp.h > 1.0 {
+            self.preview_viewport = Some(vp);
+        }
     }
 
     fn build_outgoing(
@@ -3012,6 +3021,15 @@ mod tests {
         let mut h = SplitHarness { compose };
         ctx.frame(&mut target, &mut h);
         ctx.frame(&mut target, &mut h);
+        ctx.frame(&mut target, &mut h);
         assert!(h.compose.preview_body.is_some());
+        let vp = h
+            .compose
+            .preview_viewport
+            .expect("预览视口应有真实测量矩形");
+        assert!(
+            vp.w > 250.0 && vp.h > 150.0,
+            "分栏预览视口不应退化为 0 导致宽度锁死在 160px，实际={vp:?}"
+        );
     }
 }
