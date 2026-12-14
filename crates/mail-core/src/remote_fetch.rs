@@ -274,9 +274,76 @@ fn is_tun_fake_ip(ip: IpAddr) -> bool {
 }
 
 fn is_forbidden_hostname(host: &str) -> bool {
-    let trimmed = host.trim().trim_end_matches('.');
-    trimmed.eq_ignore_ascii_case("localhost")
-        || trimmed.to_ascii_lowercase().ends_with(".localhost")
+    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower.ends_with(".lan")
+        || lower.ends_with(".home.arpa")
+        || lower.ends_with(".localdomain")
+        || lower == "localtest.me"
+        || lower.ends_with(".localtest.me")
+        || lower == "lvh.me"
+        || lower.ends_with(".lvh.me")
+    {
+        return true;
+    }
+    embeds_forbidden_ipv4(&lower)
+}
+
+/// 拦截把内网/回环/元数据 IPv4 嵌进通配解析域名（如 `127.0.0.1.nip.io`、`127-0-0-1.sslip.io`、
+/// `169.254.169.254.xip.io`）的常见 SSRF 绕过形态，即使在走代理且本机无直连 DNS 时也能静态阻断。
+fn embeds_forbidden_ipv4(lower_host: &str) -> bool {
+    const WILDCARD_DNS_SUFFIXES: &[&str] =
+        &[".nip.io", ".sslip.io", ".xip.io", ".traefik.me", ".nip.sh"];
+    let Some(prefix) = WILDCARD_DNS_SUFFIXES
+        .iter()
+        .find_map(|suffix| lower_host.strip_suffix(suffix))
+    else {
+        return false;
+    };
+    let labels: Vec<&str> = prefix.split('.').collect();
+    // 形式 1：点分四段，如 `127.0.0.1` 或 `app.127.0.0.1`。
+    if labels.len() >= 4 {
+        let tail = &labels[labels.len() - 4..];
+        if let (Ok(a), Ok(b), Ok(c), Ok(d)) = (
+            tail[0].parse::<u8>(),
+            tail[1].parse::<u8>(),
+            tail[2].parse::<u8>(),
+            tail[3].parse::<u8>(),
+        ) && is_forbidden_ipv4(Ipv4Addr::new(a, b, c, d))
+        {
+            return true;
+        }
+    }
+    // 形式 2：短横线分四段，如 `127-0-0-1` 或 `app-10-0-0-1`。
+    if let Some(last) = labels.last() {
+        let segs: Vec<&str> = last.split('-').collect();
+        if segs.len() >= 4 {
+            let tail = &segs[segs.len() - 4..];
+            if let (Ok(a), Ok(b), Ok(c), Ok(d)) = (
+                tail[0].parse::<u8>(),
+                tail[1].parse::<u8>(),
+                tail[2].parse::<u8>(),
+                tail[3].parse::<u8>(),
+            ) && is_forbidden_ipv4(Ipv4Addr::new(a, b, c, d))
+            {
+                return true;
+            }
+        }
+        // 形式 3：8 位十六进制 IPv4，如 `7f000001.nip.io`。
+        if last.len() == 8
+            && let Ok(bits) = u32::from_str_radix(last, 16)
+            && is_forbidden_ipv4(Ipv4Addr::from(bits))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn parse_literal_ip(host: &str) -> Option<IpAddr> {
@@ -310,13 +377,24 @@ fn filter_safe_addrs(
     let mut safe = if allow_private_net {
         addrs
     } else {
+        validate_host_before_connect(host, false)?;
         let is_domain = parse_literal_ip(host).is_none();
         let first_ip = addrs[0].ip();
+        // 若解析结果中直接出现回环、RFC1918 私网、云元数据或 IPv6 回环地址，一律整批拒绝，
+        // 防止攻击者把 198.18.x.x Fake-IP 或公网地址与内网地址混绑绕过。
+        if let Some(bad) = addrs
+            .iter()
+            .map(SocketAddr::ip)
+            .find(|&ip| is_forbidden_ip(ip) && !is_tun_fake_ip(ip) && !is_tun_ula_ipv6(ip))
+        {
+            bail!("安全策略拒绝远程图片访问本机或内网地址：{host} ({bad})");
+        }
+        let has_fake_ipv4 = is_domain && addrs.iter().any(|a| is_tun_fake_ip(a.ip()));
         let kept: Vec<SocketAddr> = addrs
             .into_iter()
             .filter(|addr| {
                 let ip = addr.ip();
-                !is_forbidden_ip(ip) || (is_domain && is_tun_fake_ip(ip))
+                !is_forbidden_ip(ip) || (has_fake_ipv4 && is_tun_fake_ip(ip))
             })
             .collect();
         if kept.is_empty() {
@@ -327,6 +405,38 @@ fn filter_safe_addrs(
     // IPv4 优先，避免宽带或代理环境下失效 IPv6 路由卡死连接超时。
     safe.sort_by_key(|a| a.is_ipv6());
     Ok(safe)
+}
+
+/// Clash/Mihomo TUN 双栈环境下伴随 Fake-IP (`198.18.0.0/15`) 返回的 ULA IPv6 (`fc00::/7`)，
+/// 仅用于识别并过滤掉该 ULA 项本身（绝不放行 ULA 连接）。
+fn is_tun_ula_ipv6(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00,
+        IpAddr::V4(_) => false,
+    }
+}
+
+/// 经 HTTP 代理发起请求前的 DNS 预检：
+/// 若本机 DNS 能够解析目标域名且命中的是本机/内网/云元数据地址，立即拒绝；
+/// 若本机无直连 DNS（解析失败，由内网代理代解析），则依赖静态域名策略放行公网域名。
+async fn validate_proxy_target(host: &str, port: u16, allow_private_net: bool) -> Result<()> {
+    validate_host_before_connect(host, allow_private_net)?;
+    if allow_private_net || parse_literal_ip(host).is_some() {
+        return Ok(());
+    }
+    if let Ok(resolved) = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+        && let Ok(iter) = resolved
+    {
+        let addrs: Vec<SocketAddr> = iter.collect();
+        if !addrs.is_empty() {
+            let _ = filter_safe_addrs(host, addrs, false)?;
+        }
+    }
+    Ok(())
 }
 
 async fn resolve_safe_addrs(
@@ -364,6 +474,7 @@ async fn fetch_once_with_proxy(
 ) -> Result<HttpResponse> {
     validate_host_before_connect(&url.host, allow_private_net)?;
     if let Some(proxy) = proxy {
+        validate_proxy_target(&url.host, url.port, allow_private_net).await?;
         let mut tcp = TcpStream::connect((proxy.host.as_str(), proxy.port))
             .await
             .with_context(|| format!("连接 HTTP 代理 {}:{} 失败", proxy.host, proxy.port))?;
@@ -778,13 +889,33 @@ mod tests {
         assert_eq!(resp.status, 200);
         assert_eq!(resp.body, b"\x89PNG");
 
-        // 即使配置了代理，本地/私网目标也必须在连代理前被拦截。
-        let ssrf = ParsedUrl::parse("http://127.0.0.1:8080/secret").unwrap();
-        assert!(
-            fetch_once_with_proxy(&ssrf, 1024, false, Some(&proxy))
-                .await
-                .is_err()
-        );
+        // 即使配置了代理，本地/私网目标以及内嵌内网 IP 的通配域名也必须在连代理前被拦截。
+        for blocked in [
+            "http://127.0.0.1:8080/secret",
+            "http://127.0.0.1.nip.io/secret",
+            "http://127-0-0-1.sslip.io/secret",
+            "http://169.254.169.254.nip.io/latest/meta-data/",
+            "http://10.0.0.1.xip.io/internal",
+            "http://7f000001.nip.io/admin",
+            "http://sub.localtest.me/secret",
+            "http://printer.local/status",
+            "http://metadata.internal/token",
+        ] {
+            let ssrf = ParsedUrl::parse(blocked).unwrap();
+            assert!(
+                fetch_once_with_proxy(&ssrf, 1024, false, Some(&proxy))
+                    .await
+                    .is_err(),
+                "走代理时必须拦截 SSRF 目标：{blocked}"
+            );
+        }
+
+        // 混绑 127.0.0.1 与 Fake-IP 198.18.0.1 的 DNS 响应不得放行。
+        let poisoned = vec![
+            "127.0.0.1:443".parse::<SocketAddr>().unwrap(),
+            "198.18.0.1:443".parse::<SocketAddr>().unwrap(),
+        ];
+        assert!(filter_safe_addrs("evil.example", poisoned, false).is_err());
 
         proxy_server.await.unwrap();
     }

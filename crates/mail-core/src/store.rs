@@ -21,7 +21,9 @@ use crate::model::{
     Folder, FolderId, FolderRole, MessageBody, MessageId, MessageSummary, OAuthProvider,
     SavedDraft, Security, ServerConfig, sanitize_account_note,
 };
-use crate::search::{SearchHit, format_addresses, hit_snippet, parse_query};
+use crate::search::{
+    SearchClauseKind, SearchHit, TextField, format_addresses, hit_snippet, parse_query,
+};
 use crate::security::{SenderAuthStatus, extract_angle_ids};
 use crate::smtp::{OutgoingMessage, parse_recipient_input};
 
@@ -978,6 +980,32 @@ impl Store {
     // 邮件
     // -----------------------------------------------------------------------
 
+    /// 列出文件夹里最近 `limit` 封邮件摘要（`limit` 为 `None` 时返回全部），新的在前。
+    pub fn list_messages_limited(
+        &self,
+        folder: FolderId,
+        limit: Option<usize>,
+    ) -> Result<Vec<MessageSummary>> {
+        match limit {
+            Some(n) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id, account_id, folder_id, uid, message_id, subject,
+                            from_name, from_email, reply_to_json, to_json, cc_json, date, preview,
+                            seen, flagged, answered, draft, has_attachments, size,
+                            in_reply_to, references_header, sender_auth_aligned, sender_auth_failed
+                       FROM messages
+                      WHERE folder_id = ?1
+                      ORDER BY date DESC, id DESC
+                      LIMIT ?2",
+                )?;
+                stmt.query_map(params![folder, n as i64], map_message)?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .context("读取分页邮件列表失败")
+            }
+            None => self.list_messages(folder, ""),
+        }
+    }
+
     /// 列出文件夹里的邮件摘要，新的在前；`query` 非空时经 FTS5 + 正文全文过滤。
     pub fn list_messages(&self, folder: FolderId, query: &str) -> Result<Vec<MessageSummary>> {
         if !query.trim().is_empty() {
@@ -1035,11 +1063,13 @@ impl Store {
             return Ok(Vec::new());
         }
 
-        // 简单正向纯 ASCII 词查询先用 FTS5 倒排索引快速召回（涵盖主题/发件人/收件人/预览/正文/附件名）。
+        // 1. 优先用 SQLite FTS5 倒排索引召回纯 ASCII 正向自由词；配合 SQLite 端下推过滤，
+        //    只读取候选行，不再把整库全部 body_text 拷贝进 Rust 内存。
         let mut fts_ids = std::collections::HashSet::<MessageId>::new();
-        if let Some(simple_terms) = parsed.simple_fts_terms()
-            && let Some(fts_expr) = build_fts_query(&simple_terms)
-        {
+        let simple_fts_expr = parsed
+            .simple_fts_terms()
+            .and_then(|terms| build_fts_query(&terms));
+        if let Some(fts_expr) = simple_fts_expr.as_deref() {
             let sql = match folder {
                 Some(_) => {
                     "SELECT f.rowid
@@ -1062,50 +1092,159 @@ impl Store {
             }
         }
 
-        // 组装带状态/日期下推条件的查询，再对结果执行完整语法与中文字串匹配。
+        // 仅当查询涉及正文/全字段搜索时才读取 f.body_text，纯字段（from/to/cc/subject/filename/状态/日期）免读大文本列。
+        let needs_body_text = parsed.clauses.iter().any(|c| {
+            matches!(
+                c.kind,
+                SearchClauseKind::Text {
+                    field: TextField::Any | TextField::Body,
+                    ..
+                }
+            )
+        });
+        let needs_attachments = parsed.clauses.iter().any(|c| {
+            matches!(
+                c.kind,
+                SearchClauseKind::Text {
+                    field: TextField::Any | TextField::Filename,
+                    ..
+                }
+            )
+        });
+        let needs_fts_join = needs_body_text || needs_attachments;
+
         let mut sql = String::from(
             "SELECT m.id, m.account_id, m.folder_id, m.uid, m.message_id, m.subject,
                     m.from_name, m.from_email, m.reply_to_json, m.to_json, m.cc_json, m.date, m.preview,
                     m.seen, m.flagged, m.answered, m.draft, m.has_attachments, m.size,
-                    m.in_reply_to, m.references_header, m.sender_auth_aligned, m.sender_auth_failed,
-                    COALESCE(f.body_text, ''),
-                    COALESCE(f.attachments, ''),
-                    fl.role
-               FROM messages m
-               JOIN folders fl ON fl.id = m.folder_id
-               LEFT JOIN messages_fts f ON f.rowid = m.id",
+                    m.in_reply_to, m.references_header, m.sender_auth_aligned, m.sender_auth_failed, ",
         );
+        sql.push_str(if needs_body_text {
+            "COALESCE(f.body_text, ''), "
+        } else {
+            "'', "
+        });
+        sql.push_str(if needs_attachments {
+            "COALESCE(f.attachments, ''), "
+        } else {
+            "'', "
+        });
+        sql.push_str(
+            "fl.role
+               FROM messages m
+               JOIN folders fl ON fl.id = m.folder_id",
+        );
+        if needs_fts_join {
+            sql.push_str(" LEFT JOIN messages_fts f ON f.rowid = m.id");
+        }
         let mut wheres: Vec<String> = Vec::new();
         let mut values: Vec<Value> = Vec::new();
-        let mut push_cond = |col_op: &str, val: Value| {
+        let mut push_val = |val: Value| -> usize {
             values.push(val);
-            wheres.push(format!("{col_op} ?{}", values.len()));
+            values.len()
         };
 
         if let Some(fid) = folder {
-            push_cond("m.folder_id =", Value::Integer(fid));
+            let p = push_val(Value::Integer(fid));
+            wheres.push(format!("m.folder_id = ?{p}"));
         }
         if let Some(seen) = constraints.seen {
-            push_cond("m.seen =", Value::Integer(i64::from(seen)));
+            let p = push_val(Value::Integer(i64::from(seen)));
+            wheres.push(format!("m.seen = ?{p}"));
         }
         if let Some(flagged) = constraints.flagged {
-            push_cond("m.flagged =", Value::Integer(i64::from(flagged)));
+            let p = push_val(Value::Integer(i64::from(flagged)));
+            wheres.push(format!("m.flagged = ?{p}"));
         }
         if let Some(draft) = constraints.draft {
-            push_cond("m.draft =", Value::Integer(i64::from(draft)));
+            let p = push_val(Value::Integer(i64::from(draft)));
+            wheres.push(format!("m.draft = ?{p}"));
         }
         if let Some(answered) = constraints.answered {
-            push_cond("m.answered =", Value::Integer(i64::from(answered)));
+            let p = push_val(Value::Integer(i64::from(answered)));
+            wheres.push(format!("m.answered = ?{p}"));
         }
         if let Some(has_att) = constraints.has_attachments {
-            push_cond("m.has_attachments =", Value::Integer(i64::from(has_att)));
+            let p = push_val(Value::Integer(i64::from(has_att)));
+            wheres.push(format!("m.has_attachments = ?{p}"));
         }
         if let Some(gte) = constraints.date_gte {
-            push_cond("m.date >=", Value::Integer(gte));
+            let p = push_val(Value::Integer(gte));
+            wheres.push(format!("m.date >= ?{p}"));
         }
         if let Some(lt) = constraints.date_lt {
-            push_cond("m.date <", Value::Integer(lt));
+            let p = push_val(Value::Integer(lt));
+            wheres.push(format!("m.date < ?{p}"));
         }
+
+        // 将正向文本子句下推到 SQLite WHERE，在 C 层过滤掉绝大多数不相关行，避免把全库正文加载进 Rust 堆。
+        for clause in &parsed.clauses {
+            if clause.negated {
+                continue;
+            }
+            if let SearchClauseKind::Text { field, value, .. } = &clause.kind
+                && !value.is_empty()
+                && can_pushdown_sqlite_lower(value)
+            {
+                let p = push_val(Value::Text(value.clone()));
+                match field {
+                    TextField::Subject => {
+                        wheres.push(format!("instr(lower(m.subject), ?{p}) > 0"));
+                    }
+                    TextField::From => {
+                        wheres.push(format!(
+                            "(instr(lower(COALESCE(m.from_name, '')), ?{p}) > 0 OR instr(lower(COALESCE(m.from_email, '')), ?{p}) > 0)"
+                        ));
+                    }
+                    TextField::To => {
+                        wheres.push(format!(
+                            "(instr(lower(m.to_json), ?{p}) > 0 OR instr(lower(m.cc_json), ?{p}) > 0)"
+                        ));
+                    }
+                    TextField::Cc => {
+                        wheres.push(format!("instr(lower(m.cc_json), ?{p}) > 0"));
+                    }
+                    TextField::Filename => {
+                        wheres.push(format!(
+                            "instr(lower(COALESCE(f.attachments, '')), ?{p}) > 0"
+                        ));
+                    }
+                    TextField::Body => {
+                        wheres.push(format!(
+                            "(instr(lower(COALESCE(f.body_text, '')), ?{p}) > 0 OR instr(lower(m.preview), ?{p}) > 0)"
+                        ));
+                    }
+                    TextField::Any => {
+                        if let Some(fts_expr) = build_fts_query(&[value.as_str()]) {
+                            let pf = push_val(Value::Text(fts_expr));
+                            wheres.push(format!(
+                                "(m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?{pf}) \
+                                 OR instr(lower(m.subject), ?{p}) > 0 \
+                                 OR instr(lower(COALESCE(m.from_name, '')), ?{p}) > 0 \
+                                 OR instr(lower(COALESCE(m.from_email, '')), ?{p}) > 0 \
+                                 OR instr(lower(m.to_json), ?{p}) > 0 \
+                                 OR instr(lower(m.cc_json), ?{p}) > 0 \
+                                 OR instr(lower(m.preview), ?{p}) > 0 \
+                                 OR instr(lower(COALESCE(f.body_text, '')), ?{p}) > 0 \
+                                 OR instr(lower(COALESCE(f.attachments, '')), ?{p}) > 0)"
+                            ));
+                        } else {
+                            wheres.push(format!(
+                                "(instr(lower(m.subject), ?{p}) > 0 \
+                                 OR instr(lower(COALESCE(m.from_name, '')), ?{p}) > 0 \
+                                 OR instr(lower(COALESCE(m.from_email, '')), ?{p}) > 0 \
+                                 OR instr(lower(m.to_json), ?{p}) > 0 \
+                                 OR instr(lower(m.cc_json), ?{p}) > 0 \
+                                 OR instr(lower(m.preview), ?{p}) > 0 \
+                                 OR instr(lower(COALESCE(f.body_text, '')), ?{p}) > 0 \
+                                 OR instr(lower(COALESCE(f.attachments, '')), ?{p}) > 0)"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
         if !wheres.is_empty() {
             sql.push_str(" WHERE ");
             sql.push_str(&wheres.join(" AND "));
@@ -1509,15 +1648,45 @@ impl Store {
         recount_folder_tx(&tx, dest_folder)?;
 
         let mut queued = false;
-        if enqueue_remote && old_uv.is_some() {
+        if enqueue_remote {
             let now = chrono::Utc::now().timestamp();
-            tx.execute(
-                "INSERT INTO pending_ops
-                    (account_id, message_id, op_kind, folder_id, dest_folder_id, uid, uidvalidity, flag_value, created_at)
-                 VALUES (?1, ?2, 'move', ?3, ?4, ?5, ?6, 0, ?7)",
-                params![account_id, id, from_folder, dest_folder, old_uid, old_uv, now],
-            )?;
-            queued = true;
+            if old_uv.is_some() {
+                tx.execute(
+                    "INSERT INTO pending_ops
+                        (account_id, message_id, op_kind, folder_id, dest_folder_id, uid, uidvalidity, flag_value, created_at)
+                     VALUES (?1, ?2, 'move', ?3, ?4, ?5, ?6, 0, ?7)",
+                    params![account_id, id, from_folder, dest_folder, old_uid, old_uv, now],
+                )?;
+                queued = true;
+            } else if let Some(reloc) = find_pending_relocation_tx(&tx, id)? {
+                // 占位行二次移动（离线 A → B → C，或 A → B → A 移回原夹）：
+                if dest_folder == reloc.from_folder {
+                    tx.execute("DELETE FROM pending_ops WHERE id = ?1", [reloc.op_id])?;
+                    tx.execute(
+                        "UPDATE messages SET folder_id = ?1, uid = ?2, uidvalidity = ?3 WHERE id = ?4",
+                        params![reloc.from_folder, reloc.uid, reloc.uidvalidity, id],
+                    )?;
+                    if let Some(uv) = reloc.uidvalidity {
+                        backfill_pending_flag_ops_tx(&tx, id, reloc.from_folder, reloc.uid, uv)?;
+                    }
+                    recount_folder_tx(&tx, reloc.from_folder)?;
+                } else {
+                    tx.execute(
+                        "UPDATE pending_ops
+                            SET op_kind = 'move', dest_folder_id = ?1, created_at = ?2, version = version + 1
+                          WHERE id = ?3",
+                        params![dest_folder, now, reloc.op_id],
+                    )?;
+                    tx.execute(
+                        "UPDATE pending_ops
+                            SET folder_id = ?1
+                          WHERE message_id = ?2 AND uidvalidity IS NULL
+                            AND op_kind IN ('set_seen', 'set_flagged', 'set_answered')",
+                        params![dest_folder, id],
+                    )?;
+                    queued = true;
+                }
+            }
         }
         tx.commit()?;
         Ok(queued)
@@ -1554,19 +1723,26 @@ impl Store {
             recount_folder_tx(&tx, folder_id)?;
         }
         let mut queued = false;
-        if enqueue_remote && prev_seen != seen && uidvalidity.is_some() {
-            enqueue_flag_op_tx(
-                &tx,
-                account_id,
-                id,
-                "set_seen",
-                folder_id,
-                uid,
-                uidvalidity,
-                seen,
-                prev_seen,
-            )?;
-            queued = true;
+        if enqueue_remote && prev_seen != seen {
+            if uidvalidity.is_some() {
+                enqueue_flag_op_tx(
+                    &tx,
+                    account_id,
+                    id,
+                    "set_seen",
+                    folder_id,
+                    uid,
+                    uidvalidity,
+                    seen,
+                    prev_seen,
+                )?;
+                queued = true;
+            } else if has_pending_origin_tx(&tx, id)? {
+                enqueue_flag_op_tx(
+                    &tx, account_id, id, "set_seen", folder_id, 0, None, seen, prev_seen,
+                )?;
+                queued = true;
+            }
         }
         tx.commit()?;
         Ok(queued)
@@ -1606,19 +1782,34 @@ impl Store {
             params![i64::from(next), id],
         )?;
         let mut queued = false;
-        if enqueue_remote && uidvalidity.is_some() {
-            enqueue_flag_op_tx(
-                &tx,
-                account_id,
-                id,
-                "set_flagged",
-                folder_id,
-                uid,
-                uidvalidity,
-                next,
-                prev,
-            )?;
-            queued = true;
+        if enqueue_remote {
+            if uidvalidity.is_some() {
+                enqueue_flag_op_tx(
+                    &tx,
+                    account_id,
+                    id,
+                    "set_flagged",
+                    folder_id,
+                    uid,
+                    uidvalidity,
+                    next,
+                    prev,
+                )?;
+                queued = true;
+            } else if has_pending_origin_tx(&tx, id)? {
+                enqueue_flag_op_tx(
+                    &tx,
+                    account_id,
+                    id,
+                    "set_flagged",
+                    folder_id,
+                    0,
+                    None,
+                    next,
+                    prev,
+                )?;
+                queued = true;
+            }
         }
         tx.commit()?;
         Ok(Some((next, queued)))
@@ -1657,19 +1848,34 @@ impl Store {
             params![i64::from(answered), id],
         )?;
         let mut queued = false;
-        if enqueue_remote && uidvalidity.is_some() {
-            enqueue_flag_op_tx(
-                &tx,
-                account_id,
-                id,
-                "set_answered",
-                folder_id,
-                uid,
-                uidvalidity,
-                answered,
-                prev,
-            )?;
-            queued = true;
+        if enqueue_remote {
+            if uidvalidity.is_some() {
+                enqueue_flag_op_tx(
+                    &tx,
+                    account_id,
+                    id,
+                    "set_answered",
+                    folder_id,
+                    uid,
+                    uidvalidity,
+                    answered,
+                    prev,
+                )?;
+                queued = true;
+            } else if has_pending_origin_tx(&tx, id)? {
+                enqueue_flag_op_tx(
+                    &tx,
+                    account_id,
+                    id,
+                    "set_answered",
+                    folder_id,
+                    0,
+                    None,
+                    answered,
+                    prev,
+                )?;
+                queued = true;
+            }
         }
         tx.commit()?;
         Ok(queued)
@@ -1717,33 +1923,100 @@ impl Store {
                 )?;
                 recount_folder_tx(&tx, folder_id)?;
                 recount_folder_tx(&tx, trash_id)?;
-                if enqueue_remote && old_uv.is_some() {
-                    tx.execute(
-                        "INSERT INTO pending_ops
-                            (account_id, message_id, op_kind, folder_id, dest_folder_id, uid, uidvalidity, flag_value, created_at)
-                         VALUES (?1, ?2, 'delete', ?3, ?4, ?5, ?6, 0, ?7)",
-                        params![account_id, id, folder_id, trash_id, old_uid, old_uv, now],
-                    )?;
-                    queued = true;
+                if enqueue_remote {
+                    if old_uv.is_some() {
+                        tx.execute(
+                            "INSERT INTO pending_ops
+                                (account_id, message_id, op_kind, folder_id, dest_folder_id, uid, uidvalidity, flag_value, created_at)
+                             VALUES (?1, ?2, 'delete', ?3, ?4, ?5, ?6, 0, ?7)",
+                            params![account_id, id, folder_id, trash_id, old_uid, old_uv, now],
+                        )?;
+                        queued = true;
+                    } else if let Some(reloc) = find_pending_relocation_tx(&tx, id)? {
+                        if trash_id == reloc.from_folder {
+                            tx.execute("DELETE FROM pending_ops WHERE id = ?1", [reloc.op_id])?;
+                            tx.execute(
+                                "UPDATE messages SET folder_id = ?1, uid = ?2, uidvalidity = ?3 WHERE id = ?4",
+                                params![reloc.from_folder, reloc.uid, reloc.uidvalidity, id],
+                            )?;
+                            if let Some(uv) = reloc.uidvalidity {
+                                backfill_pending_flag_ops_tx(
+                                    &tx,
+                                    id,
+                                    reloc.from_folder,
+                                    reloc.uid,
+                                    uv,
+                                )?;
+                            }
+                            recount_folder_tx(&tx, reloc.from_folder)?;
+                        } else {
+                            tx.execute(
+                                "UPDATE pending_ops
+                                    SET op_kind = 'delete', dest_folder_id = ?1, created_at = ?2, version = version + 1
+                                  WHERE id = ?3",
+                                params![trash_id, now, reloc.op_id],
+                            )?;
+                            tx.execute(
+                                "UPDATE pending_ops
+                                    SET folder_id = ?1
+                                  WHERE message_id = ?2 AND uidvalidity IS NULL
+                                    AND op_kind IN ('set_seen', 'set_flagged', 'set_answered')",
+                                params![trash_id, id],
+                            )?;
+                            queued = true;
+                        }
+                    }
                 }
             }
             _ => {
-                let snapshot_json = if enqueue_remote && old_uv.is_some() {
-                    load_delete_snapshot_tx(&tx, id, old_uv)?
-                        .and_then(|s| serde_json::to_string(&s).ok())
+                let pending_reloc = if enqueue_remote && old_uv.is_none() {
+                    find_pending_relocation_tx(&tx, id)?
                 } else {
                     None
                 };
+                let snapshot_json =
+                    if enqueue_remote && (old_uv.is_some() || pending_reloc.is_some()) {
+                        load_delete_snapshot_tx(&tx, id, old_uv)
+                            .ok()
+                            .flatten()
+                            .and_then(|mut s| {
+                                if let Some(reloc) = pending_reloc {
+                                    s.summary.folder_id = reloc.from_folder;
+                                    s.summary.uid = reloc.uid;
+                                    s.uidvalidity = reloc.uidvalidity;
+                                }
+                                serde_json::to_string(&s).ok()
+                            })
+                    } else {
+                        None
+                    };
                 tx.execute("DELETE FROM messages WHERE id = ?1", [id])?;
                 recount_folder_tx(&tx, folder_id)?;
-                if enqueue_remote && old_uv.is_some() {
-                    tx.execute(
-                        "INSERT INTO pending_ops
-                            (account_id, message_id, op_kind, folder_id, dest_folder_id, uid, uidvalidity, flag_value, snapshot_json, created_at)
-                         VALUES (?1, ?2, 'delete', ?3, NULL, ?4, ?5, 0, ?6, ?7)",
-                        params![account_id, id, folder_id, old_uid, old_uv, snapshot_json, now],
-                    )?;
-                    queued = true;
+                if enqueue_remote {
+                    if old_uv.is_some() {
+                        tx.execute(
+                            "INSERT INTO pending_ops
+                                (account_id, message_id, op_kind, folder_id, dest_folder_id, uid, uidvalidity, flag_value, snapshot_json, created_at)
+                             VALUES (?1, ?2, 'delete', ?3, NULL, ?4, ?5, 0, ?6, ?7)",
+                            params![account_id, id, folder_id, old_uid, old_uv, snapshot_json, now],
+                        )?;
+                        queued = true;
+                    } else if let Some(reloc) = pending_reloc {
+                        tx.execute(
+                            "DELETE FROM pending_ops
+                              WHERE message_id = ?1 AND id != ?2
+                                AND op_kind IN ('set_seen', 'set_flagged', 'set_answered')",
+                            params![id, reloc.op_id],
+                        )?;
+                        tx.execute(
+                            "UPDATE pending_ops
+                                SET op_kind = 'delete', message_id = NULL, dest_folder_id = NULL,
+                                    snapshot_json = ?1, created_at = ?2, version = version + 1
+                              WHERE id = ?3",
+                            params![snapshot_json, now, reloc.op_id],
+                        )?;
+                        queued = true;
+                    }
                 }
             }
         }
@@ -1990,6 +2263,84 @@ impl Store {
             });
         }
         Ok(ops)
+    }
+
+    /// 当一条待回写标记操作在入队时对应的是尚未绑定远端 UID 的占位行（`uidvalidity IS NULL`），
+    /// 在执行前尝试重新读取已经被前序 `Move` / 同步绑定好的 `(folder_id, uid, uidvalidity)`。
+    pub fn resolve_pending_op_target(
+        &self,
+        op_id: i64,
+    ) -> Result<Option<(FolderId, u32, Option<u32>)>> {
+        struct PendingOpTargetRow {
+            folder_id: Option<FolderId>,
+            uid: u32,
+            uidvalidity: Option<u32>,
+            message_id: Option<MessageId>,
+        }
+        let row = self
+            .conn
+            .query_row(
+                "SELECT folder_id, uid, uidvalidity, message_id FROM pending_ops WHERE id = ?1",
+                [op_id],
+                |r| {
+                    Ok(PendingOpTargetRow {
+                        folder_id: r.get(0)?,
+                        uid: r.get(1)?,
+                        uidvalidity: r.get(2)?,
+                        message_id: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        if let (Some(fid), Some(uv)) = (row.folder_id, row.uidvalidity)
+            && row.uid > 0
+        {
+            return Ok(Some((fid, row.uid, Some(uv))));
+        }
+        if let Some(mid) = row.message_id
+            && let Some((fid, uid, uv)) = self
+                .conn
+                .query_row(
+                    "SELECT folder_id, uid, uidvalidity FROM messages WHERE id = ?1",
+                    [mid],
+                    |r| {
+                        Ok((
+                            r.get::<_, FolderId>(0)?,
+                            r.get::<_, u32>(1)?,
+                            r.get::<_, Option<u32>>(2)?,
+                        ))
+                    },
+                )
+                .optional()?
+            && uv.is_some()
+            && uid > 0
+        {
+            return Ok(Some((fid, uid, uv)));
+        }
+        Ok(None)
+    }
+
+    /// 清理文件夹内已没有任何挂起 `pending_ops` 引用且非本地草稿的孤立幽灵占位行。
+    pub fn cleanup_orphaned_placeholders(&mut self, folder_id: FolderId) -> Result<usize> {
+        let tx = self.write_tx()?;
+        let removed = tx.execute(
+            "DELETE FROM messages
+              WHERE folder_id = ?1
+                AND uidvalidity IS NULL
+                AND draft = 0
+                AND NOT EXISTS (
+                    SELECT 1 FROM pending_ops p WHERE p.message_id = messages.id
+                )",
+            [folder_id],
+        )?;
+        if removed > 0 {
+            recount_folder_tx(&tx, folder_id)?;
+        }
+        tx.commit()?;
+        Ok(removed)
     }
 
     /// 标记一条待办回写操作已完成并从持久化队列移除（按乐观版本号 `expected_version` 校验）。
@@ -2939,6 +3290,69 @@ fn pending_targets_in_folder_tx(
     Ok((uids, msg_ids))
 }
 
+fn has_pending_origin_tx(tx: &Transaction<'_>, message_id: MessageId) -> rusqlite::Result<bool> {
+    let found: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM pending_ops
+              WHERE message_id = ?1 AND op_kind IN ('move', 'delete', 'append_sent')
+              LIMIT 1",
+            [message_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
+#[derive(Clone, Copy)]
+struct PendingRelocation {
+    op_id: i64,
+    from_folder: FolderId,
+    uid: u32,
+    uidvalidity: Option<u32>,
+}
+
+fn find_pending_relocation_tx(
+    tx: &Transaction<'_>,
+    message_id: MessageId,
+) -> rusqlite::Result<Option<PendingRelocation>> {
+    tx.query_row(
+        "SELECT id, folder_id, uid, uidvalidity
+           FROM pending_ops
+          WHERE message_id = ?1
+            AND op_kind IN ('move', 'delete')
+            AND dest_folder_id IS NOT NULL
+          ORDER BY id DESC LIMIT 1",
+        [message_id],
+        |r| {
+            Ok(PendingRelocation {
+                op_id: r.get(0)?,
+                from_folder: r.get(1)?,
+                uid: r.get(2)?,
+                uidvalidity: r.get(3)?,
+            })
+        },
+    )
+    .optional()
+}
+
+fn backfill_pending_flag_ops_tx(
+    tx: &Transaction<'_>,
+    message_id: MessageId,
+    folder_id: FolderId,
+    uid: u32,
+    uidvalidity: u32,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE pending_ops
+            SET folder_id = ?1, uid = ?2, uidvalidity = ?3
+          WHERE message_id = ?4
+            AND uidvalidity IS NULL
+            AND op_kind IN ('set_seen', 'set_flagged', 'set_answered')",
+        params![folder_id, uid, uidvalidity, message_id],
+    )?;
+    Ok(())
+}
+
 fn bind_remote_uid_tx(
     tx: &Transaction<'_>,
     message_id: MessageId,
@@ -2953,8 +3367,21 @@ fn bind_remote_uid_tx(
             |r| r.get(0),
         )
         .optional()?;
-    if existing_real.is_some() {
-        // 远端同步已经先一步落库了该真实 UID，清理冗余占位行避免重复。
+    if let Some(real_id) = existing_real {
+        tx.execute(
+            "UPDATE pending_ops
+                SET message_id = ?1, folder_id = ?2, uid = ?3, uidvalidity = ?4
+              WHERE message_id = ?5
+                AND uidvalidity IS NULL
+                AND op_kind IN ('set_seen', 'set_flagged', 'set_answered')",
+            params![
+                real_id,
+                dest_folder_id,
+                dest_uid,
+                dest_uidvalidity,
+                message_id
+            ],
+        )?;
         tx.execute(
             "DELETE FROM messages WHERE id = ?1 AND uidvalidity IS NULL",
             [message_id],
@@ -2966,6 +3393,7 @@ fn bind_remote_uid_tx(
               WHERE id = ?4",
             params![dest_folder_id, dest_uid, dest_uidvalidity, message_id],
         )?;
+        backfill_pending_flag_ops_tx(tx, message_id, dest_folder_id, dest_uid, dest_uidvalidity)?;
     }
     Ok(())
 }
@@ -3111,8 +3539,19 @@ fn upsert_message_tx(
                     ],
                 )?;
                 sync_fts_row_with_body_tx(tx, pid, None, None)?;
+                backfill_pending_flag_ops_tx(tx, pid, msg.folder_id, msg.uid, uv)?;
                 return Ok((pid, false));
             } else {
+                if let Some(real_id) = real_exists {
+                    tx.execute(
+                        "UPDATE pending_ops
+                            SET message_id = ?1, folder_id = ?2, uid = ?3, uidvalidity = ?4
+                          WHERE message_id = ?5
+                            AND uidvalidity IS NULL
+                            AND op_kind IN ('set_seen', 'set_flagged', 'set_answered')",
+                        params![real_id, msg.folder_id, msg.uid, uv, pid],
+                    )?;
+                }
                 tx.execute("DELETE FROM messages WHERE id = ?1", [pid])?;
             }
         }
@@ -3459,6 +3898,17 @@ fn rebuild_fts_tx(tx: &Transaction<'_>) -> rusqlite::Result<()> {
         sync_fts_row_with_body_tx(tx, row.id, Some(&body_text), Some(&attachments))?;
     }
     Ok(())
+}
+
+/// 判断关键词是否可以安全下推到 SQLite 的 `instr(lower(...), ?)`：
+/// SQLite 内建 `lower()` 仅转换 ASCII 大小写，对于纯 ASCII 或不含大小写映射的非 ASCII 字符（如中文/数字/标点）完全等价。
+fn can_pushdown_sqlite_lower(value: &str) -> bool {
+    value.chars().all(|c| {
+        c.is_ascii()
+            || (!c.is_uppercase()
+                && c.to_uppercase().count() == 1
+                && c.to_uppercase().next() == Some(c))
+    })
 }
 
 fn build_fts_query(terms: &[&str]) -> Option<String> {
@@ -4606,5 +5056,133 @@ mod tests {
         // 5. 同步线程下一轮执行完 version=2 后按版本号 2 完成 -> 正确移除。
         assert!(store.complete_pending_op(op_id, 2).unwrap());
         assert!(store.list_pending_ops(acc.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn placeholder_row_queues_followup_flags_chains_moves_and_upgrades_to_expunge() {
+        let mut store = Store::open_in_memory().unwrap();
+        let acc = store.add_account(&sample_account("chain@ex.com")).unwrap();
+        let folders = store
+            .reconcile_folders(
+                acc.id,
+                &[
+                    RemoteFolder {
+                        path: "INBOX".into(),
+                        delimiter: Some('/'),
+                        role: FolderRole::Inbox,
+                        selectable: true,
+                    },
+                    RemoteFolder {
+                        path: "Archive".into(),
+                        delimiter: Some('/'),
+                        role: FolderRole::Archive,
+                        selectable: true,
+                    },
+                    RemoteFolder {
+                        path: "Trash".into(),
+                        delimiter: Some('/'),
+                        role: FolderRole::Trash,
+                        selectable: true,
+                    },
+                ],
+            )
+            .unwrap();
+        let inbox = folders
+            .iter()
+            .find(|f| f.role == FolderRole::Inbox)
+            .unwrap()
+            .id;
+        let archive = folders
+            .iter()
+            .find(|f| f.role == FolderRole::Archive)
+            .unwrap()
+            .id;
+        let trash = folders
+            .iter()
+            .find(|f| f.role == FolderRole::Trash)
+            .unwrap()
+            .id;
+
+        // 场景 A：移动 A -> B 后立刻标已读、加星标，随后 COPYUID 绑定真实 UID 后所有后续操作自动回填。
+        let m1 = store
+            .upsert_message(&sample_message(acc.id, inbox, 11), Some(77))
+            .unwrap();
+        assert!(store.queue_move_message(m1, archive).unwrap());
+        assert!(
+            store.queue_set_seen(m1, true).unwrap(),
+            "占位行标已读必须入队"
+        );
+        assert!(
+            store.queue_toggle_flagged(m1).unwrap().unwrap().1,
+            "占位行加星标必须入队"
+        );
+        let ops = store.list_pending_ops(acc.id).unwrap();
+        assert_eq!(ops.len(), 3);
+        let move_op = &ops[0];
+        assert!(
+            store
+                .bind_remote_uid_and_complete_op(
+                    move_op.id,
+                    move_op.version,
+                    Some(m1),
+                    archive,
+                    501,
+                    88
+                )
+                .unwrap()
+        );
+        let after_bind = store.list_pending_ops(acc.id).unwrap();
+        assert_eq!(after_bind.len(), 2);
+        for op in &after_bind {
+            let resolved = store.resolve_pending_op_target(op.id).unwrap().unwrap();
+            assert_eq!(resolved, (archive, 501, Some(88)));
+        }
+        for op in after_bind {
+            store.complete_pending_op(op.id, op.version).unwrap();
+        }
+
+        // 场景 B：离线连续移动 inbox -> archive -> trash，应合并为一条 inbox -> trash。
+        let m2 = store
+            .upsert_message(&sample_message(acc.id, inbox, 12), Some(77))
+            .unwrap();
+        assert!(store.queue_move_message(m2, archive).unwrap());
+        assert!(store.queue_move_message(m2, trash).unwrap());
+        let ops_b = store.list_pending_ops(acc.id).unwrap();
+        assert_eq!(ops_b.len(), 1);
+        assert!(matches!(
+            ops_b[0].kind,
+            PendingOpKind::Move {
+                from_folder_id,
+                dest_folder_id,
+                uid: 12,
+                uidvalidity: Some(77),
+            } if from_folder_id == inbox && dest_folder_id == trash
+        ));
+
+        // 场景 C：在垃圾箱里的占位行立刻彻底删除，应升级为对原文件夹 UID 12 的彻底删除，不复活。
+        assert!(store.queue_delete_message(m2).unwrap());
+        assert!(store.message(m2).unwrap().is_none());
+        let ops_c = store.list_pending_ops(acc.id).unwrap();
+        assert_eq!(ops_c.len(), 1);
+        assert!(matches!(
+            ops_c[0].kind,
+            PendingOpKind::Delete {
+                folder_id,
+                dest_trash_id: None,
+                uid: 12,
+                uidvalidity: Some(77),
+            } if folder_id == inbox
+        ));
+        store
+            .complete_pending_op(ops_c[0].id, ops_c[0].version)
+            .unwrap();
+
+        // 场景 D：无 COPYUID 孤立占位行可被清理。
+        let m3 = store
+            .upsert_message(&sample_message(acc.id, inbox, 13), Some(77))
+            .unwrap();
+        store.move_message(m3, archive).unwrap();
+        assert_eq!(store.cleanup_orphaned_placeholders(archive).unwrap(), 1);
+        assert!(store.message(m3).unwrap().is_none());
     }
 }

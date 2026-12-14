@@ -1265,7 +1265,24 @@ async fn execute_single_pending_op(
             seen,
             ..
         } => {
-            let Some(folder) = load_folder(store, *folder_id)
+            let (folder_id, uid, uidvalidity) = if uidvalidity.is_none() && *uid == 0 {
+                match store
+                    .run(move |s| s.resolve_pending_op_target(op_id))
+                    .await
+                    .map_err(OpOutcome::TransportError)?
+                {
+                    Some(target) => target,
+                    None => {
+                        let _ = store
+                            .run(move |s| s.complete_pending_op(op_id, op_version))
+                            .await;
+                        return Ok(true);
+                    }
+                }
+            } else {
+                (*folder_id, *uid, *uidvalidity)
+            };
+            let Some(folder) = load_folder(store, folder_id)
                 .await
                 .map_err(OpOutcome::TransportError)?
             else {
@@ -1274,9 +1291,9 @@ async fn execute_single_pending_op(
                     .await
                     .unwrap_or(true));
             };
-            select_and_verify_uidvalidity(client, &folder.path, *uidvalidity).await?;
+            select_and_verify_uidvalidity(client, &folder.path, uidvalidity).await?;
             client
-                .store_flag(*uid, r"\Seen", *seen)
+                .store_flag(uid, r"\Seen", *seen)
                 .await
                 .map_err(classify_imap_err)?;
             store
@@ -1291,7 +1308,24 @@ async fn execute_single_pending_op(
             flagged,
             ..
         } => {
-            let Some(folder) = load_folder(store, *folder_id)
+            let (folder_id, uid, uidvalidity) = if uidvalidity.is_none() && *uid == 0 {
+                match store
+                    .run(move |s| s.resolve_pending_op_target(op_id))
+                    .await
+                    .map_err(OpOutcome::TransportError)?
+                {
+                    Some(target) => target,
+                    None => {
+                        let _ = store
+                            .run(move |s| s.complete_pending_op(op_id, op_version))
+                            .await;
+                        return Ok(true);
+                    }
+                }
+            } else {
+                (*folder_id, *uid, *uidvalidity)
+            };
+            let Some(folder) = load_folder(store, folder_id)
                 .await
                 .map_err(OpOutcome::TransportError)?
             else {
@@ -1300,9 +1334,9 @@ async fn execute_single_pending_op(
                     .await
                     .unwrap_or(true));
             };
-            select_and_verify_uidvalidity(client, &folder.path, *uidvalidity).await?;
+            select_and_verify_uidvalidity(client, &folder.path, uidvalidity).await?;
             client
-                .store_flag(*uid, r"\Flagged", *flagged)
+                .store_flag(uid, r"\Flagged", *flagged)
                 .await
                 .map_err(classify_imap_err)?;
             store
@@ -1317,7 +1351,24 @@ async fn execute_single_pending_op(
             answered,
             ..
         } => {
-            let Some(folder) = load_folder(store, *folder_id)
+            let (folder_id, uid, uidvalidity) = if uidvalidity.is_none() && *uid == 0 {
+                match store
+                    .run(move |s| s.resolve_pending_op_target(op_id))
+                    .await
+                    .map_err(OpOutcome::TransportError)?
+                {
+                    Some(target) => target,
+                    None => {
+                        let _ = store
+                            .run(move |s| s.complete_pending_op(op_id, op_version))
+                            .await;
+                        return Ok(true);
+                    }
+                }
+            } else {
+                (*folder_id, *uid, *uidvalidity)
+            };
+            let Some(folder) = load_folder(store, folder_id)
                 .await
                 .map_err(OpOutcome::TransportError)?
             else {
@@ -1326,9 +1377,9 @@ async fn execute_single_pending_op(
                     .await
                     .unwrap_or(true));
             };
-            select_and_verify_uidvalidity(client, &folder.path, *uidvalidity).await?;
+            select_and_verify_uidvalidity(client, &folder.path, uidvalidity).await?;
             client
-                .store_flag(*uid, r"\Answered", *answered)
+                .store_flag(uid, r"\Answered", *answered)
                 .await
                 .map_err(classify_imap_err)?;
             store
@@ -1381,9 +1432,13 @@ async fn execute_single_pending_op(
                     .run(move |s| s.complete_pending_op(op_id, op_version))
                     .await
                     .map_err(OpOutcome::TransportError)?;
-                // 无 COPYUID 时同步目标文件夹，通过 Message-ID 就地升级占位行。
+                // 无 COPYUID 时同步目标文件夹，通过 Message-ID 就地升级占位行并清理无法匹配的孤立占位行。
                 let _ =
                     sync_single_folder(account, config, store, client, &to, emitter, false).await;
+                let to_id = to.id;
+                let _ = store
+                    .run(move |s| s.cleanup_orphaned_placeholders(to_id))
+                    .await;
                 done
             }
         }
@@ -1432,10 +1487,19 @@ async fn execute_single_pending_op(
                         });
                         done
                     } else {
-                        store
+                        let done = store
                             .run(move |s| s.complete_pending_op(op_id, op_version))
                             .await
-                            .map_err(OpOutcome::TransportError)?
+                            .map_err(OpOutcome::TransportError)?;
+                        let _ = sync_single_folder(
+                            account, config, store, client, &trash, emitter, false,
+                        )
+                        .await;
+                        let trash_id = trash.id;
+                        let _ = store
+                            .run(move |s| s.cleanup_orphaned_placeholders(trash_id))
+                            .await;
+                        done
                     }
                 }
                 _ => {
