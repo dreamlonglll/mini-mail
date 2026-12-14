@@ -18,7 +18,6 @@ mod format;
 mod icon;
 mod motion;
 mod notify_popup;
-mod palette;
 mod platform;
 mod reauth;
 mod settings;

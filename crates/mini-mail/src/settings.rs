@@ -1703,7 +1703,6 @@ impl SettingsDialog {
 
 fn tab_shortcuts(ui: &mut Ui<'_>) {
     let items: &[(&str, &str)] = &[
-        ("Ctrl + K", "打开全局命令面板（快速跳转文件夹与执行操作）"),
         ("Ctrl + N", "新建邮件（打开写信窗口）"),
         ("F5", "立即收取全部账户新邮件"),
         (

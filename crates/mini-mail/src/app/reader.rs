@@ -36,7 +36,7 @@ impl MailApp {
                         });
                     ui.column().items_center().gap(4).children(|ui| {
                         ui.text("选择一封邮件阅读").text_size(15).font_semibold();
-                        ui.text("在左侧列表中点选邮件，或使用快捷键快速浏览与跳转")
+                        ui.text("在左侧列表中点选邮件，或使用快捷键快速浏览")
                             .text_sm()
                             .muted();
                     });
@@ -46,8 +46,8 @@ impl MailApp {
                             ui.text("切换邮件").text_size(11).muted();
                         });
                         ui.row().gap(4).items_center().children(|ui| {
-                            ui.kbd("Ctrl+K");
-                            ui.text("命令面板").text_size(11).muted();
+                            ui.kbd("Ctrl+F");
+                            ui.text("搜索邮件").text_size(11).muted();
                         });
                         ui.row().gap(4).items_center().children(|ui| {
                             ui.kbd("Ctrl+N");

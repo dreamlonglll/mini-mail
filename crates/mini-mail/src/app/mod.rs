@@ -56,7 +56,6 @@ use crate::compose::{
 use crate::notify_popup::{
     IncomingNotice, NotifyPopupState, PopupAction, popup_options, popup_window,
 };
-use crate::palette::{CommandPalette, PaletteAction, PaletteContext};
 use crate::reauth::ReauthDialog;
 use crate::settings::{self, SettingsAction, SettingsDialog};
 use crate::update_dialog::{self, UpdateDialogAction};
@@ -156,7 +155,6 @@ enum PendingDangerousSave {
 cpui::actions! {
     /// 主窗口的命令。
     enum Command {
-        Palette = "command-palette",
         Compose = "compose",
         Fetch = "fetch",
         Delete = "delete",
@@ -190,7 +188,6 @@ cpui::actions! {
 
 pub fn keymap() -> Keymap {
     Keymap::new()
-        .bind("mod-k", Command::Palette)
         .bind("mod-n", Command::Compose)
         .bind("f5", Command::Fetch)
         .bind("delete", Command::Delete)
@@ -784,7 +781,6 @@ pub struct MailApp {
     next_pending_send_id: u64,
     in_flight_sends: Vec<InFlightSend>,
     failed_send: Option<FailedSend>,
-    command_palette: CommandPalette,
 
     compose: ComposeState,
     compose_open: bool,
@@ -988,7 +984,6 @@ impl MailApp {
             next_pending_send_id: 1,
             in_flight_sends: Vec::new(),
             failed_send: None,
-            command_palette: CommandPalette::default(),
             compose: ComposeState::default(),
             compose_open: false,
             close_compose_requested: false,
@@ -1073,9 +1068,6 @@ impl MailApp {
 
         // 快捷键动作即时响应，不做任何入场延迟；添加账户向导打开期间屏蔽底层主窗快捷键。
         if !self.wizard.is_open() {
-            if ui.action(Command::Palette) {
-                self.command_palette.toggle(ui);
-            }
             if ui.action(Command::Compose) && has_accounts {
                 self.open_compose(ui, self.new_draft());
             }
@@ -1204,27 +1196,7 @@ impl MailApp {
             self.pending_send_bar(ui);
         });
 
-        // 模态弹窗：命令面板 + 添加账户向导 + 更新凭据 + 修改账户备注 + 设置弹窗 + 各类确认框。
-        let can_archive = selected_msg.as_ref().is_some_and(|m| {
-            self.archive_folder_for(m.account_id)
-                .is_some_and(|fid| fid != m.folder_id)
-        });
-        let palette_ctx = PaletteContext {
-            accounts: &self.accounts,
-            folders: &self.folders,
-            has_selection,
-            can_reply_or_forward,
-            can_archive,
-            thread_view: self.settings.thread_view,
-            compact_list: self.settings.compact_list,
-            prefer_plain_text: self.prefer_plain_text,
-        };
-        if let Some(palette_act) = self
-            .command_palette
-            .show(ui, &palette_ctx, self.reduced_motion)
-        {
-            self.execute_palette_action(ui, palette_act, selected_msg.as_ref());
-        }
+        // 模态弹窗：添加账户向导 + 更新凭据 + 修改账户备注 + 设置弹窗 + 各类确认框。
         if let Some(submission) = self.wizard.show(ui, self.reduced_motion) {
             match self.save_wizard_account(submission) {
                 Ok(saved) => {

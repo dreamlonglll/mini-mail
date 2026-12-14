@@ -144,8 +144,7 @@ impl MailApp {
             ui.row()
                 .w_fill()
                 .h(PANE_HEADER_H)
-                .px(10)
-                .gap(6)
+                .px(12)
                 .items_center()
                 .children(|ui| {
                     ui.button("写邮件")
@@ -155,13 +154,6 @@ impl MailApp {
                         .action(Command::Compose)
                         .disabled(!has_accounts)
                         .tooltip("写一封新邮件 (Ctrl+N)");
-                    ui.button("命令面板")
-                        .icon(IconName::Search)
-                        .outline()
-                        .icon_only()
-                        .action(Command::Palette)
-                        .disabled(!has_accounts)
-                        .tooltip("命令面板 (Ctrl+K)");
                 });
 
             ui.with_theme(local, |ui| {
@@ -2260,7 +2252,6 @@ impl MailApp {
 
     pub(super) fn any_main_dialog_open(&self, ui: &Ui<'_>) -> bool {
         self.wizard.is_open()
-            || ui.is_dialog_open(crate::palette::DIALOG_KEY)
             || ui.is_dialog_open(crate::settings::DIALOG_KEY)
             || ui.is_dialog_open(crate::reauth::DIALOG_KEY)
             || ui.is_dialog_open(EDIT_ACCOUNT_NOTE_DIALOG)
