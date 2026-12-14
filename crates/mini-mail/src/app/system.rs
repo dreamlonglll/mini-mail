@@ -89,7 +89,6 @@ impl MailApp {
             }
         }
         self.apply_seen_in_memory(id, message.folder_id, true);
-        self.refresh_tray();
     }
 
     pub(super) fn notify_batch(&mut self, ids: &[MessageId]) {
@@ -193,14 +192,67 @@ impl MailApp {
                 }
             }
         }
+        self.sync_app_badge(ui);
+    }
+
+    /// 按收件箱未读总数格式化任务栏/Dock 角标文案；0 封未读返回 `None`。
+    pub(super) fn badge_text_for_unread(unread: u32) -> Option<String> {
+        if unread == 0 {
+            None
+        } else if unread > 99 {
+            Some("99+".to_owned())
+        } else {
+            Some(unread.to_string())
+        }
+    }
+
+    /// 同步主窗口标题栏中的未读计数文案。
+    pub(super) fn sync_main_window_title(&self, ui: &mut Ui<'_>) {
+        let unread = self.inbox_unread;
+        let title = match (self.demo_mode, unread > 0) {
+            (true, true) => format!("mini-mail（演示 · {unread} 封未读）"),
+            (true, false) => "mini-mail（演示）".to_owned(),
+            (false, true) => format!("mini-mail（{unread} 封未读）"),
+            (false, false) => "mini-mail".to_owned(),
+        };
+        ui.set_title(title);
+    }
+
+    /// 将当前未读数同步到 `cpui` 应用级角标（任务栏 / Dock）。
+    ///
+    /// 任何活跃窗口（主窗、自定义通知弹窗、写信窗）均可驱动；当目标值与上一次下发给
+    /// `cpui::Runner` 的 `applied_badge` 不一致时，先反转再写入以保证新窗口或刚恢复的旧窗口
+    /// `Context.badge` 必定产生 `FrameOutput::badge` 变化事件。
+    pub(super) fn sync_app_badge(&mut self, ui: &mut Ui<'_>) {
+        let desired = Self::badge_text_for_unread(self.inbox_unread);
+        if self.applied_badge == desired {
+            return;
+        }
+        match &desired {
+            Some(text) => {
+                ui.clear_badge();
+                ui.set_badge(text);
+            }
+            None => {
+                // 新窗口的 `Context.badge` 初始为 `None`，直接 `clear_badge()` 不会置脏位；
+                // 同帧内先写占位符再清空，既不会闪烁，也能让 `Runner` 收到 `Some(None)` 清除旧角标。
+                ui.set_badge(" ");
+                ui.clear_badge();
+            }
+        }
+        self.applied_badge = desired;
     }
 
     pub(super) fn refresh_tray(&mut self) {
+        let muted = self.notifications_muted();
+        let state = (self.inbox_unread, self.autostart_cached, muted);
+        #[cfg(test)]
+        {
+            self.test_last_tray_state = Some(state);
+        }
         let Some(tray) = &self.tray else {
             return;
         };
-        let muted = self.notifications_muted();
-        let state = (self.inbox_unread, self.autostart_cached, muted);
         if self.tray_state == Some(state) {
             return;
         }
@@ -286,6 +338,7 @@ impl MailApp {
                 Ok(()) => {
                     self.autostart_cached = enable;
                     self.tray_state = None;
+                    self.refresh_tray();
                     ui.toast(if enable {
                         "已开启开机自启（后台托盘运行）"
                     } else {

@@ -1961,3 +1961,187 @@ fn dragging_account_within_group_reorders_and_persists() {
         "账户排序应持久化到 SQLite"
     );
 }
+
+#[test]
+fn reopened_main_window_clears_stale_taskbar_badge_after_unread_reaches_zero() {
+    struct MultiWindowHarness {
+        app: MailApp,
+        render_popup: bool,
+    }
+    impl App for MultiWindowHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            if self.render_popup {
+                self.app.render_notify_popup(ui);
+            } else {
+                self.app.main_window(ui);
+            }
+        }
+        fn paint(&mut self, tag: u32, frame: &mut Frame<'_>, rect: Rect) {
+            self.app.paint(tag, frame, rect);
+        }
+    }
+
+    let mut harness = MultiWindowHarness {
+        app: MailApp::new(None, false, true),
+        render_popup: false,
+    };
+    let initial_unread = harness.app.inbox_unread;
+    assert!(initial_unread > 0, "演示收件箱初始应有未读邮件");
+
+    let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).unwrap();
+    let mut ctx1 = cpui::Context::new(cpui::Theme::light());
+    ctx1.set_keymap(keymap());
+
+    // 1. 主窗打开时下发初始未读角标。
+    let out1 = ctx1.frame(&mut target, &mut harness);
+    assert_eq!(out1.badge, Some(Some(initial_unread.to_string())));
+
+    // 2. 模拟主窗关闭到托盘（原 Context 随窗口销毁），期间后台将全部收件箱未读清零。
+    assert!(harness.app.close_requested(Window::MAIN));
+    drop(ctx1);
+    let inbox_ids: Vec<FolderId> = harness
+        .app
+        .folders
+        .iter()
+        .filter(|f| f.role == FolderRole::Inbox)
+        .map(|f| f.id)
+        .collect();
+    for fid in &inbox_ids {
+        harness.app.store.mark_folder_all_seen(*fid).unwrap();
+    }
+    harness.app.refresh_folders_and_unread();
+    assert_eq!(harness.app.inbox_unread, 0);
+
+    // 3. 重新打开主窗（全新 Context，其内部 Shown 初始为 None）：
+    //    必须向 Runner 发出 `Some(None)` 以清除跨窗口残留的旧角标。
+    let mut ctx2 = cpui::Context::new(cpui::Theme::light());
+    ctx2.set_keymap(keymap());
+    let out2 = ctx2.frame(&mut target, &mut harness);
+    assert_eq!(
+        out2.badge,
+        Some(None),
+        "关闭到托盘后未读归零再重开主窗，首帧必须下发清除角标事件，不能被新 Context 的默认 None 吞掉"
+    );
+    // 稳态后续帧不应重复触发系统角标更新。
+    let out3 = ctx2.frame(&mut target, &mut harness);
+    assert_eq!(out3.badge, None);
+
+    // 4. 模拟主窗最小化期间，通知弹窗先把未读归零，随后新邮件又让未读涨回旧数值：
+    //    主窗恢复渲染时即使本地 Shown 仍记着同名旧值，也必须重新把角标推给 Runner。
+    let msg_id = harness.app.list.first().expect("收件箱应有邮件").id;
+    harness.app.store.set_seen(msg_id, false).unwrap();
+    harness.app.refresh_folders_and_unread();
+    assert_eq!(harness.app.inbox_unread, 1);
+    let out4 = ctx2.frame(&mut target, &mut harness);
+    assert_eq!(out4.badge, Some(Some("1".to_owned())));
+
+    harness.app.store.set_seen(msg_id, true).unwrap();
+    harness.app.refresh_folders_and_unread();
+    assert_eq!(harness.app.inbox_unread, 0);
+    let mut popup_target = cpui::Offscreen::new(360.0, 200.0, 1.0).unwrap();
+    let mut popup_ctx = cpui::Context::new(cpui::Theme::light());
+    harness.render_popup = true;
+    let popup_out = popup_ctx.frame(&mut popup_target, &mut harness);
+    harness.render_popup = false;
+    assert_eq!(
+        popup_out.badge,
+        Some(None),
+        "通知弹窗帧也应同步清掉任务栏角标"
+    );
+
+    harness.app.store.set_seen(msg_id, false).unwrap();
+    harness.app.refresh_folders_and_unread();
+    assert_eq!(harness.app.inbox_unread, 1);
+    let out5 = ctx2.frame(&mut target, &mut harness);
+    assert_eq!(
+        out5.badge,
+        Some(Some("1".to_owned())),
+        "主窗从最小化恢复且未读涨回旧值时，必须再次向 Runner 下发角标"
+    );
+}
+
+#[test]
+fn main_window_updates_title_and_badge_on_same_frame_as_toggle_seen() {
+    let mut app = MailApp::new(None, false, true);
+    // 只保留当前选中邮件一封未读，便于单次快捷键切到 0 封未读。
+    let inbox_ids: Vec<FolderId> = app
+        .folders
+        .iter()
+        .filter(|f| f.role == FolderRole::Inbox)
+        .map(|f| f.id)
+        .collect();
+    for fid in &inbox_ids {
+        app.store.mark_folder_all_seen(*fid).unwrap();
+    }
+    let target_id = app.list.first().expect("收件箱应有邮件").id;
+    app.select_message(target_id);
+    app.store.set_seen(target_id, false).unwrap();
+    app.refresh_folders_and_unread();
+    app.reload_list();
+    assert_eq!(app.inbox_unread, 1);
+
+    let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).unwrap();
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+
+    let out1 = ctx.frame(&mut target, &mut app);
+    assert_eq!(out1.title.as_deref(), Some("mini-mail（演示 · 1 封未读）"));
+    assert_eq!(out1.badge, Some(Some("1".to_owned())));
+
+    // 同一帧内按下 Ctrl/Cmd+U 标记已读：标题与任务栏角标必须在当帧同步清零，不能滞后一帧。
+    ctx.input.shortcuts.push(cpui::Shortcut::command('u'));
+    let out2 = ctx.frame(&mut target, &mut app);
+    assert_eq!(app.inbox_unread, 0);
+    assert_eq!(out2.title.as_deref(), Some("mini-mail（演示）"));
+    assert_eq!(out2.badge, Some(None));
+
+    // 边界文案：0 不显示角标，超过 99 显示 "99+"。
+    assert_eq!(MailApp::badge_text_for_unread(0), None);
+    assert_eq!(MailApp::badge_text_for_unread(1).as_deref(), Some("1"));
+    assert_eq!(MailApp::badge_text_for_unread(99).as_deref(), Some("99"));
+    assert_eq!(MailApp::badge_text_for_unread(100).as_deref(), Some("99+"));
+}
+
+#[test]
+fn tray_state_refreshes_immediately_on_ui_read_and_folder_actions() {
+    let mut app = MailApp::new(None, false, true);
+    let initial_unread = app.inbox_unread;
+    assert!(initial_unread >= 2, "演示收件箱初始应至少有 2 封未读");
+    app.refresh_tray();
+    assert_eq!(
+        app.test_last_tray_state.map(|s| s.0),
+        Some(initial_unread)
+    );
+
+    // 1. 主界面点选未读邮件标为已读后，无需等 App::update 唤醒，托盘状态必须立刻更新。
+    let unseen_id = app
+        .list
+        .iter()
+        .find(|m| !m.flags.seen)
+        .expect("应存在未读邮件")
+        .id;
+    app.select_message(unseen_id);
+    assert_eq!(
+        app.test_last_tray_state.map(|s| s.0),
+        Some(initial_unread - 1),
+        "select_message 标为已读后应立即刷新托盘未读数"
+    );
+
+    // 2. 文件夹全部标为已读并刷新未读后，托盘状态应立即归零。
+    let inbox_ids: Vec<FolderId> = app
+        .folders
+        .iter()
+        .filter(|f| f.role == FolderRole::Inbox)
+        .map(|f| f.id)
+        .collect();
+    for fid in &inbox_ids {
+        app.store.mark_folder_all_seen(*fid).unwrap();
+    }
+    app.refresh_folders_and_unread();
+    assert_eq!(app.inbox_unread, 0);
+    assert_eq!(
+        app.test_last_tray_state.map(|s| s.0),
+        Some(0),
+        "refresh_folders_and_unread 后应立即刷新托盘未读数"
+    );
+}

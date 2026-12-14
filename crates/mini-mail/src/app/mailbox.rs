@@ -32,6 +32,7 @@ impl MailApp {
         });
         self.inbox_unread = self.store.inbox_unread().unwrap_or(0);
         self.mark_folders_dirty();
+        self.refresh_tray();
     }
 
     /// 仅刷新账户、分组、文件夹与未读计数（不重查信任发件人或 200 条联系人补全缓存）。
@@ -606,6 +607,7 @@ impl MailApp {
                 self.inbox_unread = self.inbox_unread.saturating_add(1);
             }
         }
+        self.refresh_tray();
     }
 
     pub(super) fn select_message(&mut self, id: MessageId) {

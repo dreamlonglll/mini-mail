@@ -578,6 +578,13 @@ pub struct MailApp {
     tray: Option<Tray>,
     /// 托盘上一次显示的（未读数，是否开机自启，是否暂停提醒），变了才重设图标与菜单。
     tray_state: Option<(u32, bool, bool)>,
+    /// 上一次通过 `Ui` 下发给 `cpui::Runner` 的应用级任务栏/Dock 角标文案。
+    /// `cpui` 的全局 `Runner.badge` 与 Windows 静态 `BADGE` 跨窗口存活，但新建窗口的 `Context.badge`
+    /// 初始为 `None`；记录已下发值以便在窗口关闭到托盘再重开或跨窗口变更时强制刷新 `Shown` 脏位。
+    applied_badge: Option<String>,
+    /// 单测观察点：记录最近一次 `refresh_tray()` 计算出的托盘状态。
+    #[cfg(test)]
+    test_last_tray_state: Option<(u32, bool, bool)>,
     notifications: Option<Notifications>,
     /// `MINI_MAIL_NO_NOTIFY` 环境变量为非空时，同时静默系统原生通知与自定义通知弹窗（供无头 E2E 隔离）。
     notify_suppressed_by_env: bool,
@@ -806,6 +813,9 @@ impl MailApp {
             waker: None,
             tray: None,
             tray_state: None,
+            applied_badge: None,
+            #[cfg(test)]
+            test_last_tray_state: None,
             notifications: None,
             notify_suppressed_by_env: false,
             notify_popup: NotifyPopupState::default(),
@@ -949,23 +959,6 @@ impl MailApp {
         self.ensure_ui_hydrated();
         self.drain_local_search_results();
         self.apply_appearance(ui);
-        let unread = self.inbox_unread;
-        let title = match (self.demo_mode, unread > 0) {
-            (true, true) => format!("mini-mail（演示 · {unread} 封未读）"),
-            (true, false) => "mini-mail（演示）".to_owned(),
-            (false, true) => format!("mini-mail（{unread} 封未读）"),
-            (false, false) => "mini-mail".to_owned(),
-        };
-        ui.set_title(title);
-        if unread > 0 {
-            if unread > 99 {
-                ui.set_badge("99+");
-            } else {
-                ui.set_badge(unread);
-            }
-        } else {
-            ui.clear_badge();
-        }
 
         let has_accounts = !self.accounts.is_empty();
         let selected_msg = self.selected.and_then(|id| self.message_by_id(id));
@@ -1216,6 +1209,9 @@ impl MailApp {
                 ui.toast(text);
             }
         }
+        // 在本帧全部点击、快捷键与弹窗动作落地后再同步标题与角标，避免未读变化滞后一帧。
+        self.sync_main_window_title(ui);
+        self.sync_app_badge(ui);
     }
 
     fn storage_error_screen(&mut self, ui: &mut Ui<'_>) {
@@ -1608,13 +1604,13 @@ impl App for MailApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         if ui.window() == popup_window() {
             self.render_notify_popup(ui);
-            return;
-        }
-        if ui.window() == compose_window() {
+        } else if ui.window() == compose_window() {
             self.compose(ui);
-            return;
+        } else {
+            self.main_window(ui);
         }
-        self.main_window(ui);
+        self.sync_app_badge(ui);
+        self.refresh_tray();
     }
 
     fn paint(&mut self, tag: u32, frame: &mut Frame<'_>, rect: Rect) {
