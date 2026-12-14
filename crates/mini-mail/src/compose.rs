@@ -10,8 +10,8 @@ use cpui::{FileDialog, FileDialogOutcome, IconName, Key, Place, Rect, Shortcut, 
 use mail_core::model::{Account, AccountId, Address, AttachmentData, MessageId, SavedDraft};
 use mail_core::oauth::{OAuthConfig, is_token_expiring, refresh_access_token_blocking};
 use mail_core::smtp::{
-    OutgoingAttachment, OutgoingMessage, SmtpAuth, guess_mime_type, parse_recipient_input,
-    send_mail_blocking_with_auth,
+    OutgoingAttachment, OutgoingMessage, SmtpAuth, build_reply_html, guess_mime_type,
+    parse_recipient_input, sanitize_quoted_html, send_mail_blocking_with_auth,
 };
 use mail_core::vault::{Credential, Vault};
 
@@ -289,6 +289,16 @@ pub struct ComposeState {
     pub show_cc_bcc: bool,
     pub subject: String,
     pub body: String,
+    /// 回复/转发时清洗并保留的原邮件 HTML 片段（发信时生成 `multipart/alternative`）。
+    pub quoted_html: Option<String>,
+    /// 引用标题行（例如 `在 2026年12月14日，李雷 写道：` 或转发元信息）。
+    pub quote_header: String,
+    /// 与 `quoted_html` 配套的纯文本引用块（供 `text/plain` 回退段或切换为纯文本编辑）。
+    pub quoted_plain: String,
+    /// 发送时是否保留原邮件 HTML 引用格式。
+    pub preserve_html_quote: bool,
+    /// 是否展开显示原邮件引用摘要预览。
+    show_html_quote_preview: bool,
     pub in_reply_to: Option<String>,
     pub references: Option<String>,
     pub reply_to_message: Option<MessageId>,
@@ -338,6 +348,12 @@ impl ComposeState {
                 data: a.data,
             })
             .collect();
+        let quoted_html = draft
+            .body_html
+            .as_deref()
+            .map(sanitize_quoted_html)
+            .filter(|s| !s.trim().is_empty());
+        let preserve_html_quote = quoted_html.is_some();
         let mut state = ComposeState {
             draft_id: draft.message_id,
             account_id: Some(draft.account_id),
@@ -347,6 +363,11 @@ impl ComposeState {
             show_cc_bcc,
             subject: draft.subject,
             body: draft.body,
+            quoted_html,
+            quote_header: String::new(),
+            quoted_plain: String::new(),
+            preserve_html_quote,
+            show_html_quote_preview: false,
             in_reply_to: draft.in_reply_to,
             references: draft.references,
             reply_to_message: draft.reply_to_message,
@@ -473,6 +494,11 @@ impl ComposeState {
                 data: a.data.clone(),
             })
             .collect();
+        let body_html = if self.preserve_html_quote {
+            self.quoted_html.clone()
+        } else {
+            None
+        };
         SavedDraft {
             message_id: self.draft_id,
             account_id: self.account_id.unwrap_or(fallback_account),
@@ -481,7 +507,7 @@ impl ComposeState {
             bcc: self.bcc.to_raw(),
             subject: self.subject.clone(),
             body: self.body.clone(),
-            body_html: None,
+            body_html,
             in_reply_to: self.in_reply_to.clone(),
             references: self.references.clone(),
             reply_to_message: self.reply_to_message,
@@ -919,6 +945,162 @@ impl ComposeState {
                             .response(),
                     );
                 });
+
+                if self.quoted_html.is_some() {
+                    let quote_p = motion::enter_on_change(
+                        ui,
+                        "compose-html-quote-bar",
+                        self.preserve_html_quote,
+                        0.4,
+                        motion::fast(),
+                        reduced_motion,
+                    );
+                    let quote_dy = motion::settle_offset(3.0, quote_p, reduced_motion);
+                    let mut toggle_html_quote = false;
+                    let mut toggle_quote_preview = false;
+                    let bar_bg = if self.preserve_html_quote {
+                        t.background
+                            .mix(t.accent, if t.is_dark() { 0.16 } else { 0.08 })
+                    } else {
+                        t.muted
+                    };
+                    let bar_border = if self.preserve_html_quote {
+                        t.accent.alpha(0.30)
+                    } else {
+                        t.border
+                    };
+                    ui.column()
+                        .w_fill()
+                        .px(16)
+                        .pb(8)
+                        .gap(6)
+                        .opacity(quote_p)
+                        .offset(0.0, quote_dy)
+                        .children(|ui| {
+                            ui.row()
+                                .w_fill()
+                                .px(10)
+                                .py(6)
+                                .gap(6)
+                                .items_center()
+                                .rounded_md()
+                                .bg(bar_bg)
+                                .border(1, bar_border)
+                                .children(|ui| {
+                                    ui.icon(IconName::Code).size(14).text_color(
+                                        if self.preserve_html_quote {
+                                            t.accent
+                                        } else {
+                                            t.muted_foreground
+                                        },
+                                    );
+                                    ui.text(if self.preserve_html_quote {
+                                        "回复/转发时保留原邮件 HTML 排版格式"
+                                    } else {
+                                        "已切换为纯文本引用发送（不附带原邮件 HTML）"
+                                    })
+                                    .text_sm()
+                                    .truncate();
+                                    ui.spacer();
+                                    if motion::animated_action(
+                                        ui,
+                                        "compose-quote-preview-toggle",
+                                        self.show_html_quote_preview,
+                                        reduced_motion,
+                                        |ui| {
+                                            ui.button(if self.show_html_quote_preview {
+                                                "收起引用"
+                                            } else {
+                                                "查看引用"
+                                            })
+                                            .icon(if self.show_html_quote_preview {
+                                                IconName::ChevronUp
+                                            } else {
+                                                IconName::ChevronDown
+                                            })
+                                            .small()
+                                            .ghost()
+                                            .response()
+                                        },
+                                    )
+                                    .clicked()
+                                    {
+                                        toggle_quote_preview = true;
+                                    }
+                                    if motion::animated_action(
+                                        ui,
+                                        "compose-html-quote-toggle",
+                                        self.preserve_html_quote,
+                                        reduced_motion,
+                                        |ui| {
+                                            ui.button(if self.preserve_html_quote {
+                                                "改用纯文本"
+                                            } else {
+                                                "恢复 HTML 引用"
+                                            })
+                                            .small()
+                                            .outline()
+                                            .disabled(sending)
+                                            .response()
+                                        },
+                                    )
+                                    .clicked()
+                                    {
+                                        toggle_html_quote = true;
+                                    }
+                                });
+                            if self.show_html_quote_preview {
+                                let preview_body = if !self.quoted_plain.trim().is_empty() {
+                                    self.quoted_plain.trim().to_owned()
+                                } else {
+                                    self.quoted_html
+                                        .as_deref()
+                                        .unwrap_or_default()
+                                        .chars()
+                                        .take(400)
+                                        .collect()
+                                };
+                                let shown: String = preview_body.chars().take(600).collect();
+                                ui.column()
+                                    .w_fill()
+                                    .px(10)
+                                    .py(8)
+                                    .gap(4)
+                                    .rounded_md()
+                                    .bg(t.muted)
+                                    .border(1, t.border)
+                                    .children(|ui| {
+                                        if !self.quote_header.trim().is_empty() {
+                                            ui.text(self.quote_header.trim())
+                                                .text_size(11)
+                                                .font_semibold()
+                                                .muted();
+                                        }
+                                        ui.text(shown).text_sm().muted();
+                                    });
+                            }
+                        });
+                    if toggle_quote_preview {
+                        self.show_html_quote_preview = !self.show_html_quote_preview;
+                    }
+                    if toggle_html_quote {
+                        if self.preserve_html_quote {
+                            self.preserve_html_quote = false;
+                            // 切到纯文本模式时把原邮件纯文本引用并入编辑框，方便用户直接删改。
+                            if !self.quoted_plain.trim().is_empty()
+                                && !self.body.contains(self.quoted_plain.trim())
+                            {
+                                if !self.body.ends_with('\n') && !self.body.is_empty() {
+                                    self.body.push('\n');
+                                }
+                                self.body.push('\n');
+                                self.body.push_str(&self.quoted_plain);
+                            }
+                        } else {
+                            self.preserve_html_quote = true;
+                        }
+                    }
+                }
 
                 if let Some(error) = &self.error {
                     let reveal = motion::enter_on_change(
@@ -1548,14 +1730,33 @@ impl ComposeState {
         if to.is_empty() && cc.is_empty() && bcc.is_empty() {
             return Err("请至少填写一位收件人".into());
         }
+        let (body_text, body_html) = if self.preserve_html_quote
+            && let Some(orig_html) = self.quoted_html.as_deref().filter(|s| !s.trim().is_empty())
+        {
+            let plain = if !self.quoted_plain.trim().is_empty()
+                && !self.body.contains(self.quoted_plain.trim())
+            {
+                if self.body.trim().is_empty() {
+                    self.quoted_plain.clone()
+                } else {
+                    format!("{}\n\n{}", self.body.trim_end(), self.quoted_plain)
+                }
+            } else {
+                self.body.clone()
+            };
+            let html = build_reply_html(&self.body, &self.quote_header, orig_html);
+            (plain, Some(html))
+        } else {
+            (self.body.clone(), None)
+        };
         Ok(OutgoingMessage {
             from: Address::new(&account.display_name, &account.email),
             to,
             cc,
             bcc,
             subject: self.subject.trim().to_owned(),
-            body_text: self.body.clone(),
-            body_html: None,
+            body_text,
+            body_html,
             in_reply_to: self.in_reply_to.clone(),
             references: self.references.clone(),
             attachments: self.attachments.clone(),

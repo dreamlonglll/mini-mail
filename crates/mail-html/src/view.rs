@@ -414,45 +414,19 @@ impl HtmlView {
         self.doc.get_selected_text()
     }
 
-    /// 在已排版的 HTML 正文中查找所有不区分大小写的匹配项，返回按文档顺序排列的命中位置。
+    /// 在已排版的 HTML 正文中查找所有不区分大小写的匹配项，返回按视觉布局顺序排列的命中位置。
     pub fn find_matches(&self, query: &str) -> Vec<FindMatch> {
         let needle = query.trim();
         if needle.is_empty() {
             return Vec::new();
         }
+        let Some(root) = self.doc.try_root_element() else {
+            return Vec::new();
+        };
         let eff = self.effective_zoom();
         let mut matches = Vec::new();
-        self.doc.visit(|node_id, node| {
-            let Some(el) = node.element_data() else {
-                return;
-            };
-            let Some(inline) = el.inline_layout_data.as_ref() else {
-                return;
-            };
-            let text = inline.text.as_str();
-            if text.is_empty() {
-                return;
-            }
-            let ranges = find_all_ci_ranges(text, needle);
-            if ranges.is_empty() {
-                return;
-            }
-            let node_y = node_absolute_y(&self.doc, node_id);
-            let node_h = node.final_layout().size.height.max(16.0);
-            let text_len = text.len().max(1) as f32;
-            for (start, end) in ranges {
-                // 按字符在段落中的大致位置估算行偏移，让超长段落后面的匹配也能滚到视口中央。
-                let ratio = (start as f32 / text_len).clamp(0.0, 0.95);
-                let est_y = (node_y + ratio * (node_h - 16.0).max(0.0)) * eff;
-                matches.push(FindMatch {
-                    y: est_y.max(0.0),
-                    height: (20.0 * eff).max(16.0),
-                    node_id,
-                    start,
-                    end,
-                });
-            }
-        });
+        let mut visited = std::collections::HashSet::new();
+        collect_matches_in_layout_tree(&self.doc, root.id, needle, eff, &mut visited, &mut matches);
         matches
     }
 
@@ -467,12 +441,69 @@ impl HtmlView {
     }
 }
 
+/// 沿布局树（包含 `layout_children` 中的匿名块节点）先序收集所有文本匹配，确保混合块/行内内容也能被完整查找到。
+fn collect_matches_in_layout_tree(
+    doc: &blitz_dom::BaseDocument,
+    node_id: NodeId,
+    needle: &str,
+    eff: f32,
+    visited: &mut std::collections::HashSet<NodeId>,
+    out: &mut Vec<FindMatch>,
+) {
+    if !visited.insert(node_id) {
+        return;
+    }
+    let Some(node) = doc.get_node(node_id) else {
+        return;
+    };
+    if let Some(el) = node.element_data()
+        && let Some(inline) = el.inline_layout_data.as_ref()
+    {
+        let text = inline.text.as_str();
+        if !text.is_empty() {
+            let ranges = find_all_ci_ranges(text, needle);
+            if !ranges.is_empty() {
+                let node_y = node_absolute_y(doc, node_id);
+                let node_h = node.final_layout().size.height.max(16.0);
+                let text_len = text.len().max(1) as f32;
+                for (start, end) in ranges {
+                    let ratio = (start as f32 / text_len).clamp(0.0, 0.95);
+                    let est_y = (node_y + ratio * (node_h - 16.0).max(0.0)) * eff;
+                    out.push(FindMatch {
+                        y: est_y.max(0.0),
+                        height: (20.0 * eff).max(16.0),
+                        node_id,
+                        start,
+                        end,
+                    });
+                }
+            }
+        }
+    }
+    let layout_kids: Vec<NodeId> = node
+        .layout_children
+        .borrow()
+        .as_ref()
+        .map(|kids| kids.iter().copied().collect())
+        .unwrap_or_default();
+    if !layout_kids.is_empty() {
+        for child_id in layout_kids {
+            collect_matches_in_layout_tree(doc, child_id, needle, eff, visited, out);
+        }
+    } else {
+        let dom_kids: Vec<NodeId> = node.children.to_vec();
+        for child_id in dom_kids {
+            collect_matches_in_layout_tree(doc, child_id, needle, eff, visited, out);
+        }
+    }
+}
+
 fn node_absolute_y(doc: &blitz_dom::BaseDocument, mut node_id: NodeId) -> f32 {
     let mut y = 0.0f32;
     let mut guard = 0usize;
     while let Some(node) = doc.get_node(node_id) {
         y += node.final_layout().location.y;
-        match node.parent {
+        match node.layout_parent.get().or(node.parent) {
             Some(parent) if guard < 256 => {
                 node_id = parent;
                 guard += 1;

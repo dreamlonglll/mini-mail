@@ -175,6 +175,24 @@ impl MailApp {
                     if tool(ui, del_name, IconName::Trash, del_tip) {
                         action = Some(ReaderAction::Delete);
                     }
+                    if motion::animated_action(
+                        ui,
+                        "reader-find-in-body-btn",
+                        self.body_find_open,
+                        reduced,
+                        |ui| {
+                            ui.button("正文内查找")
+                                .icon(IconName::Search)
+                                .ghost()
+                                .icon_only()
+                                .tooltip("在正文内查找 (Ctrl+Shift+H)")
+                                .response()
+                        },
+                    )
+                    .clicked()
+                    {
+                        action = Some(ReaderAction::ToggleFindInBody);
+                    }
                     toolbar_divider(ui);
                     let more_trigger = ui
                         .button("更多操作")
@@ -251,6 +269,7 @@ impl MailApp {
                     });
                 });
             ui.separator();
+            self.reader_find_bar(ui);
 
             // 切换邮件时，整个阅读内容作为一个容器做 200ms 轻柔落位（起始透明度 0.15 避免快速连切闪白）。
             let enter = motion::enter_on_change(
@@ -265,8 +284,18 @@ impl MailApp {
 
             // 滚动区自己不进命中列表，Response::rect() 恒为空；外面包一层可响应的容器，
             // 用它上一帧的矩形当作视口（正文按需渲染的可见范围、翻页的页高都靠它）。
-            // 最外层使用 stack 叠放左下角链接悬停预览条（兼作防钓鱼域名提示）。
+            // 最外层使用 stack 叠放左下角链接悬停预览条（兼作防钓鱼域名提示）与划词复制浮动条。
             let hovered_snapshot = self.hovered_link.clone();
+            let selected_text_snapshot = (!self.body_find_open)
+                .then(|| {
+                    self.body
+                        .as_ref()
+                        .filter(|b| b.has_selection())
+                        .and_then(BodyView::selected_text)
+                })
+                .flatten();
+            let mut copy_selection_clicked = false;
+            let mut clear_selection_clicked = false;
             let (scroll, viewport) = ui.stack().fill().children(|ui| {
                 let res = ui.column().fill().children_with_response(|ui| {
                     let (_, scroll) = ui.scroll().fill().children_with_response(|ui| {
@@ -282,6 +311,78 @@ impl MailApp {
                     });
                     scroll
                 });
+                if let Some(sel_text) = &selected_text_snapshot
+                    && hovered_snapshot.is_none()
+                {
+                    let sel_p = motion::enter_on_change(
+                        ui,
+                        "reader-selection-copy-bar",
+                        true,
+                        0.0,
+                        motion::fast(),
+                        reduced,
+                    );
+                    let sel_dy = motion::settle_offset(4.0, sel_p, reduced);
+                    let char_count = sel_text.chars().count();
+                    let t = ui.theme();
+                    ui.row()
+                        .self_end()
+                        .justify_self_end()
+                        .m(10)
+                        .px(10)
+                        .py(6)
+                        .gap(6)
+                        .items_center()
+                        .rounded_md()
+                        .bg(t.surface)
+                        .border(1, t.accent.alpha(0.35))
+                        .shadow(10, 2, Color::hex(0x000000).alpha(0.14))
+                        .opacity(sel_p)
+                        .offset(0.0, sel_dy)
+                        .children(|ui| {
+                            ui.text(format!("已选 {char_count} 字"))
+                                .text_size(12)
+                                .muted()
+                                .tabular_nums(true);
+                            if motion::animated_action(
+                                ui,
+                                "reader-copy-selection-btn",
+                                false,
+                                reduced,
+                                |ui| {
+                                    ui.button("复制选中")
+                                        .icon(IconName::Copy)
+                                        .small()
+                                        .primary()
+                                        .tooltip("复制选中文本 (Ctrl+C)")
+                                        .response()
+                                },
+                            )
+                            .clicked()
+                            {
+                                copy_selection_clicked = true;
+                            }
+                            if motion::animated_action(
+                                ui,
+                                "reader-clear-selection-btn",
+                                false,
+                                reduced,
+                                |ui| {
+                                    ui.button("取消选中")
+                                        .icon(IconName::Close)
+                                        .small()
+                                        .ghost()
+                                        .icon_only()
+                                        .tooltip("清除选区")
+                                        .response()
+                                },
+                            )
+                            .clicked()
+                            {
+                                clear_selection_clicked = true;
+                            }
+                        });
+                }
                 if let Some(hovered) = &hovered_snapshot {
                     let max_bar_w = res
                         .1
@@ -296,9 +397,32 @@ impl MailApp {
             });
             self.reader_viewport = Some(viewport.rect());
 
+            // Ctrl+C 复制 HTML 正文中的划词选区（仅在无弹窗且非输入框聚焦时拦截）。
+            let copy_shortcut = selected_text_snapshot.is_some()
+                && !self.any_main_dialog_open(ui)
+                && !self.search_filter_popover_open
+                && ui.input().shortcuts.contains(&Shortcut::command('c'));
+            if (copy_selection_clicked || copy_shortcut)
+                && let Some(text) = selected_text_snapshot
+            {
+                ui.copy_text(&text);
+                ui.toast("已复制选中文本").success();
+            } else if clear_selection_clicked && let Some(body) = &mut self.body {
+                body.clear_selection();
+            }
+
             if self.reset_reader_scroll {
                 self.reset_reader_scroll = false;
                 ui.set_scroll_offset(&scroll, 0.0);
+            } else if let Some(target_doc_y) = self.body_find_scroll_target.take() {
+                let offset = ui.scroll_offset(&scroll);
+                let header_offset = match (self.body_rect, self.reader_viewport) {
+                    (Some(b), Some(v)) => (b.y - v.y + offset).max(0.0),
+                    _ => 0.0,
+                };
+                let view_h = viewport.rect().h.max(120.0);
+                let next_scroll = (header_offset + target_doc_y - view_h * 0.25).max(0.0);
+                ui.set_scroll_offset(&scroll, next_scroll);
             }
 
             // PageDown / PageUp 翻阅正文（键盘操作零延迟，和浏览器一样每页留出八分之一的上一屏）。
@@ -328,26 +452,22 @@ impl MailApp {
                 }
             },
             Some(ReaderAction::Reply) => {
-                let full_text = self.current_plain_text(&message);
-                let (self_email, sig) = self.account_email_and_signature(message.account_id);
-                self.open_compose(
-                    ui,
-                    reply_draft(&message, &full_text, &self_email, &sig, false),
-                );
+                self.open_reply(ui, &message, false);
             }
             Some(ReaderAction::ReplyAll) => {
-                let full_text = self.current_plain_text(&message);
-                let (self_email, sig) = self.account_email_and_signature(message.account_id);
-                self.open_compose(
-                    ui,
-                    reply_draft(&message, &full_text, &self_email, &sig, true),
-                );
+                self.open_reply(ui, &message, true);
             }
             Some(ReaderAction::Forward) => {
-                let full_text = self.current_plain_text(&message);
-                let (_, sig) = self.account_email_and_signature(message.account_id);
-                let attachments = self.forwardable_attachments(message.id);
-                self.open_compose(ui, forward_draft(&message, &full_text, &sig, attachments));
+                self.open_forward(ui, &message);
+            }
+            Some(ReaderAction::ToggleFindInBody) => {
+                if self.body_find_open {
+                    self.close_body_find();
+                } else {
+                    self.body_find_open = true;
+                    self.body_find_focus_requested = true;
+                    self.body_find_applied_query.clear();
+                }
             }
             Some(ReaderAction::TogglePlainText) => {
                 self.prefer_plain_text = !self.prefer_plain_text;
@@ -585,10 +705,208 @@ impl MailApp {
             self.select_message(id);
             self.pending_scroll_to_selected = true;
         } else if let Some(msg) = reply_item {
-            let full = self.plain_text_for(&msg);
-            let (self_email, sig) = self.account_email_and_signature(msg.account_id);
-            let draft = reply_draft(&msg, &full, &self_email, &sig, false);
-            self.open_compose(ui, draft);
+            self.open_reply(ui, &msg, false);
+        }
+    }
+
+    pub(super) fn close_body_find(&mut self) {
+        self.body_find_open = false;
+        self.body_find_focus_requested = false;
+        self.body_find_applied_query.clear();
+        self.body_find_matches.clear();
+        self.body_find_plain_count = 0;
+        self.body_find_index = 0;
+        self.body_find_scroll_target = None;
+        if let Some(body) = &mut self.body {
+            body.clear_selection();
+        }
+    }
+
+    pub(super) fn refresh_body_find_matches(&mut self) {
+        let q = self.body_find_query.trim().to_owned();
+        self.body_find_applied_query = self.body_find_query.clone();
+        self.body_find_matches.clear();
+        self.body_find_plain_count = 0;
+        self.body_find_index = 0;
+        self.body_find_scroll_target = None;
+        if q.is_empty() {
+            if let Some(body) = &mut self.body {
+                body.clear_selection();
+            }
+            return;
+        }
+        let Some(body) = &mut self.body else {
+            return;
+        };
+        let use_fallback = self.prefer_plain_text || body.is_blitz_failed();
+        if use_fallback {
+            let text = body.plain_text();
+            self.body_find_plain_count = match_ranges(&text, &[q.to_lowercase()]).len();
+        } else {
+            let matches = body.find_matches(&q);
+            if let Some(first) = matches.first() {
+                body.highlight_match(first);
+                self.body_find_scroll_target = Some(first.y);
+            } else {
+                body.clear_selection();
+            }
+            self.body_find_matches = matches;
+        }
+    }
+
+    pub(super) fn step_body_find(&mut self, delta: isize) {
+        let total = self.body_find_matches.len();
+        if total == 0 {
+            return;
+        }
+        let next = ((self.body_find_index as isize + delta).rem_euclid(total as isize)) as usize;
+        self.body_find_index = next;
+        if let Some(matched) = self.body_find_matches.get(next)
+            && let Some(body) = &mut self.body
+        {
+            body.highlight_match(matched);
+            self.body_find_scroll_target = Some(matched.y);
+        }
+    }
+
+    /// 阅读区顶部正文内查找条（支持 HTML 定位高亮与纯文本高亮，按钮均使用 `motion::animated_action`）。
+    pub(super) fn reader_find_bar(&mut self, ui: &mut Ui<'_>) {
+        if !self.body_find_open {
+            return;
+        }
+        let reduced = self.reduced_motion;
+        let p = motion::enter_on_change(
+            ui,
+            "reader-find-bar",
+            self.body_find_open,
+            0.0,
+            motion::fast(),
+            reduced,
+        );
+        let dy = motion::settle_offset(4.0, p, reduced);
+        let use_fallback =
+            self.prefer_plain_text || self.body.as_ref().is_some_and(BodyView::is_blitz_failed);
+        let total = if use_fallback {
+            self.body_find_plain_count
+        } else {
+            self.body_find_matches.len()
+        };
+        let count_text = if self.body_find_query.trim().is_empty() {
+            String::new()
+        } else if total == 0 {
+            "0 处匹配".to_owned()
+        } else if use_fallback {
+            format!("共 {total} 处匹配")
+        } else {
+            format!("{} / {}", self.body_find_index + 1, total)
+        };
+
+        let mut step_delta: Option<isize> = None;
+        let mut close_now = false;
+        let mut changed = false;
+        let t = ui.theme();
+        let bar_bg = t
+            .background
+            .mix(t.muted, if t.is_dark() { 0.60 } else { 0.50 });
+
+        ui.row()
+            .w_fill()
+            .px(16)
+            .py(6)
+            .gap(6)
+            .items_center()
+            .bg(bar_bg)
+            .opacity(p)
+            .offset(0.0, dy)
+            .children(|ui| {
+                let resp = ui
+                    .text_input(&mut self.body_find_query)
+                    .placeholder("在正文内查找…")
+                    .aria_label("在正文内查找")
+                    .icon(IconName::Search)
+                    .clearable()
+                    .w(240)
+                    .response();
+                if self.body_find_focus_requested {
+                    self.body_find_focus_requested = false;
+                    ui.focus(&resp);
+                }
+                if resp.changed() {
+                    changed = true;
+                }
+                if resp.submitted() {
+                    step_delta = Some(if ui.input().shift { -1 } else { 1 });
+                }
+                if resp.focused() && ui.key_pressed(Key::Escape) {
+                    close_now = true;
+                }
+                if !count_text.is_empty() {
+                    ui.text(&count_text)
+                        .text_size(12)
+                        .tabular_nums(true)
+                        .text_color(if total == 0 {
+                            t.warning
+                        } else {
+                            t.muted_foreground
+                        });
+                }
+                ui.spacer();
+                if !use_fallback {
+                    if motion::animated_action(ui, "body-find-prev", false, reduced, |ui| {
+                        ui.button("上一处")
+                            .icon(IconName::ChevronUp)
+                            .small()
+                            .ghost()
+                            .icon_only()
+                            .disabled(total == 0)
+                            .tooltip("上一处匹配 (Shift+Enter)")
+                            .response()
+                    })
+                    .clicked()
+                    {
+                        step_delta = Some(-1);
+                    }
+                    if motion::animated_action(ui, "body-find-next", false, reduced, |ui| {
+                        ui.button("下一处")
+                            .icon(IconName::ChevronDown)
+                            .small()
+                            .ghost()
+                            .icon_only()
+                            .disabled(total == 0)
+                            .tooltip("下一处匹配 (Enter)")
+                            .response()
+                    })
+                    .clicked()
+                    {
+                        step_delta = Some(1);
+                    }
+                }
+                if motion::animated_action(ui, "body-find-close", false, reduced, |ui| {
+                    ui.button("关闭正文查找")
+                        .icon(IconName::Close)
+                        .small()
+                        .ghost()
+                        .icon_only()
+                        .tooltip("关闭 (Esc)")
+                        .response()
+                })
+                .clicked()
+                {
+                    close_now = true;
+                }
+            });
+        ui.separator();
+
+        if close_now {
+            self.close_body_find();
+        } else if changed {
+            self.refresh_body_find_matches();
+        } else if let Some(d) = step_delta {
+            if self.body_find_applied_query != self.body_find_query {
+                self.refresh_body_find_matches();
+            } else {
+                self.step_body_find(d);
+            }
         }
     }
 
@@ -1027,6 +1345,11 @@ impl MailApp {
         body.poll_remote();
         body.layout(width, scale, self.body_zoom);
 
+        if self.body_find_open && self.body_find_applied_query != self.body_find_query {
+            self.refresh_body_find_matches();
+        }
+
+        let body = self.body.as_mut().expect("刚建好");
         let use_fallback = self.prefer_plain_text || body.is_blitz_failed();
         if !use_fallback {
             // 上一帧的位置算出可见范围；第一帧还没有位置，先渲染一屏。
@@ -1331,10 +1654,13 @@ impl MailApp {
                         });
                     }
                     let doc = self.body.as_ref().expect("刚建好").fallback_doc();
+                    let find_needle = self
+                        .body_find_open
+                        .then_some(self.body_find_query.as_str());
                     let zoomed =
                         theme.with_font_size((theme.font_size * current_zoom).clamp(9.0, 36.0));
                     let (link, fallback_resp) = ui.column().w_fill().children_with_response(|ui| {
-                        ui.with_theme(zoomed, |ui| render_fallback_body(ui, doc))
+                        ui.with_theme(zoomed, |ui| render_fallback_body(ui, doc, find_needle))
                     });
                     fallback_link = link;
                     if let Some(pinch) = ui.pinch_on(&fallback_resp) {
@@ -1427,10 +1753,57 @@ impl MailApp {
                 ui.set_cursor(CursorIcon::Pointer);
                 self.hovered_link = inspect_link(&hit.href, Some(&hit.text)).ok();
             } else {
+                if area.hovered() {
+                    ui.set_cursor(CursorIcon::Text);
+                }
                 self.hovered_link = None;
             }
-            if area.clicked()
-                && let Some((x, y)) = ui.input().pointer
+
+            // HTML 正文鼠标拖拽划词选区：位移超过 4px 进入选区，避免干扰正常点击链接。
+            let pointer = ui.input().pointer;
+            if ui.input().pressed
+                && area.hovered()
+                && let Some((px, py)) = pointer
+            {
+                let local_x = px - rect.x;
+                let local_y = py - rect.y;
+                self.body_select_origin = Some((local_x, local_y));
+                self.body_selecting = false;
+                if let Some(body) = &mut self.body {
+                    body.start_selection(local_x, local_y);
+                }
+            } else if let Some((ox, oy)) = self.body_select_origin
+                && ui.input().down
+                && let Some((px, py)) = pointer
+            {
+                let local_x = px - rect.x;
+                let local_y = py - rect.y;
+                if (local_x - ox).hypot(local_y - oy) >= 4.0 {
+                    self.body_selecting = true;
+                }
+                if self.body_selecting
+                    && let Some(body) = &mut self.body
+                {
+                    body.extend_selection(local_x, local_y);
+                }
+            }
+            let was_selecting = self.body_selecting;
+            if ui.input().released {
+                if !was_selecting
+                    && hovered.is_none()
+                    && self.body_select_origin.is_some()
+                    && !self.body_find_open
+                    && let Some(body) = &mut self.body
+                {
+                    body.clear_selection();
+                }
+                self.body_select_origin = None;
+                self.body_selecting = false;
+            }
+
+            if !was_selecting
+                && area.clicked()
+                && let Some((x, y)) = pointer
                 && let Some(body) = &self.body
             {
                 return body.link_hit_at(x - rect.x, y - rect.y);

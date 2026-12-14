@@ -15,8 +15,10 @@ use cpui::{Color, Frame, IconName, Rect, Ui, Waker};
 use mail_core::content::{Block, BlockKind, Document, Span};
 use mail_core::model::{MessageBody, MessageId};
 use mail_core::remote_fetch::RemoteImageLoader;
+use mail_core::search::match_ranges;
 use mail_html::{
-    Appearance, BodyScheme, HtmlView, LinkHit, Pixels, RemoteFetcher, Resources, plain_text_to_html,
+    Appearance, BodyScheme, FindMatch, HtmlView, LinkHit, Pixels, RemoteFetcher, Resources,
+    plain_text_to_html,
 };
 
 /// `custom_area` 的标签。
@@ -366,12 +368,95 @@ impl BodyView {
             .map(HtmlView::plain_text)
             .unwrap_or_default()
     }
+
+    /// 在正文展示坐标 `(x, y)` 处开始文本划词选区。
+    pub fn start_selection(&mut self, x: f32, y: f32) -> bool {
+        let Some(view) = &mut self.view else {
+            return false;
+        };
+        let ok = std::panic::catch_unwind(AssertUnwindSafe(|| view.start_selection(x, y)))
+            .unwrap_or(false);
+        if ok {
+            self.tiles.clear();
+            self.revision = next_revision();
+        }
+        ok
+    }
+
+    /// 将当前文本划词选区延伸至展示坐标 `(x, y)`。
+    pub fn extend_selection(&mut self, x: f32, y: f32) -> bool {
+        let Some(view) = &mut self.view else {
+            return false;
+        };
+        let ok = std::panic::catch_unwind(AssertUnwindSafe(|| view.extend_selection(x, y)))
+            .unwrap_or(false);
+        if ok {
+            self.tiles.clear();
+            self.revision = next_revision();
+        }
+        ok
+    }
+
+    /// 清除正文文本选区并刷新画面。
+    pub fn clear_selection(&mut self) -> bool {
+        let Some(view) = &mut self.view else {
+            return false;
+        };
+        let had =
+            std::panic::catch_unwind(AssertUnwindSafe(|| view.clear_selection())).unwrap_or(false);
+        if had {
+            self.tiles.clear();
+            self.revision = next_revision();
+        }
+        had
+    }
+
+    /// 当前是否存在非空正文文本选区。
+    pub fn has_selection(&self) -> bool {
+        self.view.as_ref().is_some_and(HtmlView::has_selection)
+    }
+
+    /// 提取当前划词选中的文本内容。
+    pub fn selected_text(&self) -> Option<String> {
+        self.view.as_ref().and_then(HtmlView::selected_text)
+    }
+
+    /// 在 HTML 正文中查找匹配位置（按文档顺序返回）。
+    pub fn find_matches(&self, query: &str) -> Vec<FindMatch> {
+        self.view
+            .as_ref()
+            .map(|v| v.find_matches(query))
+            .unwrap_or_default()
+    }
+
+    /// 高亮指定查找命中项并刷新像素块。
+    pub fn highlight_match(&mut self, matched: &FindMatch) -> bool {
+        let Some(view) = &mut self.view else {
+            return false;
+        };
+        let ok = std::panic::catch_unwind(AssertUnwindSafe(|| view.highlight_match(matched)))
+            .unwrap_or(false);
+        if ok {
+            self.tiles.clear();
+            self.revision = next_revision();
+        }
+        ok
+    }
 }
 
 /// 用 CPUI 原生 `rich_text` 渲染结构化后备正文（纯文本模式或 Blitz 异常回落）。
 ///
-/// 返回本帧被点击的链接（含显示文字与目标 href）。
-pub fn render_fallback_body(ui: &mut Ui<'_>, doc: &Document) -> Option<LinkHit> {
+/// 返回本帧被点击的链接（含显示文字与目标 href）；`find_needle` 非空时高亮所有匹配片段。
+pub fn render_fallback_body(
+    ui: &mut Ui<'_>,
+    doc: &Document,
+    find_needle: Option<&str>,
+) -> Option<LinkHit> {
+    let terms: Vec<String> = find_needle
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| vec![s.to_lowercase()])
+        .unwrap_or_default();
     let mut clicked_link: Option<LinkHit> = None;
     ui.column().w_fill().px(24).py(12).gap(10).children(|ui| {
         if doc.blocks.is_empty() {
@@ -380,7 +465,7 @@ pub fn render_fallback_body(ui: &mut Ui<'_>, doc: &Document) -> Option<LinkHit> 
         }
         for (idx, block) in doc.blocks.iter().enumerate() {
             ui.key(idx, |ui| {
-                if let Some(hit) = render_block(ui, block) {
+                if let Some(hit) = render_block(ui, block, &terms) {
                     clicked_link.get_or_insert(hit);
                 }
             });
@@ -389,9 +474,9 @@ pub fn render_fallback_body(ui: &mut Ui<'_>, doc: &Document) -> Option<LinkHit> 
     clicked_link
 }
 
-fn render_block(ui: &mut Ui<'_>, block: &Block) -> Option<LinkHit> {
+fn render_block(ui: &mut Ui<'_>, block: &Block, terms: &[String]) -> Option<LinkHit> {
     if block.quote == 0 {
-        return render_block_kind(ui, &block.kind);
+        return render_block_kind(ui, &block.kind, terms);
     }
     let theme = ui.theme();
     let mut clicked = None;
@@ -412,16 +497,16 @@ fn render_block(ui: &mut Ui<'_>, block: &Block) -> Option<LinkHit> {
                 .w_fill()
                 .text_color(theme.muted_foreground)
                 .children(|ui| {
-                    clicked = render_block_kind(ui, &block.kind);
+                    clicked = render_block_kind(ui, &block.kind, terms);
                 });
         });
     clicked
 }
 
-fn render_block_kind(ui: &mut Ui<'_>, kind: &BlockKind) -> Option<LinkHit> {
+fn render_block_kind(ui: &mut Ui<'_>, kind: &BlockKind, terms: &[String]) -> Option<LinkHit> {
     let theme = ui.theme();
     match kind {
-        BlockKind::Paragraph(spans) => render_spans(ui, spans, false),
+        BlockKind::Paragraph(spans) => render_spans(ui, spans, false, terms),
         BlockKind::Heading { level, spans } => {
             let mut clicked = None;
             let font_size = match level {
@@ -434,7 +519,7 @@ fn render_block_kind(ui: &mut Ui<'_>, kind: &BlockKind) -> Option<LinkHit> {
                 .pt(4)
                 .text_size(font_size)
                 .children(|ui| {
-                    clicked = render_spans(ui, spans, true);
+                    clicked = render_spans(ui, spans, true, terms);
                 });
             clicked
         }
@@ -452,7 +537,7 @@ fn render_block_kind(ui: &mut Ui<'_>, kind: &BlockKind) -> Option<LinkHit> {
                 .children(|ui| {
                     ui.text(marker).muted();
                     ui.column().w_fill().children(|ui| {
-                        clicked = render_spans(ui, spans, false);
+                        clicked = render_spans(ui, spans, false, terms);
                     });
                 });
             clicked
@@ -521,7 +606,7 @@ fn render_block_kind(ui: &mut Ui<'_>, kind: &BlockKind) -> Option<LinkHit> {
                                         ui.key(c_idx, |ui| {
                                             ui.column().w_fill().children(|ui| {
                                                 if let Some(href) =
-                                                    render_spans(ui, cell, r_idx == 0)
+                                                    render_spans(ui, cell, r_idx == 0, terms)
                                                 {
                                                     clicked.get_or_insert(href);
                                                 }
@@ -537,36 +622,120 @@ fn render_block_kind(ui: &mut Ui<'_>, kind: &BlockKind) -> Option<LinkHit> {
     }
 }
 
-fn render_spans(ui: &mut Ui<'_>, spans: &[Span], force_bold: bool) -> Option<LinkHit> {
+fn render_spans(
+    ui: &mut Ui<'_>,
+    spans: &[Span],
+    force_bold: bool,
+    terms: &[String],
+) -> Option<LinkHit> {
     if spans.is_empty() {
         return None;
     }
+    let theme = ui.theme();
+    let mark = theme
+        .warning
+        .alpha(if theme.is_dark() { 0.42 } else { 0.30 });
     ui.rich_text::<LinkHit>(|t| {
         for span in spans {
-            let mut run = if let Some(href) = &span.link {
-                t.link(
-                    &span.text,
-                    LinkHit {
-                        href: href.clone(),
-                        text: span.text.clone(),
-                    },
-                )
-            } else if span.code {
-                t.code(&span.text)
+            let ranges = if terms.is_empty() {
+                Vec::new()
             } else {
-                t.text(&span.text)
+                match_ranges(&span.text, terms)
             };
-            if force_bold || span.bold {
-                run = run.font_bold();
-            }
-            if span.italic {
-                run = run.italic();
-            }
-            if span.underline {
-                run = run.underline();
-            }
-            if span.strike {
-                run = run.line_through();
+            if ranges.is_empty() {
+                let mut run = if let Some(href) = &span.link {
+                    t.link(
+                        &span.text,
+                        LinkHit {
+                            href: href.clone(),
+                            text: span.text.clone(),
+                        },
+                    )
+                } else if span.code {
+                    t.code(&span.text)
+                } else {
+                    t.text(&span.text)
+                };
+                if force_bold || span.bold {
+                    run = run.font_bold();
+                }
+                if span.italic {
+                    run = run.italic();
+                }
+                if span.underline {
+                    run = run.underline();
+                }
+                if span.strike {
+                    run = run.line_through();
+                }
+            } else {
+                let mut at = 0usize;
+                for range in ranges {
+                    let parts = [(at..range.start, false), (range.start..range.end, true)];
+                    for (sub, highlighted) in parts {
+                        if sub.is_empty() {
+                            continue;
+                        }
+                        let seg = &span.text[sub];
+                        let mut run = if let Some(href) = &span.link {
+                            t.link(
+                                seg,
+                                LinkHit {
+                                    href: href.clone(),
+                                    text: span.text.clone(),
+                                },
+                            )
+                        } else if span.code {
+                            t.code(seg)
+                        } else {
+                            t.text(seg)
+                        };
+                        if highlighted {
+                            run = run.bg(mark);
+                        }
+                        if force_bold || span.bold {
+                            run = run.font_bold();
+                        }
+                        if span.italic {
+                            run = run.italic();
+                        }
+                        if span.underline {
+                            run = run.underline();
+                        }
+                        if span.strike {
+                            run = run.line_through();
+                        }
+                    }
+                    at = range.end;
+                }
+                if at < span.text.len() {
+                    let seg = &span.text[at..];
+                    let mut run = if let Some(href) = &span.link {
+                        t.link(
+                            seg,
+                            LinkHit {
+                                href: href.clone(),
+                                text: span.text.clone(),
+                            },
+                        )
+                    } else if span.code {
+                        t.code(seg)
+                    } else {
+                        t.text(seg)
+                    };
+                    if force_bold || span.bold {
+                        run = run.font_bold();
+                    }
+                    if span.italic {
+                        run = run.italic();
+                    }
+                    if span.underline {
+                        run = run.underline();
+                    }
+                    if span.strike {
+                        run = run.line_through();
+                    }
+                }
             }
         }
     })

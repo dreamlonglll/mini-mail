@@ -61,6 +61,13 @@ impl MailApp {
     pub(super) fn clear_opened_body(&mut self) {
         self.body = None;
         self.body_rect = None;
+        self.body_selecting = false;
+        self.body_select_origin = None;
+        self.body_find_applied_query.clear();
+        self.body_find_matches.clear();
+        self.body_find_plain_count = 0;
+        self.body_find_index = 0;
+        self.body_find_scroll_target = None;
         self.opened_cache = None;
         self.cached_thread = None;
         self.expanded_thread_ids.clear();

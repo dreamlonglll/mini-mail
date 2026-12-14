@@ -22,26 +22,13 @@ impl MailApp {
                 ui.open_dialog(DISCARD_DRAFT_DIALOG);
             }
             RowAction::Reply => {
-                let full_text = self.plain_text_for(&message);
-                let (self_email, sig) = self.account_email_and_signature(message.account_id);
-                self.open_compose(
-                    ui,
-                    reply_draft(&message, &full_text, &self_email, &sig, false),
-                );
+                self.open_reply(ui, &message, false);
             }
             RowAction::ReplyAll => {
-                let full_text = self.plain_text_for(&message);
-                let (self_email, sig) = self.account_email_and_signature(message.account_id);
-                self.open_compose(
-                    ui,
-                    reply_draft(&message, &full_text, &self_email, &sig, true),
-                );
+                self.open_reply(ui, &message, true);
             }
             RowAction::Forward => {
-                let full_text = self.plain_text_for(&message);
-                let (_, sig) = self.account_email_and_signature(message.account_id);
-                let attachments = self.forwardable_attachments(message.id);
-                self.open_compose(ui, forward_draft(&message, &full_text, &sig, attachments));
+                self.open_forward(ui, &message);
             }
             RowAction::ToggleSeen => self.toggle_seen_for(ui, id),
             RowAction::ToggleFlag => self.toggle_flag_for(ui, id),

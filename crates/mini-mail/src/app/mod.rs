@@ -45,7 +45,7 @@ use mail_core::update::{
     ReleaseInfo, compare_versions, resolve_include_prerelease, should_announce,
 };
 use mail_core::vault::{Credential, Vault};
-use mail_html::{Appearance as BodyAppearance, BodyScheme, LinkHit};
+use mail_html::{Appearance as BodyAppearance, BodyScheme, FindMatch, LinkHit};
 
 use crate::body::{BODY_TAG, BodyView, render_fallback_body};
 use crate::compose::{ComposeAction, ComposeCommand, ComposeFocus, ComposeState, SendOutcome};
@@ -150,6 +150,7 @@ cpui::actions! {
         Fetch = "fetch",
         Delete = "delete",
         Find = "find",
+        FindInBody = "find-in-body",
         Settings = "settings",
         PageDown = "page-down",
         PageUp = "page-up",
@@ -182,6 +183,7 @@ pub fn keymap() -> Keymap {
         .bind("f5", Command::Fetch)
         .bind("delete", Command::Delete)
         .bind("mod-f", Command::Find)
+        .bind("mod-shift-h", Command::FindInBody)
         .bind("mod-,", Command::Settings)
         .bind("pagedown", Command::PageDown)
         .bind("pageup", Command::PageUp)
@@ -225,6 +227,7 @@ enum ReaderAction {
     TogglePlainText,
     /// 深色主题下在“深色呈现”与“邮件原样”之间切换。
     ToggleOriginalColors,
+    ToggleFindInBody,
     CopyBody,
     ZoomIn,
     ZoomOut,
@@ -632,6 +635,18 @@ pub struct MailApp {
     /// 上一帧阅读区滚动视口与正文区域在窗口里的位置，用来算该渲染哪几块。
     reader_viewport: Option<Rect>,
     body_rect: Option<Rect>,
+    /// HTML 正文鼠标划词选区拖拽状态。
+    body_selecting: bool,
+    body_select_origin: Option<(f32, f32)>,
+    /// 阅读区正文内查找状态（支持 HTML 与纯文本后备视图）。
+    body_find_open: bool,
+    body_find_query: String,
+    body_find_applied_query: String,
+    body_find_focus_requested: bool,
+    body_find_matches: Vec<FindMatch>,
+    body_find_plain_count: usize,
+    body_find_index: usize,
+    body_find_scroll_target: Option<f32>,
     /// 阅读区底色：绘制正文时用它修圆白底“信纸”的四角（深色主题下才看得出来）。
     reader_background: Color,
 
@@ -808,6 +823,16 @@ impl MailApp {
             hovered_link: None,
             reader_viewport: None,
             body_rect: None,
+            body_selecting: false,
+            body_select_origin: None,
+            body_find_open: false,
+            body_find_query: String::new(),
+            body_find_applied_query: String::new(),
+            body_find_focus_requested: false,
+            body_find_matches: Vec::new(),
+            body_find_plain_count: 0,
+            body_find_index: 0,
+            body_find_scroll_target: None,
             reader_background: Color::hex(0xffffff),
             wizard: AccountWizard::default(),
             reauth_dialog: ReauthDialog::default(),
@@ -897,6 +922,7 @@ impl MailApp {
         ui.set_action_enabled(Command::ToggleFlag, has_selection);
         ui.set_action_enabled(Command::ToggleSeen, has_selection);
         ui.set_action_enabled(Command::TogglePlainText, has_selection);
+        ui.set_action_enabled(Command::FindInBody, has_selection);
         ui.set_action_enabled(Command::Undo, self.pending_undo.is_some());
         ui.set_action_enabled(
             Command::ZoomIn,
@@ -961,33 +987,28 @@ impl MailApp {
         if ui.action(Command::ZoomReset) && has_selection {
             self.body_zoom = 1.0;
         }
+        if ui.action(Command::FindInBody) && has_selection {
+            self.body_find_open = true;
+            self.body_find_focus_requested = true;
+            self.body_find_applied_query.clear();
+        }
         if ui.action(Command::Reply)
             && can_reply_or_forward
             && let Some(message) = selected_msg.as_ref()
         {
-            let full = self.current_plain_text(message);
-            let (self_email, sig) = self.account_email_and_signature(message.account_id);
-            let draft = reply_draft(message, &full, &self_email, &sig, false);
-            self.open_compose(ui, draft);
+            self.open_reply(ui, message, false);
         }
         if ui.action(Command::ReplyAll)
             && can_reply_or_forward
             && let Some(message) = selected_msg.as_ref()
         {
-            let full = self.current_plain_text(message);
-            let (self_email, sig) = self.account_email_and_signature(message.account_id);
-            let draft = reply_draft(message, &full, &self_email, &sig, true);
-            self.open_compose(ui, draft);
+            self.open_reply(ui, message, true);
         }
         if ui.action(Command::Forward)
             && can_reply_or_forward
             && let Some(message) = selected_msg.as_ref()
         {
-            let full = self.current_plain_text(message);
-            let (_, sig) = self.account_email_and_signature(message.account_id);
-            let attachments = self.forwardable_attachments(message.id);
-            let draft = forward_draft(message, &full, &sig, attachments);
-            self.open_compose(ui, draft);
+            self.open_forward(ui, message);
         }
         if ui.action(Command::Archive)
             && let Some(message) = selected_msg.as_ref()
