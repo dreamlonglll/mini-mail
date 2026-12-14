@@ -21,8 +21,9 @@ use mail_html::{
     plain_text_to_html,
 };
 
-/// `custom_area` 的标签。
+/// `custom_area` 的标签（阅读区正文与写信实时预览区区分）。
 pub const BODY_TAG: u32 = 1;
+pub const COMPOSE_PREVIEW_TAG: u32 = 3;
 
 /// 每块的高度（逻辑像素）。取 512：常见缩放比（1、1.25、1.5、1.75、2）下都是整数物理像素，块与块之间没有缝。
 const TILE: f32 = 512.0;

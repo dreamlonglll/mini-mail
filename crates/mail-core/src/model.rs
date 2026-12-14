@@ -353,6 +353,16 @@ pub struct MessageBody {
     pub attachments: Vec<Attachment>,
 }
 
+/// 写信正文格式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum ComposeFormat {
+    /// 纯文本写信。
+    Plain,
+    /// Markdown 富文本写信（发信时编译为带内联样式的 `multipart/alternative` HTML + 纯文本）。
+    #[default]
+    Markdown,
+}
+
 /// 持久化到本地草稿箱的草稿。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SavedDraft {
@@ -366,6 +376,8 @@ pub struct SavedDraft {
     pub body: String,
     /// 可选的 HTML 引用正文（回复/转发保留原邮件格式时保存）。
     pub body_html: Option<String>,
+    /// 写信格式（纯文本或 Markdown），重开草稿时无损还原编辑态。
+    pub compose_format: ComposeFormat,
     pub in_reply_to: Option<String>,
     pub references: Option<String>,
     /// 若是回复邮件，记录原邮件 id（发送成功后标为 `\Answered`）。
@@ -411,6 +423,9 @@ pub struct AppSettings {
     pub mark_read_on_copy_otp: bool,
     /// 阅读区是否默认以纯文本安全视图打开邮件。
     pub default_plain_text: bool,
+    /// 新建邮件默认使用的写信正文格式（Markdown / 纯文本）。
+    #[serde(default)]
+    pub default_compose_format: ComposeFormat,
     /// 邮件列表是否使用紧凑行高（隐藏预览行）。
     #[serde(default)]
     pub compact_list: bool,
@@ -443,6 +458,7 @@ impl Default for AppSettings {
             custom_notifications: true,
             mark_read_on_copy_otp: false,
             default_plain_text: false,
+            default_compose_format: ComposeFormat::Markdown,
             compact_list: false,
             thread_view: false,
             include_prerelease_updates: None,

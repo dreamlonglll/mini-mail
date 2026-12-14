@@ -48,7 +48,7 @@ use mail_core::update::{
 use mail_core::vault::{Credential, Vault};
 use mail_html::{Appearance as BodyAppearance, BodyScheme, FindMatch, LinkHit};
 
-use crate::body::{BODY_TAG, BodyView, render_fallback_body};
+use crate::body::{BODY_TAG, BodyView, COMPOSE_PREVIEW_TAG, render_fallback_body};
 use crate::compose::{
     ComposeAction, ComposeCommand, ComposeFocus, ComposeState, SendOutcome, spawn_smtp_send,
 };
@@ -1705,6 +1705,8 @@ impl App for MailApp {
             frame.round_corners(rect, BODY_RADIUS, self.reader_background);
         } else if tag == FILTER_PILL_TAG {
             paint_filter_pill(frame, rect, &self.filter_pill_paint);
+        } else if tag == COMPOSE_PREVIEW_TAG {
+            self.compose.paint_preview(frame, rect);
         }
     }
 }

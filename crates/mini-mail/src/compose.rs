@@ -2,24 +2,40 @@
 //! 本地草稿箱保存与恢复，以及异步 SMTP 发信。
 
 use std::collections::HashSet;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-use cpui::{FileDialog, FileDialogOutcome, IconName, Key, Place, Rect, Shortcut, Ui, Waker};
-use mail_core::model::{Account, AccountId, Address, AttachmentData, MessageId, SavedDraft};
+use cpui::{
+    Color, FileDialog, FileDialogOutcome, Frame, IconName, Key, Place, Rect, Scrollbar, Shortcut,
+    Sizing, Ui, Waker,
+};
+use mail_core::markdown::{
+    build_composed_html, extract_referenced_cids, markdown_to_email_html, markdown_to_plain_text,
+};
+use mail_core::model::{
+    Account, AccountId, Address, AttachmentData, ComposeFormat, MessageBody, MessageId, SavedDraft,
+};
 use mail_core::oauth::{OAuthConfig, is_token_expiring, refresh_access_token_blocking};
 use mail_core::smtp::{
     OutgoingAttachment, OutgoingMessage, SmtpAuth, build_reply_html, guess_mime_type,
     parse_recipient_input, sanitize_quoted_html, send_mail_blocking_with_auth,
 };
 use mail_core::vault::{Credential, Vault};
+use mail_html::Appearance as BodyAppearance;
 
+use crate::body::{BodyView, COMPOSE_PREVIEW_TAG, render_fallback_body};
 use crate::{format, motion};
 
 const ADD_ATTACHMENTS_DIALOG: &str = "compose-add-attachments";
+const INSERT_INLINE_IMAGE_DIALOG: &str = "compose-insert-inline-image";
 const COMPOSE_CLOSE_DIALOG: &str = "compose-close-confirm";
 const EMPTY_SUBJECT_DIALOG: &str = "compose-empty-subject";
+/// Markdown 分栏/预览防抖重排延迟（避免高频打字时每帧重排 Blitz）。
+const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(120);
 /// 单附件体积上限（25 MiB，匹配主流邮箱服务商 SMTP 限制）。
 const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
@@ -256,16 +272,41 @@ pub enum ComposeAction {
     },
 }
 
+/// Markdown 写信视图模式：仅编辑、左右分栏实时预览、或仅看 Blitz 预览。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ComposeViewMode {
+    #[default]
+    Edit,
+    Split,
+    Preview,
+}
+
+/// Markdown 格式化工具栏动作。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MarkdownEditAction {
+    Bold,
+    Italic,
+    Strike,
+    Heading,
+    Code,
+    Quote,
+    BulletList,
+    OrderedList,
+    Link,
+    Table,
+}
+
 /// 用来比对写信内容是否产生未保存改动的轻量快照（附件仅比对文件名与字节数）。
 #[derive(Clone, Default, PartialEq, Eq)]
 struct ComposeSnapshot {
     account_id: Option<AccountId>,
+    format: ComposeFormat,
     to: String,
     cc: String,
     bcc: String,
     subject: String,
     body: String,
-    attachments: Vec<(String, usize)>,
+    attachments: Vec<(String, usize, Option<String>)>,
 }
 
 /// 异步发信完成后的结果，回传给主状态写入“已发送”、触发 IMAP APPEND 与清理草稿。
@@ -279,10 +320,17 @@ pub struct SendOutcome {
 }
 
 /// 写信窗口状态。
-#[derive(Default)]
 pub struct ComposeState {
     pub draft_id: Option<MessageId>,
     pub account_id: Option<AccountId>,
+    /// 写信正文格式（Markdown / 纯文本）。
+    pub format: ComposeFormat,
+    /// Markdown 模式下的编辑/分栏/预览切换状态。
+    pub view_mode: ComposeViewMode,
+    /// 分栏模式下左侧编辑区宽度（逻辑像素）。
+    split_width: f32,
+    /// 下一个粘贴/插入内嵌图片使用的序号（生成 `cid:img-N@mini-mail`）。
+    next_inline_image_id: u32,
     pub to: RecipientField,
     pub cc: RecipientField,
     pub bcc: RecipientField,
@@ -306,6 +354,16 @@ pub struct ComposeState {
     pub initial_focus: ComposeFocus,
     focus_applied: bool,
     pending_focus_subject: bool,
+    /// 上一帧正文编辑框是否持有焦点（用于快捷键与粘贴图片判定）。
+    body_focused_last_frame: bool,
+    /// 上一帧正文编辑框选区范围（供工具栏按钮包裹选中文本）。
+    last_body_selection: Option<Range<usize>>,
+    /// Blitz 实时预览视图缓存与防抖计时。
+    preview_body: Option<BodyView>,
+    preview_hash: u64,
+    preview_dirty_at: Option<Instant>,
+    preview_viewport: Option<Rect>,
+    preview_background: Color,
     /// 上一帧拥有焦点的收件人字段（用于 Backspace 删胶囊与自动补全按键拦截）。
     focused_recipient: Option<RecipientKind>,
     /// 上一帧存在可见补全候选的字段。
@@ -331,54 +389,40 @@ pub struct ComposeState {
     last_send_rect: Rect,
 }
 
-impl ComposeState {
-    /// 从已保存的本地草稿恢复写信状态。
-    pub fn from_saved_draft(draft: SavedDraft) -> ComposeState {
-        let to = RecipientField::from_raw(&draft.to);
-        let cc = RecipientField::from_raw(&draft.cc);
-        let bcc = RecipientField::from_raw(&draft.bcc);
-        let show_cc_bcc = !cc.is_empty() || !bcc.is_empty();
-        let initial_focus = if to.is_empty() {
-            ComposeFocus::To
-        } else {
-            ComposeFocus::Body
-        };
-        let attachments = draft
-            .attachments
-            .into_iter()
-            .map(|a| OutgoingAttachment {
-                filename: a.filename,
-                mime_type: a.mime_type,
-                data: a.data,
-            })
-            .collect();
-        let quoted_html = draft
-            .body_html
-            .as_deref()
-            .map(sanitize_quoted_html)
-            .filter(|s| !s.trim().is_empty());
-        let preserve_html_quote = quoted_html.is_some();
-        let mut state = ComposeState {
-            draft_id: draft.message_id,
-            account_id: Some(draft.account_id),
-            to,
-            cc,
-            bcc,
-            show_cc_bcc,
-            subject: draft.subject,
-            body: draft.body,
-            quoted_html,
+impl Default for ComposeState {
+    fn default() -> Self {
+        Self {
+            draft_id: None,
+            account_id: None,
+            format: ComposeFormat::Markdown,
+            view_mode: ComposeViewMode::Edit,
+            split_width: 360.0,
+            next_inline_image_id: 1,
+            to: RecipientField::default(),
+            cc: RecipientField::default(),
+            bcc: RecipientField::default(),
+            show_cc_bcc: false,
+            subject: String::new(),
+            body: String::new(),
+            quoted_html: None,
             quote_header: String::new(),
             quoted_plain: String::new(),
-            preserve_html_quote,
+            preserve_html_quote: false,
             show_html_quote_preview: false,
-            in_reply_to: draft.in_reply_to,
-            references: draft.references,
-            reply_to_message: draft.reply_to_message,
-            attachments,
-            initial_focus,
+            in_reply_to: None,
+            references: None,
+            reply_to_message: None,
+            attachments: Vec::new(),
+            initial_focus: ComposeFocus::To,
             focus_applied: false,
             pending_focus_subject: false,
+            body_focused_last_frame: false,
+            last_body_selection: None,
+            preview_body: None,
+            preview_hash: 0,
+            preview_dirty_at: None,
+            preview_viewport: None,
+            preview_background: Color::hex(0xffffff),
             focused_recipient: None,
             active_autocomplete: None,
             autocomplete_index: 0,
@@ -397,6 +441,62 @@ impl ComposeState {
             last_body_rect: Rect::default(),
             #[cfg(test)]
             last_send_rect: Rect::default(),
+        }
+    }
+}
+
+impl ComposeState {
+    /// 从已保存的本地草稿恢复写信状态。
+    pub fn from_saved_draft(draft: SavedDraft) -> ComposeState {
+        let to = RecipientField::from_raw(&draft.to);
+        let cc = RecipientField::from_raw(&draft.cc);
+        let bcc = RecipientField::from_raw(&draft.bcc);
+        let show_cc_bcc = !cc.is_empty() || !bcc.is_empty();
+        let initial_focus = if to.is_empty() {
+            ComposeFocus::To
+        } else {
+            ComposeFocus::Body
+        };
+        let attachments: Vec<OutgoingAttachment> = draft
+            .attachments
+            .into_iter()
+            .map(|a| OutgoingAttachment {
+                filename: a.filename,
+                mime_type: a.mime_type,
+                data: a.data,
+                content_id: a.content_id,
+            })
+            .collect();
+        let next_inline_image_id = (attachments
+            .iter()
+            .filter(|a| a.content_id.is_some())
+            .count() as u32)
+            .saturating_add(1);
+        let quoted_html = draft
+            .body_html
+            .as_deref()
+            .map(sanitize_quoted_html)
+            .filter(|s| !s.trim().is_empty());
+        let preserve_html_quote = quoted_html.is_some();
+        let mut state = ComposeState {
+            draft_id: draft.message_id,
+            account_id: Some(draft.account_id),
+            format: draft.compose_format,
+            next_inline_image_id,
+            to,
+            cc,
+            bcc,
+            show_cc_bcc,
+            subject: draft.subject,
+            body: draft.body,
+            quoted_html,
+            preserve_html_quote,
+            in_reply_to: draft.in_reply_to,
+            references: draft.references,
+            reply_to_message: draft.reply_to_message,
+            attachments,
+            initial_focus,
+            ..ComposeState::default()
         };
         state.mark_clean();
         state
@@ -421,6 +521,7 @@ impl ComposeState {
     fn capture_snapshot(&self) -> ComposeSnapshot {
         ComposeSnapshot {
             account_id: self.account_id,
+            format: self.format,
             to: self.to.to_raw(),
             cc: self.cc.to_raw(),
             bcc: self.bcc.to_raw(),
@@ -429,7 +530,7 @@ impl ComposeState {
             attachments: self
                 .attachments
                 .iter()
-                .map(|a| (a.filename.clone(), a.data.len()))
+                .map(|a| (a.filename.clone(), a.data.len(), a.content_id.clone()))
                 .collect(),
         }
     }
@@ -497,8 +598,8 @@ impl ComposeState {
                 index: i,
                 filename: a.filename.clone(),
                 mime_type: a.mime_type.clone(),
-                content_id: None,
-                inline: false,
+                content_id: a.content_id.clone(),
+                inline: a.content_id.is_some(),
                 data: a.data.clone(),
             })
             .collect();
@@ -516,6 +617,7 @@ impl ComposeState {
             subject: self.subject.clone(),
             body: self.body.clone(),
             body_html,
+            compose_format: self.format,
             in_reply_to: self.in_reply_to.clone(),
             references: self.references.clone(),
             reply_to_message: self.reply_to_message,
@@ -541,6 +643,10 @@ impl ComposeState {
         ComposeState {
             draft_id: self.draft_id,
             account_id: self.account_id,
+            format: self.format,
+            view_mode: self.view_mode,
+            split_width: self.split_width,
+            next_inline_image_id: self.next_inline_image_id,
             to: self.to.clone(),
             cc: self.cc.clone(),
             bcc: self.bcc.clone(),
@@ -557,26 +663,18 @@ impl ComposeState {
             reply_to_message: self.reply_to_message,
             attachments: self.attachments.clone(),
             initial_focus: ComposeFocus::Body,
-            focus_applied: false,
-            pending_focus_subject: false,
-            focused_recipient: None,
-            active_autocomplete: None,
-            autocomplete_index: 0,
-            autocomplete_dismissed: None,
             saved_snapshot: self.saved_snapshot.clone(),
             initial_signature_body: self.initial_signature_body.clone(),
-            last_edit_at: None,
             auto_saved_at: self.auto_saved_at.clone(),
-            pending_close_confirm: false,
-            force_close_confirmed: false,
-            pending_empty_subject_send: None,
-            error: None,
-            error_seq: 0,
-            sending: None,
-            #[cfg(test)]
-            last_body_rect: Rect::default(),
-            #[cfg(test)]
-            last_send_rect: Rect::default(),
+            ..ComposeState::default()
+        }
+    }
+
+    /// 供 `App::paint` 绘制写信窗口的 Blitz 实时预览像素块。
+    pub fn paint_preview(&mut self, frame: &mut Frame<'_>, rect: Rect) {
+        if let Some(preview) = &mut self.preview_body {
+            preview.paint(frame, rect, self.preview_viewport);
+            frame.round_corners(rect, 6.0, self.preview_background);
         }
     }
 
@@ -734,8 +832,36 @@ impl ComposeState {
         let mut action = ComposeAction::None;
         let mut remove_att: Option<usize> = None;
         let mut add_att = false;
+        let mut insert_inline_img = false;
+        let mut pending_md_action: Option<MarkdownEditAction> = None;
+        let mut paste_clipboard_img = false;
         let mut request_close = false;
         let mut trigger_send = false;
+
+        // Markdown 快捷键（Ctrl+B / Ctrl+I / Ctrl+K）与剪贴板图片粘贴（Ctrl+V 无文本有图）。
+        if !sending
+            && !modal_open
+            && self.format == ComposeFormat::Markdown
+            && self.view_mode != ComposeViewMode::Preview
+            && self.body_focused_last_frame
+        {
+            if ui.shortcut_pressed(Shortcut::command('b')) {
+                pending_md_action = Some(MarkdownEditAction::Bold);
+            } else if ui.shortcut_pressed(Shortcut::command('i')) {
+                pending_md_action = Some(MarkdownEditAction::Italic);
+            } else if ui.shortcut_pressed(Shortcut::command('k')) {
+                pending_md_action = Some(MarkdownEditAction::Link);
+            } else if ui.shortcut_pressed(Shortcut::command('v'))
+                && ui
+                    .clipboard_text()
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(str::is_empty)
+                && ui.clipboard_image().is_some()
+            {
+                paste_clipboard_img = true;
+            }
+        }
 
         // Ctrl+Enter：多行正文框会认领 Key::Enter，必须在声明输入框前截获，避免正文多插入一个换行。
         if !sending
@@ -907,6 +1033,12 @@ impl ComposeState {
                 if !self.attachments.is_empty() {
                     let total_bytes: usize = self.attachments.iter().map(|a| a.data.len()).sum();
                     let over_warn = total_bytes > MAX_ATTACHMENT_BYTES;
+                    let inline_count = self
+                        .attachments
+                        .iter()
+                        .filter(|a| a.content_id.is_some())
+                        .count();
+                    let regular_count = self.attachments.len() - inline_count;
                     ui.column().w_fill().px(16).pt(10).gap(6).children(|ui| {
                         ui.row().w_fill().gap(6).items_center().children(|ui| {
                             ui.icon(if over_warn {
@@ -919,18 +1051,18 @@ impl ComposeState {
                             } else {
                                 t.muted_foreground
                             });
+                            let count_desc = match (regular_count, inline_count) {
+                                (r, 0) => format!("共 {r} 个附件"),
+                                (0, i) => format!("共 {i} 张内嵌图片"),
+                                (r, i) => format!("共 {r} 个附件 · {i} 张内嵌图片"),
+                            };
                             let summary = if over_warn {
                                 format!(
-                                    "共 {} 个附件 · 总计 {}（超过 25 MB，部分邮箱服务器可能拒收）",
-                                    self.attachments.len(),
+                                    "{count_desc} · 总计 {}（超过 25 MB，部分邮箱服务器可能拒收）",
                                     format::size(total_bytes)
                                 )
                             } else {
-                                format!(
-                                    "共 {} 个附件 · 总计 {}",
-                                    self.attachments.len(),
-                                    format::size(total_bytes)
-                                )
+                                format!("{count_desc} · 总计 {}", format::size(total_bytes))
                             };
                             ui.text(summary).text_sm().text_color(if over_warn {
                                 t.warning
@@ -940,6 +1072,7 @@ impl ComposeState {
                         });
                         ui.flow().w_fill().gap(6).children(|ui| {
                             for (idx, att) in self.attachments.iter().enumerate() {
+                                let is_inline = att.content_id.is_some();
                                 ui.key(idx, |ui| {
                                     ui.row()
                                         .pl(10)
@@ -951,8 +1084,16 @@ impl ComposeState {
                                         .border(1, t.border)
                                         .rounded(8)
                                         .children(|ui| {
-                                            ui.icon(IconName::Paperclip)
-                                                .text_color(t.muted_foreground);
+                                            ui.icon(if is_inline {
+                                                IconName::Image
+                                            } else {
+                                                IconName::Paperclip
+                                            })
+                                            .text_color(if is_inline {
+                                                t.accent
+                                            } else {
+                                                t.muted_foreground
+                                            });
                                             ui.text(&att.filename).text_sm();
                                             ui.text(format::size(att.data.len())).text_sm().muted();
                                             if ui
@@ -962,7 +1103,11 @@ impl ComposeState {
                                                 .ghost()
                                                 .icon_only()
                                                 .disabled(sending)
-                                                .tooltip("移除此附件")
+                                                .tooltip(if is_inline {
+                                                    "移除此内嵌图片"
+                                                } else {
+                                                    "移除此附件"
+                                                })
                                                 .clicked()
                                             {
                                                 remove_att = Some(idx);
@@ -974,24 +1119,202 @@ impl ComposeState {
                     });
                 }
 
+                // 精简格式工具栏：Markdown 格式化按钮 + 视图模式（编辑/分栏/预览）+ 格式切换（Markdown/纯文本）。
+                let prev_format = self.format;
+                let prev_view_mode = self.view_mode;
+                let toolbar_bg = t
+                    .background
+                    .mix(t.muted, if t.is_dark() { 0.35 } else { 0.45 });
+                ui.row()
+                    .w_fill()
+                    .px(12)
+                    .py(5)
+                    .gap(4)
+                    .items_center()
+                    .bg(toolbar_bg)
+                    .children(|ui| {
+                        if self.format == ComposeFormat::Markdown {
+                            let md_editable = !sending && self.view_mode != ComposeViewMode::Preview;
+                            let mut md_btn =
+                                |ui: &mut Ui<'_>,
+                                 key: &'static str,
+                                 label: &str,
+                                 tip: &str,
+                                 act: MarkdownEditAction| {
+                                    if motion::animated_action(
+                                        ui,
+                                        key,
+                                        false,
+                                        reduced_motion,
+                                        |ui| {
+                                            ui.button(label)
+                                                .small()
+                                                .ghost()
+                                                .disabled(!md_editable)
+                                                .tooltip(tip)
+                                                .response()
+                                        },
+                                    )
+                                    .clicked()
+                                    {
+                                        pending_md_action = Some(act);
+                                    }
+                                };
+                            md_btn(ui, "md-bold", "B", "加粗 (Ctrl+B)", MarkdownEditAction::Bold);
+                            md_btn(ui, "md-italic", "I", "斜体 (Ctrl+I)", MarkdownEditAction::Italic);
+                            md_btn(ui, "md-strike", "S", "删除线", MarkdownEditAction::Strike);
+                            md_btn(
+                                ui,
+                                "md-heading",
+                                "H",
+                                "标题（循环 H1 / H2 / H3）",
+                                MarkdownEditAction::Heading,
+                            );
+                            md_btn(
+                                ui,
+                                "md-code",
+                                "</>",
+                                "行内代码或代码块",
+                                MarkdownEditAction::Code,
+                            );
+                            md_btn(ui, "md-quote", "引用", "引用块", MarkdownEditAction::Quote);
+                            md_btn(
+                                ui,
+                                "md-ul",
+                                "列表",
+                                "无序列表",
+                                MarkdownEditAction::BulletList,
+                            );
+                            md_btn(
+                                ui,
+                                "md-ol",
+                                "1.",
+                                "有序列表",
+                                MarkdownEditAction::OrderedList,
+                            );
+                            md_btn(
+                                ui,
+                                "md-link",
+                                "链接",
+                                "插入超链接 (Ctrl+K)",
+                                MarkdownEditAction::Link,
+                            );
+                            md_btn(ui, "md-table", "表格", "插入 Markdown 表格", MarkdownEditAction::Table);
+                            if motion::animated_action(
+                                ui,
+                                "md-image",
+                                false,
+                                reduced_motion,
+                                |ui| {
+                                    ui.button("插图")
+                                        .icon(IconName::Image)
+                                        .small()
+                                        .ghost()
+                                        .disabled(!md_editable)
+                                        .tooltip("插入本地内嵌图片（也可在正文区按 Ctrl+V 直接粘贴截图）")
+                                        .response()
+                                },
+                            )
+                            .clicked()
+                            {
+                                insert_inline_img = true;
+                            }
+                        } else {
+                            ui.text("纯文本模式").text_sm().muted();
+                        }
+                        ui.spacer();
+                        if self.format == ComposeFormat::Markdown {
+                            ui.segmented(&mut self.view_mode)
+                                .small()
+                                .aria_label("写信预览模式")
+                                .children(|g| {
+                                    g.item(ComposeViewMode::Edit, "编辑");
+                                    g.item(ComposeViewMode::Split, "分栏");
+                                    g.item(ComposeViewMode::Preview, "预览");
+                                });
+                        }
+                        ui.segmented(&mut self.format)
+                            .small()
+                            .aria_label("写信正文格式")
+                            .children(|g| {
+                                g.item(ComposeFormat::Markdown, "Markdown");
+                                g.item(ComposeFormat::Plain, "纯文本");
+                            });
+                    });
+                ui.separator();
+
+                if self.format == ComposeFormat::Plain {
+                    self.view_mode = ComposeViewMode::Edit;
+                }
+                let switched_to_preview = (self.format != prev_format
+                    || self.view_mode != prev_view_mode)
+                    && self.format == ComposeFormat::Markdown
+                    && self.view_mode != ComposeViewMode::Edit;
+
+                let placeholder_text = if self.format == ComposeFormat::Markdown {
+                    "支持 Markdown 语法（**加粗**、`代码`、表格、Ctrl+V 粘贴截图；也可直接拖入文件添加附件）"
+                } else {
+                    "输入正文…（也可将文件直接拖入此窗口添加为附件）"
+                };
+
+                let show_editor =
+                    self.format == ComposeFormat::Plain || self.view_mode != ComposeViewMode::Preview;
+                let show_preview =
+                    self.format == ComposeFormat::Markdown && self.view_mode != ComposeViewMode::Edit;
+
+                if show_preview {
+                    self.sync_preview_body(ui, switched_to_preview);
+                }
+
                 ui.column()
                     .w_fill()
                     .h_fill()
                     .min_h(120)
-                    .px(16)
-                    .py(10)
                     .children(|ui| {
-                        body_resp = Some(
-                            ui.text_input(&mut self.body)
-                                .placeholder("输入正文…（也可将文件直接拖入此窗口添加为附件）")
-                                .aria_label("邮件正文")
-                                .multiline(12)
-                                .unframed()
-                                .disabled(sending)
-                                .w_fill()
-                                .h_fill()
-                                .response(),
-                        );
+                        if show_editor && show_preview {
+                            let win_w = ui.window_size().0.max(480.0);
+                            let mut left_w = self.split_width.clamp(220.0, (win_w - 220.0).max(220.0));
+                            ui.resizable(&mut left_w)
+                                .min(200)
+                                .max((win_w - 200.0).max(220.0))
+                                .first(|ui| {
+                                    ui.column().fill().px(14).py(10).children(|ui| {
+                                        body_resp = Some(
+                                            ui.text_input(&mut self.body)
+                                                .placeholder(placeholder_text)
+                                                .aria_label("邮件正文")
+                                                .multiline(12)
+                                                .unframed()
+                                                .disabled(sending)
+                                                .w_fill()
+                                                .h_fill()
+                                                .response(),
+                                        );
+                                    });
+                                })
+                                .second(|ui| {
+                                    self.render_preview_pane(ui);
+                                });
+                            if (left_w - self.split_width).abs() > 0.5 {
+                                self.split_width = left_w;
+                            }
+                        } else if show_preview {
+                            self.render_preview_pane(ui);
+                        } else {
+                            ui.column().fill().px(16).py(10).children(|ui| {
+                                body_resp = Some(
+                                    ui.text_input(&mut self.body)
+                                        .placeholder(placeholder_text)
+                                        .aria_label("邮件正文")
+                                        .multiline(12)
+                                        .unframed()
+                                        .disabled(sending)
+                                        .w_fill()
+                                        .h_fill()
+                                        .response(),
+                                );
+                            });
+                        }
                     });
 
                 if self.quoted_html.is_some() {
@@ -1390,6 +1713,66 @@ impl ComposeState {
             ui.focus(&resp);
         }
 
+        self.body_focused_last_frame = body_resp.as_ref().is_some_and(cpui::Response::focused);
+        if let Some(resp) = &body_resp
+            && let Some(sel) = ui.text_selection(resp)
+        {
+            self.last_body_selection = Some(sel.range());
+        }
+
+        if let Some(md_act) = pending_md_action
+            && let Some(resp) = &body_resp
+        {
+            let sel = ui
+                .text_selection(resp)
+                .map(|s| s.range())
+                .or_else(|| self.last_body_selection.clone())
+                .unwrap_or(self.body.len()..self.body.len());
+            let (replace_range, replacement, next_sel) =
+                compute_markdown_edit(&self.body, sel, md_act);
+            ui.replace_text(resp, replace_range, &replacement);
+            ui.select_text(resp, next_sel);
+            ui.focus(resp);
+        }
+
+        if paste_clipboard_img && let Some(img) = ui.clipboard_image() {
+            let png = img.into_png();
+            if png.len() > MAX_ATTACHMENT_BYTES {
+                self.set_error("剪贴板图片超过 25 MB 限制");
+            } else {
+                let cid = self.alloc_inline_image_cid();
+                let filename = format!("pasted-{}.png", self.next_inline_image_id - 1);
+                self.attachments.push(OutgoingAttachment {
+                    filename,
+                    mime_type: "image/png".into(),
+                    data: png,
+                    content_id: Some(cid.clone()),
+                });
+                let snippet = format!("![图片](cid:{cid})");
+                if let Some(resp) = &body_resp {
+                    let sel = ui
+                        .text_selection(resp)
+                        .map(|s| s.range())
+                        .or_else(|| self.last_body_selection.clone())
+                        .unwrap_or(self.body.len()..self.body.len());
+                    let caret = sel.start + snippet.len();
+                    ui.replace_text(resp, sel, &snippet);
+                    ui.select_text(resp, caret..caret);
+                    ui.focus(resp);
+                } else {
+                    self.body.push_str(&snippet);
+                }
+                self.preview_hash = 0;
+                ui.toast("已粘贴图片到正文").success();
+            }
+        }
+
+        if let Some(resp) = &body_resp {
+            self.poll_inline_image_dialog(ui, Some(resp));
+        } else {
+            self.poll_inline_image_dialog(ui, None);
+        }
+
         if trigger_send && !sending {
             // 发送前自动提交尚未按回车的收件人文本。
             self.to.commit_input();
@@ -1425,6 +1808,12 @@ impl ComposeState {
         if add_att {
             let dialog = FileDialog::open_files().title("选择附件");
             ui.show_file_dialog(ADD_ATTACHMENTS_DIALOG, dialog);
+        }
+        if insert_inline_img {
+            let dialog = FileDialog::open_files()
+                .title("插入内嵌图片")
+                .filter("图片文件", &["png", "jpg", "jpeg", "gif", "webp"]);
+            ui.show_file_dialog(INSERT_INLINE_IMAGE_DIALOG, dialog);
         }
 
         // 记录编辑时间戳，停止输入 3 秒后静默自动保存草稿，防止内容意外丢失。
@@ -1590,6 +1979,7 @@ impl ComposeState {
                         filename,
                         mime_type,
                         data,
+                        content_id: None,
                     });
                     added += 1;
                 }
@@ -1769,6 +2159,212 @@ impl ComposeState {
         }
     }
 
+    fn alloc_inline_image_cid(&mut self) -> String {
+        let id = self.next_inline_image_id.max(1);
+        self.next_inline_image_id = id.saturating_add(1);
+        format!("img-{id}@mini-mail")
+    }
+
+    fn poll_inline_image_dialog(&mut self, ui: &mut Ui<'_>, body_resp: Option<&cpui::Response>) {
+        match ui.file_dialog_outcome(INSERT_INLINE_IMAGE_DIALOG) {
+            Some(FileDialogOutcome::Chosen(paths)) => {
+                let paths = paths.to_vec();
+                let mut inserted = String::new();
+                for path in paths {
+                    match std::fs::read(&path) {
+                        Ok(data) if data.len() > MAX_ATTACHMENT_BYTES => {
+                            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("图片");
+                            self.set_error(format!("图片「{name}」超过 25 MB 限制"));
+                        }
+                        Ok(data) => {
+                            let filename = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("image.png")
+                                .to_owned();
+                            let mime_type = guess_mime_type(&filename).to_owned();
+                            let cid = self.alloc_inline_image_cid();
+                            self.attachments.push(OutgoingAttachment {
+                                filename: filename.clone(),
+                                mime_type,
+                                data,
+                                content_id: Some(cid.clone()),
+                            });
+                            if !inserted.is_empty() {
+                                inserted.push('\n');
+                            }
+                            inserted.push_str(&format!("![{filename}](cid:{cid})"));
+                        }
+                        Err(err) => self.set_error(format!("读取图片失败：{err}")),
+                    }
+                }
+                if !inserted.is_empty() {
+                    if let Some(resp) = body_resp {
+                        let sel = ui
+                            .text_selection(resp)
+                            .map(|s| s.range())
+                            .or_else(|| self.last_body_selection.clone())
+                            .unwrap_or(self.body.len()..self.body.len());
+                        let caret = sel.start + inserted.len();
+                        ui.replace_text(resp, sel, &inserted);
+                        ui.select_text(resp, caret..caret);
+                        ui.focus(resp);
+                    } else {
+                        if !self.body.is_empty() && !self.body.ends_with('\n') {
+                            self.body.push('\n');
+                        }
+                        self.body.push_str(&inserted);
+                    }
+                    self.preview_hash = 0;
+                }
+            }
+            Some(FileDialogOutcome::Unavailable) => {
+                self.set_error("当前环境无法打开系统文件选择对话框");
+            }
+            _ => {}
+        }
+    }
+
+    fn compute_preview_hash(&self, is_dark: bool) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.body.hash(&mut h);
+        self.preserve_html_quote.hash(&mut h);
+        self.quote_header.hash(&mut h);
+        self.quoted_html.hash(&mut h);
+        is_dark.hash(&mut h);
+        for att in &self.attachments {
+            if let Some(cid) = &att.content_id {
+                cid.hash(&mut h);
+                att.data.len().hash(&mut h);
+            }
+        }
+        h.finish().max(1)
+    }
+
+    fn compile_markdown_preview_html(&self) -> (String, String) {
+        let inner = if self.body.trim().is_empty() {
+            String::from(
+                "<p style=\"color: #888;\">（预览区：输入 Markdown 内容后将实时展示最终邮件排版）</p>",
+            )
+        } else {
+            markdown_to_email_html(&self.body)
+        };
+        let (q_hdr, q_html) = if self.preserve_html_quote {
+            (
+                Some(self.quote_header.as_str()),
+                self.quoted_html.as_deref(),
+            )
+        } else {
+            (None, None)
+        };
+        let full_html = build_composed_html(&inner, q_hdr, q_html);
+        let plain = markdown_to_plain_text(&self.body);
+        (plain, full_html)
+    }
+
+    fn sync_preview_body(&mut self, ui: &mut Ui<'_>, force_immediate: bool) {
+        let theme = ui.theme();
+        self.preview_background = theme.background;
+        let is_dark = theme.is_dark();
+        let target_hash = self.compute_preview_hash(is_dark);
+        let needs_rebuild = self.preview_body.is_none() || self.preview_hash != target_hash;
+        if !needs_rebuild {
+            self.preview_dirty_at = None;
+            return;
+        }
+        let now = Instant::now();
+        if !force_immediate && self.preview_body.is_some() {
+            let dirty_since = *self.preview_dirty_at.get_or_insert(now);
+            let elapsed = now.saturating_duration_since(dirty_since);
+            if elapsed < PREVIEW_DEBOUNCE {
+                ui.request_repaint_after(PREVIEW_DEBOUNCE - elapsed);
+                return;
+            }
+        }
+        self.preview_dirty_at = None;
+        self.preview_hash = target_hash;
+
+        let (plain, html) = self.compile_markdown_preview_html();
+        let inline_res: Vec<(String, Vec<u8>)> = self
+            .attachments
+            .iter()
+            .filter_map(|a| Some((a.content_id.clone()?, a.data.clone())))
+            .collect();
+        let msg_body = MessageBody {
+            text: Some(plain),
+            html: Some(html),
+            attachments: Vec::new(),
+        };
+        let appearance = if is_dark {
+            let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+            BodyAppearance::Dark {
+                canvas: [
+                    to_u8(theme.background.r),
+                    to_u8(theme.background.g),
+                    to_u8(theme.background.b),
+                ],
+            }
+        } else {
+            BodyAppearance::Light
+        };
+        let avail_w = self
+            .preview_viewport
+            .map(|r| (r.w - 16.0).max(160.0))
+            .unwrap_or(360.0);
+        self.preview_body = Some(BodyView::new(
+            0,
+            &msg_body,
+            &inline_res,
+            None,
+            None,
+            avail_w,
+            ui.scale_factor(),
+            appearance,
+        ));
+    }
+
+    fn render_preview_pane(&mut self, ui: &mut Ui<'_>) {
+        let t = ui.theme();
+        let scale = ui.scale_factor();
+        let pane_bg = t.background;
+        let (_, scroll_resp) = ui
+            .scroll()
+            .fill()
+            .bg(pane_bg)
+            .scrollbar(Scrollbar::Auto)
+            .children_with_response(|ui| {
+                if let Some(preview) = &mut self.preview_body {
+                    let avail_w = self
+                        .preview_viewport
+                        .map(|r| (r.w - 16.0).max(160.0))
+                        .unwrap_or(360.0);
+                    preview.layout(avail_w, scale, 1.0);
+                    if preview.is_blitz_failed() {
+                        ui.column().w_fill().p(14).children(|ui| {
+                            render_fallback_body(ui, preview.fallback_doc(), None);
+                        });
+                    } else {
+                        let height = preview.height();
+                        let rev = preview.revision();
+                        let area_resp = ui.column().w_fill().px(8).py(8).children(|ui| {
+                            ui.custom_area(COMPOSE_PREVIEW_TAG, Sizing::FILL, height)
+                                .revision(rev)
+                                .response()
+                        });
+                        if let Some(vp) = self.preview_viewport {
+                            let r = area_resp.rect();
+                            if r.h > 0.0 {
+                                preview.ensure_visible(vp.y - r.y, vp.y + vp.h - r.y);
+                            }
+                        } else {
+                            preview.ensure_visible(0.0, 800.0);
+                        }
+                    }
+                }
+            });
+        self.preview_viewport = Some(scroll_resp.rect());
+    }
+
     fn build_outgoing(
         &self,
         accounts: &[Account],
@@ -1786,25 +2382,80 @@ impl ComposeState {
         if to.is_empty() && cc.is_empty() && bcc.is_empty() {
             return Err("请至少填写一位收件人".into());
         }
-        let (body_text, body_html) = if self.preserve_html_quote
-            && let Some(orig_html) = self.quoted_html.as_deref().filter(|s| !s.trim().is_empty())
-        {
-            let plain = if !self.quoted_plain.trim().is_empty()
-                && !self.body.contains(self.quoted_plain.trim())
-            {
-                if self.body.trim().is_empty() {
-                    self.quoted_plain.clone()
+
+        let (body_text, body_html, attachments) = match self.format {
+            ComposeFormat::Markdown => {
+                let inner_html = markdown_to_email_html(&self.body);
+                let plain_core = markdown_to_plain_text(&self.body);
+                let (plain, quote_hdr, quote_html) = if self.preserve_html_quote
+                    && let Some(orig_html) =
+                        self.quoted_html.as_deref().filter(|s| !s.trim().is_empty())
+                {
+                    let combined_plain = if !self.quoted_plain.trim().is_empty()
+                        && !plain_core.contains(self.quoted_plain.trim())
+                    {
+                        if plain_core.trim().is_empty() {
+                            self.quoted_plain.clone()
+                        } else {
+                            format!("{}\n\n{}", plain_core.trim_end(), self.quoted_plain)
+                        }
+                    } else {
+                        plain_core
+                    };
+                    (
+                        combined_plain,
+                        Some(self.quote_header.as_str()),
+                        Some(orig_html),
+                    )
                 } else {
-                    format!("{}\n\n{}", self.body.trim_end(), self.quoted_plain)
-                }
-            } else {
-                self.body.clone()
-            };
-            let html = build_reply_html(&self.body, &self.quote_header, orig_html);
-            (plain, Some(html))
-        } else {
-            (self.body.clone(), None)
+                    (plain_core, None, None)
+                };
+                let full_html = build_composed_html(&inner_html, quote_hdr, quote_html);
+                // 自动剔除正文中已删掉 `cid:` 引用的孤儿内嵌图片，保留所有普通附件。
+                let referenced_cids = extract_referenced_cids(&self.body);
+                let kept_atts: Vec<OutgoingAttachment> = self
+                    .attachments
+                    .iter()
+                    .filter(|att| match &att.content_id {
+                        Some(cid) => referenced_cids.contains(&cid.to_ascii_lowercase()),
+                        None => true,
+                    })
+                    .cloned()
+                    .collect();
+                (plain, Some(full_html), kept_atts)
+            }
+            ComposeFormat::Plain => {
+                let (plain, html) = if self.preserve_html_quote
+                    && let Some(orig_html) =
+                        self.quoted_html.as_deref().filter(|s| !s.trim().is_empty())
+                {
+                    let plain = if !self.quoted_plain.trim().is_empty()
+                        && !self.body.contains(self.quoted_plain.trim())
+                    {
+                        if self.body.trim().is_empty() {
+                            self.quoted_plain.clone()
+                        } else {
+                            format!("{}\n\n{}", self.body.trim_end(), self.quoted_plain)
+                        }
+                    } else {
+                        self.body.clone()
+                    };
+                    let html = build_reply_html(&self.body, &self.quote_header, orig_html);
+                    (plain, Some(html))
+                } else {
+                    (self.body.clone(), None)
+                };
+                // 纯文本模式下不携带孤立的内嵌 cid 图。
+                let kept_atts: Vec<OutgoingAttachment> = self
+                    .attachments
+                    .iter()
+                    .filter(|att| att.content_id.is_none())
+                    .cloned()
+                    .collect();
+                (plain, html, kept_atts)
+            }
         };
+
         Ok(OutgoingMessage {
             from: Address::new(&account.display_name, &account.email),
             to,
@@ -1815,8 +2466,141 @@ impl ComposeState {
             body_html,
             in_reply_to: self.in_reply_to.clone(),
             references: self.references.clone(),
-            attachments: self.attachments.clone(),
+            attachments,
         })
+    }
+}
+
+/// 根据当前正文与选区计算 Markdown 工具栏编辑操作，返回 `(替换范围, 替换文本, 新选区范围)`。
+fn compute_markdown_edit(
+    body: &str,
+    sel: Range<usize>,
+    action: MarkdownEditAction,
+) -> (Range<usize>, String, Range<usize>) {
+    let clamp = |mut p: usize| {
+        p = p.min(body.len());
+        while !body.is_char_boundary(p) {
+            p -= 1;
+        }
+        p
+    };
+    let start = clamp(sel.start.min(sel.end));
+    let end = clamp(sel.start.max(sel.end));
+    let selected = &body[start..end];
+
+    let wrap_inline = |prefix: &str, suffix: &str, placeholder: &str| {
+        if selected.is_empty() {
+            let out = format!("{prefix}{placeholder}{suffix}");
+            let sel_start = start + prefix.len();
+            let sel_end = sel_start + placeholder.len();
+            (start..end, out, sel_start..sel_end)
+        } else if selected.starts_with(prefix)
+            && selected.ends_with(suffix)
+            && selected.len() >= prefix.len() + suffix.len()
+        {
+            let inner = &selected[prefix.len()..selected.len() - suffix.len()];
+            (start..end, inner.to_owned(), start..start + inner.len())
+        } else {
+            let out = format!("{prefix}{selected}{suffix}");
+            let sel_start = start + prefix.len();
+            let sel_end = sel_start + selected.len();
+            (start..end, out, sel_start..sel_end)
+        }
+    };
+
+    let line_start = body[..start].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = body[end..].find('\n').map_or(body.len(), |i| end + i);
+
+    match action {
+        MarkdownEditAction::Bold => wrap_inline("**", "**", "加粗文本"),
+        MarkdownEditAction::Italic => wrap_inline("*", "*", "斜体文本"),
+        MarkdownEditAction::Strike => wrap_inline("~~", "~~", "删除线文本"),
+        MarkdownEditAction::Code => {
+            if selected.contains('\n') {
+                let out = format!("```\n{selected}\n```");
+                let inner_start = start + 4;
+                (start..end, out, inner_start..inner_start + selected.len())
+            } else {
+                wrap_inline("`", "`", "code")
+            }
+        }
+        MarkdownEditAction::Heading => {
+            let line = &body[line_start..line_end];
+            let next_line = if let Some(rest) = line.strip_prefix("### ") {
+                rest.to_owned()
+            } else if let Some(rest) = line.strip_prefix("## ") {
+                format!("### {rest}")
+            } else if let Some(rest) = line.strip_prefix("# ") {
+                format!("## {rest}")
+            } else if line.trim().is_empty() {
+                "## 标题".to_owned()
+            } else {
+                format!("## {line}")
+            };
+            let caret = line_start + next_line.len();
+            (line_start..line_end, next_line, caret..caret)
+        }
+        MarkdownEditAction::Quote => {
+            let block = &body[line_start..line_end];
+            let next = if block.trim().is_empty() {
+                "> 引用内容".to_owned()
+            } else {
+                block
+                    .lines()
+                    .map(|l| format!("> {l}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let caret = line_start + next.len();
+            (line_start..line_end, next, caret..caret)
+        }
+        MarkdownEditAction::BulletList => {
+            let block = &body[line_start..line_end];
+            let next = if block.trim().is_empty() {
+                "- 列表项".to_owned()
+            } else {
+                block
+                    .lines()
+                    .map(|l| format!("- {l}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let caret = line_start + next.len();
+            (line_start..line_end, next, caret..caret)
+        }
+        MarkdownEditAction::OrderedList => {
+            let block = &body[line_start..line_end];
+            let next = if block.trim().is_empty() {
+                "1. 列表项".to_owned()
+            } else {
+                block
+                    .lines()
+                    .enumerate()
+                    .map(|(i, l)| format!("{}. {l}", i + 1))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let caret = line_start + next.len();
+            (line_start..line_end, next, caret..caret)
+        }
+        MarkdownEditAction::Link => {
+            let label = if selected.is_empty() {
+                "链接文字"
+            } else {
+                selected
+            };
+            let url = "https://";
+            let out = format!("[{label}]({url})");
+            let url_start = start + 1 + label.len() + 2;
+            (start..end, out, url_start..url_start + url.len())
+        }
+        MarkdownEditAction::Table => {
+            let need_leading_nl = start > 0 && !body[..start].ends_with('\n');
+            let prefix = if need_leading_nl { "\n\n" } else { "" };
+            let tpl = format!("{prefix}| 列 1 | 列 2 |\n| --- | --- |\n| 内容 1 | 内容 2 |\n");
+            let caret = start + tpl.len();
+            (start..end, tpl, caret..caret)
+        }
     }
 }
 
@@ -2123,5 +2907,111 @@ mod tests {
             send_r.h > 0.0 && send_r.y + send_r.h <= 600.0,
             "展开 60 行引用预览后，底部发送按钮应完整位于 600px 窗内，实际={send_r:?}"
         );
+    }
+
+    #[test]
+    fn markdown_toolbar_helpers_wrap_toggle_and_build_html_with_pruned_cids() {
+        let (r, s, next) = compute_markdown_edit("hello world", 6..11, MarkdownEditAction::Bold);
+        assert_eq!(r, 6..11);
+        assert_eq!(s, "**world**");
+        assert_eq!(next, 8..13);
+
+        // 对已经加粗的选区再按加粗会取消包裹。
+        let (r2, s2, _) = compute_markdown_edit("**world**", 0..9, MarkdownEditAction::Bold);
+        assert_eq!(r2, 0..9);
+        assert_eq!(s2, "world");
+
+        // 标题在 ## / ### / 普通之间循环。
+        let (_, h2, _) = compute_markdown_edit("标题行", 0..0, MarkdownEditAction::Heading);
+        assert_eq!(h2, "## 标题行");
+        let (_, h3, _) = compute_markdown_edit("## 标题行", 0..0, MarkdownEditAction::Heading);
+        assert_eq!(h3, "### 标题行");
+        let (_, plain, _) = compute_markdown_edit("### 标题行", 0..0, MarkdownEditAction::Heading);
+        assert_eq!(plain, "标题行");
+
+        // Markdown 模式发信应生成内联 CSS HTML，并自动剔除正文中已删除的孤儿 cid 图片。
+        let srv = mail_core::model::ServerConfig {
+            host: "mail.example.com".into(),
+            port: 993,
+            security: mail_core::model::Security::Tls,
+        };
+        let acc = Account {
+            id: 1,
+            display_name: "李雷".into(),
+            email: "lilei@example.com".into(),
+            login: "lilei@example.com".into(),
+            imap: srv.clone(),
+            smtp: srv,
+            auth: mail_core::model::AuthMethod::Password,
+            signature: String::new(),
+            note: String::new(),
+            group_id: None,
+            sort_order: 0,
+        };
+        let mut compose = ComposeState {
+            format: ComposeFormat::Markdown,
+            subject: "Markdown 测试".into(),
+            body: "**重要** 见图 ![图](cid:img-1@mini-mail)".into(),
+            attachments: vec![
+                OutgoingAttachment {
+                    filename: "keep.png".into(),
+                    mime_type: "image/png".into(),
+                    data: vec![1, 2, 3],
+                    content_id: Some("img-1@mini-mail".into()),
+                },
+                OutgoingAttachment {
+                    filename: "orphan.png".into(),
+                    mime_type: "image/png".into(),
+                    data: vec![4, 5, 6],
+                    content_id: Some("img-2@mini-mail".into()),
+                },
+                OutgoingAttachment {
+                    filename: "doc.pdf".into(),
+                    mime_type: "application/pdf".into(),
+                    data: vec![7, 8],
+                    content_id: None,
+                },
+            ],
+            ..ComposeState::default()
+        };
+        compose.to.set_raw("han@example.com");
+        let out = compose.build_outgoing(&[acc], 1).unwrap();
+        let html = out.body_html.as_deref().unwrap();
+        assert!(html.contains("<strong>重要</strong>"));
+        assert!(html.contains("cid:img-1@mini-mail"));
+        assert_eq!(out.attachments.len(), 2, "孤儿内嵌图应被自动剔除");
+        assert!(out.attachments.iter().any(|a| a.filename == "keep.png"));
+        assert!(out.attachments.iter().any(|a| a.filename == "doc.pdf"));
+    }
+
+    #[test]
+    fn compose_split_preview_renders_blitz_offscreen_without_panicking() {
+        struct SplitHarness {
+            compose: ComposeState,
+        }
+        impl cpui::App for SplitHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let _ = self.compose.show(ui, &[], &[], true, true);
+            }
+            fn paint(&mut self, tag: u32, frame: &mut Frame<'_>, rect: Rect) {
+                if tag == COMPOSE_PREVIEW_TAG {
+                    self.compose.paint_preview(frame, rect);
+                }
+            }
+        }
+
+        let compose = ComposeState {
+            format: ComposeFormat::Markdown,
+            view_mode: ComposeViewMode::Split,
+            body: "# 周报\n\n- **完成** Markdown 预览\n\n| A | B |\n|---|---|\n| 1 | 2 |".into(),
+            ..ComposeState::default()
+        };
+        let mut target = cpui::Offscreen::new(920.0, 620.0, 1.0).unwrap();
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        ctx.set_keymap(crate::app::keymap());
+        let mut h = SplitHarness { compose };
+        ctx.frame(&mut target, &mut h);
+        ctx.frame(&mut target, &mut h);
+        assert!(h.compose.preview_body.is_some());
     }
 }

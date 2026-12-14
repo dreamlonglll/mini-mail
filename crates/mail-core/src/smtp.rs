@@ -30,12 +30,14 @@ pub enum SmtpAuth<'a> {
     XOAuth2(&'a str),
 }
 
-/// 单封待发送的邮件附件。
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// 单封待发送的邮件附件（`content_id` 非空时作为 `multipart/related` 内嵌资源）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OutgoingAttachment {
     pub filename: String,
     pub mime_type: String,
     pub data: Vec<u8>,
+    /// 内嵌图片（`cid:`）的 Content-ID（不含尖括号）；普通附件为 `None`。
+    pub content_id: Option<String>,
 }
 
 /// 一封待发送的邮件。
@@ -203,42 +205,107 @@ pub fn build_mime_message(msg: &OutgoingMessage) -> Result<SentReceipt> {
         .filter(|s| !s.is_empty())
         .map(|s| s.replace("\r\n", "\n").replace('\n', "\r\n"));
 
-    let write_body_part = |out: &mut String, plain: &str, html: Option<&str>| {
-        if let Some(html) = html {
-            let alt_boundary = format!("----=_mini_mail_alt_{}", random_hex(12));
-            out.push_str(&format!(
-                "Content-Type: multipart/alternative; boundary=\"{alt_boundary}\"\r\n\r\n"
-            ));
-            out.push_str(&format!("--{alt_boundary}\r\n"));
-            out.push_str("Content-Type: text/plain; charset=utf-8\r\n");
-            out.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
-            out.push_str(&wrap_base64(plain.as_bytes()));
-            out.push_str("\r\n");
-            out.push_str(&format!("--{alt_boundary}\r\n"));
+    let (inline_atts, regular_atts): (Vec<&OutgoingAttachment>, Vec<&OutgoingAttachment>) =
+        if normalized_html.is_some() {
+            msg.attachments.iter().partition(|a| {
+                a.content_id
+                    .as_deref()
+                    .is_some_and(|c| !c.trim().is_empty())
+            })
+        } else {
+            (Vec::new(), msg.attachments.iter().collect())
+        };
+
+    let write_html_or_related = |out: &mut String, html: &str, inlines: &[&OutgoingAttachment]| {
+        if inlines.is_empty() {
             out.push_str("Content-Type: text/html; charset=utf-8\r\n");
             out.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
             out.push_str(&wrap_base64(html.as_bytes()));
             out.push_str("\r\n");
-            out.push_str(&format!("--{alt_boundary}--\r\n"));
-        } else {
-            out.push_str("Content-Type: text/plain; charset=utf-8\r\n");
-            out.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
-            out.push_str(&wrap_base64(plain.as_bytes()));
+            return;
         }
+        let rel_boundary = format!("----=_mini_mail_rel_{}", random_hex(12));
+        out.push_str(&format!(
+            "Content-Type: multipart/related; type=\"text/html\"; boundary=\"{rel_boundary}\"\r\n\r\n"
+        ));
+        out.push_str(&format!("--{rel_boundary}\r\n"));
+        out.push_str("Content-Type: text/html; charset=utf-8\r\n");
+        out.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+        out.push_str(&wrap_base64(html.as_bytes()));
+        out.push_str("\r\n");
+        for att in inlines {
+            let safe_name = sanitize_header_line(&att.filename);
+            let encoded_name = encode_header_text(&safe_name);
+            let rfc2231_name = percent_encode_utf8(&safe_name);
+            let mime = if att.mime_type.trim().is_empty() {
+                guess_mime_type(&safe_name)
+            } else {
+                att.mime_type.trim()
+            };
+            let cid = att
+                .content_id
+                .as_deref()
+                .map(sanitize_header_line)
+                .unwrap_or_default();
+            out.push_str(&format!("--{rel_boundary}\r\n"));
+            out.push_str(&format!(
+                "Content-Type: {mime}; name=\"{encoded_name}\"\r\n"
+            ));
+            out.push_str(&format!(
+                "Content-Disposition: inline; filename=\"{encoded_name}\"; filename*=UTF-8''{rfc2231_name}\r\n"
+            ));
+            out.push_str(&format!("Content-ID: {}\r\n", wrap_angle_id(&cid)));
+            out.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+            out.push_str(&wrap_base64(&att.data));
+            out.push_str("\r\n");
+        }
+        out.push_str(&format!("--{rel_boundary}--\r\n"));
     };
 
-    if msg.attachments.is_empty() {
-        write_body_part(&mut raw, &normalized_body, normalized_html.as_deref());
+    let write_body_part =
+        |out: &mut String, plain: &str, html: Option<&str>, inlines: &[&OutgoingAttachment]| {
+            if let Some(html) = html {
+                let alt_boundary = format!("----=_mini_mail_alt_{}", random_hex(12));
+                out.push_str(&format!(
+                    "Content-Type: multipart/alternative; boundary=\"{alt_boundary}\"\r\n\r\n"
+                ));
+                out.push_str(&format!("--{alt_boundary}\r\n"));
+                out.push_str("Content-Type: text/plain; charset=utf-8\r\n");
+                out.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+                out.push_str(&wrap_base64(plain.as_bytes()));
+                out.push_str("\r\n");
+                out.push_str(&format!("--{alt_boundary}\r\n"));
+                write_html_or_related(out, html, inlines);
+                out.push_str(&format!("--{alt_boundary}--\r\n"));
+            } else {
+                out.push_str("Content-Type: text/plain; charset=utf-8\r\n");
+                out.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+                out.push_str(&wrap_base64(plain.as_bytes()));
+            }
+        };
+
+    if regular_atts.is_empty() {
+        write_body_part(
+            &mut raw,
+            &normalized_body,
+            normalized_html.as_deref(),
+            &inline_atts,
+        );
     } else {
         let boundary = format!("----=_mini_mail_{}", random_hex(12));
         raw.push_str(&format!(
             "Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n"
         ));
         raw.push_str(&format!("--{boundary}\r\n"));
-        write_body_part(&mut raw, &normalized_body, normalized_html.as_deref());
+        write_body_part(
+            &mut raw,
+            &normalized_body,
+            normalized_html.as_deref(),
+            &inline_atts,
+        );
         raw.push_str("\r\n");
 
-        for att in &msg.attachments {
+        for att in &regular_atts {
             let safe_name = sanitize_header_line(&att.filename);
             let encoded_name = encode_header_text(&safe_name);
             let rfc2231_name = percent_encode_utf8(&safe_name);
@@ -1090,6 +1157,7 @@ mod tests {
                 filename: "季度报告.pdf".into(),
                 mime_type: "application/pdf".into(),
                 data: b"%PDF-1.4 sample".to_vec(),
+                content_id: None,
             }],
         };
 
@@ -1338,8 +1406,9 @@ mod tests {
                 filename: "方案.pdf".into(),
                 mime_type: "application/pdf".into(),
                 data: b"%PDF-1.4".to_vec(),
+                content_id: None,
             }],
-            ..msg
+            ..msg.clone()
         };
         let receipt_att = build_mime_message(&msg_att).unwrap();
         let (_, parsed_att, _, _) = parse_message_full(&receipt_att.raw_rfc5322);
@@ -1359,5 +1428,45 @@ mod tests {
         );
         assert_eq!(parsed_att.attachments.len(), 1);
         assert_eq!(parsed_att.attachments[0].filename, "方案.pdf");
+
+        // 3. 同时含内嵌 cid 图片与普通附件时，外层 mixed，内层 alternative -> related + inline cid。
+        let msg_rel = OutgoingMessage {
+            body_html: Some("<p>看图 <img src=\"cid:shot-1@mini-mail\"></p>".into()),
+            attachments: vec![
+                OutgoingAttachment {
+                    filename: "screenshot.png".into(),
+                    mime_type: "image/png".into(),
+                    data: vec![0x89, b'P', b'N', b'G', 1, 2, 3],
+                    content_id: Some("shot-1@mini-mail".into()),
+                },
+                OutgoingAttachment {
+                    filename: "说明.txt".into(),
+                    mime_type: "text/plain".into(),
+                    data: b"hello".to_vec(),
+                    content_id: None,
+                },
+            ],
+            ..msg
+        };
+        let receipt_rel = build_mime_message(&msg_rel).unwrap();
+        let raw_rel = String::from_utf8_lossy(&receipt_rel.raw_rfc5322);
+        assert!(raw_rel.contains("multipart/related"));
+        assert!(raw_rel.contains("Content-ID: <shot-1@mini-mail>"));
+        let (_, parsed_rel, parts_rel, _) = parse_message_full(&receipt_rel.raw_rfc5322);
+        assert!(
+            parsed_rel
+                .html
+                .as_deref()
+                .unwrap_or("")
+                .contains("cid:shot-1@mini-mail")
+        );
+        assert!(parts_rel.iter().any(|p| p.inline
+            && p.content_id.as_deref() == Some("shot-1@mini-mail")
+            && p.data == vec![0x89, b'P', b'N', b'G', 1, 2, 3]));
+        assert!(
+            parts_rel
+                .iter()
+                .any(|p| !p.inline && p.filename == "说明.txt" && p.data == b"hello")
+        );
     }
 }

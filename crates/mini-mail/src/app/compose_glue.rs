@@ -14,7 +14,8 @@ impl MailApp {
         let full = self.plain_text_for(message);
         let orig_html = self.original_html_for(message);
         let (self_email, sig) = self.account_email_and_signature(message.account_id);
-        let draft = reply_draft(message, &full, orig_html.as_deref(), &self_email, &sig, all);
+        let mut draft = reply_draft(message, &full, orig_html.as_deref(), &self_email, &sig, all);
+        draft.format = self.settings.default_compose_format;
         self.open_compose(ui, draft);
     }
 
@@ -23,7 +24,8 @@ impl MailApp {
         let orig_html = self.original_html_for(message);
         let (_, sig) = self.account_email_and_signature(message.account_id);
         let attachments = self.forwardable_attachments(message.id);
-        let draft = forward_draft(message, &full, orig_html.as_deref(), &sig, attachments);
+        let mut draft = forward_draft(message, &full, orig_html.as_deref(), &sig, attachments);
+        draft.format = self.settings.default_compose_format;
         self.open_compose(ui, draft);
     }
 
@@ -79,6 +81,7 @@ impl MailApp {
                     filename: data.filename,
                     mime_type: data.mime_type,
                     data: data.data,
+                    content_id: None,
                 });
             }
         }
@@ -104,6 +107,7 @@ impl MailApp {
             .unwrap_or_default();
         let mut state = ComposeState::default();
         state.account_id = current_account;
+        state.format = self.settings.default_compose_format;
         state.set_initial_signature_body(&body);
         state.body = body;
         state.mark_clean();
@@ -162,8 +166,8 @@ impl MailApp {
         self.compose_open = true;
         self.close_compose_requested = false;
         let options = Options::new("写邮件")
-            .size(720, 600)
-            .min_size(500, 380)
+            .size(780, 620)
+            .min_size(520, 420)
             .icon(icon::app_icon(64, false))
             .centered();
         ui.open_window(compose_window(), options);
@@ -178,8 +182,8 @@ impl MailApp {
         self.compose_open = true;
         self.close_compose_requested = false;
         let options = Options::new("写邮件")
-            .size(720, 600)
-            .min_size(500, 380)
+            .size(780, 620)
+            .min_size(520, 420)
             .icon(icon::app_icon(64, false))
             .centered();
         ui.open_window(compose_window(), options);

@@ -7,8 +7,8 @@
 
 use cpui::{IconName, Scrollbar, Theme, Ui};
 use mail_core::model::{
-    Account, AccountId, AppSettings, AuthMethod, MotionPreference, OAuthProvider, Security,
-    ServerConfig, ThemeMode,
+    Account, AccountId, AppSettings, AuthMethod, ComposeFormat, MotionPreference, OAuthProvider,
+    Security, ServerConfig, ThemeMode,
 };
 use mail_core::update::{
     GITHUB_REPO_URL, ReleaseInfo, compare_versions, format_published_at, format_size,
@@ -657,6 +657,21 @@ impl SettingsDialog {
                         .children(|g| {
                             g.item(false, "舒适");
                             g.item(true, "紧凑");
+                        });
+                },
+            );
+            ui.separator();
+            setting_row(
+                ui,
+                "默认写信格式",
+                "Markdown 支持加粗、表格、代码块、贴图与实时预览，发信自动转为高兼容 HTML",
+                |ui| {
+                    ui.segmented(&mut next.default_compose_format)
+                        .small()
+                        .aria_label("默认写信格式")
+                        .children(|g| {
+                            g.item(ComposeFormat::Markdown, "Markdown");
+                            g.item(ComposeFormat::Plain, "纯文本");
                         });
                 },
             );
@@ -1344,6 +1359,14 @@ fn tab_shortcuts(ui: &mut Ui<'_>) {
             "删除当前选中的邮件（首次移入已删除，再次彻底删除）",
         ),
         ("Ctrl + Z", "撤销最近一次移动、删除或撤回缓冲中的发信"),
+        (
+            "Ctrl + B / I / K（写信）",
+            "Markdown 加粗 / 斜体 / 插入链接",
+        ),
+        (
+            "Ctrl + V（写信）",
+            "在 Markdown 正文中直接粘贴剪贴板截图为内嵌图",
+        ),
         ("Ctrl + Enter（写信）", "发送当前邮件"),
         ("Ctrl + S（写信）", "保存当前草稿"),
         ("Esc（写信）", "关闭写信窗口"),

@@ -1,5 +1,6 @@
 pub mod content;
 pub mod imap;
+pub mod markdown;
 pub mod mime;
 pub mod model;
 pub mod oauth;

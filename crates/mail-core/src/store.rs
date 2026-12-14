@@ -18,9 +18,9 @@ use crate::imap::RemoteFolder;
 use crate::mime::build_preview;
 use crate::model::{
     Account, AccountGroup, AccountGroupId, AccountId, Address, AppSettings, Attachment,
-    AttachmentData, AuthMethod, Flags, Folder, FolderId, FolderRole, MessageBody, MessageId,
-    MessageSummary, OAuthProvider, SavedDraft, Security, ServerConfig, sanitize_account_note,
-    sanitize_group_name,
+    AttachmentData, AuthMethod, ComposeFormat, Flags, Folder, FolderId, FolderRole, MessageBody,
+    MessageId, MessageSummary, OAuthProvider, SavedDraft, Security, ServerConfig,
+    sanitize_account_note, sanitize_group_name,
 };
 use crate::search::{
     SearchClauseKind, SearchHit, TextField, format_addresses, hit_snippet, parse_query,
@@ -28,7 +28,7 @@ use crate::search::{
 use crate::security::{SenderAuthStatus, extract_angle_ids};
 use crate::smtp::{OutgoingMessage, parse_recipient_input};
 
-const SCHEMA_VERSION: i32 = 10;
+const SCHEMA_VERSION: i32 = 11;
 /// 本地暂存记录（未同步草稿、发信乐观写入的已发送、乐观移动/删除占位行）使用的临时 UID 起点，避免与 IMAP 服务器 UID 冲突。
 const LOCAL_UID_BASE: u32 = 2_000_000_000;
 /// 写入 FTS5 索引的正文最大字节数，防止超大 HTML 撑爆全文索引与写事务。
@@ -418,6 +418,15 @@ impl Store {
                     params![idx as i64, id],
                 )?;
             }
+        }
+        if version < 11 {
+            ensure_column_tx(
+                &tx,
+                "draft_meta",
+                "compose_format",
+                "TEXT NOT NULL DEFAULT 'plain'",
+            )
+            .context("迁移数据库至 v11（添加草稿正文格式列）失败")?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)
             .context("更新数据库版本号失败")?;
@@ -3198,7 +3207,7 @@ impl Store {
                 mime_type: a.mime_type.clone(),
                 size: a.data.len(),
                 content_id: a.content_id.clone(),
-                inline: false,
+                inline: a.inline || a.content_id.is_some(),
             })
             .collect();
         let body = MessageBody {
@@ -3308,25 +3317,36 @@ impl Store {
             [msg_id],
         )?;
         for (i, att) in draft.attachments.iter().enumerate() {
+            let is_inline = att.inline || att.content_id.is_some();
             tx.execute(
                 "INSERT INTO message_attachments
                     (message_id, idx, filename, mime_type, content_id, inline, data)
-                 VALUES (?1, ?2, ?3, ?4, NULL, 0, ?5)",
-                params![msg_id, i as i64, att.filename, att.mime_type, att.data],
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    msg_id,
+                    i as i64,
+                    att.filename,
+                    att.mime_type,
+                    att.content_id,
+                    i64::from(is_inline),
+                    att.data,
+                ],
             )?;
         }
 
+        let compose_fmt = compose_format_to_str(draft.compose_format);
         tx.execute(
             "INSERT INTO draft_meta
-                (message_id, to_raw, cc_raw, bcc_raw, in_reply_to, references_header, reply_to_message)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                (message_id, to_raw, cc_raw, bcc_raw, in_reply_to, references_header, reply_to_message, compose_format)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(message_id) DO UPDATE SET
                 to_raw = excluded.to_raw,
                 cc_raw = excluded.cc_raw,
                 bcc_raw = excluded.bcc_raw,
                 in_reply_to = excluded.in_reply_to,
                 references_header = excluded.references_header,
-                reply_to_message = excluded.reply_to_message",
+                reply_to_message = excluded.reply_to_message,
+                compose_format = excluded.compose_format",
             params![
                 msg_id,
                 draft.to,
@@ -3335,6 +3355,7 @@ impl Store {
                 draft.in_reply_to,
                 draft.references,
                 draft.reply_to_message,
+                compose_fmt,
             ],
         )?;
 
@@ -3364,15 +3385,17 @@ impl Store {
             in_reply_to: Option<String>,
             references: Option<String>,
             reply_to_message: Option<MessageId>,
+            compose_format: ComposeFormat,
         }
         let meta: Option<DraftMetaRow> = self
             .conn
             .query_row(
-                "SELECT to_raw, cc_raw, bcc_raw, in_reply_to, references_header, reply_to_message
+                "SELECT to_raw, cc_raw, bcc_raw, in_reply_to, references_header, reply_to_message, compose_format
                        FROM draft_meta
                       WHERE message_id = ?1",
                 [message_id],
                 |r| {
+                    let fmt_raw: String = r.get(6)?;
                     Ok(DraftMetaRow {
                         to_raw: r.get(0)?,
                         cc_raw: r.get(1)?,
@@ -3380,12 +3403,13 @@ impl Store {
                         in_reply_to: r.get(3)?,
                         references: r.get(4)?,
                         reply_to_message: r.get(5)?,
+                        compose_format: str_to_compose_format(&fmt_raw),
                     })
                 },
             )
             .optional()?;
 
-        let (to, cc, bcc, in_reply_to, references, reply_to_message) = match meta {
+        let (to, cc, bcc, in_reply_to, references, reply_to_message, compose_format) = match meta {
             Some(m) => (
                 m.to_raw,
                 m.cc_raw,
@@ -3393,6 +3417,7 @@ impl Store {
                 m.in_reply_to,
                 m.references,
                 m.reply_to_message,
+                m.compose_format,
             ),
             None => (
                 msg.to
@@ -3409,6 +3434,7 @@ impl Store {
                 None,
                 None,
                 None,
+                ComposeFormat::Plain,
             ),
         };
 
@@ -3440,6 +3466,7 @@ impl Store {
             subject: msg.subject,
             body: body.text.unwrap_or_default(),
             body_html: body.html,
+            compose_format,
             in_reply_to,
             references,
             reply_to_message,
@@ -3482,8 +3509,8 @@ impl Store {
                 filename: a.filename.clone(),
                 mime_type: a.mime_type.clone(),
                 size: a.data.len(),
-                content_id: None,
-                inline: false,
+                content_id: a.content_id.clone(),
+                inline: a.content_id.is_some(),
             })
             .collect();
         let body = MessageBody {
@@ -3508,8 +3535,8 @@ impl Store {
                 index: i,
                 filename: a.filename.clone(),
                 mime_type: a.mime_type.clone(),
-                content_id: None,
-                inline: false,
+                content_id: a.content_id.clone(),
+                inline: a.content_id.is_some(),
                 data: a.data.clone(),
             })
             .collect();
@@ -3533,7 +3560,7 @@ impl Store {
                 seen: true,
                 ..Flags::default()
             },
-            has_attachments: !outgoing.attachments.is_empty(),
+            has_attachments: outgoing.attachments.iter().any(|a| a.content_id.is_none()),
             size,
             in_reply_to: outgoing.in_reply_to.clone(),
             references: outgoing.references.clone(),
@@ -4656,6 +4683,20 @@ fn str_to_auth(s: &str) -> AuthMethod {
     }
 }
 
+fn compose_format_to_str(fmt: ComposeFormat) -> &'static str {
+    match fmt {
+        ComposeFormat::Plain => "plain",
+        ComposeFormat::Markdown => "markdown",
+    }
+}
+
+fn str_to_compose_format(raw: &str) -> ComposeFormat {
+    match raw {
+        "markdown" => ComposeFormat::Markdown,
+        _ => ComposeFormat::Plain,
+    }
+}
+
 fn role_to_str(r: FolderRole) -> &'static str {
     match r {
         FolderRole::Inbox => "inbox",
@@ -4949,6 +4990,7 @@ mod tests {
             subject: "草稿主题".into(),
             body: "这是一封未完成的草稿正文。".into(),
             body_html: None,
+            compose_format: ComposeFormat::Markdown,
             in_reply_to: Some("orig-42@example.com".into()),
             references: Some("<orig-42@example.com>".into()),
             reply_to_message: None,
@@ -4994,6 +5036,7 @@ mod tests {
                 filename: "notes.txt".into(),
                 mime_type: "text/plain".into(),
                 data: b"hello sent".to_vec(),
+                content_id: None,
             }],
         };
         let sent_id = store
