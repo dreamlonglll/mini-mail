@@ -460,6 +460,9 @@ pub struct AppSettings {
     /// 邮件列表与阅读区是否启用按主题会话串聚合视图。
     #[serde(default)]
     pub thread_view: bool,
+    /// 最左侧导航侧栏是否折叠为紧凑图标栏。
+    #[serde(default)]
+    pub sidebar_collapsed: bool,
     /// 是否接收预览版更新（`None` 表示跟随当前运行版本：正式版默认关、预览版默认开）。
     #[serde(default)]
     pub include_prerelease_updates: Option<bool>,
@@ -492,6 +495,7 @@ impl Default for AppSettings {
             default_compose_format: ComposeFormat::Markdown,
             compact_list: false,
             thread_view: false,
+            sidebar_collapsed: false,
             include_prerelease_updates: None,
             ignored_update_version: None,
             undo_send_secs: default_undo_send_secs(),

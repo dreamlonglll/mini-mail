@@ -1696,6 +1696,7 @@ impl SettingsDialog {
 fn tab_shortcuts(ui: &mut Ui<'_>) {
     let items: &[(&str, &str)] = &[
         ("Ctrl + N", "新建邮件（打开写信窗口）"),
+        ("Ctrl + \\", "折叠 / 展开左侧导航栏"),
         ("F5", "立即收取全部账户新邮件"),
         (
             "Ctrl + F",

@@ -2700,3 +2700,198 @@ fn save_attachment_succeeds_when_renamed_shorter_triggers_cpui_windows_buffer_ta
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn fit_list_for_sidebar_reclaims_space_on_narrow_window() {
+    // 展开态窄窗（860px）：列表被压缩到 300px。
+    assert_eq!(fit_panes(860.0, 244.0, 380.0), (200.0, LIST_MIN_W));
+    // 侧栏折叠到 56px 后，860px 窄窗下列表自动恢复到完整的 380px，阅读区仍保有 424px (> 360px)。
+    assert_eq!(
+        fit_list_for_sidebar(860.0, SIDEBAR_COLLAPSED_W, 380.0),
+        380.0
+    );
+    // 展开态稳态下与 fit_panes 严格一致。
+    for &(win, sb, list) in &[
+        (1240.0, 244.0, 380.0),
+        (940.0, 228.0, 380.0),
+        (870.0, 228.0, 380.0),
+        (600.0, 228.0, 380.0),
+    ] {
+        let (fit_sb, fit_list) = fit_panes(win, sb, list);
+        assert_eq!(fit_list_for_sidebar(win, fit_sb, list), fit_list);
+    }
+    // 侧栏动画宽度插值边界精确。
+    assert_eq!(sidebar_shown_width(244.0, 0.0), SIDEBAR_COLLAPSED_W);
+    assert_eq!(sidebar_shown_width(244.0, 1.0), 244.0);
+    assert!((sidebar_shown_width(244.0, 0.5) - 150.0).abs() < 1e-4);
+}
+
+#[test]
+fn sidebar_collapse_pointer_animates_interrupts_and_keeps_toggle_anchored() {
+    let mut app = MailApp::new(None, false, true);
+    app.reduced_motion = false;
+    let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).expect("创建离屏画布失败");
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+    let mut now = Instant::now();
+
+    let step = |ctx: &mut cpui::Context,
+                target: &mut cpui::Offscreen,
+                app: &mut MailApp,
+                now: &mut Instant,
+                dt_ms: u64| {
+        *now += Duration::from_millis(dt_ms);
+        ctx.input.time = Some(*now);
+        ctx.frame(target, app)
+    };
+    let click_rect = |ctx: &mut cpui::Context,
+                      target: &mut cpui::Offscreen,
+                      app: &mut MailApp,
+                      now: &mut Instant,
+                      rect: Rect| {
+        ctx.input.pointer = Some((rect.x + rect.w * 0.5, rect.y + rect.h * 0.5));
+        ctx.input.pressed = true;
+        step(ctx, target, app, now, 16);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        step(ctx, target, app, now, 16);
+        ctx.input.released = false;
+        ctx.input.pointer = None;
+    };
+
+    for _ in 0..25 {
+        step(&mut ctx, &mut target, &mut app, &mut now, 16);
+    }
+    assert!(!app.settings.sidebar_collapsed);
+    let expanded_pane_w = app.sidebar_pane_rect.w;
+    assert!(
+        (expanded_pane_w - 244.0).abs() < 1.0,
+        "初始展开态侧栏宽度应为 244px，实际={expanded_pane_w}"
+    );
+    let initial_toggle = app.sidebar_toggle_rect;
+    assert!(initial_toggle.w > 20.0 && initial_toggle.h > 20.0);
+
+    // 1. 点击折叠按钮：应在 240ms 内平滑收窄，且折叠按钮像素坐标保持纹丝不动。
+    click_rect(&mut ctx, &mut target, &mut app, &mut now, initial_toggle);
+    assert!(app.settings.sidebar_collapsed);
+
+    for _ in 0..3 {
+        step(&mut ctx, &mut target, &mut app, &mut now, 16);
+    }
+    let mid_out = step(&mut ctx, &mut target, &mut app, &mut now, 16);
+    let mid_w = app.sidebar_pane_rect.w;
+    assert!(mid_out.repaint, "折叠 80ms 处应仍在 240ms 抽屉动画重绘中");
+    assert!(
+        mid_w > SIDEBAR_COLLAPSED_W + 5.0 && mid_w < expanded_pane_w - 5.0,
+        "折叠中段侧栏宽度应平滑过渡，实际={mid_w}"
+    );
+    assert!(
+        (app.sidebar_toggle_rect.x - initial_toggle.x).abs() < 0.5
+            && (app.sidebar_toggle_rect.y - initial_toggle.y).abs() < 0.5,
+        "折叠过渡期间顶部切换按钮不得发生位移：before={initial_toggle:?}, mid={:?}",
+        app.sidebar_toggle_rect
+    );
+
+    // 2. 半途反向打断：直接原位再次点击切换按钮，应立刻从当前 mid_w 反向展开而非跳回 56px。
+    click_rect(&mut ctx, &mut target, &mut app, &mut now, initial_toggle);
+    assert!(!app.settings.sidebar_collapsed);
+    step(&mut ctx, &mut target, &mut app, &mut now, 16);
+    let rev_w = app.sidebar_pane_rect.w;
+    assert!(
+        rev_w >= mid_w - 15.0,
+        "半途反向展开应从当前视觉宽度连续折返，不得跳到折叠底宽：mid={mid_w}, rev={rev_w}"
+    );
+    for _ in 0..25 {
+        step(&mut ctx, &mut target, &mut app, &mut now, 16);
+    }
+    assert!(
+        (app.sidebar_pane_rect.w - expanded_pane_w).abs() < 1.0,
+        "反向展开落定后应完整回到原宽度，实际={}",
+        app.sidebar_pane_rect.w
+    );
+
+    // 3. 再次完整折叠到 56px 紧凑图标栏：落定后空闲 0 重绘，按钮仍在原位，且窄轨内可直接切目录。
+    click_rect(&mut ctx, &mut target, &mut app, &mut now, initial_toggle);
+    for _ in 0..30 {
+        step(&mut ctx, &mut target, &mut app, &mut now, 16);
+    }
+    assert!(
+        !step(&mut ctx, &mut target, &mut app, &mut now, 16).repaint,
+        "折叠落定后应停止重绘（空闲 0 CPU）"
+    );
+    assert!(
+        (app.sidebar_pane_rect.w - SIDEBAR_COLLAPSED_W).abs() < 1.0,
+        "折叠落定后侧栏宽度应为 {SIDEBAR_COLLAPSED_W}px，实际={}",
+        app.sidebar_pane_rect.w
+    );
+    assert!(
+        (app.sidebar_toggle_rect.x - initial_toggle.x).abs() < 0.5
+            && (app.sidebar_toggle_rect.y - initial_toggle.y).abs() < 0.5,
+        "折叠落定后顶部切换按钮仍应精准停在原像素位置"
+    );
+
+    let sent_rect = app.sidebar_unified_rects[&FolderRole::Sent];
+    assert!(sent_rect.w > 20.0 && sent_rect.h > 20.0);
+    click_rect(&mut ctx, &mut target, &mut app, &mut now, sent_rect);
+    assert_eq!(
+        app.unified_role,
+        Some(FolderRole::Sent),
+        "紧凑图标栏内点击已发送图标应直接切换文件夹"
+    );
+}
+
+#[test]
+fn sidebar_collapse_shortcut_snaps_instantly_and_reduced_motion_skips_sweep() {
+    let mut app = MailApp::new(None, false, true);
+    app.reduced_motion = false;
+    let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).expect("创建离屏画布失败");
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+    let mut now = Instant::now();
+
+    let step = |ctx: &mut cpui::Context,
+                target: &mut cpui::Offscreen,
+                app: &mut MailApp,
+                now: &mut Instant,
+                dt_ms: u64| {
+        *now += Duration::from_millis(dt_ms);
+        ctx.input.time = Some(*now);
+        ctx.frame(target, app)
+    };
+
+    for _ in 0..25 {
+        step(&mut ctx, &mut target, &mut app, &mut now, 16);
+    }
+
+    // 1. 键盘快捷键 Ctrl+\：遵循动效规范，当帧立即落位到 56px，不做宽度过渡动画。
+    ctx.input.shortcuts.push(cpui::Shortcut::command('\\'));
+    step(&mut ctx, &mut target, &mut app, &mut now, 16);
+    assert!(app.settings.sidebar_collapsed);
+    assert!(
+        (app.sidebar_pane_rect.w - SIDEBAR_COLLAPSED_W).abs() < 1.0,
+        "快捷键折叠应立即落位，实际宽度={}",
+        app.sidebar_pane_rect.w
+    );
+
+    // 2. 减弱动效下用指针点击展开：不做横向扫动，宽度当帧直接落位到 244px，只做柔和淡入。
+    app.reduced_motion = true;
+    for _ in 0..10 {
+        step(&mut ctx, &mut target, &mut app, &mut now, 16);
+    }
+    let toggle = app.sidebar_toggle_rect;
+    ctx.input.pointer = Some((toggle.x + toggle.w * 0.5, toggle.y + toggle.h * 0.5));
+    ctx.input.pressed = true;
+    step(&mut ctx, &mut target, &mut app, &mut now, 16);
+    ctx.input.pressed = false;
+    ctx.input.released = true;
+    step(&mut ctx, &mut target, &mut app, &mut now, 16);
+    ctx.input.released = false;
+    ctx.input.pointer = None;
+    assert!(!app.settings.sidebar_collapsed);
+    step(&mut ctx, &mut target, &mut app, &mut now, 16);
+    assert!(
+        (app.sidebar_pane_rect.w - 244.0).abs() < 1.0,
+        "减弱动效下指针展开应跳过横向扫动直接落位到 244px，实际={}",
+        app.sidebar_pane_rect.w
+    );
+}

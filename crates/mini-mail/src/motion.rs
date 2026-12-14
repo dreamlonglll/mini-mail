@@ -32,6 +32,8 @@ pub const FAST_SEC: f32 = 0.16;
 pub const POPOVER_IN_SEC: f32 = 0.18;
 /// 阅读区切换邮件、向导步骤切换（200ms）。
 pub const STANDARD_SEC: f32 = 0.20;
+/// 抽屉 / 侧栏展开与折叠（240ms 抽屉曲线：首帧立即启动、收尾丝滑减速，保持 ≤ 300ms 桌面 UI 上限）。
+pub const DRAWER_SEC: f32 = 0.24;
 /// 状态条、首次欢迎页总编排窗口（280ms）。
 pub const WELCOME_TOTAL_MS: f32 = 280.0;
 
@@ -65,6 +67,27 @@ pub fn standard() -> Motion {
 
 pub fn slide() -> Motion {
     Motion::new(STANDARD_SEC).easing(EASE_DRAWER)
+}
+
+/// 侧栏折叠/展开与大型抽屉面板过渡（240ms `EASE_DRAWER`）。
+pub fn drawer() -> Motion {
+    Motion::new(DRAWER_SEC).easing(EASE_DRAWER)
+}
+
+/// 计算侧栏在展开态（`expand_t = 1.0`）与窄图标栏（`expand_t = 0.0`）之间切换时的双层透明度与微位移：
+/// 返回 `(expanded_alpha, rail_alpha, expanded_dx, rail_dx)`。
+///
+/// - 展开层在 `expand_t ∈ [0.25, 1.0]` 线性显隐，并伴随最多 `-14px` 的左收/左出微位移，
+///   在外层 `overflow_hidden` 裁切下内容始终保持固定宽度，绝不发生逐帧文本重排与挤压抖动；
+/// - 图标栏在 `expand_t ∈ [0.0, 0.45]` 反向显现，并在末尾伴随最多 `-6px` 的轻盈落位，
+///   使两套排版在狭窄过渡带干净交接，无重影碰撞。
+pub fn sidebar_morph_layers(expand_t: f32) -> (f32, f32, f32, f32) {
+    let t = expand_t.clamp(0.0, 1.0);
+    let expanded_alpha = ((t - 0.25) / 0.75).clamp(0.0, 1.0);
+    let rail_alpha = ((0.45 - t) / 0.45).clamp(0.0, 1.0);
+    let expanded_dx = -(1.0 - t) * 14.0;
+    let rail_dx = -t * 6.0;
+    (expanded_alpha, rail_alpha, expanded_dx, rail_dx)
 }
 
 /// 屏内元素移动/变形（菜单穿梭胶囊、向导进度条滑移，240ms 强 ease-in-out）。
@@ -1010,5 +1033,29 @@ mod tests {
         assert!(!red_retarget);
         let (rx, ry, rh) = rail.sample(0.0, 0.0);
         assert_eq!((rx, ry, rh), (18.0, 100.0, 16.0));
+    }
+
+    #[test]
+    fn sidebar_morph_layers_boundaries_and_crossfade_window() {
+        // 展开稳态：仅展开层完全可见且零位移。
+        let (ea, ra, edx, rdx) = sidebar_morph_layers(1.0);
+        assert_eq!((ea, ra, edx), (1.0, 0.0, 0.0));
+        assert!((rdx + 6.0).abs() < 1e-5);
+
+        // 折叠稳态：仅窄图标栏完全可见且零位移。
+        let (ea, ra, edx, rdx) = sidebar_morph_layers(0.0);
+        assert_eq!((ea, ra, rdx), (0.0, 1.0, 0.0));
+        assert!((edx + 14.0).abs() < 1e-5);
+
+        // 交接中段（0.35）：双层在窄窗口内柔和交接，不突然跳切。
+        let (ea_mid, ra_mid, edx_mid, rdx_mid) = sidebar_morph_layers(0.35);
+        assert!(ea_mid > 0.0 && ea_mid < 0.3);
+        assert!(ra_mid > 0.0 && ra_mid < 0.4);
+        assert!(edx_mid < 0.0 && edx_mid > -14.0);
+        assert!(rdx_mid < 0.0 && rdx_mid > -6.0);
+
+        // 越界输入应被严格钳制在 [0, 1]。
+        assert_eq!(sidebar_morph_layers(-0.5), sidebar_morph_layers(0.0));
+        assert_eq!(sidebar_morph_layers(1.8), sidebar_morph_layers(1.0));
     }
 }

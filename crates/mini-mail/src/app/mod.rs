@@ -20,8 +20,8 @@ use chrono::{Local, NaiveDate};
 use cpui::accesskit::Role;
 use cpui::{
     Align, App, AppControl, Appearance, Bitmap, Color, CursorIcon, FileDialog, FileDialogOutcome,
-    Font, FontWeight, Frame, IconName, Key, Keymap, Options, Rect, Shortcut, Sizing, Ui, Waker,
-    Window,
+    Font, FontWeight, Frame, IconName, Key, Keymap, Motion, Options, Rect, Scrollbar, Shortcut,
+    Sizing, Ui, Waker, Window,
 };
 use cpui_desktop::{SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
 use cpui_notify::{Notification, Notifications};
@@ -81,6 +81,12 @@ const LIST_GROUP_HEADER_H: f32 = 26.0;
 const READER_COMPACT_W: f32 = 560.0;
 /// 三栏的最小宽度：窗口变窄时按“列表 → 侧栏”的顺序让出空间，阅读区至少保留 READER_MIN_W。
 const SIDEBAR_MIN_W: f32 = 196.0;
+/// 侧栏拖拽调宽的上限。
+const SIDEBAR_MAX_W: f32 = 340.0;
+/// 侧栏折叠为紧凑图标栏时的固定宽度。
+const SIDEBAR_COLLAPSED_W: f32 = 56.0;
+/// 侧栏与右侧主内容区之间的分隔条宽度（与 `cpui::Resizable` 一致）。
+const SIDEBAR_SPLITTER_W: f32 = 5.0;
 const LIST_MIN_W: f32 = 300.0;
 const READER_MIN_W: f32 = 360.0;
 /// 侧栏文件夹树的网格：折叠箭头尺寸、每级子文件夹缩进。
@@ -156,6 +162,7 @@ cpui::actions! {
     /// 主窗口的命令。
     enum Command {
         Compose = "compose",
+        ToggleSidebar = "toggle-sidebar",
         Fetch = "fetch",
         Delete = "delete",
         Find = "find",
@@ -189,6 +196,7 @@ cpui::actions! {
 pub fn keymap() -> Keymap {
     Keymap::new()
         .bind("mod-n", Command::Compose)
+        .bind("mod-\\", Command::ToggleSidebar)
         .bind("f5", Command::Fetch)
         .bind("delete", Command::Delete)
         .bind("mod-f", Command::Find)
@@ -700,6 +708,10 @@ pub struct MailApp {
     #[cfg(test)]
     sidebar_unified_rects: HashMap<FolderRole, Rect>,
     #[cfg(test)]
+    sidebar_toggle_rect: Rect,
+    #[cfg(test)]
+    sidebar_pane_rect: Rect,
+    #[cfg(test)]
     list_row_rects: HashMap<MessageId, Rect>,
     #[cfg(test)]
     list_hover_t: HashMap<MessageId, f32>,
@@ -710,6 +722,8 @@ pub struct MailApp {
     collapsed_accounts: HashSet<AccountId>,
     collapsed_folders: HashSet<FolderId>,
     demo_card_collapsed: bool,
+    /// 键盘快捷键切换侧栏时即时落位（遵循动效规范：快捷键不做过渡动画），指针点击则正常播放抽屉动画。
+    sidebar_snap_next: bool,
     sidebar_width: f32,
     list_width: f32,
 
@@ -936,6 +950,10 @@ impl MailApp {
             #[cfg(test)]
             sidebar_unified_rects: HashMap::new(),
             #[cfg(test)]
+            sidebar_toggle_rect: Rect::default(),
+            #[cfg(test)]
+            sidebar_pane_rect: Rect::default(),
+            #[cfg(test)]
             list_row_rects: HashMap::new(),
             #[cfg(test)]
             list_hover_t: HashMap::new(),
@@ -946,6 +964,7 @@ impl MailApp {
             collapsed_accounts: HashSet::new(),
             collapsed_folders: HashSet::new(),
             demo_card_collapsed: false,
+            sidebar_snap_next: false,
             sidebar_width: 244.0,
             list_width: 380.0,
             body: None,
@@ -1046,6 +1065,7 @@ impl MailApp {
             }
         }
         ui.set_action_enabled(Command::Compose, has_accounts);
+        ui.set_action_enabled(Command::ToggleSidebar, has_accounts);
         ui.set_action_enabled(Command::Fetch, has_accounts);
         ui.set_action_enabled(Command::Delete, has_selection);
         ui.set_action_enabled(Command::NextMessage, !self.list.is_empty());
@@ -1082,6 +1102,9 @@ impl MailApp {
         if !self.wizard.is_open() {
             if ui.action(Command::Compose) && has_accounts {
                 self.open_compose(ui, self.new_draft());
+            }
+            if ui.action(Command::ToggleSidebar) && has_accounts {
+                self.toggle_sidebar_collapsed(true);
             }
             if ui.action(Command::Fetch)
                 && let Some(msg) = self.fetch_now()
@@ -1179,27 +1202,104 @@ impl MailApp {
                     self.welcome_empty_state(ui);
                 } else {
                     // 窗口变窄时先收邮件列表、再收侧栏，保证阅读区至少 READER_MIN_W；
-                    // 只有用户真的拖动了分隔条才改写记住的宽度，窗口放大后自动恢复原来的比例。
-                    let (fit_sidebar, fit_list) =
-                        fit_panes(ui.window_size().0, self.sidebar_width, self.list_width);
-                    let mut sidebar = fit_sidebar;
+                    // 折叠态或 240ms 抽屉动画过渡期间保持同一容器树结构，确保右侧列表与阅读区滚动/焦点零重置。
+                    let window_w = ui.window_size().0;
+                    let (fit_sidebar, _) = fit_panes(window_w, self.sidebar_width, self.list_width);
+                    let target_expand = if self.settings.sidebar_collapsed {
+                        0.0
+                    } else {
+                        1.0
+                    };
+                    let snap_instant = std::mem::take(&mut self.sidebar_snap_next);
+                    let expand_t = if snap_instant || self.reduced_motion {
+                        ui.animate_with("sidebar-expand-t", target_expand, Motion::new(0.0))
+                    } else {
+                        ui.animate_with("sidebar-expand-t", target_expand, motion::drawer())
+                    };
+                    // 键盘快捷键切换零动效；减弱动效下指针切换不做横向扫动，保留 150ms 柔和淡入使状态变化可读。
+                    let reduced_fade = if snap_instant {
+                        let _ = motion::fade_on_change(
+                            ui,
+                            "sidebar-reduced-fade",
+                            self.settings.sidebar_collapsed,
+                            0.99,
+                            Motion::new(0.0),
+                            true,
+                        );
+                        let _ = ui.animate_with(
+                            ("fade-val", "sidebar-reduced-fade"),
+                            1.0,
+                            Motion::new(0.0),
+                        );
+                        1.0
+                    } else if self.reduced_motion {
+                        motion::fade_on_change(
+                            ui,
+                            "sidebar-reduced-fade",
+                            self.settings.sidebar_collapsed,
+                            0.35,
+                            motion::fast(),
+                            true,
+                        )
+                    } else {
+                        let _ = motion::fade_on_change(
+                            ui,
+                            "sidebar-reduced-fade",
+                            self.settings.sidebar_collapsed,
+                            0.99,
+                            Motion::new(0.0),
+                            false,
+                        );
+                        1.0
+                    };
+
+                    let shown_sidebar = sidebar_shown_width(fit_sidebar, expand_t);
+                    let fit_list = fit_list_for_sidebar(window_w, shown_sidebar, self.list_width);
                     let mut list = fit_list;
-                    ui.resizable(&mut sidebar)
-                        .min(SIDEBAR_MIN_W)
-                        .max(340)
-                        .min_rest(LIST_MIN_W + READER_MIN_W)
-                        .first(|ui| self.sidebar(ui))
-                        .second(|ui| {
-                            ui.resizable(&mut list)
-                                .min(LIST_MIN_W)
-                                .max(560)
-                                .min_rest(READER_MIN_W)
-                                .first(|ui| self.message_list(ui))
-                                .second(|ui| self.reader(ui));
+                    let can_resize_sidebar = !self.settings.sidebar_collapsed && expand_t >= 0.999;
+                    let prev_split_x = ui.local("main-split-origin-x", || 0.0f32);
+                    let (_, split_resp) = ui.row().fill().children_with_response(|ui| {
+                        let (_, pane_resp) = ui.key("main-sidebar-pane", |ui| {
+                            ui.column()
+                                .w(shown_sidebar)
+                                .h_fill()
+                                .overflow_hidden()
+                                .children_with_response(|ui| {
+                                    self.sidebar(ui, fit_sidebar, expand_t, reduced_fade);
+                                })
                         });
-                    if (sidebar - fit_sidebar).abs() > 0.5 {
-                        self.sidebar_width = sidebar;
-                    }
+                        #[cfg(test)]
+                        {
+                            self.sidebar_pane_rect = pane_resp.rect();
+                        }
+                        #[cfg(not(test))]
+                        let _ = pane_resp;
+
+                        let mut drag_sidebar = fit_sidebar;
+                        sidebar_split_divider(
+                            ui,
+                            can_resize_sidebar,
+                            prev_split_x,
+                            window_w,
+                            &mut drag_sidebar,
+                        );
+                        if can_resize_sidebar && (drag_sidebar - fit_sidebar).abs() > 0.5 {
+                            self.sidebar_width = drag_sidebar;
+                        }
+
+                        ui.key("main-content-pane", |ui| {
+                            ui.column().fill().overflow_hidden().children(|ui| {
+                                ui.resizable(&mut list)
+                                    .min(LIST_MIN_W)
+                                    .max(560)
+                                    .min_rest(READER_MIN_W)
+                                    .first(|ui| self.message_list(ui))
+                                    .second(|ui| self.reader(ui));
+                            });
+                        });
+                    });
+                    let split_x_now = split_resp.rect().x;
+                    ui.local_mut("main-split-origin-x", || 0.0f32, |x| *x = split_x_now);
                     if (list - fit_list).abs() > 0.5 {
                         self.list_width = list;
                     }

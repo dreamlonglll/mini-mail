@@ -638,6 +638,92 @@ fn account_groups_ui_snapshots() {
     }
 }
 
+#[test]
+#[ignore = "生成侧栏折叠/展开与过渡中段快照 PNG，需手动运行"]
+fn sidebar_collapse_snapshots() {
+    let full = (1240.0, 780.0);
+    let narrow = (860.0, 580.0);
+
+    // 1. 展开态（含左上角固定锚点折叠开关）
+    let mut expanded = demo_app(ThemeMode::Light);
+    select_first(&mut expanded);
+    render("sidebar-expanded-light", expanded, Scene::Main, full);
+
+    // 2. 折叠稳态（浅色 / 深色 / 窄窗）
+    let mut collapsed_light = demo_app(ThemeMode::Light);
+    collapsed_light.settings.sidebar_collapsed = true;
+    select_first(&mut collapsed_light);
+    render(
+        "sidebar-collapsed-light",
+        collapsed_light,
+        Scene::Main,
+        full,
+    );
+
+    let mut collapsed_dark = demo_app(ThemeMode::Dark);
+    collapsed_dark.settings.sidebar_collapsed = true;
+    select_first(&mut collapsed_dark);
+    render("sidebar-collapsed-dark", collapsed_dark, Scene::Main, full);
+
+    let mut collapsed_narrow = demo_app(ThemeMode::Light);
+    collapsed_narrow.settings.sidebar_collapsed = true;
+    select_first(&mut collapsed_narrow);
+    render(
+        "sidebar-collapsed-narrow",
+        collapsed_narrow,
+        Scene::Main,
+        narrow,
+    );
+
+    // 3. 240ms 折叠动画中段帧（点击折叠后推进 ~80ms，验证无文本换行与平滑交接）
+    let mut mid_app = demo_app(ThemeMode::Light);
+    select_first(&mut mid_app);
+    let mut target = Offscreen::new(full.0, full.1, 1.0).expect("创建离屏目标失败");
+    let mut ctx = Context::new(Theme::light());
+    ctx.set_themes(Theme::light(), Theme::dark());
+    ctx.set_keymap(super::keymap());
+    let mut now = std::time::Instant::now();
+    let step = |ctx: &mut Context,
+                target: &mut Offscreen,
+                app: &mut MailApp,
+                now: &mut std::time::Instant,
+                dt_ms: u64| {
+        *now += Duration::from_millis(dt_ms);
+        ctx.input.time = Some(*now);
+        ctx.frame(target, app);
+    };
+    for _ in 0..25 {
+        step(&mut ctx, &mut target, &mut mid_app, &mut now, 16);
+    }
+    let toggle = mid_app.sidebar_toggle_rect;
+    ctx.input.pointer = Some((toggle.x + toggle.w * 0.5, toggle.y + toggle.h * 0.5));
+    ctx.input.pressed = true;
+    step(&mut ctx, &mut target, &mut mid_app, &mut now, 16);
+    ctx.input.pressed = false;
+    ctx.input.released = true;
+    step(&mut ctx, &mut target, &mut mid_app, &mut now, 16);
+    ctx.input.released = false;
+    ctx.input.pointer = None;
+    step(&mut ctx, &mut target, &mut mid_app, &mut now, 16);
+    let snap_early = target.snapshot();
+    let path_early = out_dir().join("sidebar-morph-early-light.png");
+    write_png(
+        &path_early,
+        snap_early.width,
+        snap_early.height,
+        &snap_early.pixels,
+    )
+    .expect("写入早期过渡快照失败");
+    println!("{}", path_early.display());
+    for _ in 0..3 {
+        step(&mut ctx, &mut target, &mut mid_app, &mut now, 16);
+    }
+    let snap = target.snapshot();
+    let path = out_dir().join("sidebar-morph-mid-light.png");
+    write_png(&path, snap.width, snap.height, &snap.pixels).expect("写入过渡中段快照失败");
+    println!("{}", path.display());
+}
+
 /// 给第一个演示账户的「工作」补几个子文件夹（只加在内存里的界面列表上）。
 fn add_tree_folders(app: &mut MailApp) {
     let work = app
