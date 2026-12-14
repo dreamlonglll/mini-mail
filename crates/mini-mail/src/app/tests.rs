@@ -2209,3 +2209,158 @@ fn unified_sidebar_renders_five_standard_roles_and_switches_cleanly() {
     assert_eq!(app.unified_role, None);
     assert_eq!(app.folder, Some(custom_folder));
 }
+
+#[test]
+fn undo_send_queues_restores_dispatches_and_protects_on_quit() {
+    let mut app = MailApp::new(None, false, true);
+    let acc_id = app.accounts[0].id;
+    let from = Address::new("李雷", &app.accounts[0].email);
+    let outgoing = OutgoingMessage {
+        from,
+        to: vec![Address::new("韩梅梅", "hanmeimei@example.com")],
+        subject: "延迟发送测试主题".into(),
+        body_text: "正文内容保留完整".into(),
+        ..OutgoingMessage::default()
+    };
+    let mut snap = ComposeState::default();
+    snap.account_id = Some(acc_id);
+    snap.to.set_raw("hanmeimei@example.com");
+    snap.subject = "延迟发送测试主题".into();
+    snap.body = "正文内容保留完整".into();
+
+    // 1. 入队后可渲染倒计时栏，并可撤销恢复写信内容。
+    app.enqueue_pending_send(
+        acc_id,
+        outgoing.clone(),
+        snap.clone_for_restore(),
+        Duration::from_secs(10),
+    );
+    assert_eq!(app.pending_sends.len(), 1);
+    let pending_id = app.pending_sends[0].id;
+
+    let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).unwrap();
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(app.pending_sends.len(), 1, "未到期前不应提前投递");
+
+    struct CancelHarness {
+        app: MailApp,
+        pending_id: u64,
+        cancelled: bool,
+    }
+    impl cpui::App for CancelHarness {
+        fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+            self.app.main_window(ui);
+            if !self.cancelled {
+                self.cancelled = self
+                    .app
+                    .cancel_pending_send_and_restore(ui, self.pending_id);
+            }
+        }
+    }
+    let mut cancel_h = CancelHarness {
+        app,
+        pending_id,
+        cancelled: false,
+    };
+    ctx.frame(&mut target, &mut cancel_h);
+    assert!(cancel_h.cancelled);
+    assert!(cancel_h.app.pending_sends.is_empty());
+    assert!(cancel_h.app.compose_open);
+    assert_eq!(cancel_h.app.compose.subject, "延迟发送测试主题");
+    assert_eq!(cancel_h.app.compose.body, "正文内容保留完整");
+
+    // 2. 到期自动投递进入已发送。
+    let mut app = cancel_h.app;
+    let sent_before = app
+        .store
+        .list_messages_by_role_limited(FolderRole::Sent, None)
+        .unwrap()
+        .len();
+    app.enqueue_pending_send(
+        acc_id,
+        outgoing.clone(),
+        snap.clone_for_restore(),
+        Duration::from_millis(0),
+    );
+    app.poll_pending_and_inflight_sends(None);
+    assert!(app.pending_sends.is_empty());
+    let sent_after = app
+        .store
+        .list_messages_by_role_limited(FolderRole::Sent, None)
+        .unwrap()
+        .len();
+    assert_eq!(sent_after, sent_before + 1, "倒计时到期后应写入已发送");
+
+    // 3. 退出前仍有未到期缓冲发信时，应自动转存草稿防止丢信。
+    let drafts_before = app
+        .store
+        .list_messages_by_role_limited(FolderRole::Drafts, None)
+        .unwrap()
+        .len();
+    app.enqueue_pending_send(acc_id, outgoing, snap, Duration::from_secs(30));
+    app.flush_pending_sends_to_drafts_on_quit();
+    assert!(app.pending_sends.is_empty());
+    let drafts_after = app
+        .store
+        .list_messages_by_role_limited(FolderRole::Drafts, None)
+        .unwrap()
+        .len();
+    assert_eq!(
+        drafts_after,
+        drafts_before + 1,
+        "退出保护应将待发邮件转为草稿"
+    );
+}
+
+#[test]
+fn command_palette_renders_and_executes_navigation_and_search_actions() {
+    struct PaletteHarness {
+        app: MailApp,
+        step: u8,
+    }
+    impl cpui::App for PaletteHarness {
+        fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+            if self.step == 0 {
+                self.step = 1;
+                self.app.command_palette.open(ui);
+            }
+            self.app.main_window(ui);
+            if self.step == 2 {
+                self.step = 3;
+                self.app.execute_palette_action(
+                    ui,
+                    PaletteAction::SelectUnified(FolderRole::Sent),
+                    None,
+                );
+            } else if self.step == 4 {
+                self.step = 5;
+                self.app.execute_palette_action(
+                    ui,
+                    PaletteAction::SearchAll("验证码".into()),
+                    None,
+                );
+            }
+        }
+    }
+
+    let app = MailApp::new(None, false, true);
+    let mut h = PaletteHarness { app, step: 0 };
+    let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).unwrap();
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+
+    // 打开并渲染命令面板，验证无崩溃与正常布局。
+    ctx.frame(&mut target, &mut h);
+    ctx.frame(&mut target, &mut h);
+
+    h.step = 2;
+    ctx.frame(&mut target, &mut h);
+    assert_eq!(h.app.unified_role, Some(FolderRole::Sent));
+
+    h.step = 4;
+    ctx.frame(&mut target, &mut h);
+    assert!(h.app.search_all_folders);
+    assert_eq!(h.app.query, "验证码");
+}

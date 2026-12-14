@@ -660,6 +660,24 @@ impl SettingsDialog {
                         });
                 },
             );
+            ui.separator();
+            setting_row(
+                ui,
+                "发信撤回缓冲",
+                "点击发送后延迟投递，期间可随时撤销并回到写信窗口继续修改",
+                |ui| {
+                    ui.segmented(&mut next.undo_send_secs)
+                        .small()
+                        .aria_label("发信撤回缓冲")
+                        .children(|g| {
+                            g.item(0, "关闭");
+                            g.item(5, "5 秒");
+                            g.item(10, "10 秒");
+                            g.item(15, "15 秒");
+                            g.item(30, "30 秒");
+                        });
+                },
+            );
         });
         if next != *settings {
             *action = SettingsAction::UpdateSettings(next);
@@ -1297,6 +1315,7 @@ impl SettingsDialog {
 
 fn tab_shortcuts(ui: &mut Ui<'_>) {
     let items: &[(&str, &str)] = &[
+        ("Ctrl + K", "打开全局命令面板（快速跳转文件夹与执行操作）"),
         ("Ctrl + N", "新建邮件（打开写信窗口）"),
         ("F5", "立即收取全部账户新邮件"),
         (
@@ -1324,7 +1343,7 @@ fn tab_shortcuts(ui: &mut Ui<'_>) {
             "Delete",
             "删除当前选中的邮件（首次移入已删除，再次彻底删除）",
         ),
-        ("Ctrl + Z", "撤销最近一次移动或移入已删除（5 秒内有效）"),
+        ("Ctrl + Z", "撤销最近一次移动、删除或撤回缓冲中的发信"),
         ("Ctrl + Enter（写信）", "发送当前邮件"),
         ("Ctrl + S（写信）", "保存当前草稿"),
         ("Esc（写信）", "关闭写信窗口"),

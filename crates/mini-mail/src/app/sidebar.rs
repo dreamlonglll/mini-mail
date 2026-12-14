@@ -2250,6 +2250,7 @@ impl MailApp {
 
     pub(super) fn any_main_dialog_open(&self, ui: &Ui<'_>) -> bool {
         self.wizard.is_open()
+            || ui.is_dialog_open(crate::palette::DIALOG_KEY)
             || ui.is_dialog_open(crate::settings::DIALOG_KEY)
             || ui.is_dialog_open(crate::reauth::DIALOG_KEY)
             || ui.is_dialog_open(EDIT_ACCOUNT_NOTE_DIALOG)

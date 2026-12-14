@@ -423,6 +423,9 @@ pub struct AppSettings {
     /// 用户选择「忽略此版本」后记录的版本号（仅忽略这一版，更新的版本照常提醒）。
     #[serde(default)]
     pub ignored_update_version: Option<String>,
+    /// 点击发送后延迟投递的撤销缓冲秒数（0 表示关闭，直接发送；默认 5 秒）。
+    #[serde(default = "default_undo_send_secs")]
+    pub undo_send_secs: u32,
     /// 可选的自定义更新包镜像地址模板（支持 `{tag}` 与 `{asset}`；为空时直连 GitHub）。
     /// 安全红线：期望的 SHA256 绝不经过自定义镜像，始终直连官方 GitHub 获取。
     #[serde(default)]
@@ -444,9 +447,14 @@ impl Default for AppSettings {
             thread_view: false,
             include_prerelease_updates: None,
             ignored_update_version: None,
+            undo_send_secs: default_undo_send_secs(),
             update_download_url: None,
         }
     }
+}
+
+fn default_undo_send_secs() -> u32 {
+    5
 }
 
 #[cfg(test)]

@@ -169,7 +169,28 @@ impl MailApp {
         ui.open_window(compose_window(), options);
     }
 
-    pub(super) fn finish_sent_mail(&mut self, outcome: SendOutcome, demo: bool) {
+    pub(super) fn open_compose_restored(&mut self, ui: &mut Ui<'_>, mut draft: ComposeState) {
+        if draft.account_id.is_none() {
+            draft.account_id = self.new_draft().account_id;
+        }
+        self.refresh_contacts_if_dirty();
+        self.compose = draft;
+        self.compose_open = true;
+        self.close_compose_requested = false;
+        let options = Options::new("写邮件")
+            .size(720, 600)
+            .min_size(500, 380)
+            .icon(icon::app_icon(64, false))
+            .centered();
+        ui.open_window(compose_window(), options);
+    }
+
+    pub(super) fn finish_sent_mail(
+        &mut self,
+        outcome: SendOutcome,
+        demo: bool,
+        close_compose: bool,
+    ) {
         let local_sent_id = match self.store.record_sent_message(
             outcome.account_id,
             &outcome.outgoing,
@@ -217,8 +238,10 @@ impl MailApp {
         self.contacts_dirty = true;
         self.refresh_folders_and_unread();
         self.reload_list();
-        self.compose.allow_close();
-        self.close_compose_requested = true;
+        if close_compose {
+            self.compose.allow_close();
+            self.close_compose_requested = true;
+        }
         self.push_main_toast(
             if demo {
                 "演示模式：邮件已保存到「已发送」"
@@ -229,10 +252,445 @@ impl MailApp {
         );
     }
 
+    /// 将一封邮件加入发信撤回缓冲队列：倒计时到期前可随时撤回并恢复写信窗口。
+    pub(super) fn enqueue_pending_send(
+        &mut self,
+        account_id: AccountId,
+        outgoing: OutgoingMessage,
+        snapshot: ComposeState,
+        delay: Duration,
+    ) {
+        let id = self.next_pending_send_id;
+        self.next_pending_send_id = self.next_pending_send_id.wrapping_add(1).max(1);
+        let now = Instant::now();
+        self.pending_sends.push(PendingSend {
+            id,
+            account_id,
+            outgoing,
+            draft_id: snapshot.draft_id,
+            reply_to_message: snapshot.reply_to_message,
+            compose_snapshot: Box::new(snapshot),
+            deadline: now + delay,
+            total_duration: delay,
+        });
+    }
+
+    /// 立即投递指定的缓冲发信任务（到期自动调用，或用户点击「立即发送」触发）。
+    pub(super) fn dispatch_pending_send(&mut self, item: PendingSend) {
+        let subject = if item.outgoing.subject.trim().is_empty() {
+            "（无主题）".to_owned()
+        } else {
+            item.outgoing.subject.clone()
+        };
+        if self.demo_mode {
+            match build_mime_message(&item.outgoing) {
+                Ok(receipt) => {
+                    let outcome = SendOutcome {
+                        account_id: item.account_id,
+                        outgoing: item.outgoing,
+                        message_id_hdr: receipt.message_id,
+                        raw_rfc5322: receipt.raw_rfc5322,
+                        draft_id: item.draft_id,
+                        reply_to_message: item.reply_to_message,
+                    };
+                    self.finish_sent_mail(outcome, true, false);
+                }
+                Err(err) => {
+                    self.failed_send = Some(FailedSend {
+                        subject,
+                        error: format!("构造邮件失败：{err}"),
+                        compose_snapshot: item.compose_snapshot,
+                    });
+                }
+            }
+            return;
+        }
+
+        let Some(account) = self
+            .accounts
+            .iter()
+            .find(|a| a.id == item.account_id)
+            .cloned()
+        else {
+            self.failed_send = Some(FailedSend {
+                subject,
+                error: "未找到所选发件账户".into(),
+                compose_snapshot: item.compose_snapshot,
+            });
+            return;
+        };
+        if let Ok(fresh) = Vault::open(self.data_dir.join("vault.bin")) {
+            self.vault = fresh;
+        }
+        let Some(credential) = self.vault.get(account.id).cloned() else {
+            self.failed_send = Some(FailedSend {
+                subject,
+                error: "未找到该账户的发信凭据，请重新添加账户".into(),
+                compose_snapshot: item.compose_snapshot,
+            });
+            return;
+        };
+        let Some(waker) = self.waker.clone() else {
+            self.failed_send = Some(FailedSend {
+                subject,
+                error: "无法唤醒后台发信调度，请重新打开写信窗口发送".into(),
+                compose_snapshot: item.compose_snapshot,
+            });
+            return;
+        };
+        let rx = spawn_smtp_send(
+            account,
+            credential,
+            Some(self.data_dir.clone()),
+            item.outgoing,
+            item.draft_id,
+            item.reply_to_message,
+            waker,
+        );
+        self.in_flight_sends.push(InFlightSend {
+            subject,
+            compose_snapshot: item.compose_snapshot,
+            rx,
+        });
+    }
+
+    /// 轮询已到期的发信缓冲任务与后台投递结果。
+    pub(super) fn poll_pending_and_inflight_sends(&mut self, ui: Option<&mut Ui<'_>>) {
+        let now = Instant::now();
+        let mut due = Vec::new();
+        let mut remaining = Vec::new();
+        for item in self.pending_sends.drain(..) {
+            if now >= item.deadline {
+                due.push(item);
+            } else {
+                remaining.push(item);
+            }
+        }
+        self.pending_sends = remaining;
+        for item in due {
+            self.dispatch_pending_send(item);
+        }
+
+        let mut still_running = Vec::new();
+        let mut completed = Vec::new();
+        let mut failed = Vec::new();
+        for task in self.in_flight_sends.drain(..) {
+            match task.rx.try_recv() {
+                Ok(Ok(outcome)) => completed.push(outcome),
+                Ok(Err(err)) => failed.push(FailedSend {
+                    subject: task.subject,
+                    error: err,
+                    compose_snapshot: task.compose_snapshot,
+                }),
+                Err(mpsc::TryRecvError::Empty) => still_running.push(task),
+                Err(mpsc::TryRecvError::Disconnected) => failed.push(FailedSend {
+                    subject: task.subject,
+                    error: "发信线程意外中止，原邮件内容已保留".into(),
+                    compose_snapshot: task.compose_snapshot,
+                }),
+            }
+        }
+        self.in_flight_sends = still_running;
+        for outcome in completed {
+            self.finish_sent_mail(outcome, false, false);
+        }
+        if let Some(fail) = failed.pop() {
+            self.push_main_toast(
+                format!("发送「{}」失败：{}", fail.subject, fail.error),
+                false,
+            );
+            self.failed_send = Some(fail);
+        }
+
+        if let Some(ui) = ui
+            && let Some(next_deadline) = self.pending_sends.iter().map(|p| p.deadline).min()
+        {
+            let wait = next_deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(120));
+            ui.request_repaint_after(wait);
+        }
+    }
+
+    /// 撤销指定缓冲中的发信，并无损重新打开写信窗口供用户继续修改。
+    pub(super) fn cancel_pending_send_and_restore(&mut self, ui: &mut Ui<'_>, id: u64) -> bool {
+        let Some(pos) = self.pending_sends.iter().position(|p| p.id == id) else {
+            return false;
+        };
+        let item = self.pending_sends.remove(pos);
+        self.open_compose_restored(ui, *item.compose_snapshot);
+        ui.toast("已撤回发送，可继续编辑邮件").success();
+        true
+    }
+
+    /// 退出应用前将尚未到期的缓冲发信落盘为本地草稿，避免静默丢失。
+    pub(super) fn flush_pending_sends_to_drafts_on_quit(&mut self) {
+        let fallback = self.accounts.first().map_or(0, |a| a.id);
+        if fallback == 0 {
+            self.pending_sends.clear();
+            return;
+        }
+        for item in self.pending_sends.drain(..) {
+            let saved = item.compose_snapshot.to_saved_draft(fallback);
+            if let Err(err) = self.store.save_draft(&saved) {
+                log::error!("退出前保护缓冲发信为草稿失败：{err:#}");
+            }
+        }
+    }
+
+    /// 主窗口底部的发信撤回缓冲条与发送失败恢复条。
+    pub(super) fn pending_send_bar(&mut self, ui: &mut Ui<'_>) {
+        if self.pending_sends.is_empty() && self.failed_send.is_none() {
+            return;
+        }
+        let t = ui.theme();
+        let reduced = self.reduced_motion;
+        let mut cancel_id: Option<u64> = None;
+        let mut send_now_id: Option<u64> = None;
+        let mut reopen_failed = false;
+        let mut dismiss_failed = false;
+
+        if let Some(pending) = self.pending_sends.last() {
+            let reveal = motion::enter_on_change(
+                ui,
+                "undo-send-bar",
+                pending.id,
+                0.0,
+                motion::fast(),
+                reduced,
+            );
+            let dy = motion::settle_offset(6.0, reveal, reduced);
+            let rem = pending.deadline.saturating_duration_since(Instant::now());
+            let total = pending.total_duration.as_secs_f32().max(0.1);
+            let progress = (1.0 - rem.as_secs_f32() / total).clamp(0.0, 1.0);
+            let secs_left = rem.as_secs_f32().ceil() as u64;
+            let subject = if pending.outgoing.subject.trim().is_empty() {
+                "（无主题）"
+            } else {
+                pending.outgoing.subject.as_str()
+            };
+            let extra = self.pending_sends.len().saturating_sub(1);
+            let summary = if extra > 0 {
+                format!("正在准备发送「{subject}」（剩余 {secs_left} 秒 · 队列还有 {extra} 封）")
+            } else {
+                format!("正在准备发送「{subject}」（剩余 {secs_left} 秒）")
+            };
+            let bar_bg = t
+                .surface
+                .mix(t.accent, if t.is_dark() { 0.16 } else { 0.08 });
+            ui.column()
+                .w_fill()
+                .bg(bar_bg)
+                .opacity(reveal)
+                .offset(0.0, dy)
+                .children(|ui| {
+                    ui.separator();
+                    ui.row()
+                        .w_fill()
+                        .px(16)
+                        .py(8)
+                        .gap(10)
+                        .items_center()
+                        .children(|ui| {
+                            ui.icon(IconName::Send).size(15).text_color(t.accent);
+                            ui.column().w_fill().gap(4).children(|ui| {
+                                ui.text(summary).text_sm().font_medium().truncate();
+                                ui.progress(f64::from(progress)).w_fill();
+                            });
+                            if motion::animated_action(
+                                ui,
+                                ("undo-send-now", pending.id),
+                                false,
+                                reduced,
+                                |ui| ui.button("立即发送").small().ghost().response(),
+                            )
+                            .clicked()
+                            {
+                                send_now_id = Some(pending.id);
+                            }
+                            if motion::animated_action(
+                                ui,
+                                ("undo-send-cancel", pending.id),
+                                true,
+                                reduced,
+                                |ui| {
+                                    ui.button("撤销发送")
+                                        .icon(IconName::Undo)
+                                        .small()
+                                        .primary()
+                                        .tooltip("撤回并回到写信窗口继续修改 (Ctrl+Z)")
+                                        .response()
+                                },
+                            )
+                            .clicked()
+                            {
+                                cancel_id = Some(pending.id);
+                            }
+                        });
+                });
+        }
+
+        if let Some(failed) = &self.failed_send {
+            let bg = t
+                .surface
+                .mix(t.danger, if t.is_dark() { 0.18 } else { 0.09 });
+            ui.column().w_fill().bg(bg).children(|ui| {
+                ui.separator();
+                ui.row()
+                    .w_fill()
+                    .px(16)
+                    .py(8)
+                    .gap(10)
+                    .items_center()
+                    .children(|ui| {
+                        ui.icon(IconName::Warning).size(15).text_color(t.danger);
+                        ui.text(format!("发送「{}」失败：{}", failed.subject, failed.error))
+                            .text_sm()
+                            .text_color(t.danger)
+                            .truncate();
+                        ui.spacer();
+                        if motion::animated_action(ui, "failed-send-reopen", false, reduced, |ui| {
+                            ui.button("重新编辑").small().outline().response()
+                        })
+                        .clicked()
+                        {
+                            reopen_failed = true;
+                        }
+                        if ui.button("忽略").small().ghost().clicked() {
+                            dismiss_failed = true;
+                        }
+                    });
+            });
+        }
+
+        if let Some(id) = cancel_id {
+            self.cancel_pending_send_and_restore(ui, id);
+        } else if let Some(id) = send_now_id
+            && let Some(pos) = self.pending_sends.iter().position(|p| p.id == id)
+        {
+            let item = self.pending_sends.remove(pos);
+            self.dispatch_pending_send(item);
+        }
+        if reopen_failed && let Some(fail) = self.failed_send.take() {
+            self.open_compose_restored(ui, *fail.compose_snapshot);
+        } else if dismiss_failed {
+            self.failed_send = None;
+        }
+    }
+
+    /// 执行来自全局命令面板（`Ctrl + K`）的动作。
+    pub(super) fn execute_palette_action(
+        &mut self,
+        ui: &mut Ui<'_>,
+        action: PaletteAction,
+        selected_msg: Option<&MessageSummary>,
+    ) {
+        match action {
+            PaletteAction::Compose => {
+                if !self.accounts.is_empty() {
+                    self.open_compose(ui, self.new_draft());
+                }
+            }
+            PaletteAction::FetchAll => {
+                if let Some(msg) = self.fetch_now() {
+                    ui.toast(msg);
+                }
+            }
+            PaletteAction::OpenSettings => {
+                self.autostart_cached = platform::autostart_enabled();
+                self.settings_dialog
+                    .open(ui, &self.accounts, &self.settings);
+            }
+            PaletteAction::SetTheme(mode) => {
+                self.settings.theme = mode;
+                self.applied_theme = None;
+                let _ = self.store.save_settings(&self.settings);
+                self.apply_appearance(ui);
+            }
+            PaletteAction::ToggleThreadView => {
+                self.settings.thread_view = !self.settings.thread_view;
+                let _ = self.store.save_settings(&self.settings);
+                ui.toast(if self.settings.thread_view {
+                    "已开启会话聚合视图"
+                } else {
+                    "已切换为平铺邮件列表"
+                });
+            }
+            PaletteAction::ToggleCompactList => {
+                self.settings.compact_list = !self.settings.compact_list;
+                let _ = self.store.save_settings(&self.settings);
+            }
+            PaletteAction::TogglePlainText => {
+                self.prefer_plain_text = !self.prefer_plain_text;
+                ui.toast(if self.prefer_plain_text {
+                    "已切换为纯文本安全视图"
+                } else {
+                    "已切换为 HTML 富文本视图"
+                });
+            }
+            PaletteAction::Reply => {
+                if let Some(msg) = selected_msg {
+                    self.open_reply(ui, msg, false);
+                }
+            }
+            PaletteAction::ReplyAll => {
+                if let Some(msg) = selected_msg {
+                    self.open_reply(ui, msg, true);
+                }
+            }
+            PaletteAction::Forward => {
+                if let Some(msg) = selected_msg {
+                    self.open_forward(ui, msg);
+                }
+            }
+            PaletteAction::Archive => {
+                if let Some(msg) = selected_msg
+                    && let Some(dest_id) = self
+                        .archive_folder_for(msg.account_id)
+                        .filter(|&fid| fid != msg.folder_id)
+                {
+                    self.move_message_with_undo(ui, msg.id, dest_id);
+                }
+            }
+            PaletteAction::ToggleFlag => {
+                if let Some(id) = self.selected {
+                    self.toggle_flag_for(ui, id);
+                }
+            }
+            PaletteAction::ToggleSeen => {
+                if let Some(id) = self.selected {
+                    self.toggle_seen_for(ui, id);
+                }
+            }
+            PaletteAction::Delete => {
+                if let Some(id) = self.selected {
+                    self.delete_with_feedback(ui, id);
+                }
+            }
+            PaletteAction::SelectUnified(role) => {
+                if self.accounts.len() > 1 {
+                    self.select_unified_role(role);
+                }
+            }
+            PaletteAction::SelectFolder(fid) => {
+                if let Some(acc_id) = self.folder_by_id(fid).map(|f| f.account_id) {
+                    self.collapsed_accounts.remove(&acc_id);
+                }
+                self.select_folder(fid);
+            }
+            PaletteAction::SearchAll(q) => {
+                self.query = q;
+                self.search_all_folders = true;
+                self.search_dirty_at = None;
+                self.reload_list_preserving_selection();
+            }
+        }
+    }
+
     pub(super) fn compose(&mut self, ui: &mut Ui<'_>) {
         ui.set_appearance(theme_to_appearance(self.settings.theme));
         if let Some(outcome) = self.compose.poll_send() {
-            self.finish_sent_mail(outcome, false);
+            self.finish_sent_mail(outcome, false, true);
         }
         if self.close_compose_requested {
             self.close_compose_requested = false;
@@ -288,7 +746,28 @@ impl MailApp {
                 outgoing,
             } => {
                 let outgoing = *outgoing;
+                let undo_secs = self.settings.undo_send_secs;
                 if self.demo_mode {
+                    if undo_secs > 0 {
+                        if let Err(err) = build_mime_message(&outgoing) {
+                            self.compose.set_error(format!("构造邮件失败：{err}"));
+                            return;
+                        }
+                        let snap = self.compose.clone_for_restore();
+                        self.enqueue_pending_send(
+                            account_id,
+                            outgoing,
+                            snap,
+                            Duration::from_secs(u64::from(undo_secs)),
+                        );
+                        self.compose.allow_close();
+                        self.compose_open = false;
+                        if let Some(waker) = &self.waker {
+                            waker.wake();
+                        }
+                        ui.close_window();
+                        return;
+                    }
                     match build_mime_message(&outgoing) {
                         Ok(receipt) => {
                             let outcome = SendOutcome {
@@ -299,7 +778,7 @@ impl MailApp {
                                 draft_id: self.compose.draft_id,
                                 reply_to_message: self.compose.reply_to_message,
                             };
-                            self.finish_sent_mail(outcome, true);
+                            self.finish_sent_mail(outcome, true, true);
                             self.close_compose_requested = false;
                             ui.close_window();
                         }
@@ -314,20 +793,31 @@ impl MailApp {
                     return;
                 };
                 // 若后台同步线程刚刷新过 OAuth2 令牌，先从磁盘 vault.bin 读最新凭据，避免用旧令牌发信。
-                let cred = if !self.demo_mode {
-                    if let Ok(fresh) = Vault::open(self.data_dir.join("vault.bin")) {
-                        self.vault = fresh;
-                    }
-                    self.vault.get(account.id).cloned()
-                } else {
-                    self.vault.get(account.id).cloned()
-                };
-                let Some(credential) = cred else {
+                if let Ok(fresh) = Vault::open(self.data_dir.join("vault.bin")) {
+                    self.vault = fresh;
+                }
+                let Some(credential) = self.vault.get(account.id).cloned() else {
                     self.compose
                         .set_error("未找到该账户的发信凭据，请重新添加账户");
                     return;
                 };
-                let data_dir = (!self.demo_mode).then(|| self.data_dir.clone());
+                if undo_secs > 0 {
+                    let snap = self.compose.clone_for_restore();
+                    self.enqueue_pending_send(
+                        account_id,
+                        outgoing,
+                        snap,
+                        Duration::from_secs(u64::from(undo_secs)),
+                    );
+                    self.compose.allow_close();
+                    self.compose_open = false;
+                    if let Some(waker) = &self.waker {
+                        waker.wake();
+                    }
+                    ui.close_window();
+                    return;
+                }
+                let data_dir = Some(self.data_dir.clone());
                 let waker = self.waker.clone().unwrap_or_else(|| ui.waker());
                 self.compose
                     .start_smtp_send(account, credential, data_dir, outgoing, waker);

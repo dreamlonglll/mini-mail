@@ -146,6 +146,9 @@ impl MailApp {
 
     pub(super) fn perform_undo(&mut self, ui: &mut Ui<'_>) {
         let Some(undo) = self.pending_undo.take() else {
+            if let Some(pending_id) = self.pending_sends.last().map(|p| p.id) {
+                self.cancel_pending_send_and_restore(ui, pending_id);
+            }
             return;
         };
         match self

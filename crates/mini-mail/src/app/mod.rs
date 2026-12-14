@@ -39,7 +39,7 @@ use mail_core::security::{
     InspectedLink, build_references_chain, inspect_link, is_dangerous_attachment_ext,
     sanitize_attachment_filename,
 };
-use mail_core::smtp::{OutgoingAttachment, build_mime_message};
+use mail_core::smtp::{OutgoingAttachment, OutgoingMessage, build_mime_message};
 use mail_core::store::{SearchScope, Store, default_data_dir};
 use mail_core::sync::{AccountSyncState, SyncConfig, SyncEngine, SyncEvent};
 use mail_core::update::{
@@ -49,10 +49,13 @@ use mail_core::vault::{Credential, Vault};
 use mail_html::{Appearance as BodyAppearance, BodyScheme, FindMatch, LinkHit};
 
 use crate::body::{BODY_TAG, BodyView, render_fallback_body};
-use crate::compose::{ComposeAction, ComposeCommand, ComposeFocus, ComposeState, SendOutcome};
+use crate::compose::{
+    ComposeAction, ComposeCommand, ComposeFocus, ComposeState, SendOutcome, spawn_smtp_send,
+};
 use crate::notify_popup::{
     IncomingNotice, NotifyPopupState, PopupAction, popup_options, popup_window,
 };
+use crate::palette::{CommandPalette, PaletteAction, PaletteContext};
 use crate::reauth::ReauthDialog;
 use crate::settings::{self, SettingsAction, SettingsDialog};
 use crate::update_dialog::{self, UpdateDialogAction};
@@ -155,6 +158,7 @@ enum PendingDangerousSave {
 cpui::actions! {
     /// 主窗口的命令。
     enum Command {
+        Palette = "command-palette",
         Compose = "compose",
         Fetch = "fetch",
         Delete = "delete",
@@ -188,6 +192,7 @@ cpui::actions! {
 
 pub fn keymap() -> Keymap {
     Keymap::new()
+        .bind("mod-k", Command::Palette)
         .bind("mod-n", Command::Compose)
         .bind("f5", Command::Fetch)
         .bind("delete", Command::Delete)
@@ -570,6 +575,32 @@ struct PendingUndo {
     expires_at: Instant,
 }
 
+/// 发信撤回缓冲队列中的待投递邮件：倒计时期间可随时撤销并无损恢复写信窗口。
+pub(super) struct PendingSend {
+    pub(super) id: u64,
+    pub(super) account_id: AccountId,
+    pub(super) outgoing: OutgoingMessage,
+    pub(super) draft_id: Option<MessageId>,
+    pub(super) reply_to_message: Option<MessageId>,
+    pub(super) compose_snapshot: Box<ComposeState>,
+    pub(super) deadline: Instant,
+    pub(super) total_duration: Duration,
+}
+
+/// 倒计时结束后在后台线程投递中的 SMTP 任务。
+pub(super) struct InFlightSend {
+    pub(super) subject: String,
+    pub(super) compose_snapshot: Box<ComposeState>,
+    pub(super) rx: mpsc::Receiver<Result<SendOutcome, String>>,
+}
+
+/// 后台投递失败后保留的邮件快照，支持主窗口一键“重新编辑”避免丢信。
+pub(super) struct FailedSend {
+    pub(super) subject: String,
+    pub(super) error: String,
+    pub(super) compose_snapshot: Box<ComposeState>,
+}
+
 pub struct MailApp {
     instance: Option<SingleInstance>,
     /// 以 `--background` 启动（开机自启）：只出托盘图标，不开窗口。
@@ -750,6 +781,12 @@ pub struct MailApp {
     pending_discard_draft: Option<(MessageId, String)>,
     /// 5 秒撤销窗口内挂起的移动/软删除操作。
     pending_undo: Option<PendingUndo>,
+    /// 发信撤回缓冲队列（待投递）、后台投递中任务与投递失败可恢复快照。
+    pending_sends: Vec<PendingSend>,
+    next_pending_send_id: u64,
+    in_flight_sends: Vec<InFlightSend>,
+    failed_send: Option<FailedSend>,
+    command_palette: CommandPalette,
 
     compose: ComposeState,
     compose_open: bool,
@@ -945,6 +982,11 @@ impl MailApp {
             pending_rebuild_storage: false,
             pending_discard_draft: None,
             pending_undo: None,
+            pending_sends: Vec::new(),
+            next_pending_send_id: 1,
+            in_flight_sends: Vec::new(),
+            failed_send: None,
+            command_palette: CommandPalette::default(),
             compose: ComposeState::default(),
             compose_open: false,
             close_compose_requested: false,
@@ -1026,6 +1068,9 @@ impl MailApp {
 
         // 快捷键动作即时响应，不做任何入场延迟；添加账户向导打开期间屏蔽底层主窗快捷键。
         if !self.wizard.is_open() {
+            if ui.action(Command::Palette) {
+                self.command_palette.toggle(ui);
+            }
             if ui.action(Command::Compose) && has_accounts {
                 self.open_compose(ui, self.new_draft());
             }
@@ -1115,41 +1160,65 @@ impl MailApp {
 
         // 不再有横跨整窗的工具栏：三栏各自带一条等高（PANE_HEADER_H）的标题栏，底边对齐成一条线；
         // 写邮件 / 添加账户 / 设置在侧栏，收取与搜索在邮件列表，邮件操作在阅读区。
+        self.poll_pending_and_inflight_sends(Some(ui));
         ui.column().fill().children(|ui| {
-            if self.storage_error.is_some() {
-                self.storage_error_screen(ui);
-            } else if self.accounts.is_empty() {
-                self.welcome_empty_state(ui);
-            } else {
-                // 窗口变窄时先收邮件列表、再收侧栏，保证阅读区至少 READER_MIN_W；
-                // 只有用户真的拖动了分隔条才改写记住的宽度，窗口放大后自动恢复原来的比例。
-                let (fit_sidebar, fit_list) =
-                    fit_panes(ui.window_size().0, self.sidebar_width, self.list_width);
-                let mut sidebar = fit_sidebar;
-                let mut list = fit_list;
-                ui.resizable(&mut sidebar)
-                    .min(SIDEBAR_MIN_W)
-                    .max(340)
-                    .min_rest(LIST_MIN_W + READER_MIN_W)
-                    .first(|ui| self.sidebar(ui))
-                    .second(|ui| {
-                        ui.resizable(&mut list)
-                            .min(LIST_MIN_W)
-                            .max(560)
-                            .min_rest(READER_MIN_W)
-                            .first(|ui| self.message_list(ui))
-                            .second(|ui| self.reader(ui));
-                    });
-                if (sidebar - fit_sidebar).abs() > 0.5 {
-                    self.sidebar_width = sidebar;
+            ui.column().fill().children(|ui| {
+                if self.storage_error.is_some() {
+                    self.storage_error_screen(ui);
+                } else if self.accounts.is_empty() {
+                    self.welcome_empty_state(ui);
+                } else {
+                    // 窗口变窄时先收邮件列表、再收侧栏，保证阅读区至少 READER_MIN_W；
+                    // 只有用户真的拖动了分隔条才改写记住的宽度，窗口放大后自动恢复原来的比例。
+                    let (fit_sidebar, fit_list) =
+                        fit_panes(ui.window_size().0, self.sidebar_width, self.list_width);
+                    let mut sidebar = fit_sidebar;
+                    let mut list = fit_list;
+                    ui.resizable(&mut sidebar)
+                        .min(SIDEBAR_MIN_W)
+                        .max(340)
+                        .min_rest(LIST_MIN_W + READER_MIN_W)
+                        .first(|ui| self.sidebar(ui))
+                        .second(|ui| {
+                            ui.resizable(&mut list)
+                                .min(LIST_MIN_W)
+                                .max(560)
+                                .min_rest(READER_MIN_W)
+                                .first(|ui| self.message_list(ui))
+                                .second(|ui| self.reader(ui));
+                        });
+                    if (sidebar - fit_sidebar).abs() > 0.5 {
+                        self.sidebar_width = sidebar;
+                    }
+                    if (list - fit_list).abs() > 0.5 {
+                        self.list_width = list;
+                    }
                 }
-                if (list - fit_list).abs() > 0.5 {
-                    self.list_width = list;
-                }
-            }
+            });
+            self.pending_send_bar(ui);
         });
 
-        // 模态弹窗：添加账户向导 + 更新凭据 + 修改账户备注 + 设置弹窗 + 移除账户确认 + 危险附件确认 + 可疑链接确认。
+        // 模态弹窗：命令面板 + 添加账户向导 + 更新凭据 + 修改账户备注 + 设置弹窗 + 各类确认框。
+        let can_archive = selected_msg.as_ref().is_some_and(|m| {
+            self.archive_folder_for(m.account_id)
+                .is_some_and(|fid| fid != m.folder_id)
+        });
+        let palette_ctx = PaletteContext {
+            accounts: &self.accounts,
+            folders: &self.folders,
+            has_selection,
+            can_reply_or_forward,
+            can_archive,
+            thread_view: self.settings.thread_view,
+            compact_list: self.settings.compact_list,
+            prefer_plain_text: self.prefer_plain_text,
+        };
+        if let Some(palette_act) = self
+            .command_palette
+            .show(ui, &palette_ctx, self.reduced_motion)
+        {
+            self.execute_palette_action(ui, palette_act, selected_msg.as_ref());
+        }
         if let Some(submission) = self.wizard.show(ui, self.reduced_motion) {
             match self.save_wizard_account(submission) {
                 Ok(saved) => {
@@ -1476,10 +1545,11 @@ impl App for MailApp {
 
         self.compose_open = app.windows().contains(&compose_window());
         self.flush_expired_undo();
+        self.poll_pending_and_inflight_sends(None);
         self.drain_sync_events();
         self.drain_local_search_results();
         if let Some(outcome) = self.compose.poll_send() {
-            self.finish_sent_mail(outcome, false);
+            self.finish_sent_mail(outcome, false, true);
         }
 
         if let Some(instance) = &self.instance {
@@ -1571,6 +1641,7 @@ impl App for MailApp {
         self.refresh_tray();
         if self.quit_requested {
             self.flush_pending_undo();
+            self.flush_pending_sends_to_drafts_on_quit();
             self.sync_engine = None;
             app.quit();
         }

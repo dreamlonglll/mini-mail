@@ -536,6 +536,50 @@ impl ComposeState {
         self.error = None;
     }
 
+    /// 复制一份不含后台发送句柄的写信状态快照，供发信撤回缓冲或发送失败后无损还原继续编辑。
+    pub fn clone_for_restore(&self) -> ComposeState {
+        ComposeState {
+            draft_id: self.draft_id,
+            account_id: self.account_id,
+            to: self.to.clone(),
+            cc: self.cc.clone(),
+            bcc: self.bcc.clone(),
+            show_cc_bcc: self.show_cc_bcc,
+            subject: self.subject.clone(),
+            body: self.body.clone(),
+            quoted_html: self.quoted_html.clone(),
+            quote_header: self.quote_header.clone(),
+            quoted_plain: self.quoted_plain.clone(),
+            preserve_html_quote: self.preserve_html_quote,
+            show_html_quote_preview: self.show_html_quote_preview,
+            in_reply_to: self.in_reply_to.clone(),
+            references: self.references.clone(),
+            reply_to_message: self.reply_to_message,
+            attachments: self.attachments.clone(),
+            initial_focus: ComposeFocus::Body,
+            focus_applied: false,
+            pending_focus_subject: false,
+            focused_recipient: None,
+            active_autocomplete: None,
+            autocomplete_index: 0,
+            autocomplete_dismissed: None,
+            saved_snapshot: self.saved_snapshot.clone(),
+            initial_signature_body: self.initial_signature_body.clone(),
+            last_edit_at: None,
+            auto_saved_at: self.auto_saved_at.clone(),
+            pending_close_confirm: false,
+            force_close_confirmed: false,
+            pending_empty_subject_send: None,
+            error: None,
+            error_seq: 0,
+            sending: None,
+            #[cfg(test)]
+            last_body_rect: Rect::default(),
+            #[cfg(test)]
+            last_send_rect: Rect::default(),
+        }
+    }
+
     /// 在后台线程启动真实的 SMTP 发信（支持密码与 OAuth2 `XOAUTH2`，令牌临期自动刷新并写回 Vault）。
     pub fn start_smtp_send(
         &mut self,
@@ -545,27 +589,16 @@ impl ComposeState {
         outgoing: OutgoingMessage,
         waker: Waker,
     ) {
-        let draft_id = self.draft_id;
-        let reply_to_message = self.reply_to_message;
-        let (tx, rx) = mpsc::channel();
         self.error = None;
-        self.sending = Some(rx);
-
-        std::thread::Builder::new()
-            .name("mini-mail-smtp".into())
-            .spawn(move || {
-                let res = send_with_credential(
-                    &account,
-                    credential,
-                    data_dir.as_deref(),
-                    outgoing,
-                    draft_id,
-                    reply_to_message,
-                );
-                let _ = tx.send(res);
-                waker.wake();
-            })
-            .ok();
+        self.sending = Some(spawn_smtp_send(
+            account,
+            credential,
+            data_dir,
+            outgoing,
+            self.draft_id,
+            self.reply_to_message,
+            waker,
+        ));
     }
 
     /// 轮询后台 SMTP 发信结果；成功返回 `Some(SendOutcome)`，失败写入窗口错误提示。
@@ -1785,6 +1818,35 @@ impl ComposeState {
             attachments: self.attachments.clone(),
         })
     }
+}
+
+/// 在后台线程执行一次真实 SMTP 发信并返回结果通道（供直发与发信撤回缓冲到期投递共用）。
+pub fn spawn_smtp_send(
+    account: Account,
+    credential: Credential,
+    data_dir: Option<PathBuf>,
+    outgoing: OutgoingMessage,
+    draft_id: Option<MessageId>,
+    reply_to_message: Option<MessageId>,
+    waker: Waker,
+) -> Receiver<Result<SendOutcome, String>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("mini-mail-smtp".into())
+        .spawn(move || {
+            let res = send_with_credential(
+                &account,
+                credential,
+                data_dir.as_deref(),
+                outgoing,
+                draft_id,
+                reply_to_message,
+            );
+            let _ = tx.send(res);
+            waker.wake();
+        })
+        .ok();
+    rx
 }
 
 fn send_with_credential(
