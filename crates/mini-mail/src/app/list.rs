@@ -15,14 +15,23 @@ impl MailApp {
 
     pub(super) fn ensure_list_entries_cache(&mut self) {
         let today = Local::now().date_naive();
+        let thread_view = self.settings.thread_view && self.query.trim().is_empty();
         if self.list_entries_cache.valid
             && self.list_entries_cache.list_revision == self.list_revision
             && self.list_entries_cache.filter == self.list_filter
+            && self.list_entries_cache.thread_view == thread_view
             && self.list_entries_cache.today == today
         {
             return;
         }
-        let entries = build_list_entries(&self.list, self.list_filter);
+        let (entries, thread_counts) = if thread_view {
+            build_list_entries_threaded(&self.list, self.list_filter)
+        } else {
+            (
+                build_list_entries(&self.list, self.list_filter),
+                HashMap::new(),
+            )
+        };
         let visible_count = entries
             .iter()
             .filter(|e| matches!(e, ListRowItem::Message(_)))
@@ -37,8 +46,10 @@ impl MailApp {
             valid: true,
             list_revision: self.list_revision,
             filter: self.list_filter,
+            thread_view,
             today,
             entries,
+            thread_counts,
             visible_count,
             unread_count,
             date_labels,
@@ -409,22 +420,98 @@ impl MailApp {
         let mut pending_row_action: Option<(MessageId, RowAction)> = None;
         let mut clear_filter = false;
         let mut clear_search = false;
+        let mut toggle_selection_mode = false;
+        let mut toggle_thread_view = false;
+        let mut trigger_mark_all_seen = false;
+        let mut clicked_modifiers = (false, false);
 
         ui.column().fill().children(|ui| {
             ui.row()
                 .w_fill()
                 .h(PANE_HEADER_H)
                 .pl(16)
-                .pr(10)
-                .gap(8)
+                .pr(8)
+                .gap(4)
                 .items_center()
                 .children(|ui| {
                     ui.column().w_fill().gap(1).children(|ui| {
                         ui.text(&title).text_size(16).font_semibold().truncate();
                         ui.text(&subtitle).text_sm().muted().truncate();
                     });
+                    if has_accounts {
+                        if !is_searching
+                            && unread > 0
+                            && motion::animated_action(
+                                ui,
+                                "list-hdr-mark-all-seen",
+                                false,
+                                reduced,
+                                |ui| {
+                                    ui.button("全部标为已读")
+                                        .icon(IconName::Check)
+                                        .small()
+                                        .ghost()
+                                        .icon_only()
+                                        .tooltip("将当前文件夹全部标为已读")
+                                        .response()
+                                },
+                            )
+                            .clicked()
+                        {
+                            trigger_mark_all_seen = true;
+                        }
+                        let multi_active = self.selection_mode || !self.selected_ids.is_empty();
+                        if motion::animated_action(
+                            ui,
+                            "list-hdr-multi-select",
+                            multi_active,
+                            reduced,
+                            |ui| {
+                                ui.button("批量选择")
+                                    .icon(IconName::SquareCheck)
+                                    .small()
+                                    .ghost()
+                                    .icon_only()
+                                    .tooltip(if multi_active {
+                                        "退出多选模式"
+                                    } else {
+                                        "多选与批量操作（也可按 Ctrl / Shift 点击列表行）"
+                                    })
+                                    .response()
+                            },
+                        )
+                        .clicked()
+                        {
+                            toggle_selection_mode = true;
+                        }
+                        let thread_active = self.settings.thread_view;
+                        if motion::animated_action(
+                            ui,
+                            "list-hdr-thread-view",
+                            thread_active,
+                            reduced,
+                            |ui| {
+                                ui.button("会话视图")
+                                    .icon(IconName::MessageSquare)
+                                    .small()
+                                    .ghost()
+                                    .icon_only()
+                                    .tooltip(if thread_active {
+                                        "当前：会话视图（点击切换为平铺列表）"
+                                    } else {
+                                        "当前：平铺列表（点击切换为会话聚合视图）"
+                                    })
+                                    .response()
+                            },
+                        )
+                        .clicked()
+                        {
+                            toggle_thread_view = true;
+                        }
+                    }
                     ui.button(if syncing { "同步中…" } else { "收取" })
                         .icon(IconName::Refresh)
+                        .small()
                         .ghost()
                         .icon_only()
                         .loading(syncing)
@@ -440,6 +527,7 @@ impl MailApp {
             self.search_bar(ui);
             self.search_chips_bar(ui);
             self.filter_bar(ui);
+            self.batch_action_bar(ui);
             // 仅在筛选条件变更时对非空列表整体做 160ms 柔和淡入（起始 0.50、零位移），
             // 在空列表判断之前驱动，确保“空结果 → 切回有结果”也能衔接。
             let filter_fade = motion::fade_on_change(
@@ -717,10 +805,13 @@ impl MailApp {
             }
             let list = &self.list;
             let entries = &self.list_entries_cache.entries;
+            let thread_counts = &self.list_entries_cache.thread_counts;
             let date_labels = &self.list_entries_cache.date_labels;
             let highlights = &self.parsed_query_cache.highlights;
             let snippets = &self.search_snippets;
             let selected = self.selected;
+            let multi_mode = self.selection_mode || !self.selected_ids.is_empty();
+            let selected_ids = &self.selected_ids;
             let row_h = if compact_list {
                 MESSAGE_ROW_COMPACT_H
             } else {
@@ -759,6 +850,8 @@ impl MailApp {
                             let loc = locations.get(idx).and_then(Option::as_deref);
                             let date_label =
                                 date_labels.get(idx).map(String::as_str).unwrap_or_default();
+                            let thread_count = thread_counts.get(&m.id).copied().unwrap_or(1);
+                            let checked = selected_ids.contains(&m.id);
                             let mut quick_action = None;
                             let row = MessageRow {
                                 message: m,
@@ -766,6 +859,9 @@ impl MailApp {
                                 folder_role: role,
                                 location_badge: loc,
                                 selected: selected == Some(m.id),
+                                multi_mode,
+                                checked,
+                                thread_count,
                                 compact: compact_list,
                                 reduced_motion: reduced,
                                 quick_action: &mut quick_action,
@@ -777,6 +873,27 @@ impl MailApp {
                                 .aria_role(Role::ListBoxOption)
                                 .aria_label(row_label(m, role, date_label))
                                 .response();
+                            let drag_acc = m.account_id;
+                            let drag_folder = m.folder_id;
+                            let drag_id = m.id;
+                            let _ = ui.drag_source(&row, || {
+                                let ids = if selected_ids.contains(&drag_id) {
+                                    list.iter()
+                                        .filter(|item| {
+                                            item.account_id == drag_acc
+                                                && selected_ids.contains(&item.id)
+                                        })
+                                        .map(|item| item.id)
+                                        .collect()
+                                } else {
+                                    vec![drag_id]
+                                };
+                                DraggedMessages {
+                                    account_id: drag_acc,
+                                    from_folder: drag_folder,
+                                    ids,
+                                }
+                            });
                             let is_draft = m.flags.draft || role == Some(FolderRole::Drafts);
                             let is_trash = role == Some(FolderRole::Trash);
                             let targets = account_folders.get(&m.account_id);
@@ -871,6 +988,7 @@ impl MailApp {
                                 pending_row_action = Some((m.id, act));
                             } else if row.clicked() {
                                 clicked = Some(m.id);
+                                clicked_modifiers = (ui.input().command, ui.input().shift);
                             }
                         }
                     })
@@ -934,6 +1052,25 @@ impl MailApp {
                 });
             }
         });
+        if trigger_mark_all_seen && let Some(fid) = self.folder {
+            self.mark_folder_all_seen_with_feedback(ui, fid);
+        }
+        if toggle_selection_mode {
+            if self.selection_mode || !self.selected_ids.is_empty() {
+                self.clear_multi_selection();
+            } else {
+                self.selection_mode = true;
+            }
+        }
+        if toggle_thread_view {
+            self.settings.thread_view = !self.settings.thread_view;
+            let _ = self.store.save_settings(&self.settings);
+            ui.toast(if self.settings.thread_view {
+                "已开启会话聚合视图"
+            } else {
+                "已切换为平铺邮件列表"
+            });
+        }
         if clear_filter {
             self.list_filter = ListFilter::All;
         }
@@ -963,7 +1100,15 @@ impl MailApp {
             self.apply_row_action(ui, id, act);
         } else if let Some(id) = clicked {
             ui.clear_focus();
-            self.select_message(id);
+            let (cmd_held, shift_held) = clicked_modifiers;
+            if shift_held {
+                self.select_range_to(id);
+            } else if cmd_held || self.selection_mode {
+                self.toggle_message_in_selection(id);
+            } else {
+                self.selection_anchor = Some(id);
+                self.select_message(id);
+            }
         }
         if self.pending_scroll_to_selected {
             self.pending_scroll_to_selected = false;
@@ -990,6 +1135,261 @@ impl MailApp {
             }
         }
     }
+
+    /// 多选模式批量操作条：柔和入场，所有操作按钮均使用 `motion::animated_action`。
+    pub(super) fn batch_action_bar(&mut self, ui: &mut Ui<'_>) {
+        let active = self.selection_mode || !self.selected_ids.is_empty();
+        if !active {
+            return;
+        }
+        let reduced = self.reduced_motion;
+        let p = motion::enter_on_change(ui, "list-batch-bar", active, 0.0, motion::fast(), reduced);
+        let dy = motion::settle_offset(4.0, p, reduced);
+        let count = self.selected_ids.len();
+        let visible = self.visible_message_ids();
+        let all_selected =
+            !visible.is_empty() && visible.iter().all(|id| self.selected_ids.contains(id));
+
+        // 判断选中邮件所属的单一账户（便于展示「移动到…」下拉目标文件夹与归档按钮）。
+        let mut common_account: Option<AccountId> = None;
+        let mut same_account = true;
+        let mut any_unseen = false;
+        let mut any_unflagged = false;
+        for &id in &self.selected_ids {
+            if let Some(m) = self.message_by_id(id) {
+                if !m.flags.seen {
+                    any_unseen = true;
+                }
+                if !m.flags.flagged {
+                    any_unflagged = true;
+                }
+                match common_account {
+                    None => common_account = Some(m.account_id),
+                    Some(a) if a != m.account_id => same_account = false,
+                    _ => {}
+                }
+            }
+        }
+        let move_targets: Vec<(FolderId, String, IconName)> = if same_account {
+            common_account
+                .map(|acc_id| {
+                    self.folders_of(acc_id)
+                        .into_iter()
+                        .filter(|f| f.selectable && Some(f.id) != self.folder)
+                        .map(|f| (f.id, f.display_name().to_owned(), folder_icon(f)))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let has_archive = common_account
+            .and_then(|acc_id| self.archive_folder_for(acc_id))
+            .is_some_and(|fid| Some(fid) != self.folder);
+
+        let mut do_select_all = false;
+        let mut do_exit = false;
+        let mut do_seen: Option<bool> = None;
+        let mut do_flag: Option<bool> = None;
+        let mut do_archive = false;
+        let mut do_move: Option<FolderId> = None;
+        let mut do_delete = false;
+
+        let t = ui.theme();
+        let bar_bg = t
+            .background
+            .mix(t.accent, if t.is_dark() { 0.16 } else { 0.08 });
+        let mut compact_th = t;
+        compact_th.control_height_sm = 24.0;
+
+        ui.with_theme(compact_th, |ui| {
+            ui.row()
+                .w_fill()
+                .px(12)
+                .pb(6)
+                .opacity(p)
+                .offset(0.0, dy)
+                .children(|ui| {
+                    ui.column()
+                        .w_fill()
+                        .px(8)
+                        .py(6)
+                        .gap(6)
+                        .rounded_md()
+                        .bg(bar_bg)
+                        .border(1, t.accent.alpha(0.28))
+                        .children(|ui| {
+                            ui.row().w_fill().gap(4).items_center().children(|ui| {
+                                ui.icon(IconName::SquareCheck).size(13).text_color(t.accent);
+                                let title = if count == 0 {
+                                    "点击邮件行勾选".to_owned()
+                                } else {
+                                    format!("已选 {count} 封")
+                                };
+                                ui.text(title)
+                                    .text_size(12)
+                                    .font_semibold()
+                                    .text_color(t.accent);
+                                ui.spacer();
+                                if motion::animated_action(
+                                    ui,
+                                    "batch-select-all",
+                                    all_selected,
+                                    reduced,
+                                    |ui| {
+                                        ui.button(if all_selected {
+                                            "取消全选"
+                                        } else {
+                                            "全选"
+                                        })
+                                        .small()
+                                        .ghost()
+                                        .disabled(visible.is_empty())
+                                        .response()
+                                    },
+                                )
+                                .clicked()
+                                {
+                                    do_select_all = true;
+                                }
+                                if motion::animated_action(ui, "batch-exit", false, reduced, |ui| {
+                                    ui.button("完成").small().ghost().response()
+                                })
+                                .clicked()
+                                {
+                                    do_exit = true;
+                                }
+                            });
+                            if count > 0 {
+                                ui.flow().w_fill().gap(4).items_center().children(|ui| {
+                                    if motion::animated_action(
+                                        ui,
+                                        "batch-seen",
+                                        false,
+                                        reduced,
+                                        |ui| {
+                                            ui.button(if any_unseen { "已读" } else { "未读" })
+                                                .icon(if any_unseen {
+                                                    IconName::Check
+                                                } else {
+                                                    IconName::Mail
+                                                })
+                                                .small()
+                                                .outline()
+                                                .response()
+                                        },
+                                    )
+                                    .clicked()
+                                    {
+                                        do_seen = Some(any_unseen);
+                                    }
+                                    if motion::animated_action(
+                                        ui,
+                                        "batch-flag",
+                                        false,
+                                        reduced,
+                                        |ui| {
+                                            ui.button(if any_unflagged {
+                                                "加星标"
+                                            } else {
+                                                "取消星标"
+                                            })
+                                            .icon(IconName::Star)
+                                            .small()
+                                            .outline()
+                                            .response()
+                                        },
+                                    )
+                                    .clicked()
+                                    {
+                                        do_flag = Some(any_unflagged);
+                                    }
+                                    if has_archive
+                                        && motion::animated_action(
+                                            ui,
+                                            "batch-archive",
+                                            false,
+                                            reduced,
+                                            |ui| {
+                                                ui.button("归档")
+                                                    .icon(IconName::Archive)
+                                                    .small()
+                                                    .outline()
+                                                    .response()
+                                            },
+                                        )
+                                        .clicked()
+                                    {
+                                        do_archive = true;
+                                    }
+                                    if !move_targets.is_empty() {
+                                        let move_btn = motion::animated_action(
+                                            ui,
+                                            "batch-move",
+                                            false,
+                                            reduced,
+                                            |ui| {
+                                                ui.button("移动到")
+                                                    .icon(IconName::FolderOpen)
+                                                    .small()
+                                                    .outline()
+                                                    .response()
+                                            },
+                                        );
+                                        ui.dropdown_menu(&move_btn).children(|ui| {
+                                            for (fid, name, icon) in &move_targets {
+                                                if ui.menu_item(name).icon(*icon).clicked() {
+                                                    do_move = Some(*fid);
+                                                }
+                                            }
+                                        });
+                                    }
+                                    if motion::animated_action(
+                                        ui,
+                                        "batch-delete",
+                                        false,
+                                        reduced,
+                                        |ui| {
+                                            ui.button("删除")
+                                                .icon(IconName::Trash)
+                                                .small()
+                                                .danger()
+                                                .response()
+                                        },
+                                    )
+                                    .clicked()
+                                    {
+                                        do_delete = true;
+                                    }
+                                });
+                            }
+                        });
+                });
+        });
+
+        if do_select_all {
+            self.toggle_select_all_visible();
+        }
+        if do_exit {
+            self.clear_multi_selection();
+        }
+        if let Some(seen) = do_seen {
+            self.batch_set_seen(ui, seen);
+        }
+        if let Some(flag) = do_flag {
+            self.batch_set_flagged(ui, flag);
+        }
+        if do_archive {
+            self.batch_archive(ui);
+        }
+        if let Some(dest) = do_move {
+            let ids: Vec<MessageId> = self.selected_ids.iter().copied().collect();
+            self.batch_move_to(ui, &ids, dest);
+        }
+        if do_delete {
+            self.batch_delete(ui);
+        }
+    }
 }
 
 /// 邮件列表的一行。
@@ -1003,6 +1403,9 @@ pub(super) struct MessageRow<'m> {
     folder_role: Option<FolderRole>,
     location_badge: Option<&'m str>,
     selected: bool,
+    multi_mode: bool,
+    checked: bool,
+    thread_count: usize,
     compact: bool,
     reduced_motion: bool,
     quick_action: &'m mut Option<RowAction>,
@@ -1019,7 +1422,11 @@ impl cpui::Widget for MessageRow<'_> {
 
         let sel = ui.animate_with(
             ("row-sel", id),
-            if self.selected { 1.0 } else { 0.0 },
+            if self.selected || self.checked {
+                1.0
+            } else {
+                0.0
+            },
             motion::fast(),
         );
         let was_hovered = ui.local(("row-hov-flag", id), || false);
@@ -1093,6 +1500,9 @@ impl cpui::Widget for MessageRow<'_> {
                             self.folder_role,
                             self.location_badge,
                             hov,
+                            self.multi_mode,
+                            self.checked,
+                            self.thread_count,
                             self.compact,
                             reduced,
                             quick_action,
@@ -1171,6 +1581,9 @@ pub(super) fn message_row(
     folder_role: Option<FolderRole>,
     location_badge: Option<&str>,
     hover_t: f32,
+    multi_mode: bool,
+    checked: bool,
+    thread_count: usize,
     compact: bool,
     reduced_motion: bool,
     quick_action: &mut Option<RowAction>,
@@ -1193,19 +1606,39 @@ pub(super) fn message_row(
         motion::fast(),
     );
 
-    ui.column()
-        .w(8)
-        .pt(if compact { 5 } else { 7 })
-        .children(|ui| {
-            if unread_t > 0.01 {
-                ui.canvas(8, 8).paint(|p| {
-                    let r = if reduced_motion { 4.0 } else { 4.0 * unread_t };
-                    let d = r * 2.0;
-                    let o = 4.0 - r;
-                    p.rounded(Rect::new(o, o, d, d), r, accent.alpha(unread_t));
+    if multi_mode {
+        let box_bg = if checked { accent } else { theme.background };
+        let box_border = if checked { accent } else { theme.border_strong };
+        ui.column().pt(if compact { 5 } else { 8 }).children(|ui| {
+            ui.row()
+                .size(16, 16)
+                .center()
+                .rounded(4)
+                .bg(box_bg)
+                .border(1, box_border)
+                .children(|ui| {
+                    if checked {
+                        ui.icon(IconName::Check)
+                            .size(11)
+                            .text_color(theme.accent_foreground);
+                    }
                 });
-            }
         });
+    } else {
+        ui.column()
+            .w(8)
+            .pt(if compact { 5 } else { 7 })
+            .children(|ui| {
+                if unread_t > 0.01 {
+                    ui.canvas(8, 8).paint(|p| {
+                        let r = if reduced_motion { 4.0 } else { 4.0 * unread_t };
+                        let d = r * 2.0;
+                        let o = 4.0 - r;
+                        p.rounded(Rect::new(o, o, d, d), r, accent.alpha(unread_t));
+                    });
+                }
+            });
+    }
     let (who_display, avatar_name, avatar_key) = row_correspondent(m, folder_role);
     ui.column().pt(2).children(|ui| {
         sender_avatar(
@@ -1229,6 +1662,21 @@ pub(super) fn message_row(
                         &highlights.from
                     };
                 match_line(ui, &who_display, who_terms, mark, weight, false);
+                if thread_count > 1 {
+                    ui.row()
+                        .px(5)
+                        .py(1)
+                        .rounded_full()
+                        .bg(theme.muted)
+                        .border(1, theme.border)
+                        .children(|ui| {
+                            ui.text(thread_count)
+                                .text_size(10)
+                                .font_semibold()
+                                .tabular_nums(true)
+                                .muted();
+                        });
+                }
                 ui.spacer();
                 if hover_t > 0.08 {
                     // 悬停时在时间位置平滑淡入星标 / 已读未读 / 删除三个快捷按钮。
@@ -1385,6 +1833,105 @@ pub(super) fn build_list_entries(list: &[MessageSummary], filter: ListFilter) ->
         entries.push(ListRowItem::Message(idx));
     }
     entries
+}
+
+/// 剥离主题中的回复/转发前缀（中英文大小写不敏感）用于会话分组键。
+pub(super) fn normalize_thread_subject(subject: &str) -> String {
+    let mut cur = subject.trim();
+    loop {
+        let lower = cur.to_ascii_lowercase();
+        let next = if lower.starts_with("re:") {
+            Some(cur[3..].trim_start())
+        } else if lower.starts_with("fwd:") {
+            Some(cur[4..].trim_start())
+        } else if lower.starts_with("fw:") {
+            Some(cur[3..].trim_start())
+        } else if let Some(rest) = cur.strip_prefix("回复：") {
+            Some(rest.trim_start())
+        } else if let Some(rest) = cur.strip_prefix("回复:") {
+            Some(rest.trim_start())
+        } else if let Some(rest) = cur.strip_prefix("转发：") {
+            Some(rest.trim_start())
+        } else {
+            cur.strip_prefix("转发:").map(str::trim_start)
+        };
+        match next {
+            Some(n) if n.len() < cur.len() => cur = n,
+            _ => break,
+        }
+    }
+    cur.to_lowercase()
+}
+
+/// 按会话视图折叠同会话邮件：每组保留最新的一封代表邮件并记录组内条数（>1 时在列表行展示徽标）。
+pub(super) fn build_list_entries_threaded(
+    list: &[MessageSummary],
+    filter: ListFilter,
+) -> (Vec<ListRowItem>, HashMap<MessageId, usize>) {
+    // 为每封满足筛选的邮件提取可供关联的会话键（References 根 ID / In-Reply-To / Message-ID / 规范化主题）。
+    let mut key_to_rep: HashMap<String, MessageId> = HashMap::new();
+    let mut rep_counts: HashMap<MessageId, usize> = HashMap::new();
+    let mut kept_indices: Vec<usize> = Vec::new();
+
+    for (idx, msg) in list.iter().enumerate() {
+        if !filter.matches(msg) {
+            continue;
+        }
+        let mut keys = Vec::new();
+        if let Some(refs) = msg.references.as_deref() {
+            for token in refs.split_whitespace() {
+                let k = token.trim_matches(|c| c == '<' || c == '>').trim();
+                if !k.is_empty() {
+                    keys.push(format!("id:{}", k.to_ascii_lowercase()));
+                }
+            }
+        }
+        if let Some(irt) = msg.in_reply_to.as_deref() {
+            let k = irt.trim().trim_matches(|c| c == '<' || c == '>');
+            if !k.is_empty() {
+                keys.push(format!("id:{}", k.to_ascii_lowercase()));
+            }
+        }
+        if let Some(mid) = msg.message_id.as_deref() {
+            let k = mid.trim().trim_matches(|c| c == '<' || c == '>');
+            if !k.is_empty() {
+                keys.push(format!("id:{}", k.to_ascii_lowercase()));
+            }
+        }
+        let norm_subj = normalize_thread_subject(&msg.subject);
+        if !norm_subj.is_empty() {
+            keys.push(format!("subj:{}:{norm_subj}", msg.account_id));
+        }
+
+        let existing_rep = keys.iter().find_map(|k| key_to_rep.get(k).copied());
+        let rep = match existing_rep {
+            Some(rep_id) => {
+                *rep_counts.entry(rep_id).or_insert(1) += 1;
+                rep_id
+            }
+            None => {
+                kept_indices.push(idx);
+                rep_counts.insert(msg.id, 1);
+                msg.id
+            }
+        };
+        for k in keys {
+            key_to_rep.entry(k).or_insert(rep);
+        }
+    }
+
+    let mut entries = Vec::with_capacity(kept_indices.len() + 4);
+    let mut current_group: Option<&'static str> = None;
+    for idx in kept_indices {
+        let group = format::date_group(list[idx].date);
+        if current_group != Some(group) {
+            current_group = Some(group);
+            entries.push(ListRowItem::Group(group));
+        }
+        entries.push(ListRowItem::Message(idx));
+    }
+    rep_counts.retain(|_, &mut c| c > 1);
+    (entries, rep_counts)
 }
 
 /// 绘制快速筛选条滑动胶囊内的强调色文案副本，与底层按钮的基线与水平居中保持像素级一致。

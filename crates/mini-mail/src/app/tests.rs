@@ -1011,3 +1011,93 @@ fn sync_error_and_auth_failed_states_render_actionable_banners_and_empty_states(
     );
     ctx.frame(&mut target, &mut app);
 }
+
+#[test]
+fn threaded_list_entries_group_by_subject_and_references_and_show_counts() {
+    use mail_core::model::Flags;
+    assert_eq!(
+        normalize_thread_subject("Re: 回复：Fwd: 方案评审"),
+        "方案评审"
+    );
+
+    let now = chrono::Utc::now().timestamp();
+    let make = |id: i64, subj: &str, mid: &str, irt: Option<&str>, date: i64| MessageSummary {
+        id,
+        account_id: 1,
+        folder_id: 1,
+        uid: id as u32,
+        message_id: Some(mid.into()),
+        subject: subj.into(),
+        from: None,
+        reply_to: vec![],
+        to: vec![],
+        cc: vec![],
+        date,
+        preview: String::new(),
+        flags: Flags::default(),
+        has_attachments: false,
+        size: 0,
+        in_reply_to: irt.map(str::to_owned),
+        references: None,
+        sender_auth_aligned: true,
+        sender_auth_failed: false,
+    };
+    let list = vec![
+        make(3, "回复：方案评审", "m3@ex", Some("m2@ex"), now - 60),
+        make(2, "Re: 方案评审", "m2@ex", Some("m1@ex"), now - 300),
+        make(4, "独立通知", "m4@ex", None, now - 500),
+        make(1, "方案评审", "m1@ex", None, now - 900),
+    ];
+    let (entries, counts) = build_list_entries_threaded(&list, ListFilter::All);
+    let msg_indices: Vec<usize> = entries
+        .iter()
+        .filter_map(|e| match *e {
+            ListRowItem::Message(i) => Some(i),
+            ListRowItem::Group(_) => None,
+        })
+        .collect();
+    assert_eq!(msg_indices, vec![0, 2], "同会话 3 封应折叠为最新代表 m3");
+    assert_eq!(counts.get(&3), Some(&3));
+    assert!(!counts.contains_key(&4));
+}
+
+#[test]
+fn multi_selection_batch_actions_and_thread_view_render_cleanly() {
+    let mut app = MailApp::new(None, false, true);
+    let ids = app.visible_message_ids();
+    assert!(ids.len() >= 3);
+
+    // 1. 多选与 Shift 范围连选。
+    app.selection_anchor = Some(ids[0]);
+    app.select_range_to(ids[2]);
+    assert!(app.selection_mode);
+    assert_eq!(app.selected_ids.len(), 3);
+
+    // 2. 开启会话视图与多选批量条后离屏渲染无异常。
+    app.settings.thread_view = true;
+    app.select_message(ids[0]);
+    let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).expect("创建离屏画布失败");
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+    ctx.frame(&mut target, &mut app);
+
+    // 3. 退出多选后状态清空。
+    app.clear_multi_selection();
+    assert!(!app.selection_mode);
+    assert!(app.selected_ids.is_empty());
+
+    // 4. 自定义文件夹创建 / 重命名 / 删除在本地库同步刷新。
+    let acc_id = app.accounts[0].id;
+    let created = app
+        .store
+        .create_folder(acc_id, "自定义测试夹", Some('/'), FolderRole::Other)
+        .unwrap();
+    app.refresh_folders_and_unread();
+    assert!(app.folders.iter().any(|f| f.id == created.id));
+    app.store.rename_folder(created.id, "自定义改名夹").unwrap();
+    app.refresh_folders_and_unread();
+    assert_eq!(app.folder_by_id(created.id).unwrap().path, "自定义改名夹");
+    app.store.delete_folder(created.id).unwrap();
+    app.refresh_folders_and_unread();
+    assert!(app.folder_by_id(created.id).is_none());
+}

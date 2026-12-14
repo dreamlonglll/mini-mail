@@ -97,6 +97,10 @@ const FILTER_CHIP_GAP: f32 = 4.0;
 const EDIT_ACCOUNT_NOTE_DIALOG: &str = "edit-account-note";
 const DELETE_ACCOUNT_DIALOG: &str = "delete-account";
 const PERMANENT_DELETE_DIALOG: &str = "permanent-delete-message";
+const BATCH_PERMANENT_DELETE_DIALOG: &str = "batch-permanent-delete-messages";
+const CREATE_FOLDER_DIALOG: &str = "create-folder";
+const RENAME_FOLDER_DIALOG: &str = "rename-folder";
+const DELETE_FOLDER_DIALOG: &str = "delete-folder";
 const RESET_VAULT_DIALOG: &str = "confirm-reset-vault";
 const REBUILD_STORAGE_DIALOG: &str = "confirm-rebuild-storage";
 const DISCARD_DRAFT_DIALOG: &str = "confirm-discard-draft";
@@ -415,13 +419,15 @@ impl Default for ParsedQueryCache {
     }
 }
 
-/// 邮件列表扁平分组条目、未读计数与本地化短时间缓存，只在列表版本/筛选条件/本地日期变化时重算。
+/// 邮件列表扁平分组条目、未读计数与本地化短时间缓存，只在列表版本/筛选条件/会话开关/本地日期变化时重算。
 struct ListEntriesCache {
     valid: bool,
     list_revision: u64,
     filter: ListFilter,
+    thread_view: bool,
     today: NaiveDate,
     entries: Vec<ListRowItem>,
+    thread_counts: HashMap<MessageId, usize>,
     visible_count: usize,
     unread_count: usize,
     date_labels: Vec<String>,
@@ -433,13 +439,53 @@ impl Default for ListEntriesCache {
             valid: false,
             list_revision: 0,
             filter: ListFilter::All,
+            thread_view: false,
             today: NaiveDate::MIN,
             entries: Vec::new(),
+            thread_counts: HashMap::new(),
             visible_count: 0,
             unread_count: 0,
             date_labels: Vec::new(),
         }
     }
+}
+
+/// 拖拽邮件到侧栏文件夹时携带的载荷。
+#[derive(Clone, Debug)]
+struct DraggedMessages {
+    account_id: AccountId,
+    from_folder: FolderId,
+    ids: Vec<MessageId>,
+}
+
+/// 新建文件夹 / 子文件夹弹窗草稿。
+#[derive(Clone, Debug)]
+struct CreateFolderState {
+    account_id: AccountId,
+    parent_path: Option<String>,
+    delimiter: char,
+    name: String,
+    focus_requested: bool,
+}
+
+/// 重命名自定义文件夹弹窗草稿。
+#[derive(Clone, Debug)]
+struct RenameFolderState {
+    folder_id: FolderId,
+    account_id: AccountId,
+    old_path: String,
+    parent_prefix: Option<String>,
+    new_leaf_name: String,
+    focus_requested: bool,
+}
+
+/// 删除自定义文件夹二次确认状态。
+#[derive(Clone, Debug)]
+struct DeleteFolderState {
+    folder_id: FolderId,
+    account_id: AccountId,
+    display_name: String,
+    path: String,
 }
 
 /// 文件夹角色与账户移动目标缓存，避免每帧在列表中重建多个 HashMap。
@@ -536,6 +582,10 @@ pub struct MailApp {
 
     folder: Option<FolderId>,
     selected: Option<MessageId>,
+    /// 多选批量操作状态：是否显式开启多选模式、已勾选邮件集合及 Shift 连选锚点。
+    selection_mode: bool,
+    selected_ids: HashSet<MessageId>,
+    selection_anchor: Option<MessageId>,
     pending_scroll_to_selected: bool,
     reset_reader_scroll: bool,
     query: String,
@@ -556,6 +606,9 @@ pub struct MailApp {
 
     body: Option<BodyView>,
     opened_cache: Option<OpenedMessageCache>,
+    /// 阅读区会话视图缓存 `(当前选中邮件 id, 列表版本, 同会话按时间升序邮件列表)` 与已展开历史邮件集合。
+    cached_thread: Option<(MessageId, u64, Vec<MessageSummary>)>,
+    expanded_thread_ids: HashSet<MessageId>,
     header_details_expanded: bool,
     body_zoom: f32,
     /// 后台远程图片下载器（用户放行远程图片或信任发件人后按需初始化）。
@@ -590,6 +643,12 @@ pub struct MailApp {
     pending_delete_account: Option<(AccountId, String)>,
     /// 等待二次确认永久删除的邮件 `(id, subject)`。
     pending_permanent_delete: Option<(MessageId, String)>,
+    /// 等待二次确认批量永久删除的邮件 id 列表。
+    pending_batch_permanent_delete: Option<Vec<MessageId>>,
+    /// 新建/重命名/删除自定义文件夹的弹窗状态。
+    pending_create_folder: Option<CreateFolderState>,
+    pending_rename_folder: Option<RenameFolderState>,
+    pending_delete_folder: Option<DeleteFolderState>,
     /// 等待二次确认重置凭据文件。
     pending_reset_vault: bool,
     /// 等待二次确认重建本地数据库。
@@ -712,6 +771,9 @@ impl MailApp {
             inbox_unread: 0,
             folder: None,
             selected: None,
+            selection_mode: false,
+            selected_ids: HashSet::new(),
+            selection_anchor: None,
             pending_scroll_to_selected: false,
             reset_reader_scroll: false,
             query: String::new(),
@@ -731,6 +793,8 @@ impl MailApp {
             list_width: 380.0,
             body: None,
             opened_cache: None,
+            cached_thread: None,
+            expanded_thread_ids: HashSet::new(),
             header_details_expanded: false,
             body_zoom: 1.0,
             remote_loader: None,
@@ -750,6 +814,10 @@ impl MailApp {
             pending_edit_note: None,
             pending_delete_account: None,
             pending_permanent_delete: None,
+            pending_batch_permanent_delete: None,
+            pending_create_folder: None,
+            pending_rename_folder: None,
+            pending_delete_folder: None,
             pending_reset_vault: false,
             pending_rebuild_storage: false,
             pending_discard_draft: None,
@@ -1027,6 +1095,10 @@ impl MailApp {
         self.edit_account_note_dialog(ui);
         self.delete_account_dialog(ui);
         self.permanent_delete_dialog(ui);
+        self.batch_permanent_delete_dialog(ui);
+        self.create_folder_dialog(ui);
+        self.rename_folder_dialog(ui);
+        self.delete_folder_dialog(ui);
         self.confirm_reset_vault_dialog(ui);
         self.confirm_rebuild_storage_dialog(ui);
         self.confirm_discard_draft_dialog(ui);

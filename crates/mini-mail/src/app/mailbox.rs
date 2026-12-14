@@ -62,6 +62,8 @@ impl MailApp {
         self.body = None;
         self.body_rect = None;
         self.opened_cache = None;
+        self.cached_thread = None;
+        self.expanded_thread_ids.clear();
         self.hovered_link = None;
         self.header_details_expanded = false;
     }
@@ -510,6 +512,9 @@ impl MailApp {
         self.search_filter_error = None;
         self.list_filter = ListFilter::All;
         self.remote_search_hits = None;
+        self.selection_mode = false;
+        self.selected_ids.clear();
+        self.selection_anchor = None;
         self.selected = None;
         self.clear_opened_body();
         self.reset_reader_scroll = true;

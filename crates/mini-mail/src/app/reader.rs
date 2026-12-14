@@ -275,6 +275,7 @@ impl MailApp {
                             .opacity(enter)
                             .offset(0.0, dy)
                             .children(|ui| {
+                                self.reader_thread_strip(ui, &message);
                                 self.reader_header(ui, &message);
                                 link = self.reader_body(ui, &message);
                             });
@@ -391,6 +392,203 @@ impl MailApp {
             }
             Some(ReaderAction::Delete) => self.delete_with_feedback(ui, message.id),
             None => {}
+        }
+    }
+
+    /// 确保阅读区的同会话邮件缓存与当前选中邮件、列表版本号同步。
+    pub(super) fn ensure_thread_cache(&mut self, message_id: MessageId) {
+        if self
+            .cached_thread
+            .as_ref()
+            .is_some_and(|(id, rev, _)| *id == message_id && *rev == self.list_revision)
+        {
+            return;
+        }
+        let thread = self.store.thread_messages(message_id).unwrap_or_default();
+        self.cached_thread = Some((message_id, self.list_revision, thread));
+    }
+
+    /// 当当前邮件属于多封往来的会话串时，在邮件头上方展示可折叠展开的上下文历史卡片。
+    pub(super) fn reader_thread_strip(&mut self, ui: &mut Ui<'_>, current: &MessageSummary) {
+        self.ensure_thread_cache(current.id);
+        let thread = match &self.cached_thread {
+            Some((id, _, list)) if *id == current.id && list.len() > 1 => list.clone(),
+            _ => return,
+        };
+        let reduced = self.reduced_motion;
+        let t = ui.theme();
+        let card_bg = t
+            .background
+            .mix(t.muted, if t.is_dark() { 0.45 } else { 0.55 });
+        let cur_bg = t
+            .background
+            .mix(t.accent, if t.is_dark() { 0.16 } else { 0.08 });
+        let mut toggle_expand: Option<MessageId> = None;
+        let mut switch_to: Option<MessageId> = None;
+        let mut reply_item: Option<MessageSummary> = None;
+
+        ui.column().w_fill().px(24).pt(14).gap(6).children(|ui| {
+            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                ui.icon(IconName::MessageSquare)
+                    .size(13)
+                    .text_color(t.accent);
+                ui.text(format!("会话往来（共 {} 封）", thread.len()))
+                    .text_size(12)
+                    .font_semibold()
+                    .text_color(t.accent);
+            });
+            for item in &thread {
+                let is_current = item.id == current.id;
+                let is_expanded = !is_current && self.expanded_thread_ids.contains(&item.id);
+                let who = item.from.as_ref().map_or("（无发件人）", |a| a.short());
+                let date_str = format::compact_date(item.date);
+                let preview = if item.preview.trim().is_empty() {
+                    "（无预览）"
+                } else {
+                    item.preview.trim()
+                };
+                let item_text = if is_expanded {
+                    Some(self.plain_text_for(item))
+                } else {
+                    None
+                };
+                ui.key(("thread-item", item.id), |ui| {
+                    ui.column()
+                        .w_fill()
+                        .px(10)
+                        .py(6)
+                        .gap(6)
+                        .rounded_md()
+                        .bg(if is_current { cur_bg } else { card_bg })
+                        .border(
+                            1,
+                            if is_current {
+                                t.accent.alpha(0.35)
+                            } else {
+                                t.border
+                            },
+                        )
+                        .children(|ui| {
+                            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                                sender_avatar(
+                                    ui,
+                                    who,
+                                    item.from.as_ref().map_or("", |a| a.email.as_str()),
+                                    20.0,
+                                );
+                                ui.text(who).text_sm().font_semibold().truncate();
+                                if is_current {
+                                    ui.row()
+                                        .px(5)
+                                        .py(1)
+                                        .rounded_sm()
+                                        .bg(t.accent.alpha(0.16))
+                                        .children(|ui| {
+                                            ui.text("当前")
+                                                .text_size(10)
+                                                .font_semibold()
+                                                .text_color(t.accent);
+                                        });
+                                } else {
+                                    ui.text(preview).text_sm().muted().truncate();
+                                }
+                                ui.spacer();
+                                ui.text(&date_str).text_size(11).muted().tabular_nums(true);
+                                if !is_current {
+                                    if motion::animated_action(
+                                        ui,
+                                        ("thread-toggle", item.id),
+                                        is_expanded,
+                                        reduced,
+                                        |ui| {
+                                            ui.button(if is_expanded { "收起" } else { "展开" })
+                                                .icon(if is_expanded {
+                                                    IconName::ChevronUp
+                                                } else {
+                                                    IconName::ChevronDown
+                                                })
+                                                .small()
+                                                .ghost()
+                                                .response()
+                                        },
+                                    )
+                                    .clicked()
+                                    {
+                                        toggle_expand = Some(item.id);
+                                    }
+                                    if motion::animated_action(
+                                        ui,
+                                        ("thread-open", item.id),
+                                        false,
+                                        reduced,
+                                        |ui| ui.button("阅读").small().outline().response(),
+                                    )
+                                    .clicked()
+                                    {
+                                        switch_to = Some(item.id);
+                                    }
+                                }
+                            });
+                            if let Some(body_text) = item_text {
+                                let exp_p = motion::enter_on_change(
+                                    ui,
+                                    ("thread-body", item.id),
+                                    is_expanded,
+                                    0.0,
+                                    motion::fast(),
+                                    reduced,
+                                );
+                                let exp_dy = motion::settle_offset(4.0, exp_p, reduced);
+                                ui.column()
+                                    .w_fill()
+                                    .pt(4)
+                                    .gap(6)
+                                    .opacity(exp_p)
+                                    .offset(0.0, exp_dy)
+                                    .children(|ui| {
+                                        ui.separator();
+                                        let shown: String = body_text.chars().take(1200).collect();
+                                        ui.text(shown).text_sm().selectable();
+                                        ui.row().w_fill().gap(6).items_center().children(|ui| {
+                                            ui.spacer();
+                                            if motion::animated_action(
+                                                ui,
+                                                ("thread-reply", item.id),
+                                                false,
+                                                reduced,
+                                                |ui| {
+                                                    ui.button("回复此封")
+                                                        .icon(IconName::Rollback)
+                                                        .small()
+                                                        .outline()
+                                                        .response()
+                                                },
+                                            )
+                                            .clicked()
+                                            {
+                                                reply_item = Some(item.clone());
+                                            }
+                                        });
+                                    });
+                            }
+                        });
+                });
+            }
+        });
+
+        if let Some(id) = toggle_expand
+            && !self.expanded_thread_ids.remove(&id)
+        {
+            self.expanded_thread_ids.insert(id);
+        }
+        if let Some(id) = switch_to {
+            self.select_message(id);
+            self.pending_scroll_to_selected = true;
+        } else if let Some(msg) = reply_item {
+            let full = self.plain_text_for(&msg);
+            let (self_email, sig) = self.account_email_and_signature(msg.account_id);
+            let draft = reply_draft(&msg, &full, &self_email, &sig, false);
+            self.open_compose(ui, draft);
         }
     }
 
