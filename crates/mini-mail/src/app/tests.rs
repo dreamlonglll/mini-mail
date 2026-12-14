@@ -1353,6 +1353,81 @@ fn custom_notification_popup_receives_otp_and_normal_incoming_and_respects_toggl
 }
 
 #[test]
+fn add_account_wizard_ignores_mask_click_and_blocks_main_shortcuts() {
+    struct OpenWizardOnce {
+        app: MailApp,
+        open_once: bool,
+        settings_open: bool,
+    }
+    impl App for OpenWizardOnce {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            if self.open_once {
+                self.open_once = false;
+                self.app.wizard.open(ui);
+            }
+            self.app.main_window(ui);
+            self.settings_open = ui.is_dialog_open(crate::settings::DIALOG_KEY);
+        }
+        fn paint(&mut self, tag: u32, frame: &mut Frame<'_>, rect: Rect) {
+            self.app.paint(tag, frame, rect);
+        }
+    }
+
+    let mut app = MailApp::new(None, false, true);
+    let initial_selected = app.list.first().map(|m| m.id);
+    if let Some(id) = initial_selected {
+        app.select_message(id);
+    }
+
+    let mut harness = OpenWizardOnce {
+        app,
+        open_once: true,
+        settings_open: false,
+    };
+    let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).unwrap();
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+
+    ctx.frame(&mut target, &mut harness);
+    ctx.frame(&mut target, &mut harness);
+    assert!(harness.app.wizard.is_open(), "添加邮箱向导应处于打开状态");
+
+    // 点击窗口左上角遮罩：向导必须保持打开。
+    ctx.input.pointer = Some((20.0, 20.0));
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(&mut target, &mut harness);
+    ctx.input.pressed = false;
+    ctx.input.down = false;
+    ctx.input.released = true;
+    ctx.frame(&mut target, &mut harness);
+    ctx.input.released = false;
+    ctx.frame(&mut target, &mut harness);
+    assert!(
+        harness.app.wizard.is_open(),
+        "点击添加邮箱弹窗的遮罩（mask）不应关闭弹窗"
+    );
+
+    // 打开期间按下主窗口快捷键（如 Ctrl+, 打开设置、↓ 切换列表选中）不得触发底层操作。
+    ctx.input.shortcuts.push(cpui::Shortcut::command(','));
+    ctx.input.keys.push(Key::Down);
+    ctx.frame(&mut target, &mut harness);
+    assert!(
+        !harness.settings_open,
+        "向导弹窗打开期间按下设置快捷键不应打开设置弹窗"
+    );
+    assert_eq!(
+        harness.app.selected, initial_selected,
+        "向导弹窗打开期间按方向键不应切换底层邮件列表选中项"
+    );
+
+    // 按 Esc 关闭向导。
+    ctx.input.keys.push(Key::Escape);
+    ctx.frame(&mut target, &mut harness);
+    assert!(!harness.app.wizard.is_open(), "按 Esc 应正常关闭向导弹窗");
+}
+
+#[test]
 fn partition_accounts_by_group_handles_grouped_ungrouped_and_orphans() {
     use mail_core::model::{AccountGroup, AuthMethod, Security, ServerConfig};
 

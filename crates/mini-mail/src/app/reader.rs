@@ -427,13 +427,15 @@ impl MailApp {
             }
 
             // PageDown / PageUp 翻阅正文（键盘操作零延迟，和浏览器一样每页留出八分之一的上一屏）。
-            let page = viewport.rect().h * 0.875;
-            let offset = ui.scroll_offset(&scroll);
-            if ui.action(Command::PageDown) {
-                ui.set_scroll_offset(&scroll, offset + page);
-            }
-            if ui.action(Command::PageUp) {
-                ui.set_scroll_offset(&scroll, (offset - page).max(0.0));
+            if !self.wizard.is_open() {
+                let page = viewport.rect().h * 0.875;
+                let offset = ui.scroll_offset(&scroll);
+                if ui.action(Command::PageDown) {
+                    ui.set_scroll_offset(&scroll, offset + page);
+                }
+                if ui.action(Command::PageUp) {
+                    ui.set_scroll_offset(&scroll, (offset - page).max(0.0));
+                }
             }
         });
 

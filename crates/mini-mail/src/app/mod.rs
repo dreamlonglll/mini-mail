@@ -488,7 +488,7 @@ struct DraggedGroup {
 #[derive(Clone, Debug)]
 struct CreateGroupState {
     name: String,
-    /// 从某账户菜单触发「新建分组并移入…」时携带目标账户 (id, 显示标签)。
+    /// 从某账户菜单触发「新建分组并移入…」时携带目标账户 `(id, 显示标签)`。
     assign_account: Option<(AccountId, String)>,
     focus_requested: bool,
 }
@@ -1014,96 +1014,99 @@ impl MailApp {
             has_selection && (self.body_zoom - 1.0).abs() > 0.001,
         );
 
-        // 快捷键动作即时响应，不做任何入场延迟。
-        if ui.action(Command::Compose) && has_accounts {
-            self.open_compose(ui, self.new_draft());
-        }
-        if ui.action(Command::Fetch)
-            && let Some(msg) = self.fetch_now()
-        {
-            ui.toast(msg);
-        }
-        if ui.action(Command::Settings) {
-            self.autostart_cached = platform::autostart_enabled();
-            self.settings_dialog
-                .open(ui, &self.accounts, &self.settings);
-        }
         if ui.action(UpdateToastAction::OpenUpdate)
             && let Some(release) = self.announced_or_active_update()
         {
             self.open_update_dialog(ui, release);
         }
-        if ui.action(Command::Delete)
-            && let Some(id) = self.selected
-        {
-            self.delete_with_feedback(ui, id);
-        }
-        if ui.action(Command::Undo) {
-            self.perform_undo(ui);
-        }
-        if ui.action(Command::NextMessage) {
-            self.step_selection(1);
-        }
-        if ui.action(Command::PrevMessage) {
-            self.step_selection(-1);
-        }
-        if ui.action(Command::TogglePlainText) && has_selection {
-            self.prefer_plain_text = !self.prefer_plain_text;
-            ui.toast(if self.prefer_plain_text {
-                "已切换为纯文本安全视图"
-            } else {
-                "已切换为 HTML 富文本视图"
-            });
-        }
-        if ui.action(Command::ZoomIn) && has_selection {
-            self.step_body_zoom(BODY_ZOOM_STEP);
-        }
-        if ui.action(Command::ZoomOut) && has_selection {
-            self.step_body_zoom(-BODY_ZOOM_STEP);
-        }
-        if ui.action(Command::ZoomReset) && has_selection {
-            self.body_zoom = 1.0;
-        }
-        if ui.action(Command::FindInBody) && has_selection {
-            self.body_find_open = true;
-            self.body_find_focus_requested = true;
-            self.body_find_applied_query.clear();
-        }
-        if ui.action(Command::Reply)
-            && can_reply_or_forward
-            && let Some(message) = selected_msg.as_ref()
-        {
-            self.open_reply(ui, message, false);
-        }
-        if ui.action(Command::ReplyAll)
-            && can_reply_or_forward
-            && let Some(message) = selected_msg.as_ref()
-        {
-            self.open_reply(ui, message, true);
-        }
-        if ui.action(Command::Forward)
-            && can_reply_or_forward
-            && let Some(message) = selected_msg.as_ref()
-        {
-            self.open_forward(ui, message);
-        }
-        if ui.action(Command::Archive)
-            && let Some(message) = selected_msg.as_ref()
-            && let Some(dest_id) = self
-                .archive_folder_for(message.account_id)
-                .filter(|&fid| fid != message.folder_id)
-        {
-            self.move_message_with_undo(ui, message.id, dest_id);
-        }
-        if ui.action(Command::ToggleFlag)
-            && let Some(id) = self.selected
-        {
-            self.toggle_flag_for(ui, id);
-        }
-        if ui.action(Command::ToggleSeen)
-            && let Some(id) = self.selected
-        {
-            self.toggle_seen_for(ui, id);
+
+        // 快捷键动作即时响应，不做任何入场延迟；添加账户向导打开期间屏蔽底层主窗快捷键。
+        if !self.wizard.is_open() {
+            if ui.action(Command::Compose) && has_accounts {
+                self.open_compose(ui, self.new_draft());
+            }
+            if ui.action(Command::Fetch)
+                && let Some(msg) = self.fetch_now()
+            {
+                ui.toast(msg);
+            }
+            if ui.action(Command::Settings) {
+                self.autostart_cached = platform::autostart_enabled();
+                self.settings_dialog
+                    .open(ui, &self.accounts, &self.settings);
+            }
+            if ui.action(Command::Delete)
+                && let Some(id) = self.selected
+            {
+                self.delete_with_feedback(ui, id);
+            }
+            if ui.action(Command::Undo) {
+                self.perform_undo(ui);
+            }
+            if ui.action(Command::NextMessage) {
+                self.step_selection(1);
+            }
+            if ui.action(Command::PrevMessage) {
+                self.step_selection(-1);
+            }
+            if ui.action(Command::TogglePlainText) && has_selection {
+                self.prefer_plain_text = !self.prefer_plain_text;
+                ui.toast(if self.prefer_plain_text {
+                    "已切换为纯文本安全视图"
+                } else {
+                    "已切换为 HTML 富文本视图"
+                });
+            }
+            if ui.action(Command::ZoomIn) && has_selection {
+                self.step_body_zoom(BODY_ZOOM_STEP);
+            }
+            if ui.action(Command::ZoomOut) && has_selection {
+                self.step_body_zoom(-BODY_ZOOM_STEP);
+            }
+            if ui.action(Command::ZoomReset) && has_selection {
+                self.body_zoom = 1.0;
+            }
+            if ui.action(Command::FindInBody) && has_selection {
+                self.body_find_open = true;
+                self.body_find_focus_requested = true;
+                self.body_find_applied_query.clear();
+            }
+            if ui.action(Command::Reply)
+                && can_reply_or_forward
+                && let Some(message) = selected_msg.as_ref()
+            {
+                self.open_reply(ui, message, false);
+            }
+            if ui.action(Command::ReplyAll)
+                && can_reply_or_forward
+                && let Some(message) = selected_msg.as_ref()
+            {
+                self.open_reply(ui, message, true);
+            }
+            if ui.action(Command::Forward)
+                && can_reply_or_forward
+                && let Some(message) = selected_msg.as_ref()
+            {
+                self.open_forward(ui, message);
+            }
+            if ui.action(Command::Archive)
+                && let Some(message) = selected_msg.as_ref()
+                && let Some(dest_id) = self
+                    .archive_folder_for(message.account_id)
+                    .filter(|&fid| fid != message.folder_id)
+            {
+                self.move_message_with_undo(ui, message.id, dest_id);
+            }
+            if ui.action(Command::ToggleFlag)
+                && let Some(id) = self.selected
+            {
+                self.toggle_flag_for(ui, id);
+            }
+            if ui.action(Command::ToggleSeen)
+                && let Some(id) = self.selected
+            {
+                self.toggle_seen_for(ui, id);
+            }
         }
 
         // 不再有横跨整窗的工具栏：三栏各自带一条等高（PANE_HEADER_H）的标题栏，底边对齐成一条线；

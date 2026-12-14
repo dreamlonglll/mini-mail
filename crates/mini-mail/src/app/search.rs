@@ -67,7 +67,7 @@ impl MailApp {
                         self.select_edge(true);
                     }
                 }
-                if ui.action(Command::Find) && has_accounts {
+                if !self.wizard.is_open() && ui.action(Command::Find) && has_accounts {
                     ui.focus(&search);
                 }
 

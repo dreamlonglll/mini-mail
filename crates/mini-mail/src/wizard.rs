@@ -1,7 +1,9 @@
 //! 添加账户向导：服务商预设（QQ / 163 / 126 / Gmail / Outlook / 自定义）、凭据配置与异步连接测试。
 //!
-//! 动效遵循 `motion` 令牌：
-//! - 弹窗使用 CPUI 原生 `dialog`（居中柔和淡入 + 8px 上浮，关闭后自动 inert 不吞点击）。
+//! 动效与交互遵循 `motion` 令牌：
+//! - 弹窗使用自定义模态遮罩层（居中柔和淡入 + 8px 上浮），点击遮罩（mask）不会关闭，
+//!   避免填写配置或浏览器授权途中误触丢失输入；关闭后立即卸载不吞点击。
+//! - 支持「取消」按钮与 Esc 键关闭，并在打开期间锁定 Tab 焦点循环与屏蔽底层快捷键。
 //! - 步骤切换带方向感知平移（前进右入、后退左入，200ms `EASE_DRAWER`，减弱动效仅 150ms 淡入）。
 //! - 单容器入场：步骤内表单字段不逐个 stagger，不拖慢填写。
 //! - 测试连接在后台线程异步执行，测试中随时可点「上一步」或「取消」中断。
@@ -10,7 +12,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
 use cpui::accesskit::Role;
-use cpui::{IconName, Rect, Response, Ui, Widget};
+use cpui::{IconName, Key, Place, Rect, Response, Ui, Widget};
 use mail_core::model::{Account, AuthMethod, OAuthProvider, Security, ServerConfig};
 use mail_core::oauth::{
     OAuthCancel, OAuthConfig, OAuthToken, authorize_loopback_blocking, cancel_pair,
@@ -24,8 +26,10 @@ use zeroize::Zeroize;
 
 use crate::{motion, platform};
 
-/// 向导弹窗的 key。
-pub const DIALOG_KEY: &str = "add-account";
+/// 与 CPUI 原生 Dialog 对齐的几何令牌（基准字号 14px）。
+const DIALOG_WIDTH: f32 = 512.0;
+const DIALOG_MARGIN: f32 = 16.0;
+const DIALOG_RISE: f32 = 8.0;
 
 /// 向导提交后交回给主应用的账户与加密凭据。
 pub struct WizardSubmission {
@@ -55,6 +59,9 @@ enum ProbeState {
 }
 
 pub struct AccountWizard {
+    open: bool,
+    /// 每次打开单调递增，驱动模态入场淡入/上浮过渡。
+    open_seq: u64,
     step: usize,
     /// +1 前进，-1 后退，用于决定步骤内容的水平入场方向。
     direction: i8,
@@ -85,6 +92,8 @@ pub struct AccountWizard {
 impl Default for AccountWizard {
     fn default() -> Self {
         let mut wizard = AccountWizard {
+            open: false,
+            open_seq: 0,
             step: 0,
             direction: 1,
             provider: ProviderId::Qq,
@@ -127,13 +136,22 @@ impl Drop for AccountWizard {
 }
 
 impl AccountWizard {
+    /// 弹窗当前是否打开。
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
     /// 重置向导状态（并清空内存中的明文密码）后打开弹窗。
     pub fn open(&mut self, ui: &mut Ui<'_>) {
+        let next_seq = self.open_seq.wrapping_add(1);
         self.reset();
-        ui.open_dialog(DIALOG_KEY);
+        self.open_seq = next_seq;
+        self.open = true;
+        ui.clear_focus();
     }
 
     pub fn reset(&mut self) {
+        let open_seq = self.open_seq;
         self.cancel_oauth();
         clear_secret(&mut self.secret);
         clear_secret(&mut self.oauth_client_secret);
@@ -142,68 +160,146 @@ impl AccountWizard {
             tok.refresh_token.zeroize();
         }
         *self = AccountWizard::default();
+        self.open_seq = open_seq;
     }
 
     /// 渲染弹窗；如果用户提交了账户，返回待写入 SQLite 与 Vault 的数据。
     pub fn show(&mut self, ui: &mut Ui<'_>, reduced_motion: bool) -> Option<WizardSubmission> {
+        if !self.open {
+            return None;
+        }
+
         self.poll_oauth();
         self.poll_probe();
 
         let mut submission = None;
         let mut close = false;
+        let mut focus = FocusRing::default();
 
-        ui.dialog(DIALOG_KEY).title("添加邮箱账户").children(|ui| {
-            ui.column().w_fill().gap(14).children(|ui| {
-                ui.steps(self.step).children(|steps| {
-                    steps.item("选择服务商");
-                    steps.item("账号与凭据");
-                    steps.item("验证并完成");
-                });
+        let shown = motion::enter_on_change(
+            ui,
+            "wizard-modal-enter",
+            self.open_seq,
+            0.0,
+            motion::standard(),
+            reduced_motion,
+        );
+        let theme = ui.theme();
+        let (window_w, window_h) = ui.window_size();
+        let base_w = if (theme.font_size - 14.0).abs() > 0.01 {
+            (DIALOG_WIDTH * theme.font_size / 14.0 / 2.0).round() * 2.0
+        } else {
+            DIALOG_WIDTH
+        };
+        let width = base_w.min(window_w - 2.0 * DIALOG_MARGIN).max(0.0);
+        let max_h = (window_h - 2.0 * DIALOG_MARGIN - 2.0).max(0.0);
+        let shadow_color = theme.shadow.alpha((theme.shadow.a * 2.5).min(1.0));
+        let rise = motion::settle_offset(DIALOG_RISE, shown, reduced_motion);
 
-                // 屏内进度条滑移（33% ↔ 66% ↔ 100%）：已存在元素在屏内变形，用强 ease-in-out。
-                let target_ratio = (self.step + 1) as f32 / 3.0;
-                let ratio = ui.animate_with("wizard-progress", target_ratio, motion::glide());
-                let theme = ui.theme();
-                ui.canvas(cpui::Sizing::FILL, 3).paint(|p| {
-                    let (w, h) = p.size();
-                    p.rounded(Rect::new(0.0, 0.0, w, h), 1.5, theme.muted);
-                    p.rounded(
-                        Rect::new(0.0, 0.0, (w * ratio).max(0.0), h),
-                        1.5,
-                        theme.accent,
-                    );
-                });
+        // 全屏半透明遮罩拦截底层指针与滚轮输入，但点击遮罩本身不关闭向导弹窗。
+        ui.overlay(Place::Fill)
+            .bg(theme.scrim)
+            .opacity(shown)
+            .children(|_| {});
 
-                // 单容器方向感知过渡：只动步骤主体，表单内各字段一起出现。
-                let p = motion::enter_on_change(
-                    ui,
-                    "wizard-step",
-                    self.step,
-                    0.0,
-                    motion::slide(),
-                    reduced_motion,
-                );
-                let shift_x =
-                    motion::settle_offset(16.0 * f32::from(self.direction), p, reduced_motion);
-
-                ui.column()
+        ui.overlay(Place::Center)
+            .w(width)
+            .bg(theme.surface)
+            .border(1, theme.border)
+            .rounded(theme.radius_lg)
+            .shadow(40, 16, shadow_color)
+            .opacity(shown)
+            .offset(0.0, rise)
+            .children(|ui| {
+                ui.scroll()
                     .w_fill()
-                    .gap(12)
-                    .opacity(p)
-                    .offset(shift_x, 0.0)
-                    .children(|ui| match self.step {
-                        0 => self.step_provider(ui, &mut close, reduced_motion),
-                        1 => self.step_credentials(ui, &mut close, reduced_motion),
-                        _ => self.step_verify(ui, &mut submission, &mut close, reduced_motion),
+                    .max_h(max_h)
+                    .p(theme.spacing * 2.5)
+                    .gap(theme.spacing * 2.0)
+                    .children(|ui| {
+                        ui.column()
+                            .w_fill()
+                            .gap(theme.spacing * 0.75)
+                            .children(|ui| {
+                                ui.heading("添加邮箱账户").text_size(18.0).font_semibold();
+                            });
+
+                        ui.column().w_fill().gap(14).children(|ui| {
+                            ui.steps(self.step).children(|steps| {
+                                steps.item("选择服务商");
+                                steps.item("账号与凭据");
+                                steps.item("验证并完成");
+                            });
+
+                            // 屏内进度条滑移（33% ↔ 66% ↔ 100%）：已存在元素在屏内变形，用强 ease-in-out。
+                            let target_ratio = (self.step + 1) as f32 / 3.0;
+                            let ratio =
+                                ui.animate_with("wizard-progress", target_ratio, motion::glide());
+                            let theme = ui.theme();
+                            ui.canvas(cpui::Sizing::FILL, 3).paint(|p| {
+                                let (w, h) = p.size();
+                                p.rounded(Rect::new(0.0, 0.0, w, h), 1.5, theme.muted);
+                                p.rounded(
+                                    Rect::new(0.0, 0.0, (w * ratio).max(0.0), h),
+                                    1.5,
+                                    theme.accent,
+                                );
+                            });
+
+                            // 单容器方向感知过渡：只动步骤主体，表单内各字段一起出现。
+                            let p = motion::enter_on_change(
+                                ui,
+                                "wizard-step",
+                                self.step,
+                                0.0,
+                                motion::slide(),
+                                reduced_motion,
+                            );
+                            let shift_x = motion::settle_offset(
+                                16.0 * f32::from(self.direction),
+                                p,
+                                reduced_motion,
+                            );
+
+                            ui.column()
+                                .w_fill()
+                                .gap(12)
+                                .opacity(p)
+                                .offset(shift_x, 0.0)
+                                .children(|ui| match self.step {
+                                    0 => self.step_provider(
+                                        ui,
+                                        &mut close,
+                                        &mut focus,
+                                        reduced_motion,
+                                    ),
+                                    1 => self.step_credentials(
+                                        ui,
+                                        &mut close,
+                                        &mut focus,
+                                        reduced_motion,
+                                    ),
+                                    _ => self.step_verify(
+                                        ui,
+                                        &mut submission,
+                                        &mut close,
+                                        &mut focus,
+                                        reduced_motion,
+                                    ),
+                                });
+                        });
                     });
             });
-        });
+
+        focus.trap(ui);
+
+        if !close && ui.key_pressed(Key::Escape) && ui.take_key(Key::Escape) {
+            close = true;
+        }
 
         if close {
-            ui.close_dialog(DIALOG_KEY);
             self.reset();
-        } else if ui.dialog_dismissed(DIALOG_KEY) {
-            self.reset();
+            ui.clear_focus();
         }
 
         submission
@@ -264,7 +360,13 @@ impl AccountWizard {
         self.error = None;
     }
 
-    fn step_provider(&mut self, ui: &mut Ui<'_>, close: &mut bool, reduced_motion: bool) {
+    fn step_provider(
+        &mut self,
+        ui: &mut Ui<'_>,
+        close: &mut bool,
+        focus: &mut FocusRing,
+        reduced_motion: bool,
+    ) {
         ui.text("选择你的邮箱服务商，我们将自动填好 IMAP 与 SMTP 服务器地址。")
             .text_sm()
             .muted();
@@ -301,21 +403,30 @@ impl AccountWizard {
         ui.alert(current.secret_hint);
 
         ui.row().w_fill().gap(8).justify_end().children(|ui| {
-            if ui.button("取消").outline().clicked() {
+            let cancel_btn = ui.button("取消").outline().response();
+            focus.track(cancel_btn);
+            if cancel_btn.clicked() {
                 *close = true;
             }
-            if ui
+            let next_btn = ui
                 .button("下一步")
                 .icon_end(IconName::ArrowRight)
                 .primary()
-                .clicked()
-            {
+                .response();
+            focus.track(next_btn);
+            if next_btn.clicked() {
                 self.goto(1);
             }
         });
     }
 
-    fn step_credentials(&mut self, ui: &mut Ui<'_>, close: &mut bool, reduced_motion: bool) {
+    fn step_credentials(
+        &mut self,
+        ui: &mut Ui<'_>,
+        close: &mut bool,
+        focus: &mut FocusRing,
+        reduced_motion: bool,
+    ) {
         let preset = preset_by_id(self.provider);
         let oauth_provider = self.oauth_provider();
         ui.alert(preset.secret_hint);
@@ -329,13 +440,27 @@ impl AccountWizard {
         ui.form().children(|ui| {
             if oauth_provider.is_some() {
                 ui.field("认证方式").children(|ui| {
+                    let mut r_oauth = None;
+                    let mut r_pwd = None;
                     ui.segmented(&mut self.auth_mode)
                         .small()
                         .aria_label("选择认证方式")
                         .children(|group| {
-                            group.item(WizardAuthMode::OAuth2, "浏览器 OAuth2");
-                            group.item(WizardAuthMode::Password, "应用密码");
+                            r_oauth = Some(
+                                group
+                                    .item(WizardAuthMode::OAuth2, "浏览器 OAuth2")
+                                    .response(),
+                            );
+                            r_pwd =
+                                Some(group.item(WizardAuthMode::Password, "应用密码").response());
                         });
+                    if let (Some(a), Some(b)) = (r_oauth, r_pwd) {
+                        let stop = match self.auth_mode {
+                            WizardAuthMode::OAuth2 => a,
+                            WizardAuthMode::Password => b,
+                        };
+                        focus.track_group(stop, &[a, b]);
+                    }
                 });
             }
 
@@ -346,14 +471,18 @@ impl AccountWizard {
                     .w_fill()
                     .autofocus()
                     .response();
+                focus.track(res);
                 email_changed = res.changed();
             });
 
             if self.is_oauth_active() {
                 ui.field("OAuth2 Client ID").children(|ui| {
-                    ui.text_input(&mut self.oauth_client_id)
+                    let res = ui
+                        .text_input(&mut self.oauth_client_id)
                         .placeholder("填写桌面应用 Client ID（或通过环境变量预设）")
-                        .w_fill();
+                        .w_fill()
+                        .response();
+                    focus.track(res);
                 });
                 let (secret_label, secret_placeholder) = match oauth_provider {
                     Some(OAuthProvider::Google) => (
@@ -366,24 +495,33 @@ impl AccountWizard {
                     ),
                 };
                 ui.field(secret_label).children(|ui| {
-                    ui.text_input(&mut self.oauth_client_secret)
+                    let res = ui
+                        .text_input(&mut self.oauth_client_secret)
                         .placeholder(secret_placeholder)
                         .password()
-                        .w_fill();
+                        .w_fill()
+                        .response();
+                    focus.track(res);
                 });
             } else {
                 ui.field(preset.secret_label).children(|ui| {
-                    ui.text_input(&mut self.secret)
+                    let res = ui
+                        .text_input(&mut self.secret)
                         .placeholder(format!("请输入{}", preset.secret_label))
                         .password()
-                        .w_fill();
+                        .w_fill()
+                        .response();
+                    focus.track(res);
                 });
             }
 
             ui.field("发件人名称").children(|ui| {
-                ui.text_input(&mut self.display_name)
+                let res = ui
+                    .text_input(&mut self.display_name)
                     .placeholder("选填，默认使用邮箱前缀")
-                    .w_fill();
+                    .w_fill()
+                    .response();
+                focus.track(res);
             });
         });
 
@@ -397,12 +535,13 @@ impl AccountWizard {
             match &self.oauth_state {
                 OAuthFlowState::Idle => {
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        if ui
+                        let btn = ui
                             .button("打开浏览器授权")
                             .icon(IconName::ExternalLink)
                             .primary()
-                            .clicked()
-                        {
+                            .response();
+                        focus.track(btn);
+                        if btn.clicked() {
                             start_oauth = true;
                         }
                         ui.text("使用本地回环端口与 PKCE 校验，不在本地保存明文密码")
@@ -415,7 +554,9 @@ impl AccountWizard {
                         ui.spinner();
                         ui.text("等待浏览器完成授权，完成后将自动返回…").text_sm();
                         ui.spacer();
-                        if ui.button("取消授权").small().outline().clicked() {
+                        let btn = ui.button("取消授权").small().outline().response();
+                        focus.track(btn);
+                        if btn.clicked() {
                             cancel_oauth = true;
                         }
                     });
@@ -439,7 +580,9 @@ impl AccountWizard {
                             ui.alert("浏览器 OAuth2 授权已完成，请点击「下一步」验证服务器连接。")
                                 .success();
                             ui.row().w_fill().justify_end().children(|ui| {
-                                if ui.button("重新授权").small().ghost().clicked() {
+                                let btn = ui.button("重新授权").small().ghost().response();
+                                focus.track(btn);
+                                if btn.clicked() {
                                     start_oauth = true;
                                 }
                             });
@@ -481,13 +624,14 @@ impl AccountWizard {
             } else {
                 "服务器高级设置"
             };
-            if ui
+            let btn = ui
                 .button(toggle_label)
                 .icon(IconName::Settings)
                 .small()
                 .ghost()
-                .clicked()
-            {
+                .response();
+            focus.track(btn);
+            if btn.clicked() {
                 self.advanced_open = !self.advanced_open;
             }
         });
@@ -513,29 +657,46 @@ impl AccountWizard {
                                 .placeholder("通常与邮箱地址相同")
                                 .w_fill()
                                 .response();
+                            focus.track(res);
                             login_changed = res.changed();
                         });
                         ui.field("IMAP 服务器").children(|ui| {
                             ui.row().w_fill().gap(8).children(|ui| {
-                                ui.text_input(&mut self.imap_host)
+                                let host = ui
+                                    .text_input(&mut self.imap_host)
                                     .placeholder("imap.example.com")
-                                    .w_fill();
-                                ui.text_input(&mut self.imap_port).placeholder("993").w(76);
+                                    .w_fill()
+                                    .response();
+                                focus.track(host);
+                                let port = ui
+                                    .text_input(&mut self.imap_port)
+                                    .placeholder("993")
+                                    .w(76)
+                                    .response();
+                                focus.track(port);
                             });
                         });
                         ui.field("IMAP 加密").children(|ui| {
-                            security_picker(ui, &mut self.imap_security, "IMAP 加密方式");
+                            security_picker(ui, &mut self.imap_security, "IMAP 加密方式", focus);
                         });
                         ui.field("SMTP 服务器").children(|ui| {
                             ui.row().w_fill().gap(8).children(|ui| {
-                                ui.text_input(&mut self.smtp_host)
+                                let host = ui
+                                    .text_input(&mut self.smtp_host)
                                     .placeholder("smtp.example.com")
-                                    .w_fill();
-                                ui.text_input(&mut self.smtp_port).placeholder("465").w(76);
+                                    .w_fill()
+                                    .response();
+                                focus.track(host);
+                                let port = ui
+                                    .text_input(&mut self.smtp_port)
+                                    .placeholder("465")
+                                    .w(76)
+                                    .response();
+                                focus.track(port);
                             });
                         });
                         ui.field("SMTP 加密").children(|ui| {
-                            security_picker(ui, &mut self.smtp_security, "SMTP 加密方式");
+                            security_picker(ui, &mut self.smtp_security, "SMTP 加密方式", focus);
                         });
                     });
                 });
@@ -550,25 +711,29 @@ impl AccountWizard {
         }
 
         ui.row().w_fill().gap(8).children(|ui| {
-            if ui
+            let prev_btn = ui
                 .button("上一步")
                 .icon(IconName::ArrowLeft)
                 .outline()
-                .clicked()
-            {
+                .response();
+            focus.track(prev_btn);
+            if prev_btn.clicked() {
                 self.cancel_oauth();
                 self.goto(0);
             }
             ui.spacer();
-            if ui.button("取消").ghost().clicked() {
+            let cancel_btn = ui.button("取消").ghost().response();
+            focus.track(cancel_btn);
+            if cancel_btn.clicked() {
                 *close = true;
             }
-            if ui
+            let next_btn = ui
                 .button("下一步")
                 .icon_end(IconName::ArrowRight)
                 .primary()
-                .clicked()
-            {
+                .response();
+            focus.track(next_btn);
+            if next_btn.clicked() {
                 match self.validate() {
                     Ok(()) => {
                         self.probe = ProbeState::Idle;
@@ -585,6 +750,7 @@ impl AccountWizard {
         ui: &mut Ui<'_>,
         submission: &mut Option<WizardSubmission>,
         close: &mut bool,
+        focus: &mut FocusRing,
         reduced_motion: bool,
     ) {
         let theme = ui.theme();
@@ -646,13 +812,16 @@ impl AccountWizard {
             } else {
                 "测试连接"
             };
-            if ui
+            let probe_btn = ui
                 .button(label)
                 .icon(IconName::Wifi)
                 .outline()
                 .loading(testing)
-                .clicked()
-            {
+                .response();
+            if !testing {
+                focus.track(probe_btn);
+            }
+            if probe_btn.clicked() {
                 self.start_probe(ui);
             }
             ui.text("验证 IMAP 登录与 SMTP 握手；离线也可直接保存")
@@ -697,18 +866,21 @@ impl AccountWizard {
 
         let passed = matches!(&self.probe, ProbeState::Done(r) if r.all_ok());
         ui.row().w_fill().gap(8).children(|ui| {
-            if ui
+            let prev_btn = ui
                 .button("上一步")
                 .icon(IconName::ArrowLeft)
                 .outline()
-                .clicked()
-            {
+                .response();
+            focus.track(prev_btn);
+            if prev_btn.clicked() {
                 // 随时可中断正在进行的连接测试。
                 self.probe = ProbeState::Idle;
                 self.goto(1);
             }
             ui.spacer();
-            if ui.button("取消").ghost().clicked() {
+            let cancel_btn = ui.button("取消").ghost().response();
+            focus.track(cancel_btn);
+            if cancel_btn.clicked() {
                 *close = true;
             }
             let save_label = if passed {
@@ -716,12 +888,13 @@ impl AccountWizard {
             } else {
                 "保存账户"
             };
-            if ui
+            let save_btn = ui
                 .button(save_label)
                 .icon(IconName::Check)
                 .primary()
-                .clicked()
-            {
+                .response();
+            focus.track(save_btn);
+            if save_btn.clicked() {
                 match self.validate() {
                     Ok(()) => {
                         let credential = self.build_credential();
@@ -1036,15 +1209,73 @@ impl Widget for ProviderCard {
     }
 }
 
-fn security_picker(ui: &mut Ui<'_>, value: &mut Security, label: &str) {
+/// 记录自定义模态内的首尾可聚焦控件，使 Tab / Shift+Tab 在弹窗内部循环而不逸出到遮罩下层。
+#[derive(Default)]
+struct FocusRing {
+    first: Option<Response>,
+    last: Option<Response>,
+    any_focused: bool,
+}
+
+impl FocusRing {
+    fn track(&mut self, res: Response) {
+        if self.first.is_none() {
+            self.first = Some(res);
+        }
+        self.last = Some(res);
+        self.any_focused |= res.focused();
+    }
+
+    fn track_group(&mut self, stop: Response, items: &[Response]) {
+        if self.first.is_none() {
+            self.first = Some(stop);
+        }
+        self.last = Some(stop);
+        self.any_focused |= items.iter().any(Response::focused);
+    }
+
+    fn trap(&self, ui: &mut Ui<'_>) {
+        let (Some(first), Some(last)) = (self.first, self.last) else {
+            return;
+        };
+        let shift = ui.input().shift;
+        let wrap = if !self.any_focused {
+            Some(if shift { last } else { first })
+        } else if !shift && last.focused() {
+            Some(first)
+        } else if shift && first.focused() {
+            Some(last)
+        } else {
+            None
+        };
+        if let Some(target) = wrap
+            && ui.take_key(Key::Tab)
+        {
+            ui.focus(&target);
+        }
+    }
+}
+
+fn security_picker(ui: &mut Ui<'_>, value: &mut Security, label: &str, focus: &mut FocusRing) {
+    let mut r_tls = None;
+    let mut r_starttls = None;
+    let mut r_none = None;
     ui.segmented(value)
         .small()
         .aria_label(label)
         .children(|group| {
-            group.item(Security::Tls, "TLS");
-            group.item(Security::StartTls, "STARTTLS");
-            group.item(Security::None, "无加密");
+            r_tls = Some(group.item(Security::Tls, "TLS").response());
+            r_starttls = Some(group.item(Security::StartTls, "STARTTLS").response());
+            r_none = Some(group.item(Security::None, "无加密").response());
         });
+    if let (Some(a), Some(b), Some(c)) = (r_tls, r_starttls, r_none) {
+        let stop = match *value {
+            Security::Tls => a,
+            Security::StartTls => b,
+            Security::None => c,
+        };
+        focus.track_group(stop, &[a, b, c]);
+    }
 }
 
 fn probe_result_row(ui: &mut Ui<'_>, proto: &str, ok: bool, detail: &str) {
@@ -1096,4 +1327,152 @@ fn email_placeholder(provider: ProviderId) -> &'static str {
 
 fn clear_secret(secret: &mut String) {
     secret.zeroize();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cpui::{App, Context, Key, Offscreen, Theme};
+
+    struct WizardHarness {
+        wizard: AccountWizard,
+        open_once: bool,
+        bg_clicks: usize,
+        bg_focused: bool,
+    }
+
+    impl WizardHarness {
+        fn new() -> Self {
+            Self {
+                wizard: AccountWizard::default(),
+                open_once: true,
+                bg_clicks: 0,
+                bg_focused: false,
+            }
+        }
+    }
+
+    impl App for WizardHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            ui.column().fill().p(16).children(|ui| {
+                let bg_btn = ui.button("底层按钮").response();
+                if bg_btn.clicked() {
+                    self.bg_clicks += 1;
+                }
+                self.bg_focused = bg_btn.focused();
+            });
+
+            if self.open_once {
+                self.open_once = false;
+                self.wizard.open(ui);
+            }
+            let _ = self.wizard.show(ui, true);
+        }
+    }
+
+    fn click(ctx: &mut Context, target: &mut Offscreen, app: &mut impl App, pos: (f32, f32)) {
+        ctx.input.pointer = Some(pos);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(target, app);
+
+        ctx.input.pressed = false;
+        ctx.input.down = false;
+        ctx.input.released = true;
+        ctx.frame(target, app);
+
+        ctx.input.released = false;
+        ctx.frame(target, app);
+    }
+
+    #[test]
+    fn clicking_mask_does_not_close_wizard_or_leak_to_background() {
+        let mut target = Offscreen::new(1240.0, 780.0, 1.0).unwrap();
+        let mut ctx = Context::new(Theme::light());
+        let mut harness = WizardHarness::new();
+
+        // 打开弹窗并切到第 2 步，模拟用户已经输入了邮箱与授权码。
+        ctx.frame(&mut target, &mut harness);
+        assert!(harness.wizard.is_open());
+        harness.wizard.goto(1);
+        harness.wizard.email = "alice@qq.com".into();
+        harness.wizard.secret = "app-secret-123".into();
+        ctx.frame(&mut target, &mut harness);
+
+        // 点击左上角遮罩区域（同时覆盖底层按钮）：弹窗不应关闭、输入不应丢失、底层按钮不应触发。
+        click(&mut ctx, &mut target, &mut harness, (28.0, 28.0));
+        assert!(
+            harness.wizard.is_open(),
+            "点击遮罩左上角不应关闭添加邮箱弹窗"
+        );
+        assert_eq!(harness.bg_clicks, 0, "遮罩应拦截点击，不能穿透到底层按钮");
+        assert_eq!(harness.wizard.step, 1);
+        assert_eq!(harness.wizard.email, "alice@qq.com");
+        assert_eq!(harness.wizard.secret, "app-secret-123");
+
+        // 再点击右下角遮罩区域：仍应保持打开且保留状态。
+        click(&mut ctx, &mut target, &mut harness, (1210.0, 750.0));
+        assert!(
+            harness.wizard.is_open(),
+            "点击遮罩右下角不应关闭添加邮箱弹窗"
+        );
+        assert_eq!(harness.wizard.email, "alice@qq.com");
+        assert_eq!(harness.wizard.secret, "app-secret-123");
+
+        // 按 Esc 仍应能关闭并清空敏感状态，且关闭后底层按钮立即恢复可点（不吞点击）。
+        ctx.input.keys.push(Key::Escape);
+        ctx.frame(&mut target, &mut harness);
+        assert!(!harness.wizard.is_open(), "按 Esc 应关闭添加邮箱弹窗");
+        assert_eq!(harness.wizard.step, 0);
+        assert!(harness.wizard.email.is_empty());
+        assert!(harness.wizard.secret.is_empty());
+
+        click(&mut ctx, &mut target, &mut harness, (28.0, 28.0));
+        assert_eq!(
+            harness.bg_clicks, 1,
+            "关闭向导弹窗后底层按钮应立即可点击，不能残留遮罩吞点击"
+        );
+    }
+
+    #[test]
+    fn tab_focus_stays_trapped_inside_wizard() {
+        let mut target = Offscreen::new(1240.0, 780.0, 1.0).unwrap();
+        let mut ctx = Context::new(Theme::light());
+        let mut harness = WizardHarness::new();
+
+        ctx.frame(&mut target, &mut harness);
+        ctx.frame(&mut target, &mut harness);
+        assert!(harness.wizard.is_open());
+
+        // 连续按 Tab / Shift+Tab，焦点不得逸出到遮罩下方的「底层按钮」。
+        for _ in 0..5 {
+            ctx.input.shift = false;
+            ctx.input.keys.push(Key::Tab);
+            ctx.frame(&mut target, &mut harness);
+            assert!(
+                !harness.bg_focused,
+                "向导弹窗打开时正向 Tab 焦点不得穿透到底层控件"
+            );
+        }
+        for _ in 0..5 {
+            ctx.input.shift = true;
+            ctx.input.keys.push(Key::Tab);
+            ctx.frame(&mut target, &mut harness);
+            assert!(
+                !harness.bg_focused,
+                "向导弹窗打开时反向 Shift+Tab 焦点不得穿透到底层控件"
+            );
+        }
+
+        // 在第 1 步聚焦「取消」按钮并按 Enter 应关闭弹窗。
+        // 先清空焦点（模拟点击遮罩），再按一次 Tab 应落到第 1 个按钮「取消」，按 Enter 关闭。
+        click(&mut ctx, &mut target, &mut harness, (20.0, 20.0));
+        assert!(harness.wizard.is_open());
+        ctx.input.shift = false;
+        ctx.input.keys.push(Key::Tab);
+        ctx.frame(&mut target, &mut harness);
+        ctx.input.keys.push(Key::Enter);
+        ctx.frame(&mut target, &mut harness);
+        assert!(!harness.wizard.is_open(), "触发「取消」按钮应关闭弹窗");
+    }
 }
