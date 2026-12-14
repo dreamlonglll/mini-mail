@@ -1,0 +1,866 @@
+use super::*;
+
+#[test]
+fn keymap_has_valid_unique_bindings() {
+    use cpui::Action;
+    use std::collections::HashSet;
+
+    let map = keymap();
+    let mut seen = HashSet::new();
+    for &cmd in Command::all() {
+        let keys: Vec<_> = map.keys(cmd).collect();
+        assert!(
+            !keys.is_empty(),
+            "command `{}` should have at least one valid shortcut",
+            cmd.name()
+        );
+        for k in keys {
+            assert!(
+                seen.insert(k),
+                "shortcut {:?} is bound to more than one Command (conflict on `{}`)",
+                k,
+                cmd.name()
+            );
+        }
+    }
+    assert_eq!(
+        map.keys(Command::Reply).next(),
+        Some(cpui::Shortcut::command('r')),
+        "Ctrl+R 应绑定为回复而非收取"
+    );
+    for &cmd in ComposeCommand::all() {
+        assert!(
+            map.keys(cmd).next().is_some(),
+            "compose command `{}` should have at least one valid shortcut",
+            cmd.name()
+        );
+    }
+}
+
+#[test]
+fn split_url_highlights_domain_for_phishing_check() {
+    assert_eq!(
+        split_url_for_display("https://example.com:8443/team?a=1"),
+        ("https://", "example.com:8443", "/team?a=1")
+    );
+    assert_eq!(
+        split_url_for_display("mailto:han@example.com?subject=hi"),
+        ("mailto:", "han@example.com", "?subject=hi")
+    );
+    assert_eq!(
+        split_url_for_display("javascript:alert(1)"),
+        ("", "javascript:alert(1)", "")
+    );
+}
+
+#[test]
+fn row_correspondent_shows_recipient_for_sent_and_drafts() {
+    use mail_core::model::{Address, Flags};
+    let msg = MessageSummary {
+        id: 1,
+        account_id: 1,
+        folder_id: 1,
+        uid: 1,
+        message_id: None,
+        subject: "测试".into(),
+        from: Some(Address::new("李雷", "lilei@qq.com")),
+        reply_to: vec![],
+        to: vec![
+            Address::new("韩梅梅", "han@example.com"),
+            Address::new("张伟", "zw@example.com"),
+        ],
+        cc: vec![],
+        date: 0,
+        preview: String::new(),
+        flags: Flags::default(),
+        has_attachments: false,
+        size: 0,
+        in_reply_to: None,
+        references: None,
+        sender_auth_aligned: true,
+        sender_auth_failed: false,
+    };
+    assert_eq!(row_correspondent(&msg, Some(FolderRole::Inbox)).0, "李雷");
+    assert_eq!(
+        row_correspondent(&msg, Some(FolderRole::Sent)).0,
+        "致：韩梅梅 等 2 人"
+    );
+    assert_eq!(
+        row_correspondent(&msg, Some(FolderRole::Drafts)).1,
+        "韩梅梅"
+    );
+}
+
+#[test]
+fn fit_panes_shrinks_list_then_sidebar() {
+    // 宽窗口：保持用户设定的宽度。
+    assert_eq!(fit_panes(1240.0, 228.0, 380.0), (228.0, 380.0));
+    // 稍窄：只压邮件列表。
+    assert_eq!(fit_panes(940.0, 228.0, 380.0), (228.0, 352.0));
+    // 更窄：列表到底后再压侧栏。
+    assert_eq!(fit_panes(870.0, 228.0, 380.0), (210.0, LIST_MIN_W));
+    // 再窄也不低于两栏的最小宽度。
+    assert_eq!(fit_panes(600.0, 228.0, 380.0), (SIDEBAR_MIN_W, LIST_MIN_W));
+}
+
+#[test]
+fn avatar_initial_and_hue_are_stable() {
+    assert_eq!(avatar_initial("韩梅梅"), "韩");
+    assert_eq!(avatar_initial("\"li lei\" "), "L");
+    assert_eq!(avatar_initial("  "), "?");
+    assert_eq!(avatar_hue("A@Example.com"), avatar_hue("a@example.com "));
+}
+
+#[test]
+fn sanitize_filename_strips_traversal_and_invalid_chars() {
+    assert_eq!(sanitize_filename("../../evil:file?.pdf"), "evil_file_.pdf");
+    assert_eq!(sanitize_filename(".."), "attachment");
+    assert_eq!(sanitize_filename("电子发票-2026.pdf"), "电子发票-2026.pdf");
+    assert_eq!(
+        sanitize_filename("invoice\u{202E}fdp.exe"),
+        "invoicefdp.exe"
+    );
+    assert_eq!(sanitize_filename("CON.txt"), "_CON.txt");
+    assert_eq!(sanitize_filename("doc.pdf. ."), "doc.pdf");
+}
+
+#[test]
+fn reply_draft_honors_reply_to_and_preserves_references_chain() {
+    use mail_core::model::{Address, Flags};
+    let msg = MessageSummary {
+        id: 42,
+        account_id: 1,
+        folder_id: 2,
+        uid: 10,
+        message_id: Some("leaf@example.com".into()),
+        subject: "周报".into(),
+        from: Some(Address::new("通知", "noreply@example.com")),
+        reply_to: vec![Address::new("客服", "support@example.com")],
+        to: vec![
+            Address::new("我", "me@example.com"),
+            Address::new("同事", "peer@example.com"),
+        ],
+        cc: vec![Address::new("抄送", "cc@example.com")],
+        date: 1_700_000_000,
+        preview: String::new(),
+        flags: Flags::default(),
+        has_attachments: false,
+        size: 128,
+        in_reply_to: Some("mid@example.com".into()),
+        references: Some("<root@example.com> <mid@example.com>".into()),
+        sender_auth_aligned: true,
+        sender_auth_failed: false,
+    };
+    let draft = reply_draft(&msg, "正文", "me@example.com", "", true);
+    assert_eq!(draft.to.to_raw(), "support@example.com");
+    assert_eq!(draft.cc.to_raw(), "peer@example.com, cc@example.com");
+    assert_eq!(draft.in_reply_to.as_deref(), Some("leaf@example.com"));
+    assert_eq!(
+        draft.references.as_deref(),
+        Some("<root@example.com> <mid@example.com> <leaf@example.com>")
+    );
+}
+
+#[test]
+fn unique_path_avoids_overwriting_existing_files() {
+    let dir = std::env::temp_dir().join(format!("mini-mail-save-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let first = unique_path_in_dir(&dir, "report.pdf");
+    assert_eq!(first, dir.join("report.pdf"));
+    std::fs::write(&first, b"1").unwrap();
+    let second = unique_path_in_dir(&dir, "report.pdf");
+    assert_eq!(second, dir.join("report (1).pdf"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn list_entries_filter_and_group_by_date() {
+    use mail_core::model::Flags;
+    let now = chrono::Utc::now().timestamp();
+    let make = |id: i64, date: i64, seen: bool, flagged: bool, has_att: bool| MessageSummary {
+        id,
+        account_id: 1,
+        folder_id: 1,
+        uid: id as u32,
+        message_id: None,
+        subject: format!("m{id}"),
+        from: None,
+        reply_to: vec![],
+        to: vec![],
+        cc: vec![],
+        date,
+        preview: String::new(),
+        flags: Flags {
+            seen,
+            flagged,
+            ..Flags::default()
+        },
+        has_attachments: has_att,
+        size: 0,
+        in_reply_to: None,
+        references: None,
+        sender_auth_aligned: true,
+        sender_auth_failed: false,
+    };
+    let list = vec![
+        make(1, now - 60, false, false, true),
+        make(2, now - 36 * 3600, true, true, false),
+        make(3, now - 20 * 86400, false, false, false),
+    ];
+    let all = build_list_entries(&list, ListFilter::All);
+    assert!(all.contains(&ListRowItem::Group("今天")));
+    assert!(all.contains(&ListRowItem::Group("更早")));
+    assert_eq!(
+        all.iter()
+            .filter(|e| matches!(e, ListRowItem::Message(_)))
+            .count(),
+        3
+    );
+    let unread = build_list_entries(&list, ListFilter::Unread);
+    assert_eq!(
+        unread
+            .iter()
+            .filter(|e| matches!(e, ListRowItem::Message(_)))
+            .count(),
+        2
+    );
+    let flagged = build_list_entries(&list, ListFilter::Flagged);
+    assert_eq!(
+        flagged
+            .iter()
+            .filter(|e| matches!(e, ListRowItem::Message(_)))
+            .count(),
+        1
+    );
+    let att = build_list_entries(&list, ListFilter::HasAttachments);
+    assert_eq!(
+        att.iter()
+            .filter(|e| matches!(e, ListRowItem::Message(_)))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn visible_folder_tree_collapses_subfolders() {
+    let f1 = Folder {
+        id: 1,
+        account_id: 1,
+        path: "INBOX".into(),
+        delimiter: Some('/'),
+        role: FolderRole::Inbox,
+        selectable: true,
+        unread: 2,
+        total: 5,
+    };
+    let f2 = Folder {
+        id: 2,
+        account_id: 1,
+        path: "工作".into(),
+        delimiter: Some('/'),
+        role: FolderRole::Other,
+        selectable: true,
+        unread: 0,
+        total: 1,
+    };
+    let f3 = Folder {
+        id: 3,
+        account_id: 1,
+        path: "工作/项目A".into(),
+        delimiter: Some('/'),
+        role: FolderRole::Other,
+        selectable: true,
+        unread: 1,
+        total: 2,
+    };
+    let list = [&f1, &f2, &f3];
+    let expanded = visible_folder_tree(&list, &HashSet::new());
+    assert_eq!(expanded.len(), 3);
+    assert!(expanded[1].has_children);
+    assert_eq!(expanded[2].depth, 1);
+    assert!(expanded[2].last);
+    assert!(expanded[2].rails.is_empty());
+
+    let mut collapsed = HashSet::new();
+    collapsed.insert(2);
+    let hidden = visible_folder_tree(&list, &collapsed);
+    assert_eq!(hidden.len(), 2);
+    assert_eq!(hidden[0].folder.id, 1);
+    assert_eq!(hidden[1].folder.id, 2);
+}
+
+#[test]
+fn visible_folder_tree_is_preorder_with_connectors() {
+    let folder = |id: FolderId, path: &str, role: FolderRole| Folder {
+        id,
+        account_id: 1,
+        path: path.into(),
+        delimiter: Some('/'),
+        role,
+        selectable: true,
+        unread: 0,
+        total: 0,
+    };
+    // 按（角色, 路径）排好的输入：「工作 备份」排在「工作」与「工作/…」之间，
+    // INBOX 的子文件夹排在系统文件夹之后；输出要把子文件夹挪回父文件夹正下方。
+    let inbox = folder(1, "INBOX", FolderRole::Inbox);
+    let sent = folder(2, "Sent", FolderRole::Sent);
+    let receipts = folder(3, "INBOX/票据", FolderRole::Other);
+    let work = folder(4, "工作", FolderRole::Other);
+    let backup = folder(5, "工作 备份", FolderRole::Other);
+    let a = folder(6, "工作/项目A", FolderRole::Other);
+    let a_2026 = folder(7, "工作/项目A/2026", FolderRole::Other);
+    let b = folder(8, "工作/项目B", FolderRole::Other);
+    let list = [&inbox, &sent, &receipts, &work, &backup, &a, &a_2026, &b];
+
+    let rows = visible_folder_tree(&list, &HashSet::new());
+    let ids: Vec<FolderId> = rows.iter().map(|r| r.folder.id).collect();
+    assert_eq!(ids, [1, 3, 2, 4, 6, 7, 8, 5]);
+    let depths: Vec<usize> = rows.iter().map(|r| r.depth).collect();
+    assert_eq!(depths, [0, 1, 0, 0, 1, 2, 1, 0]);
+    // 项目A 后面还有项目B：画 ├，它的子项 2026 那一行要有第 1 级的竖线穿过。
+    assert!(!rows[4].last);
+    assert_eq!(rows[5].rails, [true]);
+    assert!(rows[5].last);
+    // 项目B 是最后一个子项：画 └。
+    assert!(rows[6].last);
+    assert!(rows[6].rails.is_empty());
+
+    // 折叠「工作」后，它的整棵子树都不显示。
+    let collapsed = HashSet::from([4]);
+    let ids: Vec<FolderId> = visible_folder_tree(&list, &collapsed)
+        .iter()
+        .map(|r| r.folder.id)
+        .collect();
+    assert_eq!(ids, [1, 3, 2, 4, 5]);
+}
+
+#[test]
+fn address_formatting_replaces_self_with_me() {
+    let me = Address::new("李雷", "lilei@qq.com");
+    let other = Address::new("韩梅梅", "han@example.com");
+    assert_eq!(format_address_short(&me, "LILEI@QQ.COM"), "我");
+    assert_eq!(format_address_short(&other, "lilei@qq.com"), "韩梅梅");
+    assert!(format_address_detail(&me, "lilei@qq.com").ends_with("（我）"));
+    assert!(!format_address_detail(&other, "lilei@qq.com").ends_with("（我）"));
+    assert!(is_previewable_image(
+        "photo.PNG",
+        "application/octet-stream"
+    ));
+    assert!(is_previewable_image("pic.bin", "image/webp"));
+    assert!(!is_previewable_image("invoice.pdf", "application/pdf"));
+}
+
+#[test]
+fn select_message_updates_unread_and_opened_cache_in_memory() {
+    let mut app = MailApp::new(None, false, true);
+    let initial_unread = app.inbox_unread;
+    let unseen_id = app
+        .list
+        .iter()
+        .find(|m| !m.flags.seen)
+        .expect("演示收件箱应有未读邮件")
+        .id;
+
+    app.select_message(unseen_id);
+    assert_eq!(app.inbox_unread, initial_unread.saturating_sub(1));
+    assert!(
+        app.list
+            .iter()
+            .find(|m| m.id == unseen_id)
+            .unwrap()
+            .flags
+            .seen
+    );
+
+    // 再次选中同一封已读邮件不会二次扣减未读数。
+    app.select_message(unseen_id);
+    assert_eq!(app.inbox_unread, initial_unread.saturating_sub(1));
+
+    // 切到带图片附件的订单邮件，ensure_opened_cache 应解码出缩略图。
+    let order_id = app
+        .list
+        .iter()
+        .find(|m| m.has_attachments && m.subject.contains("订单"))
+        .expect("演示收件箱应有带附件的订单邮件")
+        .id;
+    app.select_message(order_id);
+    app.ensure_opened_cache(order_id);
+    let cache = app.opened_cache.as_ref().expect("已建立打开邮件缓存");
+    assert!(cache.has_body);
+    assert!(cache.attachments.len() >= 2);
+    assert!(
+        !cache.thumbs.is_empty(),
+        "PNG 附件应解码出图片缩略图 Bitmap"
+    );
+}
+
+#[test]
+fn search_debounce_shrinking_list_does_not_panic() {
+    let mut app = MailApp::new(None, false, true);
+    let initial_len = app.list.len();
+    assert!(initial_len > 1, "演示收件箱应包含多封邮件");
+    let kept_id = app.list[0].id;
+    app.select_message(kept_id);
+
+    // 模拟防抖到期：此时 self.list 仍为完整列表，首帧渲染期间到期搜索会缩短 self.list。
+    app.query = "进度同步".into();
+    app.search_dirty_at = Some(Instant::now() - SEARCH_DEBOUNCE - Duration::from_millis(50));
+
+    let mut target = cpui::Offscreen::new(1280.0, 820.0, 1.0).expect("创建离屏画布失败");
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+    ctx.frame(&mut target, &mut app);
+
+    assert!(app.search_dirty_at.is_none());
+    assert!(app.list.len() < initial_len, "搜索应缩小结果集");
+    assert_eq!(app.selected, Some(kept_id), "搜索不应清空当前阅读区选中态");
+}
+
+#[test]
+fn clicking_show_remote_images_enables_remote_loading() {
+    let mut app = MailApp::new(None, false, true);
+    let newsletter_id = app
+        .list
+        .iter()
+        .find(|m| m.from.as_ref().is_some_and(|a| a.short() == "极客周刊"))
+        .expect("演示收件箱应有极客周刊")
+        .id;
+    app.select_message(newsletter_id);
+
+    let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).expect("创建离屏画布失败");
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+    for _ in 0..5 {
+        ctx.frame(&mut target, &mut app);
+    }
+    let before_rev = app.body.as_ref().map(BodyView::revision);
+    assert!(
+        app.body
+            .as_ref()
+            .is_some_and(|b| !b.allow_remote() && b.blocked_remote() > 0),
+        "默认应拦截极客周刊里的远程图片"
+    );
+
+    // 点击「显示远程图片」按钮位置（1240x780 下见 13-newsletter-dark.png 约 x=1005, y=264）。
+    let mut clicked = false;
+    for y in (200..340).step_by(8) {
+        for x in (880..1080).step_by(16) {
+            ctx.input.pointer = Some((x as f32, y as f32));
+            ctx.input.pressed = true;
+            ctx.frame(&mut target, &mut app);
+            ctx.input.released = true;
+            ctx.frame(&mut target, &mut app);
+            if app.allowed_remote_messages.contains(&newsletter_id) {
+                clicked = true;
+                break;
+            }
+        }
+        if clicked {
+            break;
+        }
+    }
+    assert!(clicked, "点击「显示远程图片」按钮应放行本封邮件远程图片");
+    let body = app.body.as_ref().expect("放行后应已重建正文视图");
+    assert!(
+        body.allow_remote(),
+        "放行后正文视图应切换为 allow_remote=true"
+    );
+    assert_ne!(
+        Some(body.revision()),
+        before_rev,
+        "重建正文视图后 revision 应单调递增以触发重绘"
+    );
+    let st = body.remote_status();
+    assert!(
+        st.pending + st.loaded + st.failed >= 3,
+        "放行后应为极客周刊的 3 张远程图片发起异步下载，实际：{st:?}"
+    );
+}
+
+#[test]
+fn edit_account_note_dialog_updates_and_clears_note() {
+    let app = MailApp::new(None, false, true);
+    let target_acc = app.accounts[1].clone();
+    assert!(target_acc.note.is_empty(), "第二个演示账户默认无备注");
+
+    struct OpenNoteOnce {
+        app: MailApp,
+        account: Option<Account>,
+    }
+    impl App for OpenNoteOnce {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            if let Some(acc) = self.account.take() {
+                self.app.open_edit_account_note(ui, &acc);
+            }
+            self.app.main_window(ui);
+        }
+        fn paint(&mut self, tag: u32, frame: &mut Frame<'_>, rect: Rect) {
+            self.app.paint(tag, frame, rect);
+        }
+    }
+
+    let mut harness = OpenNoteOnce {
+        app,
+        account: Some(target_acc.clone()),
+    };
+    let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).expect("创建离屏画布失败");
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+
+    // 首帧打开弹窗并自动聚焦备注输入框。
+    ctx.frame(&mut target, &mut harness);
+    ctx.frame(&mut target, &mut harness);
+    assert!(
+        harness.app.pending_edit_note.is_some(),
+        "打开修改备注弹窗后应持有编辑状态"
+    );
+
+    // 输入备注并按 Enter 提交保存。
+    ctx.input.text = "  海外主力  ".into();
+    ctx.frame(&mut target, &mut harness);
+    ctx.input.keys.push(Key::Enter);
+    ctx.frame(&mut target, &mut harness);
+
+    assert!(
+        harness.app.pending_edit_note.is_none(),
+        "提交保存后应关闭修改备注弹窗"
+    );
+    let updated = harness
+        .app
+        .accounts
+        .iter()
+        .find(|a| a.id == target_acc.id)
+        .expect("账户应仍存在");
+    assert_eq!(updated.note, "海外主力");
+    assert_eq!(
+        harness
+            .app
+            .store
+            .account(target_acc.id)
+            .unwrap()
+            .unwrap()
+            .note,
+        "海外主力"
+    );
+    // 多账户位置徽章应立即展示新备注。
+    let gmail_folder = harness
+        .app
+        .folders
+        .iter()
+        .find(|f| f.account_id == target_acc.id && f.role == FolderRole::Inbox)
+        .expect("应有收件箱")
+        .id;
+    let fake_msg = MessageSummary {
+        id: 9999,
+        account_id: target_acc.id,
+        folder_id: gmail_folder,
+        uid: 1,
+        message_id: None,
+        subject: String::new(),
+        from: None,
+        reply_to: vec![],
+        to: vec![],
+        cc: vec![],
+        date: 0,
+        preview: String::new(),
+        flags: mail_core::model::Flags::default(),
+        has_attachments: false,
+        size: 0,
+        in_reply_to: None,
+        references: None,
+        sender_auth_aligned: false,
+        sender_auth_failed: false,
+    };
+    assert_eq!(
+        harness.app.message_location_badge(&fake_msg).as_deref(),
+        Some("海外主力 · 收件箱")
+    );
+
+    // 再次打开弹窗并将草稿清空后按 Enter，应清除备注并回退为邮箱前缀。
+    harness.account = Some(updated.clone());
+    ctx.frame(&mut target, &mut harness);
+    if let Some(state) = harness.app.pending_edit_note.as_mut() {
+        assert!(state.had_note);
+        state.note.clear();
+    }
+    ctx.frame(&mut target, &mut harness);
+    ctx.input.keys.push(Key::Enter);
+    ctx.frame(&mut target, &mut harness);
+
+    assert!(harness.app.pending_edit_note.is_none());
+    let cleared = harness
+        .app
+        .accounts
+        .iter()
+        .find(|a| a.id == target_acc.id)
+        .unwrap();
+    assert_eq!(cleared.note, "");
+    assert_eq!(
+        harness.app.message_location_badge(&fake_msg).as_deref(),
+        Some("lilei.dev · 收件箱")
+    );
+}
+
+fn find_button_center(ctx: &cpui::Context, label: &str) -> (f32, f32) {
+    let tree = ctx.accessibility();
+    let node = tree
+        .nodes
+        .iter()
+        .map(|(_, n)| n)
+        .find(|n| n.role() == Role::Button && n.label() == Some(label))
+        .unwrap_or_else(|| panic!("未在无障碍树中找到按钮「{label}」"));
+    let b = node.bounds().expect("按钮应有边界矩形");
+    (((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32)
+}
+
+fn step_frame(
+    ctx: &mut cpui::Context,
+    target: &mut cpui::Offscreen,
+    app: &mut MailApp,
+    now: &mut Instant,
+    dt_ms: u64,
+) -> cpui::FrameOutput {
+    *now += Duration::from_millis(dt_ms);
+    ctx.input.time = Some(*now);
+    ctx.frame(target, app)
+}
+
+fn click_filter_button(
+    ctx: &mut cpui::Context,
+    target: &mut cpui::Offscreen,
+    app: &mut MailApp,
+    now: &mut Instant,
+    label: &str,
+) {
+    let pos = find_button_center(ctx, label);
+    ctx.input.pointer = Some(pos);
+    ctx.input.pressed = true;
+    step_frame(ctx, target, app, now, 16);
+    ctx.input.released = true;
+    step_frame(ctx, target, app, now, 16);
+}
+
+#[test]
+fn filter_bar_pill_glides_and_interrupts_smoothly() {
+    let mut app = MailApp::new(None, false, true);
+    app.reduced_motion = false;
+    let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).expect("创建离屏画布失败");
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+    let mut now = Instant::now();
+
+    // 预热到所有初始入场动效落定，验证空闲态不再请求重绘。
+    for _ in 0..40 {
+        step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+    }
+    let idle = step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+    assert!(!idle.repaint, "筛选条静止后空闲帧不应继续请求重绘");
+
+    let slots = app.filter_pill_paint.slots;
+    assert!(
+        slots[0].1 > 0.0 && slots[3].1 > slots[0].1,
+        "「有附件」应比「全部」宽"
+    );
+    assert!(
+        slots[0].0 < slots[1].0 && slots[1].0 < slots[2].0 && slots[2].0 < slots[3].0,
+        "四个筛选项应自左向右排列：{slots:?}"
+    );
+    assert!((app.filter_pill_paint.pill.0 - slots[0].0).abs() < 1e-3);
+    assert!((app.filter_pill_paint.pill.1 - slots[0].1).abs() < 1e-3);
+
+    // 1. 点击「有附件」：状态当帧生效，胶囊平滑滑移且宽度同步形变。
+    click_filter_button(&mut ctx, &mut target, &mut app, &mut now, "有附件");
+    ctx.input.pointer = None;
+    assert_eq!(app.list_filter, ListFilter::HasAttachments);
+
+    // 推进约 80ms（240ms 的 ~33%）：应处于起点与终点之间，未瞬移。
+    for _ in 0..5 {
+        step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+    }
+    let (mid_x, mid_w) = app.filter_pill_paint.pill;
+    assert!(
+        mid_x > slots[0].0 + 5.0 && mid_x < slots[3].0 - 5.0,
+        "胶囊滑移中应处于中间位置，实际 x={mid_x}, slots={slots:?}"
+    );
+    assert!(
+        mid_w > slots[0].1 && mid_w < slots[3].1,
+        "胶囊宽度应随滑移平滑形变，实际 w={mid_w}, slots={slots:?}"
+    );
+    // 滑移途中「有附件」槽位尚未被胶囊覆盖，不应出现“第二个激活蓝底胶囊”。
+    {
+        let snap = target.snapshot();
+        let tree = ctx.accessibility();
+        let att_b = tree
+            .nodes
+            .iter()
+            .map(|(_, n)| n)
+            .find(|n| n.role() == Role::Button && n.label() == Some("有附件"))
+            .and_then(|n| n.bounds())
+            .expect("应找到「有附件」按钮");
+        // 取按钮左上角内缩 3px 处的背景像素（避开文字与圆角）。
+        let px = (att_b.x0 + 3.0) as u32;
+        let py = (att_b.y0 + 3.0) as u32;
+        let rgb = snap.pixels[(py * snap.width + px) as usize];
+        let (r, g, b) = ((rgb >> 16) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff);
+        assert!(
+            r >= 245 && g >= 245 && b >= 245,
+            "胶囊滑移途中目标槽位不应提前画蓝底（双胶囊缺陷），实际 RGB=({r},{g},{b})"
+        );
+    }
+
+    // 2. 半途打断切往「未读」：必须从当前视觉位置平滑折返，不能先跳到「有附件」或回零。
+    click_filter_button(&mut ctx, &mut target, &mut app, &mut now, "未读");
+    assert_eq!(app.list_filter, ListFilter::Unread);
+    let (after_interrupt_x, _) = app.filter_pill_paint.pill;
+    assert!(
+        (after_interrupt_x - mid_x).abs() < 35.0,
+        "半途打断时胶囊不应跳变：mid_x={mid_x}, after={after_interrupt_x}"
+    );
+
+    // 推进 320ms 直到落定。
+    for _ in 0..20 {
+        step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+    }
+    let (settled_x, settled_w) = app.filter_pill_paint.pill;
+    assert!(
+        (settled_x - slots[1].0).abs() < 1e-3 && (settled_w - slots[1].1).abs() < 1e-3,
+        "打断后应准确落定在「未读」，实际=({settled_x}, {settled_w}), 目标={:?}",
+        slots[1]
+    );
+    // 移走鼠标避免悬停态干扰，再等悬停淡出后确认回到 0 CPU 空闲。
+    ctx.input.pointer = None;
+    for _ in 0..15 {
+        step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+    }
+    let settled_idle = step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+    assert!(!settled_idle.repaint, "动画结束后应停止重绘");
+
+    // 3. 快速连续切换 5 次，最终应落在最后一次点击的选项上且无状态错乱。
+    for label in ["星标", "全部", "有附件", "未读", "星标"] {
+        click_filter_button(&mut ctx, &mut target, &mut app, &mut now, label);
+    }
+    assert_eq!(app.list_filter, ListFilter::Flagged);
+    for _ in 0..25 {
+        step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+    }
+    let (final_x, final_w) = app.filter_pill_paint.pill;
+    assert!(
+        (final_x - slots[2].0).abs() < 1e-3 && (final_w - slots[2].1).abs() < 1e-3,
+        "快速连点 5 次后应准确落定在「星标」，实际=({final_x}, {final_w}), 目标={:?}",
+        slots[2]
+    );
+}
+
+#[test]
+fn filter_bar_reduced_motion_and_accessibility_clean() {
+    let mut app = MailApp::new(None, false, true);
+    app.reduced_motion = false;
+    let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).expect("创建离屏画布失败");
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+    let mut now = Instant::now();
+
+    for _ in 0..5 {
+        step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+    }
+
+    // 上层裁剪文本走 custom_area，不能向无障碍树泄露重复的筛选项文本节点。
+    let tree = ctx.accessibility();
+    for filter in LIST_FILTERS {
+        let matches: Vec<_> = tree
+            .nodes
+            .iter()
+            .map(|(_, n)| n)
+            .filter(|n| n.label() == Some(filter.label()) || n.value() == Some(filter.label()))
+            .collect();
+        assert_eq!(
+            matches.len(),
+            1,
+            "筛选项「{}」在无障碍树中只能出现 1 次（按钮本身），实际：{}",
+            filter.label(),
+            matches.len()
+        );
+        assert_eq!(matches[0].role(), Role::Button);
+    }
+
+    // 切换到减弱动效：点击「有附件」应立即切换状态，保留柔和色彩过渡但不再驱动滑动胶囊。
+    app.reduced_motion = true;
+    for _ in 0..20 {
+        step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+    }
+    let prev_paint = app.filter_pill_paint;
+    click_filter_button(&mut ctx, &mut target, &mut app, &mut now, "有附件");
+    assert_eq!(app.list_filter, ListFilter::HasAttachments);
+    let during_fade = step_frame(&mut ctx, &mut target, &mut app, &mut now, 32);
+    assert!(
+        during_fade.repaint,
+        "减弱动效下应保留 160ms 柔和色彩/淡入过渡"
+    );
+    assert_eq!(
+        app.filter_pill_paint.pill, prev_paint.pill,
+        "减弱动效下不应绘制水平滑动胶囊"
+    );
+    ctx.input.pointer = None;
+    for _ in 0..20 {
+        step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+    }
+    let done = step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+    assert!(!done.repaint, "减弱动效色彩过渡结束后应停止重绘");
+}
+
+#[test]
+fn structured_search_chips_popover_and_removal_work_end_to_end() {
+    let mut app = MailApp::new(None, false, true);
+    app.query = "from:云购商城 filename:pdf has:attachment is:unread".into();
+    app.reload_list();
+    assert_eq!(app.list.len(), 1, "组合条件应精准命中云购商城订单邮件");
+    let order_id = app.list[0].id;
+    assert_eq!(
+        app.search_snippets.get(&order_id).map(String::as_str),
+        Some("附件：电子发票-202612120042.pdf")
+    );
+
+    let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).expect("创建离屏画布失败");
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+    let mut now = Instant::now();
+    for _ in 0..5 {
+        step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+    }
+
+    // 点击高级筛选按钮：打开 Popover 并自动把当前 query 同步到表单。
+    assert!(app.search_filter_btn_rect.w > 0.0);
+    click_filter_button(&mut ctx, &mut target, &mut app, &mut now, "高级筛选");
+    for _ in 0..5 {
+        step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+    }
+    assert!(app.search_filter_popover_open, "点击后应展开高级筛选浮层");
+    assert_eq!(app.search_filter_form.from, "云购商城");
+    assert_eq!(app.search_filter_form.filename, "pdf");
+    assert!(app.search_filter_form.has_attachment);
+    assert!(app.search_filter_form.unread_only);
+
+    // 在表单里取消「仅未读」并添加排除词，点击「应用」写回搜索框。
+    app.search_filter_form.unread_only = false;
+    app.search_filter_form.exclude = "促销".into();
+    click_filter_button(&mut ctx, &mut target, &mut app, &mut now, "应用");
+    for _ in 0..10 {
+        step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+    }
+    assert!(app.query.contains("from:云购商城"));
+    assert!(app.query.contains("filename:pdf"));
+    assert!(app.query.contains("has:attachment"));
+    assert!(app.query.contains("-促销"));
+    assert!(!app.query.contains("is:unread"));
+    assert_eq!(app.list.len(), 1);
+
+    // 点击「移除 有附件」胶囊按钮，应精准删除 has:attachment 并保留其余条件。
+    click_filter_button(&mut ctx, &mut target, &mut app, &mut now, "移除 有附件");
+    step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+    assert!(!app.query.contains("has:attachment"));
+    assert!(app.query.contains("from:云购商城"));
+    assert!(app.query.contains("filename:pdf"));
+    assert_eq!(app.list.len(), 1);
+}

@@ -1,0 +1,1407 @@
+use super::*;
+
+impl MailApp {
+    pub(super) fn reader(&mut self, ui: &mut Ui<'_>) {
+        let reduced = self.reduced_motion;
+        self.reader_background = ui.theme().background;
+        let Some(message) = self.selected.and_then(|id| self.message_by_id(id)) else {
+            let p = motion::enter_on_change(
+                ui,
+                "reader-empty",
+                self.folder,
+                0.0,
+                motion::fast(),
+                reduced,
+            );
+            let dy = motion::settle_offset(4.0, p, reduced);
+            ui.column()
+                .fill()
+                .center()
+                .opacity(p)
+                .offset(0.0, dy)
+                .children(|ui| {
+                    ui.empty("选择一封邮件阅读")
+                        .icon(IconName::Mail)
+                        .description("在左侧列表中点选邮件，或用 Alt+↑ / Alt+↓ 切换");
+                });
+            return;
+        };
+
+        let mut action = None;
+        let mut link = None;
+        let move_targets: Vec<(FolderId, String, IconName)> = self
+            .folders_of(message.account_id)
+            .into_iter()
+            .filter(|f| f.selectable && f.id != message.folder_id)
+            .map(|f| (f.id, f.display_name().to_owned(), folder_icon(f)))
+            .collect();
+
+        let archive_target = self
+            .archive_folder_for(message.account_id)
+            .filter(|&fid| fid != message.folder_id);
+        let is_in_trash = self
+            .folder_by_id(message.folder_id)
+            .is_some_and(|f| f.role == FolderRole::Trash);
+
+        let is_draft = message.flags.draft
+            || self
+                .folder_by_id(message.folder_id)
+                .is_some_and(|f| f.role == FolderRole::Drafts);
+
+        // 阅读区窄时回复 / 转发也收成图标（用上一帧量到的视口宽度判断，首帧按宽版排）。
+        let compact = self
+            .reader_viewport
+            .is_some_and(|r| r.w > 0.0 && r.w < READER_COMPACT_W);
+        let flagged = message.flags.flagged;
+
+        // 深色主题下正文被转成深色（或邮件自带深色样式）时，给一个切回原样的开关；判定不准时一键还原。
+        let forced_original = self.original_colors_messages.contains(&message.id);
+        let dark_rendered = self
+            .body
+            .as_ref()
+            .filter(|b| b.message == message.id)
+            .is_some_and(|b| matches!(b.scheme(), BodyScheme::Adapted | BodyScheme::Native));
+        let show_color_toggle =
+            ui.theme().is_dark() && !self.prefer_plain_text && (forced_original || dark_rendered);
+
+        ui.column().fill().children(|ui| {
+            ui.row()
+                .w_fill()
+                .h(PANE_HEADER_H)
+                .px(12)
+                .gap(2)
+                .items_center()
+                .children(|ui| {
+                    // 主操作：宽时图标 + 文字，窄时只留图标（名称仍作为无障碍名称与提示）。
+                    let primary = |ui: &mut Ui<'_>, text: &str, icon: IconName, tip: &str| {
+                        let b = ui.button(text).icon(icon).ghost();
+                        if compact {
+                            b.icon_only().tooltip(tip).clicked()
+                        } else {
+                            b.tooltip(tip).clicked()
+                        }
+                    };
+                    // 次要操作：一律图标按钮，悬停给出说明。
+                    let tool = |ui: &mut Ui<'_>, text: &str, icon: IconName, tip: &str| {
+                        ui.button(text)
+                            .icon(icon)
+                            .ghost()
+                            .icon_only()
+                            .tooltip(tip)
+                            .clicked()
+                    };
+                    if is_draft {
+                        if ui
+                            .button("继续编辑草稿")
+                            .icon(IconName::Edit)
+                            .small()
+                            .primary()
+                            .clicked()
+                        {
+                            action = Some(ReaderAction::EditDraft);
+                        }
+                    } else {
+                        if primary(ui, "回复", IconName::Rollback, "回复发件人 (Ctrl+R)") {
+                            action = Some(ReaderAction::Reply);
+                        }
+                        if primary(ui, "全部回复", IconName::Users, "回复全部 (Ctrl+Shift+R)")
+                        {
+                            action = Some(ReaderAction::ReplyAll);
+                        }
+                        if primary(
+                            ui,
+                            "转发",
+                            IconName::ArrowUpRight,
+                            "转发这封邮件 (Ctrl+Shift+F)",
+                        ) {
+                            action = Some(ReaderAction::Forward);
+                        }
+                    }
+                    ui.spacer();
+
+                    // 外层只保留高频整理动作：归档、移动、星标、删除；视图切换、已读切换、复制全文收进「⋯」。
+                    if archive_target.is_some()
+                        && tool(ui, "归档", IconName::Archive, "归档到「归档」(Ctrl+E)")
+                    {
+                        action = Some(ReaderAction::Archive);
+                    }
+                    if show_color_toggle {
+                        let (label, icon, tip) = if forced_original {
+                            ("深色显示", IconName::Moon, "把正文转换为深色阅读")
+                        } else {
+                            ("原样显示", IconName::Sun, "按邮件原本的浅色样式显示正文")
+                        };
+                        if tool(ui, label, icon, tip) {
+                            action = Some(ReaderAction::ToggleOriginalColors);
+                        }
+                    }
+                    if !move_targets.is_empty() {
+                        let trigger = ui
+                            .button("移动")
+                            .icon(IconName::FolderOpen)
+                            .ghost()
+                            .icon_only()
+                            .tooltip("移动到文件夹")
+                            .response();
+                        ui.dropdown_menu(&trigger).children(|ui| {
+                            for (fid, name, icon) in &move_targets {
+                                if ui.menu_item(name).icon(*icon).clicked() {
+                                    action = Some(ReaderAction::MoveTo(*fid));
+                                }
+                            }
+                        });
+                    }
+                    // 已加星标时星标按钮用琥珀色（局部主题只换前景色），一眼看出当前状态。
+                    let star_theme = {
+                        let mut th = ui.theme();
+                        if flagged {
+                            th.foreground = star_color(&th);
+                        }
+                        th
+                    };
+                    let (star, star_tip) = if flagged {
+                        ("取消星标", "取消星标 (Ctrl+Shift+S)")
+                    } else {
+                        ("星标", "加星标 (Ctrl+Shift+S)")
+                    };
+                    if ui.with_theme(star_theme, |ui| tool(ui, star, IconName::Star, star_tip)) {
+                        action = Some(ReaderAction::ToggleFlag);
+                    }
+                    let (del_name, del_tip) = if is_in_trash {
+                        ("永久删除", "永久删除 (Delete)")
+                    } else {
+                        ("删除", "移至「已删除」(Delete)")
+                    };
+                    if tool(ui, del_name, IconName::Trash, del_tip) {
+                        action = Some(ReaderAction::Delete);
+                    }
+                    toolbar_divider(ui);
+                    let more_trigger = ui
+                        .button("更多操作")
+                        .icon(IconName::More)
+                        .ghost()
+                        .icon_only()
+                        .tooltip("更多操作")
+                        .response();
+                    ui.dropdown_menu(&more_trigger).children(|ui| {
+                        let seen_label = if message.flags.seen {
+                            "标为未读"
+                        } else {
+                            "标为已读"
+                        };
+                        if ui
+                            .menu_item(seen_label)
+                            .icon(IconName::Mail)
+                            .shortcut(Shortcut::command('u'))
+                            .clicked()
+                        {
+                            action = Some(ReaderAction::ToggleSeen);
+                        }
+                        ui.menu_separator();
+                        let (view_label, view_icon) = if self.prefer_plain_text {
+                            ("切换为 HTML 富文本视图", IconName::Globe)
+                        } else {
+                            ("切换为纯文本安全视图", IconName::FileText)
+                        };
+                        if ui
+                            .menu_item(view_label)
+                            .icon(view_icon)
+                            .shortcut(Shortcut::command('l'))
+                            .clicked()
+                        {
+                            action = Some(ReaderAction::TogglePlainText);
+                        }
+                        if ui
+                            .menu_item("复制正文纯文本")
+                            .icon(IconName::Copy)
+                            .clicked()
+                        {
+                            action = Some(ReaderAction::CopyBody);
+                        }
+                        ui.menu_separator();
+                        if ui
+                            .menu_item("放大正文")
+                            .icon(IconName::ZoomIn)
+                            .shortcut(Shortcut::command('='))
+                            .disabled(self.body_zoom >= MAX_BODY_ZOOM - 0.001)
+                            .clicked()
+                        {
+                            action = Some(ReaderAction::ZoomIn);
+                        }
+                        if ui
+                            .menu_item("缩小正文")
+                            .icon(IconName::ZoomOut)
+                            .shortcut(Shortcut::command('-'))
+                            .disabled(self.body_zoom <= MIN_BODY_ZOOM + 0.001)
+                            .clicked()
+                        {
+                            action = Some(ReaderAction::ZoomOut);
+                        }
+                        if ui
+                            .menu_item(format!(
+                                "重置缩放（当前 {}%）",
+                                (self.body_zoom * 100.0).round() as u32
+                            ))
+                            .shortcut(Shortcut::command('0'))
+                            .disabled((self.body_zoom - 1.0).abs() <= 0.001)
+                            .clicked()
+                        {
+                            action = Some(ReaderAction::ZoomReset);
+                        }
+                    });
+                });
+            ui.separator();
+
+            // 切换邮件时，整个阅读内容作为一个容器做 200ms 轻柔落位（起始透明度 0.15 避免快速连切闪白）。
+            let enter = motion::enter_on_change(
+                ui,
+                "reader-message",
+                message.id,
+                0.15,
+                motion::standard(),
+                reduced,
+            );
+            let dy = motion::settle_offset(6.0, enter, reduced);
+
+            // 滚动区自己不进命中列表，Response::rect() 恒为空；外面包一层可响应的容器，
+            // 用它上一帧的矩形当作视口（正文按需渲染的可见范围、翻页的页高都靠它）。
+            // 最外层使用 stack 叠放左下角链接悬停预览条（兼作防钓鱼域名提示）。
+            let hovered_snapshot = self.hovered_link.clone();
+            let (scroll, viewport) = ui.stack().fill().children(|ui| {
+                let res = ui.column().fill().children_with_response(|ui| {
+                    let (_, scroll) = ui.scroll().fill().children_with_response(|ui| {
+                        ui.column()
+                            .w_fill()
+                            .opacity(enter)
+                            .offset(0.0, dy)
+                            .children(|ui| {
+                                self.reader_header(ui, &message);
+                                link = self.reader_body(ui, &message);
+                            });
+                    });
+                    scroll
+                });
+                if let Some(hovered) = &hovered_snapshot {
+                    let max_bar_w = res
+                        .1
+                        .rect()
+                        .w
+                        .max(260.0)
+                        .mul_add(0.85, 0.0)
+                        .clamp(220.0, 620.0);
+                    render_link_status_bar(ui, hovered, max_bar_w);
+                }
+                res
+            });
+            self.reader_viewport = Some(viewport.rect());
+
+            if self.reset_reader_scroll {
+                self.reset_reader_scroll = false;
+                ui.set_scroll_offset(&scroll, 0.0);
+            }
+
+            // PageDown / PageUp 翻阅正文（键盘操作零延迟，和浏览器一样每页留出八分之一的上一屏）。
+            let page = viewport.rect().h * 0.875;
+            let offset = ui.scroll_offset(&scroll);
+            if ui.action(Command::PageDown) {
+                ui.set_scroll_offset(&scroll, offset + page);
+            }
+            if ui.action(Command::PageUp) {
+                ui.set_scroll_offset(&scroll, (offset - page).max(0.0));
+            }
+        });
+
+        if let Some(hit) = link {
+            self.follow_link(ui, &hit);
+        }
+        match action {
+            Some(ReaderAction::EditDraft) => match self.store.load_draft(message.id) {
+                Ok(Some(saved)) => {
+                    self.open_compose(ui, ComposeState::from_saved_draft(saved));
+                }
+                Ok(None) => {
+                    ui.toast("未找到该草稿内容").warning();
+                }
+                Err(err) => {
+                    ui.toast(format!("读取草稿失败：{err}")).danger();
+                }
+            },
+            Some(ReaderAction::Reply) => {
+                let full_text = self.current_plain_text(&message);
+                let (self_email, sig) = self.account_email_and_signature(message.account_id);
+                self.open_compose(
+                    ui,
+                    reply_draft(&message, &full_text, &self_email, &sig, false),
+                );
+            }
+            Some(ReaderAction::ReplyAll) => {
+                let full_text = self.current_plain_text(&message);
+                let (self_email, sig) = self.account_email_and_signature(message.account_id);
+                self.open_compose(
+                    ui,
+                    reply_draft(&message, &full_text, &self_email, &sig, true),
+                );
+            }
+            Some(ReaderAction::Forward) => {
+                let full_text = self.current_plain_text(&message);
+                let (_, sig) = self.account_email_and_signature(message.account_id);
+                let attachments = self.forwardable_attachments(message.id);
+                self.open_compose(ui, forward_draft(&message, &full_text, &sig, attachments));
+            }
+            Some(ReaderAction::TogglePlainText) => {
+                self.prefer_plain_text = !self.prefer_plain_text;
+                self.body_rect = None;
+            }
+            Some(ReaderAction::ToggleOriginalColors) => {
+                // 正文按新的外观在下一帧重建（`reader_body` 比对外观）。
+                if !self.original_colors_messages.remove(&message.id) {
+                    self.original_colors_messages.insert(message.id);
+                }
+                self.body_rect = None;
+            }
+            Some(ReaderAction::CopyBody) => {
+                let text = self
+                    .body
+                    .as_ref()
+                    .map(BodyView::plain_text)
+                    .unwrap_or_else(|| message.preview.clone());
+                if text.trim().is_empty() {
+                    ui.toast("当前邮件没有可复制的正文内容");
+                } else {
+                    ui.copy_text(&text);
+                    ui.toast("已复制正文到剪贴板").success();
+                }
+            }
+            Some(ReaderAction::ZoomIn) => self.step_body_zoom(BODY_ZOOM_STEP),
+            Some(ReaderAction::ZoomOut) => self.step_body_zoom(-BODY_ZOOM_STEP),
+            Some(ReaderAction::ZoomReset) => self.body_zoom = 1.0,
+            Some(ReaderAction::Archive) => {
+                if let Some(dest_id) = archive_target {
+                    self.move_message_with_undo(ui, message.id, dest_id);
+                }
+            }
+            Some(ReaderAction::MoveTo(dest_id)) => {
+                self.move_message_with_undo(ui, message.id, dest_id);
+            }
+            Some(ReaderAction::ToggleFlag) => {
+                self.toggle_flag_for(ui, message.id);
+            }
+            Some(ReaderAction::ToggleSeen) => {
+                self.toggle_seen_for(ui, message.id);
+            }
+            Some(ReaderAction::Delete) => self.delete_with_feedback(ui, message.id),
+            None => {}
+        }
+    }
+
+    pub(super) fn reader_header(&mut self, ui: &mut Ui<'_>, message: &MessageSummary) {
+        self.ensure_opened_cache(message.id);
+        let (attachments, thumbs): (Vec<Attachment>, HashMap<usize, Bitmap>) = self
+            .opened_cache
+            .as_ref()
+            .filter(|c| c.message_id == message.id)
+            .map(|c| (c.attachments.clone(), c.thumbs.clone()))
+            .unwrap_or_default();
+        let self_email = self
+            .accounts
+            .iter()
+            .find(|a| a.id == message.account_id)
+            .map(|a| a.email.clone())
+            .unwrap_or_default();
+        let mut open_one: Option<(usize, String)> = None;
+        let mut save_one: Option<(usize, String)> = None;
+        let mut save_all = false;
+        let mut toggle_details = false;
+        let expanded = self.header_details_expanded;
+        let t = ui.theme();
+
+        ui.column()
+            .w_fill()
+            .px(24)
+            .pt(20)
+            .pb(16)
+            .gap(14)
+            .children(|ui| {
+                let subject = if message.subject.is_empty() {
+                    "（无主题）"
+                } else {
+                    &message.subject
+                };
+                ui.text(subject).text_size(20).font_semibold().selectable();
+                let narrow_header = ui.available_width() < 520.0;
+                let from = message.from.clone().unwrap_or_default();
+                ui.row().w_fill().gap(12).items_center().children(|ui| {
+                    sender_avatar(ui, from.short(), &from.email, 40.0);
+                    ui.column().w_fill().gap(3).children(|ui| {
+                        if narrow_header {
+                            // 窄阅读区：首行发件人名 + 紧凑日期，完整邮箱独立第二行，避免地址被截断。
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                ui.text(from.short())
+                                    .font_semibold()
+                                    .truncate()
+                                    .layout_priority(1.0);
+                                ui.spacer();
+                                if message.flags.flagged {
+                                    let star = star_color(&ui.theme());
+                                    ui.icon(IconName::Star).text_color(star);
+                                }
+                                ui.text(format::compact_date(message.date))
+                                    .muted()
+                                    .text_sm()
+                                    .tabular_nums(true)
+                                    .tooltip(format::full_date(message.date));
+                            });
+                            if !from.email.is_empty() && from.email != from.short() {
+                                ui.text(&from.email).muted().text_sm().truncate();
+                            }
+                        } else {
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                ui.text(from.short())
+                                    .font_semibold()
+                                    .truncate()
+                                    .layout_priority(1.0);
+                                if !from.email.is_empty() && from.email != from.short() {
+                                    ui.text(&from.email)
+                                        .muted()
+                                        .text_sm()
+                                        .truncate()
+                                        .layout_priority(0.5);
+                                }
+                                ui.spacer();
+                                if message.flags.flagged {
+                                    let star = star_color(&ui.theme());
+                                    ui.icon(IconName::Star).text_color(star);
+                                }
+                                ui.text(format::full_date(message.date))
+                                    .muted()
+                                    .text_sm()
+                                    .tabular_nums(true)
+                                    .truncate()
+                                    .layout_priority(1.0);
+                            });
+                        }
+
+                        // 收件人摘要：当前账户简化为「我」，右侧提供可展开详情按钮查看完整地址并复制。
+                        let to_short: Vec<String> = message
+                            .to
+                            .iter()
+                            .map(|a| format_address_short(a, &self_email))
+                            .collect();
+                        let cc_short: Vec<String> = message
+                            .cc
+                            .iter()
+                            .map(|a| format_address_short(a, &self_email))
+                            .collect();
+                        let summary_line = if cc_short.is_empty() {
+                            format!("收件人：{}", to_short.join("，"))
+                        } else {
+                            format!(
+                                "收件人：{} · 抄送：{}",
+                                to_short.join("，"),
+                                cc_short.join("，")
+                            )
+                        };
+                        ui.row().w_fill().gap(6).items_center().children(|ui| {
+                            ui.text(summary_line).muted().text_sm().truncate();
+                            let mut tiny = ui.theme();
+                            tiny.control_height_sm = 20.0;
+                            if ui.with_theme(tiny, |ui| {
+                                ui.button(if expanded { "收起" } else { "详情" })
+                                    .icon(if expanded {
+                                        IconName::ChevronUp
+                                    } else {
+                                        IconName::ChevronDown
+                                    })
+                                    .small()
+                                    .ghost()
+                                    .tooltip(if expanded {
+                                        "收起邮件头详情"
+                                    } else {
+                                        "展开完整发件人、收件人与抄送列表（可复制）"
+                                    })
+                                    .clicked()
+                            }) {
+                                toggle_details = true;
+                            }
+                        });
+                    });
+                });
+
+                if expanded {
+                    let detail_bg = t
+                        .background
+                        .mix(t.muted, if t.is_dark() { 0.55 } else { 0.65 });
+                    ui.column()
+                        .w_fill()
+                        .px(12)
+                        .py(10)
+                        .gap(6)
+                        .rounded(8)
+                        .bg(detail_bg)
+                        .border(1, t.border)
+                        .children(|ui| {
+                            header_detail_row(ui, "发件人", &from.to_string());
+                            if !message.to.is_empty() {
+                                let all_to: Vec<String> = message
+                                    .to
+                                    .iter()
+                                    .map(|a| format_address_detail(a, &self_email))
+                                    .collect();
+                                header_detail_row(ui, "收件人", &all_to.join("\n"));
+                            }
+                            if !message.cc.is_empty() {
+                                let all_cc: Vec<String> = message
+                                    .cc
+                                    .iter()
+                                    .map(|a| format_address_detail(a, &self_email))
+                                    .collect();
+                                header_detail_row(ui, "抄送", &all_cc.join("\n"));
+                            }
+                            header_detail_row(ui, "时间", &format::full_date(message.date));
+                        });
+                }
+
+                if !attachments.is_empty() {
+                    let card_bg = t
+                        .background
+                        .mix(t.muted, if t.is_dark() { 0.50 } else { 0.55 });
+                    let card_hover = t
+                        .background
+                        .mix(t.muted, if t.is_dark() { 0.78 } else { 0.88 });
+                    ui.flow().w_fill().gap(8).items_center().children(|ui| {
+                        for a in &attachments {
+                            ui.key(a.index, |ui| {
+                                let thumb = thumbs.get(&a.index);
+                                ui.row()
+                                    .pl(6)
+                                    .pr(4)
+                                    .py(6)
+                                    .gap(6)
+                                    .items_center()
+                                    .bg(card_bg)
+                                    .border(1, t.border)
+                                    .rounded(10)
+                                    .children(|ui| {
+                                        let (_, open_resp) = ui
+                                            .row()
+                                            .gap(8)
+                                            .pr(4)
+                                            .items_center()
+                                            .rounded(6)
+                                            .hover(|s| s.bg(card_hover))
+                                            .children_with_response(|ui| {
+                                                if let Some(bmp) = thumb {
+                                                    ui.row()
+                                                        .size(40, 40)
+                                                        .center()
+                                                        .rounded(6)
+                                                        .overflow_hidden()
+                                                        .bg(t.background)
+                                                        .border(1, t.border)
+                                                        .children(|ui| {
+                                                            ui.image(bmp).size(40, 40);
+                                                        });
+                                                } else {
+                                                    ui.row()
+                                                        .size(40, 40)
+                                                        .center()
+                                                        .rounded(6)
+                                                        .bg(t.background)
+                                                        .border(1, t.border)
+                                                        .children(|ui| {
+                                                            ui.icon(attachment_icon(&a.filename))
+                                                                .size(20)
+                                                                .text_color(t.muted_foreground);
+                                                        });
+                                                }
+                                                ui.column().max_w(180).gap(2).children(|ui| {
+                                                    ui.text(&a.filename)
+                                                        .text_sm()
+                                                        .font_medium()
+                                                        .truncate();
+                                                    ui.text(format::size(a.size))
+                                                        .text_size(11)
+                                                        .muted()
+                                                        .tabular_nums(true);
+                                                });
+                                            });
+                                        if open_resp.hovered() {
+                                            ui.set_cursor(CursorIcon::Pointer);
+                                        }
+                                        ui.tooltip(
+                                            &open_resp,
+                                            format!("点击直接打开「{}」", a.filename),
+                                        );
+                                        if open_resp.clicked() {
+                                            open_one = Some((a.index, a.filename.clone()));
+                                        }
+                                        if ui
+                                            .button(format!("另存为 {}", a.filename))
+                                            .icon(IconName::Download)
+                                            .small()
+                                            .ghost()
+                                            .icon_only()
+                                            .tooltip("另存为…")
+                                            .clicked()
+                                        {
+                                            save_one = Some((a.index, a.filename.clone()));
+                                        }
+                                    });
+                            });
+                        }
+                        if attachments.len() > 1
+                            && ui
+                                .button("全部保存")
+                                .icon(IconName::Download)
+                                .ghost()
+                                .tooltip("把全部附件保存到一个文件夹")
+                                .clicked()
+                        {
+                            save_all = true;
+                        }
+                    });
+                }
+            });
+        ui.row()
+            .w_fill()
+            .px(24)
+            .pb(14)
+            .children(|ui| ui.separator());
+        if toggle_details {
+            self.header_details_expanded = !self.header_details_expanded;
+        }
+        if let Some((idx, filename)) = open_one {
+            self.open_attachment_directly(ui, message.id, idx, &filename);
+        } else if let Some((idx, filename)) = save_one {
+            let safe = sanitize_filename(&filename);
+            if is_dangerous_attachment_ext(&safe) {
+                self.pending_dangerous_attachment = Some(PendingDangerousSave::Single {
+                    message_id: message.id,
+                    index: idx,
+                    safe_name: safe,
+                });
+                ui.open_dialog(DANGEROUS_ATTACHMENT_DIALOG);
+            } else {
+                self.pending_save_attachment = Some((message.id, idx, safe.clone()));
+                let dialog = FileDialog::save_file().title("保存附件").file_name(safe);
+                ui.show_file_dialog(SAVE_ATTACHMENT_DIALOG, dialog);
+            }
+        } else if save_all {
+            let dangerous: Vec<String> = attachments
+                .iter()
+                .map(|a| sanitize_filename(&a.filename))
+                .filter(|name| is_dangerous_attachment_ext(name))
+                .collect();
+            if !dangerous.is_empty() {
+                self.pending_dangerous_attachment = Some(PendingDangerousSave::All {
+                    message_id: message.id,
+                    dangerous_names: dangerous,
+                });
+                ui.open_dialog(DANGEROUS_ATTACHMENT_DIALOG);
+            } else {
+                self.pending_save_all = Some(message.id);
+                let dialog = FileDialog::open_folder().title("选择附件保存目录");
+                ui.show_file_dialog(SAVE_ALL_ATTACHMENTS_DIALOG, dialog);
+            }
+        }
+    }
+
+    /// 正文。返回本帧被点击的链接（含显示文字与目标 href）；同时更新 `self.hovered_link`。
+    pub(super) fn reader_body(
+        &mut self,
+        ui: &mut Ui<'_>,
+        message: &MessageSummary,
+    ) -> Option<LinkHit> {
+        self.ensure_opened_cache(message.id);
+        let has_cached_body = self
+            .opened_cache
+            .as_ref()
+            .filter(|c| c.message_id == message.id)
+            .is_some_and(|c| c.has_body);
+        if !has_cached_body {
+            let mut retry = false;
+            ui.column()
+                .w_fill()
+                .px(24)
+                .py(28)
+                .gap(10)
+                .items_center()
+                .children(|ui| {
+                    if self.loading_bodies.contains(&message.id) {
+                        ui.row().gap(8).items_center().children(|ui| {
+                            ui.spinner();
+                            ui.text("正在从服务器下载正文…").muted();
+                        });
+                    } else if let Some(err) = self.body_errors.get(&message.id) {
+                        ui.alert(format!("正文下载失败：{err}")).danger();
+                        if ui
+                            .button("重试下载")
+                            .icon(IconName::Refresh)
+                            .outline()
+                            .clicked()
+                        {
+                            retry = true;
+                        }
+                    } else {
+                        ui.text("该邮件正文尚未缓存到本地").muted();
+                        if ui
+                            .button("下载正文")
+                            .icon(IconName::Refresh)
+                            .outline()
+                            .clicked()
+                        {
+                            retry = true;
+                        }
+                    }
+                });
+            if retry && let Some(engine) = &self.sync_engine {
+                self.body_errors.remove(&message.id);
+                self.loading_bodies.insert(message.id);
+                engine.fetch_body(
+                    message.account_id,
+                    message.folder_id,
+                    message.id,
+                    message.uid,
+                );
+            }
+            return None;
+        }
+
+        // 正文左右各留 BODY_GUTTER，加上 Blitz 自带的 16px 页边距，与标题区的 24px 左缘对齐。
+        let width = (ui.available_width() - BODY_GUTTER * 2.0).max(200.0);
+        let scale = ui.scale_factor();
+        let sender_email = message
+            .from
+            .as_ref()
+            .map(|a| a.email.trim().to_owned())
+            .unwrap_or_default();
+        let sender_in_trust_list = !sender_email.is_empty()
+            && self
+                .trusted_senders_cache
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(&sender_email));
+        // 仅当发件人在信任列表且本封邮件通过 DMARC 或与 From 域名对齐的 DKIM 认证时自动放行远程图片，防 From 伪造。
+        let sender_trusted = sender_in_trust_list && message.sender_auth_aligned;
+        let auth_unverified_trusted = sender_in_trust_list && !message.sender_auth_aligned;
+        let allow_remote = sender_trusted || self.allowed_remote_messages.contains(&message.id);
+        // 深色主题下正文以阅读区底色为纸色转深色；用户选了“原样显示”的仍按浅色排。
+        let theme = ui.theme();
+        let appearance = if theme.is_dark() && !self.original_colors_messages.contains(&message.id)
+        {
+            BodyAppearance::Dark {
+                canvas: rgb8(theme.background),
+            }
+        } else {
+            BodyAppearance::Light
+        };
+
+        if self.body.as_ref().is_none_or(|b| {
+            b.message != message.id
+                || b.allow_remote() != allow_remote
+                || b.appearance() != appearance
+        }) {
+            let body = self
+                .store
+                .body(message.id)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let inline = self.store.inline_resources(message.id).unwrap_or_default();
+            let remote_loader = if allow_remote {
+                self.ensure_remote_loader()
+            } else {
+                None
+            };
+            let waker = self.waker.clone().or_else(|| Some(ui.waker()));
+            self.body = Some(BodyView::new(
+                message.id,
+                &body,
+                &inline,
+                remote_loader,
+                waker,
+                width,
+                scale,
+                appearance,
+            ));
+            self.body_rect = None;
+        }
+        let body = self.body.as_mut().expect("刚建好");
+        body.poll_remote();
+        body.layout(width, scale, self.body_zoom);
+
+        let use_fallback = self.prefer_plain_text || body.is_blitz_failed();
+        if !use_fallback {
+            // 上一帧的位置算出可见范围；第一帧还没有位置，先渲染一屏。
+            let (top, bottom) = match (self.reader_viewport, self.body_rect) {
+                (Some(viewport), Some(area)) => {
+                    (viewport.y - area.y, viewport.y + viewport.h - area.y)
+                }
+                _ => (0.0, ui.window_size().1),
+            };
+            body.ensure_visible(top, bottom);
+        }
+
+        // 正文加载完成或 HTML/纯文本模式切换时平滑淡入落位（200ms，可随时打断）。
+        let reveal = motion::enter_on_change(
+            ui,
+            "reader-body-ready",
+            (message.id, use_fallback, allow_remote),
+            0.2,
+            motion::standard(),
+            self.reduced_motion,
+        );
+        let dy = motion::settle_offset(4.0, reveal, self.reduced_motion);
+
+        let blocked = body.blocked_remote();
+        let has_remote_images = body.has_remote_images();
+        let remote_status = body.remote_status();
+        let blitz_failed = body.is_blitz_failed();
+        let shrunk = !use_fallback && body.is_shrunk();
+        let fit_pct = (body.fit_scale() * 100.0).round() as u32;
+        let height = body.height();
+        let revision = body.revision();
+        let current_zoom = self.body_zoom;
+        let user_zoomed = (current_zoom - 1.0).abs() > 0.01;
+        let zoom_pct = (current_zoom * 100.0).round() as u32;
+
+        let mut allow_once = false;
+        let mut retry_remote = false;
+        let mut trust_sender = false;
+        let mut untrust_sender = false;
+        let mut fallback_link: Option<LinkHit> = None;
+        let mut zoom_delta: Option<f32> = None;
+        let mut zoom_reset = false;
+        let mut pinch_factor: Option<f32> = None;
+
+        let area = ui
+            .column()
+            .w_fill()
+            .opacity(reveal)
+            .offset(0.0, dy)
+            .children(|ui| {
+                let theme = ui.theme();
+                if message.sender_auth_failed {
+                    ui.row().w_fill().px(24).pb(8).children(|ui| {
+                        ui.row()
+                            .w_fill()
+                            .px(12)
+                            .py(8)
+                            .gap(8)
+                            .items_center()
+                            .bg(theme.danger.alpha(0.10))
+                            .border(1, theme.danger.alpha(0.38))
+                            .rounded_md()
+                            .children(|ui| {
+                                ui.icon(IconName::Shield).text_color(theme.danger);
+                                ui.text("发件人未通过 DMARC/DKIM 安全认证，可能存在冒充风险，请谨慎核实链接与附件。")
+                                    .text_sm()
+                                    .text_color(theme.danger);
+                            });
+                    });
+                }
+                if !use_fallback && !allow_remote && blocked > 0 {
+                    ui.row().w_fill().px(24).pb(8).children(|ui| {
+                        ui.row()
+                            .w_fill()
+                            .px(12)
+                            .py(8)
+                            .gap(8)
+                            .items_center()
+                            .bg(theme.warning.alpha(0.10))
+                            .border(1, theme.warning.alpha(0.32))
+                            .rounded_md()
+                            .children(|ui| {
+                                ui.icon(IconName::Shield).text_color(theme.warning);
+                                if auth_unverified_trusted {
+                                    ui.text(format_args!(
+                                        "已拦截 {blocked} 张远程图片（此邮件未通过发件人 DMARC/DKIM 身份认证，暂不自动放行）"
+                                    ))
+                                    .text_sm();
+                                } else {
+                                    ui.text(format_args!("已拦截 {blocked} 张远程图片，保护你的隐私"))
+                                        .text_sm();
+                                }
+                                ui.spacer();
+                                if ui
+                                    .button("显示远程图片")
+                                    .icon(IconName::Image)
+                                    .small()
+                                    .outline()
+                                    .clicked()
+                                {
+                                    allow_once = true;
+                                }
+                                if !sender_email.is_empty()
+                                    && !sender_in_trust_list
+                                    && ui
+                                        .button("始终信任此发件人")
+                                        .icon(IconName::ShieldCheck)
+                                        .small()
+                                        .ghost()
+                                        .clicked()
+                                {
+                                    trust_sender = true;
+                                }
+                            });
+                    });
+                } else if !use_fallback && sender_trusted && has_remote_images {
+                    ui.row().w_fill().px(24).pb(6).children(|ui| {
+                        ui.row()
+                            .w_fill()
+                            .px(10)
+                            .py(5)
+                            .gap(6)
+                            .items_center()
+                            .bg(theme.muted)
+                            .rounded_sm()
+                            .children(|ui| {
+                                ui.icon(IconName::ShieldCheck).text_color(theme.success);
+                                ui.text(format_args!(
+                                    "已按信任列表自动显示来自 {sender_email} 的远程图片"
+                                ))
+                                .text_sm()
+                                .muted()
+                                .truncate();
+                                ui.spacer();
+                                if ui.button("取消信任").small().link().clicked() {
+                                    untrust_sender = true;
+                                }
+                            });
+                    });
+                }
+
+                if !use_fallback && allow_remote {
+                    if remote_status.pending > 0 {
+                        ui.row().w_fill().px(24).pb(6).children(|ui| {
+                            ui.row()
+                                .w_fill()
+                                .px(10)
+                                .py(5)
+                                .gap(8)
+                                .items_center()
+                                .bg(theme.muted)
+                                .rounded_sm()
+                                .children(|ui| {
+                                    ui.spinner();
+                                    ui.text(format_args!(
+                                        "正在加载远程图片（剩余 {} 项）…",
+                                        remote_status.pending
+                                    ))
+                                    .text_sm()
+                                    .muted();
+                                });
+                        });
+                    } else if remote_status.failed > 0 {
+                        let reason = remote_status
+                            .last_error
+                            .as_deref()
+                            .unwrap_or("网络或服务器错误");
+                        let all_failed = remote_status.loaded == 0;
+                        ui.row().w_fill().px(24).pb(6).children(|ui| {
+                            let bar = ui
+                                .row()
+                                .w_fill()
+                                .px(12)
+                                .py(6)
+                                .gap(8)
+                                .items_center();
+                            let bar = if all_failed {
+                                bar.bg(theme.warning.alpha(0.10))
+                                    .border(1, theme.warning.alpha(0.32))
+                                    .rounded_md()
+                            } else {
+                                bar.bg(theme.muted).rounded_sm()
+                            };
+                            bar.children(|ui| {
+                                ui.icon(IconName::Alert).text_color(theme.warning);
+                                if all_failed {
+                                    ui.text(format_args!(
+                                        "远程图片加载失败（共 {} 项）：{reason}",
+                                        remote_status.failed
+                                    ))
+                                    .text_sm()
+                                    .truncate()
+                                    .tooltip(reason);
+                                } else {
+                                    ui.text(format_args!(
+                                        "已加载 {} 项远程图片，另有 {} 项失败：{reason}",
+                                        remote_status.loaded, remote_status.failed
+                                    ))
+                                    .text_sm()
+                                    .muted()
+                                    .truncate()
+                                    .tooltip(reason);
+                                }
+                                ui.spacer();
+                                if ui
+                                    .button("重试")
+                                    .icon(IconName::Refresh)
+                                    .small()
+                                    .outline()
+                                    .clicked()
+                                {
+                                    retry_remote = true;
+                                }
+                            });
+                        });
+                    }
+                }
+
+                if user_zoomed {
+                    ui.row().w_fill().px(24).pb(6).children(|ui| {
+                        ui.row()
+                            .w_fill()
+                            .px(10)
+                            .py(4)
+                            .gap(6)
+                            .items_center()
+                            .bg(theme.muted)
+                            .rounded_sm()
+                            .children(|ui| {
+                                ui.icon(if current_zoom >= 1.0 {
+                                    IconName::ZoomIn
+                                } else {
+                                    IconName::ZoomOut
+                                })
+                                .text_color(theme.accent);
+                                ui.text(format_args!("正文缩放 {zoom_pct}%"))
+                                    .text_sm()
+                                    .tabular_nums(true);
+                                ui.spacer();
+                                let mut tiny = ui.theme();
+                                tiny.control_height_sm = 22.0;
+                                ui.with_theme(tiny, |ui| {
+                                    if ui
+                                        .button("缩小正文")
+                                        .icon(IconName::ZoomOut)
+                                        .small()
+                                        .ghost()
+                                        .icon_only()
+                                        .disabled(current_zoom <= MIN_BODY_ZOOM + 0.001)
+                                        .tooltip("缩小 (Ctrl+-)")
+                                        .clicked()
+                                    {
+                                        zoom_delta = Some(-BODY_ZOOM_STEP);
+                                    }
+                                    if ui
+                                        .button("放大正文")
+                                        .icon(IconName::ZoomIn)
+                                        .small()
+                                        .ghost()
+                                        .icon_only()
+                                        .disabled(current_zoom >= MAX_BODY_ZOOM - 0.001)
+                                        .tooltip("放大 (Ctrl+=)")
+                                        .clicked()
+                                    {
+                                        zoom_delta = Some(BODY_ZOOM_STEP);
+                                    }
+                                    if ui
+                                        .button("重置 100%")
+                                        .small()
+                                        .ghost()
+                                        .tooltip("重置缩放 (Ctrl+0)")
+                                        .clicked()
+                                    {
+                                        zoom_reset = true;
+                                    }
+                                });
+                            });
+                    });
+                }
+
+                if shrunk {
+                    ui.row()
+                        .w_fill()
+                        .px(24)
+                        .pb(6)
+                        .gap(6)
+                        .items_center()
+                        .children(|ui| {
+                            ui.icon(IconName::ZoomOut)
+                                .text_color(theme.muted_foreground);
+                            ui.text(format_args!("已按 {fit_pct}% 自动缩放以适应当前阅读区宽度"))
+                                .text_sm()
+                                .muted();
+                        });
+                }
+
+                if use_fallback {
+                    if blitz_failed {
+                        ui.row().w_fill().px(24).pb(6).children(|ui| {
+                            ui.alert("HTML 引擎未能渲染此邮件，已自动切换为安全纯文本视图")
+                                .warning();
+                        });
+                    }
+                    let doc = self.body.as_ref().expect("刚建好").fallback_doc();
+                    let zoomed =
+                        theme.with_font_size((theme.font_size * current_zoom).clamp(9.0, 36.0));
+                    let (link, fallback_resp) = ui.column().w_fill().children_with_response(|ui| {
+                        ui.with_theme(zoomed, |ui| render_fallback_body(ui, doc))
+                    });
+                    fallback_link = link;
+                    if let Some(pinch) = ui.pinch_on(&fallback_resp) {
+                        pinch_factor = Some(pinch.factor);
+                    }
+                    None
+                } else {
+                    // 宽度用 FILL 跟随容器，而不是把量到的宽度写死：写死的宽度会反过来撑住滚动内容，
+                    // 量出来的永远是首帧的窗口宽度（阅读区比它窄时右侧内容被裁掉，也再缩不回去）。
+                    Some(ui.row().w_fill().px(BODY_GUTTER).children(|ui| {
+                        ui.custom_area(BODY_TAG, Sizing::FILL, height)
+                            .revision(revision)
+                            .aria_role(Role::Document)
+                            .aria_label("邮件正文")
+                            .response()
+                    }))
+                }
+            });
+
+        if zoom_reset {
+            self.body_zoom = 1.0;
+        } else if let Some(delta) = zoom_delta {
+            self.step_body_zoom(delta);
+        }
+        if let Some(factor) = pinch_factor {
+            self.body_zoom = (self.body_zoom * factor).clamp(MIN_BODY_ZOOM, MAX_BODY_ZOOM);
+        }
+
+        if allow_once {
+            self.allowed_remote_messages.insert(message.id);
+            self.body = None;
+            self.body_rect = None;
+            ui.toast("正在加载远程图片…");
+        } else if retry_remote {
+            self.body = None;
+            self.body_rect = None;
+            ui.toast("正在重新加载远程图片…");
+        } else if trust_sender && !sender_email.is_empty() {
+            if let Err(err) = self.store.set_sender_trusted(&sender_email, true) {
+                ui.toast(format!("保存信任发件人失败：{err}")).danger();
+            } else {
+                self.trusted_senders_cache = self.store.trusted_senders().unwrap_or_default();
+                // 用户正看着本封邮件点击信任：立即放行本封，同时对未来未通过 DMARC/DKIM 认证的邮件仍保持保护。
+                self.allowed_remote_messages.insert(message.id);
+                self.body = None;
+                self.body_rect = None;
+                if message.sender_auth_aligned {
+                    ui.toast(format!("已信任 {sender_email}，今后将自动显示其远程图片"))
+                        .success();
+                } else {
+                    ui.toast(format!(
+                        "已信任 {sender_email} 并加载本封图片（未通过身份认证的邮件仍需手动确认）"
+                    ))
+                    .success();
+                }
+            }
+        } else if untrust_sender && !sender_email.is_empty() {
+            if let Err(err) = self.store.set_sender_trusted(&sender_email, false) {
+                ui.toast(format!("取消信任失败：{err}")).danger();
+            } else {
+                self.trusted_senders_cache = self.store.trusted_senders().unwrap_or_default();
+                self.allowed_remote_messages.remove(&message.id);
+                self.body = None;
+                self.body_rect = None;
+                ui.toast(format!("已取消信任 {sender_email}"));
+            }
+        }
+
+        if let Some(hit) = fallback_link {
+            self.hovered_link = None;
+            return Some(hit);
+        }
+
+        if let Some(area) = area {
+            let rect = area.rect();
+            self.body_rect = Some(rect);
+            if let Some(pinch) = ui.pinch_on(&area) {
+                self.body_zoom =
+                    (self.body_zoom * pinch.factor).clamp(MIN_BODY_ZOOM, MAX_BODY_ZOOM);
+            }
+            let hovered = if area.hovered()
+                && let Some((x, y)) = ui.input().pointer
+                && let Some(body) = &self.body
+            {
+                body.link_hit_at(x - rect.x, y - rect.y)
+            } else {
+                None
+            };
+            if let Some(hit) = &hovered {
+                ui.set_cursor(CursorIcon::Pointer);
+                self.hovered_link = inspect_link(&hit.href, Some(&hit.text)).ok();
+            } else {
+                self.hovered_link = None;
+            }
+            if area.clicked()
+                && let Some((x, y)) = ui.input().pointer
+                && let Some(body) = &self.body
+            {
+                return body.link_hit_at(x - rect.x, y - rect.y);
+            }
+        } else {
+            self.body_rect = None;
+            self.hovered_link = None;
+        }
+        None
+    }
+
+    pub(super) fn follow_link(&mut self, ui: &mut Ui<'_>, hit: &LinkHit) {
+        let inspected = match inspect_link(&hit.href, Some(&hit.text)) {
+            Ok(info) => info,
+            Err(err) => {
+                ui.toast(err).danger();
+                return;
+            }
+        };
+        if inspected.is_mailto {
+            let address = inspected
+                .normalized_url
+                .strip_prefix("mailto:")
+                .unwrap_or_default();
+            let to = address.split('?').next().unwrap_or_default().to_owned();
+            let mut draft = self.new_draft();
+            draft.to.set_raw(&to);
+            self.open_compose(ui, draft);
+            return;
+        }
+        if inspected.needs_confirmation() {
+            self.pending_confirm_link = Some(inspected);
+            ui.open_dialog(CONFIRM_LINK_DIALOG);
+            return;
+        }
+        if let Err(error) = platform::open_url(&inspected.normalized_url) {
+            ui.toast(error).danger();
+        }
+    }
+
+    pub(super) fn confirm_link_dialog(&mut self, ui: &mut Ui<'_>) {
+        let Some(link) = self.pending_confirm_link.clone() else {
+            return;
+        };
+        let warning = link
+            .warning_reason()
+            .unwrap_or_else(|| "请确认是否打开该外部链接。".into());
+        let desc = format!("{warning}\n\n实际将打开的地址：\n{}", link.normalized_url);
+        let confirmed = ui
+            .alert_dialog(CONFIRM_LINK_DIALOG, "确认打开外部链接？")
+            .description(desc)
+            .cancel("取消")
+            .confirm("仍然打开")
+            .danger()
+            .confirmed();
+        if confirmed {
+            self.pending_confirm_link = None;
+            if let Err(err) = platform::open_url(&link.normalized_url) {
+                ui.toast(err).danger();
+            }
+        } else if ui.dialog_dismissed(CONFIRM_LINK_DIALOG) {
+            self.pending_confirm_link = None;
+        }
+    }
+
+    pub(super) fn ensure_remote_loader(&mut self) -> Option<Arc<RemoteImageLoader>> {
+        if self.remote_loader.is_none() {
+            match RemoteImageLoader::new() {
+                Ok(loader) => self.remote_loader = Some(loader),
+                Err(err) => log::error!("初始化远程图片下载器失败：{err}"),
+            }
+        }
+        self.remote_loader.clone()
+    }
+}
+
+/// 把 URL 拆成 `(协议前缀, 加粗域名/目标, 路径后缀)`，供阅读区左下角防钓鱼链接状态栏渲染。
+pub(super) fn split_url_for_display(url: &str) -> (&str, &str, &str) {
+    let trimmed = url.trim();
+    if let Some(rest) = trimmed.strip_prefix("mailto:") {
+        let end = rest.find('?').unwrap_or(rest.len());
+        return ("mailto:", &rest[..end], &rest[end..]);
+    }
+    if let Some(scheme_pos) = trimmed.find("://") {
+        let prefix_end = scheme_pos + 3;
+        let rest = &trimmed[prefix_end..];
+        let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        return (&trimmed[..prefix_end], &rest[..host_end], &rest[host_end..]);
+    }
+    ("", trimmed, "")
+}
+
+/// 阅读区左下角链接悬停预览条：协议次色 + 真实域名加粗高对比 + 可疑链接警告提示。
+pub(super) fn render_link_status_bar(ui: &mut Ui<'_>, hovered: &InspectedLink, max_w: f32) {
+    let t = ui.theme();
+    let (prefix, host, tail) = split_url_for_display(&hovered.normalized_url);
+    let bg = t.surface.mix(t.background, 0.08);
+    let warn = hovered.needs_confirmation();
+    let border = if warn { t.warning } else { t.border_strong };
+    ui.row()
+        .self_end()
+        .justify_self_start()
+        .m(10)
+        .max_w(max_w)
+        .px(10)
+        .py(4)
+        .gap(4)
+        .items_center()
+        .bg(bg)
+        .border(1, border)
+        .rounded_md()
+        .shadow(
+            10,
+            2,
+            Color::hex(0x000000).alpha(if t.is_dark() { 0.35 } else { 0.12 }),
+        )
+        .children(|ui| {
+            ui.icon(IconName::ExternalLink).text_color(if warn {
+                t.warning
+            } else {
+                t.muted_foreground
+            });
+            ui.row().gap(0).items_center().children(|ui| {
+                if !prefix.is_empty() {
+                    ui.text(prefix).text_size(12).muted();
+                }
+                if !host.is_empty() {
+                    ui.text(host)
+                        .text_size(12)
+                        .font_semibold()
+                        .text_color(if warn { t.warning } else { t.foreground })
+                        .layout_priority(2.0);
+                }
+                if !tail.is_empty() {
+                    ui.text(tail).text_size(12).muted().truncate();
+                }
+            });
+        });
+}
+
+/// CPUI 颜色转 8 位 sRGB（忽略透明度）。
+pub(super) fn rgb8(color: Color) -> [u8; 3] {
+    let c = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    [c(color.r), c(color.g), c(color.b)]
+}
+
+/// 邮件头展开详情中的一条可复制字段行。
+pub(super) fn header_detail_row(ui: &mut Ui<'_>, label: &str, value: &str) {
+    ui.row().w_fill().gap(10).items_start().children(|ui| {
+        ui.text(label).text_sm().muted().w(48);
+        ui.text(value).text_sm().selectable();
+    });
+}
+
+/// 邮件头摘要里的地址简称：本账户简化显示为“我”。
+pub(super) fn format_address_short(addr: &Address, self_email: &str) -> String {
+    if !self_email.is_empty() && addr.email.trim().eq_ignore_ascii_case(self_email.trim()) {
+        "我".to_owned()
+    } else {
+        addr.short().to_owned()
+    }
+}
+
+/// 邮件头展开详情里的完整地址，本账户附加“（我）”。
+pub(super) fn format_address_detail(addr: &Address, self_email: &str) -> String {
+    let full = addr.to_string();
+    if !self_email.is_empty() && addr.email.trim().eq_ignore_ascii_case(self_email.trim()) {
+        format!("{full}（我）")
+    } else {
+        full
+    }
+}
