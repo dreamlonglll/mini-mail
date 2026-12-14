@@ -104,6 +104,32 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
     imp::set_autostart(enabled)
 }
 
+/// 生成 Linux XDG 自启 `.desktop` 文件内容。
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
+pub(crate) fn render_linux_desktop_entry(exe: &Path) -> String {
+    let escaped = exe
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    format!(
+        "[Desktop Entry]\nType=Application\nName=Mini-Mail\nComment=Lightweight desktop email client\nExec=\"{escaped}\" --background\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+    )
+}
+
+/// 生成 macOS LaunchAgent `.plist` 文件内容。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn render_macos_launch_agent_plist(exe: &Path) -> String {
+    let escaped = exe
+        .to_string_lossy()
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;");
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>com.mini-mail.app</string>\n  <key>ProgramArguments</key>\n  <array>\n    <string>{escaped}</string>\n    <string>--background</string>\n  </array>\n  <key>RunAtLoad</key>\n  <true/>\n</dict>\n</plist>\n"
+    )
+}
+
 /// 系统是否偏好减弱动效（Windows“在 Windows 中显示动画”关闭，或设置 `MINI_MAIL_REDUCED_MOTION=1`）。
 pub fn prefers_reduced_motion() -> bool {
     if let Some(v) = std::env::var_os("MINI_MAIL_REDUCED_MOTION") {
@@ -420,12 +446,57 @@ mod imp {
     }
 
     pub fn attach_motw(_path: &Path) {}
-    pub fn autostart_enabled() -> bool {
-        false
+
+    #[cfg(target_os = "macos")]
+    fn autostart_file_path() -> Option<PathBuf> {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .map(|h| {
+                h.join("Library")
+                    .join("LaunchAgents")
+                    .join("com.mini-mail.app.plist")
+            })
     }
 
-    pub fn set_autostart(_enabled: bool) -> Result<(), String> {
-        Err("当前平台暂不支持开机自启".into())
+    #[cfg(not(target_os = "macos"))]
+    fn autostart_file_path() -> Option<PathBuf> {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".config"))
+            })?;
+        Some(base.join("autostart").join("mini-mail.desktop"))
+    }
+
+    pub fn autostart_enabled() -> bool {
+        autostart_file_path().is_some_and(|p| p.is_file())
+    }
+
+    pub fn set_autostart(enabled: bool) -> Result<(), String> {
+        let path =
+            autostart_file_path().ok_or_else(|| "无法定位当前用户自启配置目录".to_owned())?;
+        if enabled {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("创建自启配置目录失败：{e}"))?;
+            }
+            let exe = std::env::current_exe().map_err(|e| format!("获取程序路径失败：{e}"))?;
+            #[cfg(target_os = "macos")]
+            let body = super::render_macos_launch_agent_plist(&exe);
+            #[cfg(not(target_os = "macos"))]
+            let body = super::render_linux_desktop_entry(&exe);
+            std::fs::write(&path, body).map_err(|e| format!("写入开机自启配置失败：{e}"))
+        } else {
+            match std::fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(format!("移除开机自启配置失败：{err}")),
+            }
+        }
     }
 
     pub fn prefers_reduced_motion() -> bool {
@@ -495,5 +566,25 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autostart_descriptors_quote_and_escape_executable_paths() {
+        let linux = render_linux_desktop_entry(Path::new("/opt/Mini \"Mail\"/mini-mail"));
+        assert!(linux.contains("Type=Application"));
+        assert!(linux.contains(r#"Exec="/opt/Mini \"Mail\"/mini-mail" --background"#));
+        assert!(linux.contains("X-GNOME-Autostart-enabled=true"));
+
+        let mac = render_macos_launch_agent_plist(Path::new(
+            "/Applications/Mini&Mail.app/Contents/MacOS/mini-mail",
+        ));
+        assert!(mac.contains("<string>com.mini-mail.app</string>"));
+        assert!(
+            mac.contains(
+                "<string>/Applications/Mini&amp;Mail.app/Contents/MacOS/mini-mail</string>"
+            )
+        );
+        assert!(mac.contains("<string>--background</string>"));
+        assert!(mac.contains("<key>RunAtLoad</key>"));
     }
 }

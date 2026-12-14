@@ -7,7 +7,8 @@
 
 use cpui::{IconName, Scrollbar, Theme, Ui};
 use mail_core::model::{
-    Account, AccountId, AppSettings, AuthMethod, MotionPreference, OAuthProvider, ThemeMode,
+    Account, AccountId, AppSettings, AuthMethod, MotionPreference, OAuthProvider, Security,
+    ServerConfig, ThemeMode,
 };
 use mail_core::update::{
     GITHUB_REPO_URL, ReleaseInfo, compare_versions, format_published_at, format_size,
@@ -62,11 +63,9 @@ pub enum SettingsAction {
     UpdateSettings(AppSettings),
     SetAutostart(bool),
     UntrustSender(String),
-    SaveAccountProfile {
-        account_id: AccountId,
-        note: String,
-        display_name: String,
-        signature: String,
+    SaveAccountSettings {
+        account: Account,
+        server_changed: bool,
     },
     CheckUpdate,
     UnignoreUpdateVersion,
@@ -75,6 +74,13 @@ pub enum SettingsAction {
     InstallReadyUpdate(String),
     RevealDownloadedUpdate(String),
     OpenUrl(String),
+}
+
+/// 存在未保存的账户修改时，用户尝试关闭设置或切换账户所挂起的确认目标。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingUnsavedAction {
+    CloseDialog,
+    SwitchAccount(AccountId),
 }
 
 /// 设置弹窗界面状态。
@@ -86,7 +92,16 @@ pub struct SettingsDialog {
     edit_note: String,
     edit_display_name: String,
     edit_signature: String,
+    edit_login: String,
+    edit_imap_host: String,
+    edit_imap_port: String,
+    edit_imap_security: Security,
+    edit_smtp_host: String,
+    edit_smtp_port: String,
+    edit_smtp_security: Security,
+    server_editor_expanded: bool,
     profile_dirty: bool,
+    pending_unsaved: Option<PendingUnsavedAction>,
     edit_mirror_url: String,
     mirror_dirty: bool,
     #[cfg(test)]
@@ -106,6 +121,8 @@ impl SettingsDialog {
     pub fn open(&mut self, ui: &mut Ui<'_>, accounts: &[Account], settings: &AppSettings) {
         self.tab = SettingsTab::General;
         self.tab_direction = 1;
+        self.server_editor_expanded = false;
+        self.pending_unsaved = None;
         self.sync_selected_account(accounts, true);
         self.edit_mirror_url = settings.update_download_url.clone().unwrap_or_default();
         self.mirror_dirty = false;
@@ -124,18 +141,73 @@ impl SettingsDialog {
             .or_else(|| accounts.first().map(|a| a.id));
         if force || valid != self.selected_account {
             self.selected_account = valid;
+            self.pending_unsaved = None;
             if let Some(acc) = valid.and_then(|id| accounts.iter().find(|a| a.id == id)) {
                 self.edit_note = acc.note.clone();
                 self.edit_display_name = acc.display_name.clone();
                 self.edit_signature = acc.signature.clone();
+                self.edit_login = acc.login.clone();
+                self.edit_imap_host = acc.imap.host.clone();
+                self.edit_imap_port = acc.imap.port.to_string();
+                self.edit_imap_security = acc.imap.security;
+                self.edit_smtp_host = acc.smtp.host.clone();
+                self.edit_smtp_port = acc.smtp.port.to_string();
+                self.edit_smtp_security = acc.smtp.security;
                 self.profile_dirty = false;
             } else {
                 self.edit_note.clear();
                 self.edit_display_name.clear();
                 self.edit_signature.clear();
+                self.edit_login.clear();
+                self.edit_imap_host.clear();
+                self.edit_imap_port.clear();
+                self.edit_imap_security = Security::Tls;
+                self.edit_smtp_host.clear();
+                self.edit_smtp_port.clear();
+                self.edit_smtp_security = Security::Tls;
                 self.profile_dirty = false;
             }
         }
+    }
+
+    /// 校验当前账户草稿（含服务器设置）并构造待保存的 [`Account`] 与“服务器配置是否有变更”标记。
+    fn build_updated_account(&self, original: &Account) -> Result<(Account, bool), String> {
+        let imap_host = self.edit_imap_host.trim();
+        let smtp_host = self.edit_smtp_host.trim();
+        if imap_host.is_empty() || imap_host.chars().any(char::is_whitespace) {
+            return Err("IMAP 服务器地址不能为空且不能包含空白字符".into());
+        }
+        if smtp_host.is_empty() || smtp_host.chars().any(char::is_whitespace) {
+            return Err("SMTP 服务器地址不能为空且不能包含空白字符".into());
+        }
+        let imap_port = parse_port(&self.edit_imap_port)
+            .ok_or_else(|| "IMAP 端口必须是 1 到 65535 之间的整数".to_owned())?;
+        let smtp_port = parse_port(&self.edit_smtp_port)
+            .ok_or_else(|| "SMTP 端口必须是 1 到 65535 之间的整数".to_owned())?;
+        let login = if self.edit_login.trim().is_empty() {
+            original.email.clone()
+        } else {
+            self.edit_login.trim().to_owned()
+        };
+        let mut updated = original.clone();
+        updated.note = self.edit_note.clone();
+        updated.display_name = self.edit_display_name.clone();
+        updated.signature = self.edit_signature.clone();
+        updated.login = login;
+        updated.imap = ServerConfig {
+            host: imap_host.to_owned(),
+            port: imap_port,
+            security: self.edit_imap_security,
+        };
+        updated.smtp = ServerConfig {
+            host: smtp_host.to_owned(),
+            port: smtp_port,
+            security: self.edit_smtp_security,
+        };
+        let server_changed = updated.login != original.login
+            || updated.imap != original.imap
+            || updated.smtp != original.smtp;
+        Ok((updated, server_changed))
     }
 
     /// 渲染设置弹窗，返回本帧需要主状态执行的动作。
@@ -231,6 +303,7 @@ impl SettingsDialog {
                                                 ui,
                                                 accounts,
                                                 demo_mode,
+                                                reduced_motion,
                                                 inner_h,
                                                 &mut action,
                                             );
@@ -253,13 +326,136 @@ impl SettingsDialog {
                     });
 
                     ui.separator();
+                    if let Some(pending) = self.pending_unsaved {
+                        let reveal = motion::enter_on_change(
+                            ui,
+                            "settings-unsaved-bar",
+                            pending,
+                            0.0,
+                            motion::fast(),
+                            reduced_motion,
+                        );
+                        let dy = motion::settle_offset(4.0, reveal, reduced_motion);
+                        let active_acc = self
+                            .selected_account
+                            .and_then(|id| accounts.iter().find(|a| a.id == id));
+                        let validation = active_acc.map(|acc| self.build_updated_account(acc));
+                        let can_save = matches!(validation, Some(Ok(_)));
+                        let t = ui.theme();
+                        let (prompt, save_label, discard_label) = match pending {
+                            PendingUnsavedAction::CloseDialog => {
+                                ("「账户与签名」有尚未保存的修改", "保存并关闭", "放弃修改")
+                            }
+                            PendingUnsavedAction::SwitchAccount(_) => (
+                                "当前账户有尚未保存的修改，切换前是否保存？",
+                                "保存并切换",
+                                "放弃并切换",
+                            ),
+                        };
+                        let mut do_save = false;
+                        let mut do_discard = false;
+                        let mut do_cancel = false;
+                        ui.row()
+                            .w_fill()
+                            .px(10)
+                            .py(8)
+                            .gap(8)
+                            .items_center()
+                            .rounded_md()
+                            .bg(t.warning.alpha(0.12))
+                            .border(1, t.warning.alpha(0.40))
+                            .opacity(reveal)
+                            .offset(0.0, dy)
+                            .children(|ui| {
+                                ui.icon(IconName::Warning).text_color(t.warning);
+                                ui.text(prompt).text_sm().text_color(t.warning);
+                                ui.spacer();
+                                if motion::animated_action(
+                                    ui,
+                                    "settings-unsaved-cancel",
+                                    false,
+                                    reduced_motion,
+                                    |ui| ui.button("继续编辑").small().ghost().response(),
+                                )
+                                .clicked()
+                                {
+                                    do_cancel = true;
+                                }
+                                if motion::animated_action(
+                                    ui,
+                                    "settings-unsaved-discard",
+                                    false,
+                                    reduced_motion,
+                                    |ui| ui.button(discard_label).small().outline().response(),
+                                )
+                                .clicked()
+                                {
+                                    do_discard = true;
+                                }
+                                if motion::animated_action(
+                                    ui,
+                                    "settings-unsaved-save",
+                                    false,
+                                    reduced_motion,
+                                    |ui| {
+                                        ui.button(save_label)
+                                            .icon(IconName::Check)
+                                            .small()
+                                            .primary()
+                                            .disabled(!can_save)
+                                            .response()
+                                    },
+                                )
+                                .clicked()
+                                {
+                                    do_save = true;
+                                }
+                            });
+                        if do_save {
+                            if let Some(Ok((updated, server_changed))) = validation {
+                                action = SettingsAction::SaveAccountSettings {
+                                    account: updated,
+                                    server_changed,
+                                };
+                                self.profile_dirty = false;
+                                self.pending_unsaved = None;
+                                match pending {
+                                    PendingUnsavedAction::CloseDialog => close = true,
+                                    PendingUnsavedAction::SwitchAccount(next_id) => {
+                                        self.selected_account = Some(next_id);
+                                        self.sync_selected_account(accounts, true);
+                                    }
+                                }
+                            }
+                        } else if do_discard {
+                            self.profile_dirty = false;
+                            self.pending_unsaved = None;
+                            match pending {
+                                PendingUnsavedAction::CloseDialog => {
+                                    self.sync_selected_account(accounts, true);
+                                    close = true;
+                                }
+                                PendingUnsavedAction::SwitchAccount(next_id) => {
+                                    self.selected_account = Some(next_id);
+                                    self.sync_selected_account(accounts, true);
+                                }
+                            }
+                        } else if do_cancel {
+                            self.pending_unsaved = None;
+                            self.tab = SettingsTab::Accounts;
+                        }
+                    }
                     let done_res = ui
                         .row()
                         .w_fill()
                         .justify_end()
                         .children(|ui| ui.button("完成").primary().response());
                     if done_res.clicked() {
-                        close = true;
+                        if self.profile_dirty {
+                            self.pending_unsaved = Some(PendingUnsavedAction::CloseDialog);
+                        } else {
+                            close = true;
+                        }
                     }
                     (body_res, done_res)
                 });
@@ -296,7 +492,7 @@ impl SettingsDialog {
             setting_row(
                 ui,
                 "外观主题",
-                "浅色、深色，或跟随 Windows 设置",
+                "浅色、深色，或跟随系统设置",
                 |ui| {
                     ui.segmented(&mut next.theme)
                         .small()
@@ -499,6 +695,7 @@ impl SettingsDialog {
         ui: &mut Ui<'_>,
         accounts: &[Account],
         demo_mode: bool,
+        reduced_motion: bool,
         inner_h: f32,
         action: &mut SettingsAction,
     ) {
@@ -522,8 +719,14 @@ impl SettingsDialog {
             });
         }
         if active_id != prev_id {
-            self.selected_account = Some(active_id);
-            self.sync_selected_account(accounts, true);
+            if self.profile_dirty {
+                // 防止未保存的账户修改在切换账户时被静默丢弃：挂起目标并提示确认。
+                self.pending_unsaved = Some(PendingUnsavedAction::SwitchAccount(active_id));
+                active_id = prev_id;
+            } else {
+                self.selected_account = Some(active_id);
+                self.sync_selected_account(accounts, true);
+            }
         }
 
         let Some(acc) = accounts.iter().find(|a| a.id == active_id) else {
@@ -582,8 +785,106 @@ impl SettingsDialog {
             });
         });
 
-        if note_changed || name_changed || sig_changed {
+        let mut server_changed_input = false;
+        if self.server_editor_expanded {
+            let reveal = motion::enter_on_change(
+                ui,
+                ("settings-server-editor", acc.id),
+                self.server_editor_expanded,
+                0.0,
+                motion::fast(),
+                reduced_motion,
+            );
+            let dy = motion::settle_offset(4.0, reveal, reduced_motion);
+            ui.column()
+                .w_fill()
+                .opacity(reveal)
+                .offset(0.0, dy)
+                .children(|ui| {
+                    settings_group(ui, |ui| {
+                        ui.column().w_fill().py(8).gap(8).children(|ui| {
+                            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                                ui.icon(IconName::Settings).text_color(theme.accent);
+                                ui.text("服务器与登录设置").text_sm().font_semibold();
+                            });
+                            ui.form().children(|ui| {
+                                ui.field("登录用户名").children(|ui| {
+                                    let res = ui
+                                        .text_input(&mut self.edit_login)
+                                        .placeholder("通常与邮箱地址一致")
+                                        .w_fill()
+                                        .response();
+                                    server_changed_input |= res.changed();
+                                });
+                                ui.field("IMAP 收信服务器").children(|ui| {
+                                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                        let h = ui
+                                            .text_input(&mut self.edit_imap_host)
+                                            .placeholder("imap.example.com")
+                                            .w_fill()
+                                            .response();
+                                        let p = ui
+                                            .text_input(&mut self.edit_imap_port)
+                                            .placeholder("993")
+                                            .w(78)
+                                            .response();
+                                        let prev_sec = self.edit_imap_security;
+                                        ui.segmented(&mut self.edit_imap_security)
+                                            .small()
+                                            .aria_label("IMAP 加密方式")
+                                            .children(|g| {
+                                                g.item(Security::Tls, "TLS");
+                                                g.item(Security::StartTls, "STARTTLS");
+                                                g.item(Security::None, "无");
+                                            });
+                                        server_changed_input |= h.changed()
+                                            || p.changed()
+                                            || self.edit_imap_security != prev_sec;
+                                    });
+                                });
+                                ui.field("SMTP 发信服务器").children(|ui| {
+                                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                        let h = ui
+                                            .text_input(&mut self.edit_smtp_host)
+                                            .placeholder("smtp.example.com")
+                                            .w_fill()
+                                            .response();
+                                        let p = ui
+                                            .text_input(&mut self.edit_smtp_port)
+                                            .placeholder("465")
+                                            .w(78)
+                                            .response();
+                                        let prev_sec = self.edit_smtp_security;
+                                        ui.segmented(&mut self.edit_smtp_security)
+                                            .small()
+                                            .aria_label("SMTP 加密方式")
+                                            .children(|g| {
+                                                g.item(Security::Tls, "TLS");
+                                                g.item(Security::StartTls, "STARTTLS");
+                                                g.item(Security::None, "无");
+                                            });
+                                        server_changed_input |= h.changed()
+                                            || p.changed()
+                                            || self.edit_smtp_security != prev_sec;
+                                    });
+                                });
+                            });
+                        });
+                    });
+                });
+        }
+
+        if note_changed || name_changed || sig_changed || server_changed_input {
             self.profile_dirty = true;
+            if self.pending_unsaved.is_some() {
+                // 用户重新编辑时收起旧确认条，避免挡视线。
+                self.pending_unsaved = None;
+            }
+        }
+
+        let validation = self.build_updated_account(acc);
+        if let Err(err) = &validation {
+            ui.text(err).text_sm().text_color(theme.danger);
         }
 
         ui.row().w_fill().gap(8).items_center().children(|ui| {
@@ -597,22 +898,53 @@ impl SettingsDialog {
                     acc.imap.host, acc.imap.port, acc.smtp.host, acc.smtp.port
                 ))
                 .text_sm()
-                .muted();
+                .muted()
+                .truncate();
             }
             ui.spacer();
-            if ui
-                .button("保存账户设置")
-                .icon(IconName::Check)
-                .primary()
-                .disabled(!self.profile_dirty)
-                .clicked()
+            let toggle_label = if self.server_editor_expanded {
+                "收起服务器设置"
+            } else {
+                "服务器设置"
+            };
+            if motion::animated_action(
+                ui,
+                ("settings-toggle-server", acc.id),
+                self.server_editor_expanded,
+                reduced_motion,
+                |ui| {
+                    ui.button(toggle_label)
+                        .icon(IconName::Settings)
+                        .small()
+                        .outline()
+                        .response()
+                },
+            )
+            .clicked()
+            {
+                self.server_editor_expanded = !self.server_editor_expanded;
+            }
+            if motion::animated_action(
+                ui,
+                ("settings-save-account", acc.id),
+                false,
+                reduced_motion,
+                |ui| {
+                    ui.button("保存账户设置")
+                        .icon(IconName::Check)
+                        .primary()
+                        .disabled(!self.profile_dirty || validation.is_err())
+                        .response()
+                },
+            )
+            .clicked()
+                && let Ok((updated, server_changed)) = validation
             {
                 self.profile_dirty = false;
-                *action = SettingsAction::SaveAccountProfile {
-                    account_id: acc.id,
-                    note: self.edit_note.clone(),
-                    display_name: self.edit_display_name.clone(),
-                    signature: self.edit_signature.clone(),
+                self.pending_unsaved = None;
+                *action = SettingsAction::SaveAccountSettings {
+                    account: updated,
+                    server_changed,
                 };
             }
         });
@@ -936,7 +1268,7 @@ impl SettingsDialog {
 fn tab_shortcuts(ui: &mut Ui<'_>) {
     let items: &[(&str, &str)] = &[
         ("Ctrl + N", "新建邮件（打开写信窗口）"),
-        ("F5 / Ctrl + R", "立即收取全部账户新邮件"),
+        ("F5", "立即收取全部账户新邮件"),
         (
             "Ctrl + F",
             "聚焦搜索框（支持正文、收件人、附件名与筛选语法）",
@@ -945,7 +1277,12 @@ fn tab_shortcuts(ui: &mut Ui<'_>) {
         ("↑ / ↓ / Home / End", "在邮件列表中上下切换或跳至首尾"),
         ("Alt + ↑ / Alt + ↓", "全局切换上一封 / 下一封邮件"),
         ("PageUp / PageDown", "在阅读区上下翻页浏览正文"),
+        ("Ctrl + R", "回复当前选中的邮件"),
         ("Ctrl + Shift + R", "全部回复当前选中的邮件"),
+        ("Ctrl + Shift + F", "转发当前选中的邮件"),
+        ("Ctrl + E", "归档当前选中的邮件"),
+        ("Ctrl + Shift + S", "为当前邮件加星标 / 取消星标"),
+        ("Ctrl + U", "切换当前邮件已读 / 未读状态"),
         ("Ctrl + L", "切换当前邮件的 HTML 视图 / 纯文本视图"),
         (
             "Ctrl + = / - / 0",
@@ -1009,6 +1346,11 @@ fn setting_row(ui: &mut Ui<'_>, title: &str, hint: &str, control: impl FnOnce(&m
             });
             control(ui);
         });
+}
+
+fn parse_port(raw: &str) -> Option<u16> {
+    let port: u16 = raw.trim().parse().ok()?;
+    (port > 0).then_some(port)
 }
 
 fn auth_badge_label(auth: AuthMethod) -> &'static str {
@@ -1253,5 +1595,33 @@ mod tests {
         assert!(short < TAB_BODY_TARGET_H);
         assert!(short >= TAB_BODY_MIN_H);
         assert_eq!(tab_body_height(200.0, &theme), TAB_BODY_MIN_H);
+    }
+
+    #[test]
+    fn account_server_validation_and_dirty_guard_prevent_silent_discard() {
+        let accounts = sample_accounts();
+        let mut dialog = SettingsDialog::default();
+        dialog.sync_selected_account(&accounts, true);
+
+        // 修改服务器配置并校验结果。
+        dialog.edit_imap_host = "imap.custom.example".into();
+        dialog.edit_imap_port = "1993".into();
+        dialog.edit_imap_security = Security::StartTls;
+        dialog.edit_smtp_port = "587".into();
+        dialog.profile_dirty = true;
+
+        let (updated, server_changed) = dialog.build_updated_account(&accounts[0]).unwrap();
+        assert!(server_changed);
+        assert_eq!(updated.imap.host, "imap.custom.example");
+        assert_eq!(updated.imap.port, 1993);
+        assert_eq!(updated.imap.security, Security::StartTls);
+        assert_eq!(updated.smtp.port, 587);
+
+        // 非法端口与空主机名应被拦截。
+        dialog.edit_imap_port = "0".into();
+        assert!(dialog.build_updated_account(&accounts[0]).is_err());
+        dialog.edit_imap_port = "993".into();
+        dialog.edit_smtp_host = "   ".into();
+        assert!(dialog.build_updated_account(&accounts[0]).is_err());
     }
 }

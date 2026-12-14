@@ -9,7 +9,7 @@
 
 use std::hash::Hash;
 
-use cpui::{Easing, Motion, Ui};
+use cpui::{Easing, Motion, Response, Ui};
 
 /// 强 ease-out：入场、状态显现、反馈（`cubic-bezier(0.23, 1, 0.32, 1)`）。
 pub const EASE_OUT: Easing = Easing::CubicBezier(0.23, 1.0, 0.32, 1.0);
@@ -55,6 +55,83 @@ pub fn settle_offset(distance_px: f32, progress: f32, reduced: bool) -> f32 {
     } else {
         distance_px * (1.0 - progress.clamp(0.0, 1.0))
     }
+}
+
+/// 按钮按压微沉降偏移（遵循 `animate` / `emil-design-eng` 140ms 强 `ease-out` 即时反馈）：
+/// 标准模式下随按压进度沉降最多 `1.2px`，减弱动效下折叠为 `0.0`（保留色彩反馈）。
+pub fn press_offset(press_progress: f32, reduced: bool) -> f32 {
+    if reduced {
+        0.0
+    } else {
+        1.2 * press_progress.clamp(0.0, 1.0)
+    }
+}
+
+/// 为新增操作按钮包裹符合 `animate` / `emil-design-eng` 规范的可中断动效：
+/// - 悬停（160ms 强 `EASE_OUT`）：平滑推进悬停/强调态底色；
+/// - 按压（140ms 强 `EASE_OUT`）：即刻按压色彩压深 + 标准模式 `1.2px` 微沉降（减弱动效零位移）；
+/// - 激活态（`active`，160ms 强 `EASE_OUT`）：切换类操作按钮在常规/激活配色间平滑过渡；
+/// - 底层始终渲染 CPUI 原生按钮，完整保留键盘焦点环、AccessKit 角色与 tooltip。
+pub fn animated_action(
+    ui: &mut Ui<'_>,
+    key: impl Hash + Copy,
+    active: bool,
+    reduced: bool,
+    build: impl FnOnce(&mut Ui<'_>) -> Response,
+) -> Response {
+    let was_hovered = ui.local(("ab-hov-flag", key), || false);
+    let was_pressed = ui.local(("ab-prs-flag", key), || false);
+    let hov = ui.animate_with(("ab-hov", key), if was_hovered { 1.0 } else { 0.0 }, fast());
+    let prs = ui.animate_with(
+        ("ab-prs", key),
+        if was_pressed { 1.0 } else { 0.0 },
+        press(),
+    );
+    let act = ui.animate_with(("ab-act", key), if active { 1.0 } else { 0.0 }, fast());
+
+    let base = ui.theme();
+    let mut th = base;
+    let active_bg = base
+        .background
+        .mix(base.accent, if base.is_dark() { 0.28 } else { 0.14 });
+    if act > 0.01 {
+        th.secondary = base.secondary.mix(active_bg, act);
+        th.secondary_foreground = base.secondary_foreground.mix(base.accent, act);
+        th.muted = base.muted.mix(active_bg, act * 0.85);
+        th.foreground = base.foreground.mix(base.accent, act);
+        th.border_strong = base.border_strong.mix(base.accent, act * 0.65);
+    }
+    if hov > 0.01 {
+        th.surface = th.surface.mix(th.muted, hov * 0.35);
+    }
+    if prs > 0.01 {
+        let press_tint = base.foreground;
+        th.accent = th.accent.mix(th.accent_active, prs);
+        th.danger = th.danger.mix(th.danger_active, prs);
+        th.secondary = th.secondary.mix(press_tint, prs * 0.08);
+        th.muted = th.muted.mix(press_tint, prs * 0.07);
+        th.surface = th.surface.mix(press_tint, prs * 0.06);
+    }
+
+    let dy = press_offset(prs, reduced);
+    let resp = ui.with_theme(th, |ui| {
+        ui.row().offset(0.0, dy).items_center().children(build)
+    });
+    ui.local_mut(
+        ("ab-hov-flag", key),
+        || false,
+        |flag| {
+            *flag = resp.hovered();
+        },
+    );
+    ui.local_mut(
+        ("ab-prs-flag", key),
+        || false,
+        |flag| {
+            *flag = resp.pressed();
+        },
+    );
+    resp
 }
 
 /// 推动一个“当 `token` 改变就重新播放”的可中断入场过渡，返回 `progress ∈ [from, 1.0]`。
@@ -357,5 +434,14 @@ mod tests {
         assert!(!track.sync(3, 160.0, 58.0, true));
         let (rx, rw) = track.sample(0.0);
         assert_eq!((rx, rw), (160.0, 58.0));
+    }
+
+    #[test]
+    fn press_offset_respects_reduced_motion_and_clamps() {
+        assert_eq!(press_offset(0.0, false), 0.0);
+        assert!((press_offset(1.0, false) - 1.2).abs() < 1e-6);
+        assert!((press_offset(2.0, false) - 1.2).abs() < 1e-6);
+        assert_eq!(press_offset(1.0, true), 0.0);
+        assert_eq!(press_offset(0.5, true), 0.0);
     }
 }

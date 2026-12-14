@@ -22,10 +22,10 @@ use crate::model::{
     SavedDraft, Security, ServerConfig, sanitize_account_note,
 };
 use crate::search::{SearchHit, format_addresses, hit_snippet, parse_query};
-use crate::security::extract_angle_ids;
+use crate::security::{SenderAuthStatus, extract_angle_ids};
 use crate::smtp::{OutgoingMessage, parse_recipient_input};
 
-const SCHEMA_VERSION: i32 = 7;
+const SCHEMA_VERSION: i32 = 8;
 /// 本地暂存记录（未同步草稿、发信乐观写入的已发送、乐观移动/删除占位行）使用的临时 UID 起点，避免与 IMAP 服务器 UID 冲突。
 const LOCAL_UID_BASE: u32 = 2_000_000_000;
 /// 写入 FTS5 索引的正文最大字节数，防止超大 HTML 撑爆全文索引与写事务。
@@ -90,6 +90,7 @@ pub enum PendingOpKind {
 #[derive(Clone, Debug)]
 pub struct PendingOp {
     pub id: i64,
+    pub version: i64,
     pub account_id: AccountId,
     pub message_id: Option<MessageId>,
     pub kind: PendingOpKind,
@@ -359,6 +360,17 @@ impl Store {
             )
             .context("迁移数据库至 v7（重建全文搜索索引）失败")?;
             rebuild_fts_tx(&tx)?;
+        }
+        if version < 8 {
+            ensure_column_tx(
+                &tx,
+                "messages",
+                "sender_auth_failed",
+                "INTEGER NOT NULL DEFAULT 0",
+            )
+            .context("迁移数据库至 v8（添加发件人认证失败标记）失败")?;
+            ensure_column_tx(&tx, "pending_ops", "version", "INTEGER NOT NULL DEFAULT 1")
+                .context("迁移数据库至 v8（添加 pending_ops 乐观版本号）失败")?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)
             .context("更新数据库版本号失败")?;
@@ -975,7 +987,7 @@ impl Store {
             "SELECT id, account_id, folder_id, uid, message_id, subject,
                     from_name, from_email, reply_to_json, to_json, cc_json, date, preview,
                     seen, flagged, answered, draft, has_attachments, size,
-                    in_reply_to, references_header, sender_auth_aligned
+                    in_reply_to, references_header, sender_auth_aligned, sender_auth_failed
                FROM messages
               WHERE folder_id = ?1
               ORDER BY date DESC, id DESC",
@@ -1055,7 +1067,7 @@ impl Store {
             "SELECT m.id, m.account_id, m.folder_id, m.uid, m.message_id, m.subject,
                     m.from_name, m.from_email, m.reply_to_json, m.to_json, m.cc_json, m.date, m.preview,
                     m.seen, m.flagged, m.answered, m.draft, m.has_attachments, m.size,
-                    m.in_reply_to, m.references_header, m.sender_auth_aligned,
+                    m.in_reply_to, m.references_header, m.sender_auth_aligned, m.sender_auth_failed,
                     COALESCE(f.body_text, ''),
                     COALESCE(f.attachments, ''),
                     fl.role
@@ -1125,7 +1137,7 @@ impl Store {
                 "SELECT id, account_id, folder_id, uid, message_id, subject,
                         from_name, from_email, reply_to_json, to_json, cc_json, date, preview,
                         seen, flagged, answered, draft, has_attachments, size,
-                        in_reply_to, references_header, sender_auth_aligned
+                        in_reply_to, references_header, sender_auth_aligned, sender_auth_failed
                    FROM messages
                   WHERE id = ?1",
                 [id],
@@ -1162,7 +1174,7 @@ impl Store {
             "SELECT id, account_id, folder_id, uid, message_id, subject,
                     from_name, from_email, reply_to_json, to_json, cc_json, date, preview,
                     seen, flagged, answered, draft, has_attachments, size,
-                    in_reply_to, references_header, sender_auth_aligned
+                    in_reply_to, references_header, sender_auth_aligned, sender_auth_failed
                FROM messages
               WHERE account_id = ?1
                 AND (message_id IS NOT NULL OR in_reply_to IS NOT NULL OR references_header IS NOT NULL)
@@ -1293,7 +1305,7 @@ impl Store {
         body: &MessageBody,
         attachments: &[AttachmentData],
         preview: &str,
-        sender_auth_aligned: Option<bool>,
+        sender_auth: Option<SenderAuthStatus>,
     ) -> Result<()> {
         let searchable_body = extract_searchable_body(body.text.as_deref(), body.html.as_deref());
         let searchable_attachments = extract_searchable_attachments(&body.attachments);
@@ -1307,10 +1319,10 @@ impl Store {
                 params![preview, id],
             )?;
         }
-        if let Some(aligned) = sender_auth_aligned {
+        if let Some(status) = sender_auth {
             tx.execute(
-                "UPDATE messages SET sender_auth_aligned = ?1 WHERE id = ?2",
-                params![i64::from(aligned), id],
+                "UPDATE messages SET sender_auth_aligned = ?1, sender_auth_failed = ?2 WHERE id = ?3",
+                params![i64::from(status.is_passed()), i64::from(status.is_failed()), id],
             )?;
         }
         sync_fts_row_with_body_tx(
@@ -1866,7 +1878,7 @@ impl Store {
     /// 按入队顺序读取账户全部未完成的持久化回写指令。
     pub fn list_pending_ops(&self, account_id: AccountId) -> Result<Vec<PendingOp>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, account_id, message_id, op_kind, folder_id, dest_folder_id,
+            "SELECT id, version, account_id, message_id, op_kind, folder_id, dest_folder_id,
                     uid, uidvalidity, flag_value, payload, snapshot_json
                FROM pending_ops
               WHERE account_id = ?1
@@ -1875,18 +1887,20 @@ impl Store {
         let rows = stmt
             .query_map([account_id], |r| {
                 let id: i64 = r.get(0)?;
-                let account_id: AccountId = r.get(1)?;
-                let message_id: Option<MessageId> = r.get(2)?;
-                let op_kind: String = r.get(3)?;
-                let folder_id: Option<FolderId> = r.get(4)?;
-                let dest_folder_id: Option<FolderId> = r.get(5)?;
-                let uid: u32 = r.get(6)?;
-                let uidvalidity: Option<u32> = r.get(7)?;
-                let flag_value: bool = r.get::<_, i64>(8)? != 0;
-                let payload: Option<Vec<u8>> = r.get(9)?;
-                let snapshot_json: Option<String> = r.get(10)?;
+                let version: i64 = r.get(1)?;
+                let account_id: AccountId = r.get(2)?;
+                let message_id: Option<MessageId> = r.get(3)?;
+                let op_kind: String = r.get(4)?;
+                let folder_id: Option<FolderId> = r.get(5)?;
+                let dest_folder_id: Option<FolderId> = r.get(6)?;
+                let uid: u32 = r.get(7)?;
+                let uidvalidity: Option<u32> = r.get(8)?;
+                let flag_value: bool = r.get::<_, i64>(9)? != 0;
+                let payload: Option<Vec<u8>> = r.get(10)?;
+                let snapshot_json: Option<String> = r.get(11)?;
                 Ok((
                     id,
+                    version,
                     account_id,
                     message_id,
                     op_kind,
@@ -1904,6 +1918,7 @@ impl Store {
         let mut ops = Vec::with_capacity(rows.len());
         for (
             id,
+            version,
             account_id,
             message_id,
             op_kind,
@@ -1967,6 +1982,7 @@ impl Store {
             };
             ops.push(PendingOp {
                 id,
+                version,
                 account_id,
                 message_id,
                 kind,
@@ -1976,37 +1992,53 @@ impl Store {
         Ok(ops)
     }
 
-    /// 标记一条待办回写操作已完成并从持久化队列移除。
-    pub fn complete_pending_op(&mut self, op_id: i64) -> Result<()> {
+    /// 标记一条待办回写操作已完成并从持久化队列移除（按乐观版本号 `expected_version` 校验）。
+    ///
+    /// 若在同步线程执行该操作期间，界面把同一行合并改写成了更高版本（例如用户从已读又改回未读），
+    /// 则不会删除该行并返回 `Ok(false)`，确保最新状态留在队列中由下一轮继续回写。
+    pub fn complete_pending_op(&mut self, op_id: i64, expected_version: i64) -> Result<bool> {
         let tx = self.write_tx()?;
-        tx.execute("DELETE FROM pending_ops WHERE id = ?1", [op_id])?;
+        let affected = tx.execute(
+            "DELETE FROM pending_ops WHERE id = ?1 AND version = ?2",
+            params![op_id, expected_version],
+        )?;
         tx.commit()?;
-        Ok(())
+        Ok(affected > 0)
     }
 
-    /// 用服务器 `COPYUID` / `APPENDUID` 返回的真实 `(uid, uidvalidity)` 就地回填占位行，并清除待办操作。
+    /// 用服务器 `COPYUID` / `APPENDUID` 返回的真实 `(uid, uidvalidity)` 就地回填占位行，并按版本号清除待办操作。
     pub fn bind_remote_uid_and_complete_op(
         &mut self,
         op_id: i64,
+        expected_version: i64,
         message_id: Option<MessageId>,
         dest_folder_id: FolderId,
         dest_uid: u32,
         dest_uidvalidity: u32,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let tx = self.write_tx()?;
         if let Some(mid) = message_id {
             bind_remote_uid_tx(&tx, mid, dest_folder_id, dest_uid, dest_uidvalidity)?;
         }
-        tx.execute("DELETE FROM pending_ops WHERE id = ?1", [op_id])?;
+        let affected = tx.execute(
+            "DELETE FROM pending_ops WHERE id = ?1 AND version = ?2",
+            params![op_id, expected_version],
+        )?;
         recount_folder_tx(&tx, dest_folder_id)?;
         tx.commit()?;
-        Ok(())
+        Ok(affected > 0)
     }
 
     /// 当远端回写确定失败（服务器返回 `NO`/`BAD` 或 `UIDVALIDITY` 失配）时，回滚本地乐观修改并删除该待办记录。
+    /// 若该行在执行期间已被新操作更新到更高版本，则放弃回滚并保留新版本等待重试。
     /// 返回需要界面刷新的文件夹 id。
-    pub fn rollback_pending_op(&mut self, op_id: i64) -> Result<Option<FolderId>> {
+    pub fn rollback_pending_op(
+        &mut self,
+        op_id: i64,
+        expected_version: i64,
+    ) -> Result<Option<FolderId>> {
         struct PendingOpRollbackRow {
+            version: i64,
             message_id: Option<MessageId>,
             op_kind: String,
             folder_id: Option<FolderId>,
@@ -2020,25 +2052,27 @@ impl Store {
         let tx = self.write_tx()?;
         let row = tx
             .query_row(
-                "SELECT message_id, op_kind, folder_id, dest_folder_id, uid, uidvalidity, flag_value, snapshot_json
+                "SELECT version, message_id, op_kind, folder_id, dest_folder_id, uid, uidvalidity, flag_value, snapshot_json
                    FROM pending_ops
                   WHERE id = ?1",
                 [op_id],
                 |r| {
                     Ok(PendingOpRollbackRow {
-                        message_id: r.get(0)?,
-                        op_kind: r.get(1)?,
-                        folder_id: r.get(2)?,
-                        dest_folder_id: r.get(3)?,
-                        old_uid: r.get(4)?,
-                        old_uv: r.get(5)?,
-                        flag_value: r.get::<_, i64>(6)? != 0,
-                        snapshot_json: r.get(7)?,
+                        version: r.get(0)?,
+                        message_id: r.get(1)?,
+                        op_kind: r.get(2)?,
+                        folder_id: r.get(3)?,
+                        dest_folder_id: r.get(4)?,
+                        old_uid: r.get(5)?,
+                        old_uv: r.get(6)?,
+                        flag_value: r.get::<_, i64>(7)? != 0,
+                        snapshot_json: r.get(8)?,
                     })
                 },
             )
             .optional()?;
         let Some(PendingOpRollbackRow {
+            version,
             message_id,
             op_kind,
             folder_id,
@@ -2051,6 +2085,9 @@ impl Store {
         else {
             return Ok(None);
         };
+        if version != expected_version {
+            return Ok(None);
+        }
 
         let mut affected_folder = folder_id;
         match op_kind.as_str() {
@@ -2157,7 +2194,10 @@ impl Store {
             _ => {}
         }
 
-        tx.execute("DELETE FROM pending_ops WHERE id = ?1", [op_id])?;
+        tx.execute(
+            "DELETE FROM pending_ops WHERE id = ?1 AND version = ?2",
+            params![op_id, expected_version],
+        )?;
         tx.commit()?;
         Ok(affected_folder)
     }
@@ -2718,6 +2758,7 @@ impl Store {
             in_reply_to: outgoing.in_reply_to.clone(),
             references: outgoing.references.clone(),
             sender_auth_aligned: true,
+            sender_auth_failed: false,
         };
         let (id, _) = upsert_message_tx(&tx, &summary, None)?;
         save_body_inner_tx(&tx, id, &body, &attachments_json)?;
@@ -2835,10 +2876,12 @@ fn enqueue_flag_op_tx(
         .optional()?;
     let now = chrono::Utc::now().timestamp();
     if let Some(op_id) = existing {
-        // 保留最早记录的原始 prev_value（snapshot_json），仅更新最终目标标记值。
+        // 保留最早记录的原始 prev_value（snapshot_json），仅更新最终目标标记值并递增乐观版本号，
+        // 防止同步线程执行旧版本完毕时把新修改一并删掉。
         tx.execute(
             "UPDATE pending_ops
-                SET folder_id = ?1, uid = ?2, uidvalidity = ?3, flag_value = ?4, created_at = ?5
+                SET folder_id = ?1, uid = ?2, uidvalidity = ?3, flag_value = ?4, created_at = ?5,
+                    version = version + 1
               WHERE id = ?6",
             params![
                 folder_id,
@@ -2937,7 +2980,7 @@ fn load_delete_snapshot_tx(
             "SELECT id, account_id, folder_id, uid, message_id, subject,
                     from_name, from_email, reply_to_json, to_json, cc_json, date, preview,
                     seen, flagged, answered, draft, has_attachments, size,
-                    in_reply_to, references_header, sender_auth_aligned
+                    in_reply_to, references_header, sender_auth_aligned, sender_auth_failed
                FROM messages
               WHERE id = ?1",
             [id],
@@ -3039,8 +3082,9 @@ fn upsert_message_tx(
                             size = ?17,
                             in_reply_to = COALESCE(?18, in_reply_to),
                             references_header = COALESCE(?19, references_header),
-                            sender_auth_aligned = CASE WHEN ?20 != 0 THEN 1 ELSE sender_auth_aligned END
-                      WHERE id = ?21",
+                            sender_auth_aligned = CASE WHEN ?20 != 0 THEN 1 ELSE sender_auth_aligned END,
+                            sender_auth_failed = CASE WHEN ?20 != 0 THEN 0 WHEN ?21 != 0 THEN 1 ELSE sender_auth_failed END
+                      WHERE id = ?22",
                     params![
                         msg.uid,
                         uv,
@@ -3062,6 +3106,7 @@ fn upsert_message_tx(
                         msg.in_reply_to.as_deref(),
                         msg.references.as_deref(),
                         i64::from(msg.sender_auth_aligned),
+                        i64::from(msg.sender_auth_failed),
                         pid,
                     ],
                 )?;
@@ -3086,12 +3131,12 @@ fn upsert_message_tx(
             account_id, folder_id, uid, uidvalidity, message_id, subject,
             from_name, from_email, reply_to_json, to_json, cc_json, date, preview,
             seen, flagged, answered, draft, has_attachments, size,
-            in_reply_to, references_header, sender_auth_aligned
+            in_reply_to, references_header, sender_auth_aligned, sender_auth_failed
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6,
             ?7, ?8, ?9, ?10, ?11, ?12, ?13,
             ?14, ?15, ?16, ?17, ?18, ?19,
-            ?20, ?21, ?22
+            ?20, ?21, ?22, ?23
          )
          ON CONFLICT(folder_id, uid) DO UPDATE SET
             uidvalidity = COALESCE(excluded.uidvalidity, messages.uidvalidity),
@@ -3118,6 +3163,11 @@ fn upsert_message_tx(
             sender_auth_aligned = CASE
                 WHEN excluded.sender_auth_aligned != 0 THEN 1
                 ELSE messages.sender_auth_aligned
+            END,
+            sender_auth_failed = CASE
+                WHEN excluded.sender_auth_aligned != 0 THEN 0
+                WHEN excluded.sender_auth_failed != 0 THEN 1
+                ELSE messages.sender_auth_failed
             END",
         params![
             msg.account_id,
@@ -3142,6 +3192,7 @@ fn upsert_message_tx(
             msg.in_reply_to.as_deref(),
             msg.references.as_deref(),
             i64::from(msg.sender_auth_aligned),
+            i64::from(msg.sender_auth_failed),
         ],
     )?;
     let id: MessageId = tx.query_row(
@@ -3429,9 +3480,9 @@ fn map_message_for_search(
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<(MessageSummary, String, String, FolderRole)> {
     let msg = map_message(row)?;
-    let body_text: String = row.get(22)?;
-    let attachments: String = row.get(23)?;
-    let role_str: String = row.get(24)?;
+    let body_text: String = row.get(23)?;
+    let attachments: String = row.get(24)?;
+    let role_str: String = row.get(25)?;
     Ok((msg, body_text, attachments, str_to_role(&role_str)))
 }
 
@@ -3512,6 +3563,7 @@ fn map_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageSummary> {
         in_reply_to: row.get(19)?,
         references: row.get(20)?,
         sender_auth_aligned: row.get::<_, i64>(21)? != 0,
+        sender_auth_failed: row.get::<_, i64>(22)? != 0,
     })
 }
 
@@ -3619,6 +3671,7 @@ mod tests {
             in_reply_to: None,
             references: None,
             sender_auth_aligned: false,
+            sender_auth_failed: false,
         }
     }
 
@@ -4039,6 +4092,7 @@ mod tests {
                     in_reply_to: None,
                     references: None,
                     sender_auth_aligned: true,
+                    sender_auth_failed: false,
                 },
                 Some(1),
             )
@@ -4065,6 +4119,7 @@ mod tests {
                     in_reply_to: None,
                     references: None,
                     sender_auth_aligned: true,
+                    sender_auth_failed: false,
                 },
                 Some(1),
             )
@@ -4307,7 +4362,7 @@ mod tests {
                     data: vec![1, 2, 3, 4],
                 }],
                 "敏感正文",
-                Some(true),
+                Some(SenderAuthStatus::Passed),
             )
             .unwrap();
         store.queue_set_seen(msg_id, true).unwrap();
@@ -4504,5 +4559,52 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn pending_ops_version_prevents_in_flight_complete_from_dropping_newer_flag() {
+        let mut store = Store::open_in_memory().unwrap();
+        let acc = store.add_account(&sample_account("race@ex.com")).unwrap();
+        let inbox = store
+            .folders_of(acc.id)
+            .unwrap()
+            .into_iter()
+            .find(|f| f.role == FolderRole::Inbox)
+            .unwrap()
+            .id;
+        let msg_id = store
+            .upsert_message(&sample_message(acc.id, inbox, 10), Some(100))
+            .unwrap();
+
+        // 1. 用户标已读 -> 入队 version=1。
+        assert!(store.queue_set_seen(msg_id, true).unwrap());
+        let ops_v1 = store.list_pending_ops(acc.id).unwrap();
+        assert_eq!(ops_v1.len(), 1);
+        assert_eq!(ops_v1[0].version, 1);
+        let op_id = ops_v1[0].id;
+
+        // 2. 同步线程正在回写 version=1（seen=true）期间，用户立刻又改回未读 -> 合并行且 version 递增为 2。
+        assert!(store.queue_set_seen(msg_id, false).unwrap());
+
+        // 3. 同步线程完成旧版本 version=1 并调用 complete_pending_op(op_id, 1) -> 不得删掉 version=2！
+        let deleted = store.complete_pending_op(op_id, 1).unwrap();
+        assert!(!deleted, "旧版本号完成时不得误删已更新的新指令");
+
+        let remaining = store.list_pending_ops(acc.id).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, op_id);
+        assert_eq!(remaining[0].version, 2);
+        assert!(matches!(
+            remaining[0].kind,
+            PendingOpKind::SetSeen { seen: false, .. }
+        ));
+
+        // 4. 同样，若旧版本 version=1 尝试回滚，也不得覆盖用户已改成的 version=2 状态。
+        assert!(store.rollback_pending_op(op_id, 1).unwrap().is_none());
+        assert!(!store.message(msg_id).unwrap().unwrap().flags.seen);
+
+        // 5. 同步线程下一轮执行完 version=2 后按版本号 2 完成 -> 正确移除。
+        assert!(store.complete_pending_op(op_id, 2).unwrap());
+        assert!(store.list_pending_ops(acc.id).unwrap().is_empty());
     }
 }

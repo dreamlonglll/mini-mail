@@ -21,7 +21,7 @@ use crate::model::{Account, AccountId, Folder, FolderId, FolderRole, MessageId, 
 use crate::oauth::{
     OAuthConfig, is_oauth_reauth_required, is_token_expiring, refresh_access_token,
 };
-use crate::security::verify_sender_auth;
+use crate::security::evaluate_sender_auth;
 use crate::store::{PendingOp, PendingOpKind, Store};
 use crate::vault::{Credential, Vault};
 
@@ -128,6 +128,9 @@ pub enum SyncEvent {
 enum EngineCommand {
     ReloadAccounts,
     ReconnectAll,
+    ReconnectAccount {
+        account_id: AccountId,
+    },
     SyncNow {
         account_id: Option<AccountId>,
     },
@@ -333,6 +336,13 @@ impl SyncEngine {
     /// 强制断开并重建全部账户连接（网络切换或系统唤醒时调用）。
     pub fn reconnect_all(&self) {
         let _ = self.cmd_tx.send(EngineCommand::ReconnectAll);
+    }
+
+    /// 断开并重建指定账户的连接（例如修改 IMAP 服务器配置后立即生效）。
+    pub fn reconnect_account(&self, account_id: AccountId) {
+        let _ = self
+            .cmd_tx
+            .send(EngineCommand::ReconnectAccount { account_id });
     }
 
     /// 立即同步指定账户或全部账户（会立刻打断 IDLE 或退避等待）。
@@ -552,6 +562,9 @@ async fn coordinator(
                 for id in workers.keys().copied().collect::<Vec<_>>() {
                     dispatch(&workers, id, AccountCmd::Reconnect);
                 }
+            }
+            EngineCommand::ReconnectAccount { account_id } => {
+                dispatch(&workers, account_id, AccountCmd::Reconnect);
             }
             EngineCommand::SyncNow { account_id } => match account_id {
                 Some(id) => dispatch(&workers, id, AccountCmd::SyncAll),
@@ -1150,37 +1163,53 @@ async fn drain_pending_ops(
     emitter: &EventEmitter,
 ) -> Result<()> {
     let account_id = account.id;
-    let ops = store.run(move |s| s.list_pending_ops(account_id)).await?;
-    for op in ops {
-        match execute_single_pending_op(account, config, store, client, emitter, &op).await {
-            Ok(()) => {}
-            Err(OpOutcome::PermanentReject(reason)) => {
-                log::warn!(
-                    "账户 {} 回写操作 #{} 被拒绝，回滚本地：{reason}",
-                    account.email,
-                    op.id
-                );
-                let op_id = op.id;
-                let affected = store
-                    .run(move |s| s.rollback_pending_op(op_id))
-                    .await
-                    .unwrap_or(None);
-                emitter.send(SyncEvent::OperationFailed {
-                    account_id: account.id,
-                    folder_id: affected,
-                    message: reason,
-                });
-                if let Some(fid) = affected {
-                    emitter.send(SyncEvent::MessagesUpdated {
-                        account_id: account.id,
-                        folder_id: fid,
-                    });
+    for _pass in 0..8 {
+        let ops = store.run(move |s| s.list_pending_ops(account_id)).await?;
+        if ops.is_empty() {
+            break;
+        }
+        let mut any_requeued = false;
+        for op in ops {
+            match execute_single_pending_op(account, config, store, client, emitter, &op).await {
+                Ok(completed) => {
+                    if !completed {
+                        any_requeued = true;
+                    }
+                }
+                Err(OpOutcome::PermanentReject(reason)) => {
+                    log::warn!(
+                        "账户 {} 回写操作 #{} 被拒绝，回滚本地：{reason}",
+                        account.email,
+                        op.id
+                    );
+                    let op_id = op.id;
+                    let op_version = op.version;
+                    let affected = store
+                        .run(move |s| s.rollback_pending_op(op_id, op_version))
+                        .await
+                        .unwrap_or(None);
+                    if let Some(fid) = affected {
+                        emitter.send(SyncEvent::OperationFailed {
+                            account_id: account.id,
+                            folder_id: Some(fid),
+                            message: reason,
+                        });
+                        emitter.send(SyncEvent::MessagesUpdated {
+                            account_id: account.id,
+                            folder_id: fid,
+                        });
+                    } else {
+                        any_requeued = true;
+                    }
+                }
+                Err(OpOutcome::TransportError(err)) => {
+                    // 保留 pending_ops 行，等待重连后重放。
+                    return Err(err);
                 }
             }
-            Err(OpOutcome::TransportError(err)) => {
-                // 保留 pending_ops 行，等待重连后重放。
-                return Err(err);
-            }
+        }
+        if !any_requeued {
+            break;
         }
     }
     Ok(())
@@ -1225,9 +1254,10 @@ async fn execute_single_pending_op(
     client: &mut ImapClient,
     emitter: &EventEmitter,
     op: &PendingOp,
-) -> std::result::Result<(), OpOutcome> {
+) -> std::result::Result<bool, OpOutcome> {
     let op_id = op.id;
-    match &op.kind {
+    let op_version = op.version;
+    let completed = match &op.kind {
         PendingOpKind::SetSeen {
             folder_id,
             uid,
@@ -1239,8 +1269,10 @@ async fn execute_single_pending_op(
                 .await
                 .map_err(OpOutcome::TransportError)?
             else {
-                let _ = store.run(move |s| s.complete_pending_op(op_id)).await;
-                return Ok(());
+                return Ok(store
+                    .run(move |s| s.complete_pending_op(op_id, op_version))
+                    .await
+                    .unwrap_or(true));
             };
             select_and_verify_uidvalidity(client, &folder.path, *uidvalidity).await?;
             client
@@ -1248,9 +1280,9 @@ async fn execute_single_pending_op(
                 .await
                 .map_err(classify_imap_err)?;
             store
-                .run(move |s| s.complete_pending_op(op_id))
+                .run(move |s| s.complete_pending_op(op_id, op_version))
                 .await
-                .map_err(OpOutcome::TransportError)?;
+                .map_err(OpOutcome::TransportError)?
         }
         PendingOpKind::SetFlagged {
             folder_id,
@@ -1263,8 +1295,10 @@ async fn execute_single_pending_op(
                 .await
                 .map_err(OpOutcome::TransportError)?
             else {
-                let _ = store.run(move |s| s.complete_pending_op(op_id)).await;
-                return Ok(());
+                return Ok(store
+                    .run(move |s| s.complete_pending_op(op_id, op_version))
+                    .await
+                    .unwrap_or(true));
             };
             select_and_verify_uidvalidity(client, &folder.path, *uidvalidity).await?;
             client
@@ -1272,9 +1306,9 @@ async fn execute_single_pending_op(
                 .await
                 .map_err(classify_imap_err)?;
             store
-                .run(move |s| s.complete_pending_op(op_id))
+                .run(move |s| s.complete_pending_op(op_id, op_version))
                 .await
-                .map_err(OpOutcome::TransportError)?;
+                .map_err(OpOutcome::TransportError)?
         }
         PendingOpKind::SetAnswered {
             folder_id,
@@ -1287,8 +1321,10 @@ async fn execute_single_pending_op(
                 .await
                 .map_err(OpOutcome::TransportError)?
             else {
-                let _ = store.run(move |s| s.complete_pending_op(op_id)).await;
-                return Ok(());
+                return Ok(store
+                    .run(move |s| s.complete_pending_op(op_id, op_version))
+                    .await
+                    .unwrap_or(true));
             };
             select_and_verify_uidvalidity(client, &folder.path, *uidvalidity).await?;
             client
@@ -1296,9 +1332,9 @@ async fn execute_single_pending_op(
                 .await
                 .map_err(classify_imap_err)?;
             store
-                .run(move |s| s.complete_pending_op(op_id))
+                .run(move |s| s.complete_pending_op(op_id, op_version))
                 .await
-                .map_err(OpOutcome::TransportError)?;
+                .map_err(OpOutcome::TransportError)?
         }
         PendingOpKind::Move {
             from_folder_id,
@@ -1314,8 +1350,10 @@ async fn execute_single_pending_op(
                     .await
                     .map_err(OpOutcome::TransportError)?,
             ) else {
-                let _ = store.run(move |s| s.complete_pending_op(op_id)).await;
-                return Ok(());
+                return Ok(store
+                    .run(move |s| s.complete_pending_op(op_id, op_version))
+                    .await
+                    .unwrap_or(true));
             };
             select_and_verify_uidvalidity(client, &from.path, *uidvalidity).await?;
             let copyuid = client
@@ -1325,9 +1363,11 @@ async fn execute_single_pending_op(
             if let Some((dest_uv, dest_uid)) = copyuid {
                 let mid = op.message_id;
                 let dest_fid = to.id;
-                store
+                let done = store
                     .run(move |s| {
-                        s.bind_remote_uid_and_complete_op(op_id, mid, dest_fid, dest_uid, dest_uv)
+                        s.bind_remote_uid_and_complete_op(
+                            op_id, op_version, mid, dest_fid, dest_uid, dest_uv,
+                        )
                     })
                     .await
                     .map_err(OpOutcome::TransportError)?;
@@ -1335,14 +1375,16 @@ async fn execute_single_pending_op(
                     account_id: account.id,
                     folder_id: to.id,
                 });
+                done
             } else {
-                store
-                    .run(move |s| s.complete_pending_op(op_id))
+                let done = store
+                    .run(move |s| s.complete_pending_op(op_id, op_version))
                     .await
                     .map_err(OpOutcome::TransportError)?;
                 // 无 COPYUID 时同步目标文件夹，通过 Message-ID 就地升级占位行。
                 let _ =
                     sync_single_folder(account, config, store, client, &to, emitter, false).await;
+                done
             }
         }
         PendingOpKind::Delete {
@@ -1355,8 +1397,10 @@ async fn execute_single_pending_op(
                 .await
                 .map_err(OpOutcome::TransportError)?
             else {
-                let _ = store.run(move |s| s.complete_pending_op(op_id)).await;
-                return Ok(());
+                return Ok(store
+                    .run(move |s| s.complete_pending_op(op_id, op_version))
+                    .await
+                    .unwrap_or(true));
             };
             select_and_verify_uidvalidity(client, &from.path, *uidvalidity).await?;
             let target_trash = match dest_trash_id {
@@ -1374,10 +1418,10 @@ async fn execute_single_pending_op(
                     if let Some((dest_uv, dest_uid)) = copyuid {
                         let mid = op.message_id;
                         let trash_fid = trash.id;
-                        store
+                        let done = store
                             .run(move |s| {
                                 s.bind_remote_uid_and_complete_op(
-                                    op_id, mid, trash_fid, dest_uid, dest_uv,
+                                    op_id, op_version, mid, trash_fid, dest_uid, dest_uv,
                                 )
                             })
                             .await
@@ -1386,19 +1430,20 @@ async fn execute_single_pending_op(
                             account_id: account.id,
                             folder_id: trash.id,
                         });
+                        done
                     } else {
                         store
-                            .run(move |s| s.complete_pending_op(op_id))
+                            .run(move |s| s.complete_pending_op(op_id, op_version))
                             .await
-                            .map_err(OpOutcome::TransportError)?;
+                            .map_err(OpOutcome::TransportError)?
                     }
                 }
                 _ => {
                     client.delete_uid(*uid).await.map_err(classify_imap_err)?;
                     store
-                        .run(move |s| s.complete_pending_op(op_id))
+                        .run(move |s| s.complete_pending_op(op_id, op_version))
                         .await
-                        .map_err(OpOutcome::TransportError)?;
+                        .map_err(OpOutcome::TransportError)?
                 }
             }
         }
@@ -1410,8 +1455,10 @@ async fn execute_single_pending_op(
                 .await
                 .map_err(OpOutcome::TransportError)?
             else {
-                let _ = store.run(move |s| s.complete_pending_op(op_id)).await;
-                return Ok(());
+                return Ok(store
+                    .run(move |s| s.complete_pending_op(op_id, op_version))
+                    .await
+                    .unwrap_or(true));
             };
 
             let mut already_exists_remotely = provider_auto_saves_sent(&account.imap.host);
@@ -1427,7 +1474,7 @@ async fn execute_single_pending_op(
                 }
             }
 
-            if !already_exists_remotely {
+            let done = if !already_exists_remotely {
                 let appenduid = client
                     .append(&sent.path, &[r"\Seen"], raw_rfc5322)
                     .await
@@ -1438,27 +1485,28 @@ async fn execute_single_pending_op(
                     store
                         .run(move |s| {
                             s.bind_remote_uid_and_complete_op(
-                                op_id, mid, sent_fid, dest_uid, dest_uv,
+                                op_id, op_version, mid, sent_fid, dest_uid, dest_uv,
                             )
                         })
                         .await
-                        .map_err(OpOutcome::TransportError)?;
+                        .map_err(OpOutcome::TransportError)?
                 } else {
                     store
-                        .run(move |s| s.complete_pending_op(op_id))
+                        .run(move |s| s.complete_pending_op(op_id, op_version))
                         .await
-                        .map_err(OpOutcome::TransportError)?;
+                        .map_err(OpOutcome::TransportError)?
                 }
             } else {
                 store
-                    .run(move |s| s.complete_pending_op(op_id))
+                    .run(move |s| s.complete_pending_op(op_id, op_version))
                     .await
-                    .map_err(OpOutcome::TransportError)?;
-            }
+                    .map_err(OpOutcome::TransportError)?
+            };
             let _ = sync_single_folder(account, config, store, client, &sent, emitter, false).await;
+            done
         }
-    }
-    Ok(())
+    };
+    Ok(completed)
 }
 
 /// 识别 SMTP 发信后服务端会自动在“已发送”文件夹留档的主流邮箱服务商。
@@ -1627,10 +1675,13 @@ async fn handle_account_cmd(
                             .await
                             .map_err(|e| anyhow!("解析邮件正文任务异常：{e}"))?;
                     let (headers, body, attachments, preview) = parsed;
-                    let aligned = headers
-                        .from
-                        .as_ref()
-                        .map(|a| verify_sender_auth(&headers.auth_results, &a.email));
+                    let auth_status = headers.from.as_ref().map(|a| {
+                        evaluate_sender_auth(
+                            &headers.auth_results,
+                            &a.email,
+                            Some(&account.imap.host),
+                        )
+                    });
                     store
                         .run(move |s| {
                             s.save_message_content(
@@ -1638,7 +1689,7 @@ async fn handle_account_cmd(
                                 &body,
                                 &attachments,
                                 &preview,
-                                aligned,
+                                auth_status,
                             )
                         })
                         .await?;
@@ -1849,7 +1900,7 @@ async fn sync_single_folder(
         if !headers.is_empty() {
             let summaries: Vec<MessageSummary> = headers
                 .into_iter()
-                .map(|item| fetched_to_summary(account.id, folder.id, item))
+                .map(|item| fetched_to_summary(account, folder.id, item))
                 .collect();
             let uv = selected.uidvalidity;
             store
@@ -1869,7 +1920,7 @@ async fn sync_single_folder(
                 continue;
             }
             unseen_flags.push(!item.flags.seen);
-            new_summaries.push(fetched_to_summary(account.id, folder.id, item));
+            new_summaries.push(fetched_to_summary(account, folder.id, item));
         }
         if !new_summaries.is_empty() {
             let uv = selected.uidvalidity;
@@ -1951,7 +2002,7 @@ async fn load_older_messages(
     let summaries: Vec<MessageSummary> = headers
         .into_iter()
         .filter(|h| h.uid < state.min_uid)
-        .map(|item| fetched_to_summary(account.id, folder.id, item))
+        .map(|item| fetched_to_summary(account, folder.id, item))
         .collect();
     let added = summaries.len();
     if !summaries.is_empty() {
@@ -1989,7 +2040,7 @@ async fn search_remote_folder(
     let headers = client.fetch_headers(&uid_set).await?;
     let summaries: Vec<MessageSummary> = headers
         .into_iter()
-        .map(|item| fetched_to_summary(account.id, folder.id, item))
+        .map(|item| fetched_to_summary(account, folder.id, item))
         .collect();
     if summaries.is_empty() {
         return Ok(Vec::new());
@@ -2002,7 +2053,7 @@ async fn search_remote_folder(
 }
 
 fn fetched_to_summary(
-    account_id: AccountId,
+    account: &Account,
     folder_id: FolderId,
     item: crate::imap::FetchedHeader,
 ) -> MessageSummary {
@@ -2018,14 +2069,21 @@ fn fetched_to_summary(
         .content_type
         .mime_type
         .eq_ignore_ascii_case("multipart/mixed");
-    let sender_auth_aligned = item
+    let auth_status = item
         .headers
         .from
         .as_ref()
-        .is_some_and(|from| verify_sender_auth(&item.headers.auth_results, &from.email));
+        .map(|from| {
+            evaluate_sender_auth(
+                &item.headers.auth_results,
+                &from.email,
+                Some(&account.imap.host),
+            )
+        })
+        .unwrap_or_default();
     MessageSummary {
         id: 0,
-        account_id,
+        account_id: account.id,
         folder_id,
         uid: item.uid,
         message_id: item.headers.message_id,
@@ -2041,7 +2099,8 @@ fn fetched_to_summary(
         size: item.size,
         in_reply_to: item.headers.in_reply_to,
         references: item.headers.references,
-        sender_auth_aligned,
+        sender_auth_aligned: auth_status.is_passed(),
+        sender_auth_failed: auth_status.is_failed(),
     }
 }
 
