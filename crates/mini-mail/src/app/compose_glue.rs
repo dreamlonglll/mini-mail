@@ -90,6 +90,11 @@ impl MailApp {
             .folder
             .and_then(|fid| self.folder_by_id(fid))
             .map(|f| f.account_id)
+            .or_else(|| {
+                self.selected
+                    .and_then(|id| self.message_by_id(id))
+                    .map(|m| m.account_id)
+            })
             .or_else(|| self.accounts.first().map(|a| a.id));
         let body = current_account
             .and_then(|id| self.accounts.iter().find(|a| a.id == id))
@@ -115,10 +120,11 @@ impl MailApp {
             Ok(id) => {
                 self.compose.mark_saved(id);
                 self.refresh_folders_and_unread();
-                let viewing_drafts = self
-                    .folder
-                    .and_then(|fid| self.folder_by_id(fid))
-                    .is_some_and(|f| f.role == FolderRole::Drafts);
+                let viewing_drafts = self.unified_role == Some(FolderRole::Drafts)
+                    || self
+                        .folder
+                        .and_then(|fid| self.folder_by_id(fid))
+                        .is_some_and(|f| f.role == FolderRole::Drafts);
                 if viewing_drafts || (self.search_all_folders && !self.query.trim().is_empty()) {
                     self.reload_list();
                 }

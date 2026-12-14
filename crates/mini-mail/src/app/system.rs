@@ -169,7 +169,7 @@ impl MailApp {
                     if let Some(id) = msg_id
                         && let Some(folder) = self.message_by_id(id).map(|m| m.folder_id)
                     {
-                        if self.folder != Some(folder) {
+                        if !self.list.iter().any(|m| m.id == id) && self.folder != Some(folder) {
                             self.select_folder(folder);
                         }
                         self.select_message(id);

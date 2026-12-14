@@ -191,6 +191,11 @@ impl MailApp {
                             });
                     }
 
+                    // 多账户时顶部展示「全部邮箱」统一 5 项标准文件夹（收件箱 / 草稿箱 / 已发送 / 垃圾邮件 / 已删除）。
+                    if self.accounts.len() > 1 {
+                        self.render_unified_section(ui, subdued_badge_theme, pane_bg, &mut actions);
+                    }
+
                     if self.account_groups.is_empty() {
                         for account in &self.accounts {
                             self.render_sidebar_account(
@@ -797,13 +802,24 @@ impl MailApp {
         {
             self.sidebar_account_rects = actions.account_rects;
             self.sidebar_group_rects = actions.group_rects;
+            self.sidebar_unified_rects = actions.unified_rects;
         }
 
         if let Some(rel) = actions.open_update {
             self.open_update_dialog(ui, rel);
         }
 
-        if let Some(id) = actions.open_inbox_account {
+        if actions.toggle_unified_section {
+            self.unified_collapsed = !self.unified_collapsed;
+        }
+        if let Some(role) = actions.unified_mark_all_seen {
+            self.mark_unified_role_all_seen_with_feedback(ui, role);
+        }
+        if let Some(role) = actions.select_unified {
+            if self.unified_role != Some(role) || self.search_all_folders {
+                self.select_unified_role(role);
+            }
+        } else if let Some(id) = actions.open_inbox_account {
             self.open_account_inbox(id);
         }
         if let Some(id) = actions.toggle_account
@@ -816,7 +832,8 @@ impl MailApp {
         {
             self.collapsed_folders.insert(id);
         }
-        if actions.open_inbox_account.is_none()
+        if actions.select_unified.is_none()
+            && actions.open_inbox_account.is_none()
             && Some(actions.folder) != self.folder
             && actions.folder != 0
         {
@@ -950,6 +967,129 @@ impl MailApp {
     }
 
     /// 渲染侧栏中的单个账户块（账户标题行 + 同步状态横幅 + 文件夹树）。
+    /// 渲染侧栏顶部的「全部邮箱」统一视图区（收件箱 / 草稿箱 / 已发送 / 垃圾邮件 / 已删除）。
+    fn render_unified_section(
+        &self,
+        ui: &mut Ui<'_>,
+        subdued_badge_theme: cpui::Theme,
+        pane_bg: Color,
+        actions: &mut SidebarFrameActions,
+    ) {
+        const UNIFIED_ROLES: [FolderRole; 5] = [
+            FolderRole::Inbox,
+            FolderRole::Drafts,
+            FolderRole::Sent,
+            FolderRole::Junk,
+            FolderRole::Trash,
+        ];
+        let t = ui.theme();
+        let hover_bg = pane_bg.mix(t.foreground, if t.is_dark() { 0.06 } else { 0.04 });
+        let total_inbox_unread: u32 = self
+            .folders
+            .iter()
+            .filter(|f| f.role == FolderRole::Inbox)
+            .map(|f| f.unread)
+            .sum();
+
+        ui.column().w_fill().pb(4).children(|ui| {
+            let (_, hdr_resp) = ui
+                .row()
+                .w_fill()
+                .pl(TREE_ROW_PL)
+                .pr(4)
+                .py(4)
+                .gap(4)
+                .items_center()
+                .rounded_sm()
+                .hover(|s| s.bg(hover_bg))
+                .children_with_response(|ui| {
+                    ui.icon(if self.unified_collapsed {
+                        IconName::ChevronRight
+                    } else {
+                        IconName::ChevronDown
+                    })
+                    .size(13)
+                    .text_color(t.muted_foreground);
+                    ui.text("全部邮箱")
+                        .text_size(11)
+                        .font_semibold()
+                        .muted()
+                        .truncate();
+                    ui.spacer();
+                    if self.unified_collapsed && total_inbox_unread > 0 {
+                        ui.text(total_inbox_unread)
+                            .text_size(11)
+                            .font_semibold()
+                            .tabular_nums(true)
+                            .text_color(t.accent);
+                    }
+                });
+            if hdr_resp.clicked() {
+                actions.toggle_unified_section = true;
+            }
+
+            if !self.unified_collapsed {
+                let mut active_slot = self.unified_role.unwrap_or(FolderRole::Other);
+                ui.column().w_fill().gap(1).children(|ui| {
+                    for role in UNIFIED_ROLES {
+                        let label = role.label().unwrap_or("文件夹");
+                        let unread: u32 = self
+                            .folders
+                            .iter()
+                            .filter(|f| f.role == role)
+                            .map(|f| f.unread)
+                            .sum();
+                        let subdued = matches!(
+                            role,
+                            FolderRole::Junk | FolderRole::Trash | FolderRole::Drafts
+                        );
+                        let badge_text = if role == FolderRole::Drafts {
+                            let total: u32 = self
+                                .folders
+                                .iter()
+                                .filter(|f| f.role == FolderRole::Drafts)
+                                .map(|f| f.total)
+                                .sum();
+                            (total > 0).then(|| total.to_string())
+                        } else {
+                            (unread > 0).then(|| unread.to_string())
+                        };
+                        let mut build_item = |ui: &mut Ui<'_>| {
+                            let mut item = ui
+                                .sidebar_item(&mut active_slot, role, label)
+                                .icon(role_icon(role));
+                            if let Some(b) = &badge_text {
+                                item = item.badge(b);
+                            }
+                            item.response()
+                        };
+                        let resp = if subdued {
+                            ui.with_theme(subdued_badge_theme, build_item)
+                        } else {
+                            build_item(ui)
+                        };
+                        #[cfg(test)]
+                        actions.unified_rects.insert(role, resp.rect());
+                        if unread > 0 {
+                            ui.context_menu(&resp).children(|ui| {
+                                if ui.menu_item("全部标为已读").icon(IconName::Check).clicked()
+                                {
+                                    actions.unified_mark_all_seen = Some(role);
+                                }
+                            });
+                        }
+                    }
+                });
+                if active_slot != FolderRole::Other && Some(active_slot) != self.unified_role {
+                    actions.select_unified = Some(active_slot);
+                }
+            }
+            ui.row().w_fill().px(4).pt(6).children(|ui| {
+                ui.separator();
+            });
+        });
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_sidebar_account(
         &self,
@@ -2490,6 +2630,9 @@ pub(super) fn account_status_dot(ui: &mut Ui<'_>, account_id: AccountId, state: 
 #[derive(Default)]
 struct SidebarFrameActions {
     folder: FolderId,
+    select_unified: Option<FolderRole>,
+    toggle_unified_section: bool,
+    unified_mark_all_seen: Option<FolderRole>,
     open_inbox_account: Option<AccountId>,
     ask_delete: Option<(AccountId, String)>,
     edit_note_account: Option<Account>,
@@ -2514,6 +2657,8 @@ struct SidebarFrameActions {
     account_rects: HashMap<AccountId, Rect>,
     #[cfg(test)]
     group_rects: HashMap<AccountGroupId, Rect>,
+    #[cfg(test)]
+    unified_rects: HashMap<FolderRole, Rect>,
 }
 
 /// 拖拽邮箱时当前悬停的投放目标提示（用于渲染跟随鼠标卡片的底部上下文徽章）。
@@ -3251,8 +3396,8 @@ pub(super) fn sidebar_background(t: &cpui::Theme) -> Color {
         .mix(t.muted, if t.is_dark() { 0.45 } else { 0.6 })
 }
 
-pub(super) fn folder_icon(folder: &Folder) -> IconName {
-    match folder.role {
+pub(super) fn role_icon(role: FolderRole) -> IconName {
+    match role {
         FolderRole::Inbox => IconName::Inbox,
         FolderRole::Sent => IconName::Send,
         FolderRole::Drafts => IconName::Edit,
@@ -3262,4 +3407,8 @@ pub(super) fn folder_icon(folder: &Folder) -> IconName {
         FolderRole::Flagged => IconName::Star,
         FolderRole::Other => IconName::Folder,
     }
+}
+
+pub(super) fn folder_icon(folder: &Folder) -> IconName {
+    role_icon(folder.role)
 }

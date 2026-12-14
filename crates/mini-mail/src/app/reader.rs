@@ -8,7 +8,7 @@ impl MailApp {
             let p = motion::enter_on_change(
                 ui,
                 "reader-empty",
-                self.folder,
+                (self.folder, self.unified_role),
                 0.0,
                 motion::fast(),
                 reduced,

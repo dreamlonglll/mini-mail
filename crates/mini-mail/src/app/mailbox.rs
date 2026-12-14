@@ -100,6 +100,31 @@ impl MailApp {
     }
 
     pub(super) fn pick_default_folder(&mut self) {
+        if self.accounts.len() > 1 {
+            if self.unified_role.is_some() {
+                self.folder = None;
+                return;
+            }
+            if let Some(current) = self.folder
+                && self.folders.iter().any(|f| f.id == current)
+            {
+                return;
+            }
+            self.unified_role = Some(FolderRole::Inbox);
+            self.folder = None;
+            return;
+        }
+        // 单账户（或无账户）时退出统一视图，避免与下方单账户目录重复。
+        if let Some(role) = self.unified_role.take() {
+            self.folder = self
+                .folders
+                .iter()
+                .find(|f| f.role == role && f.selectable)
+                .or_else(|| self.folders.iter().find(|f| f.role == FolderRole::Inbox))
+                .or_else(|| self.folders.first())
+                .map(|f| f.id);
+            return;
+        }
         if let Some(current) = self.folder
             && self.folders.iter().any(|f| f.id == current)
         {
@@ -136,7 +161,7 @@ impl MailApp {
                         }
                         let hits = match cached_store.as_ref() {
                             Some((_, store)) => store
-                                .search_hits(req.scope, &req.query)
+                                .search_hits_in_scope(req.scope, &req.query)
                                 .unwrap_or_else(|e| {
                                     log::error!("后台搜索邮件失败：{e}");
                                     Vec::new()
@@ -163,7 +188,7 @@ impl MailApp {
 
     pub(super) fn apply_search_hits(
         &mut self,
-        scope: Option<FolderId>,
+        scope: SearchScope,
         query: &str,
         hits: Vec<SearchHit>,
     ) {
@@ -179,7 +204,7 @@ impl MailApp {
             })
             .collect();
         let trimmed = query.trim();
-        if let Some(folder) = scope
+        if let SearchScope::Folder(folder) = scope
             && let Some((hit_folder, hit_query, hit_ids)) = &self.remote_search_hits
             && *hit_folder == folder
             && hit_query == trimmed
@@ -226,9 +251,11 @@ impl MailApp {
 
     pub(super) fn reload_list(&mut self) {
         let scope = if self.search_all_folders {
-            Some(None)
+            Some(SearchScope::All)
+        } else if let Some(role) = self.unified_role {
+            Some(SearchScope::UnifiedRole(role))
         } else {
-            self.folder.map(Some)
+            self.folder.map(SearchScope::Folder)
         };
         if let Some(scope) = scope
             && !self.query.trim().is_empty()
@@ -256,30 +283,40 @@ impl MailApp {
                 }
             }
             self.searching_local = false;
-            let hits = self.store.search_hits(scope, &query).unwrap_or_else(|e| {
-                log::error!("搜索邮件失败：{e}");
-                Vec::new()
-            });
+            let hits = self
+                .store
+                .search_hits_in_scope(scope, &query)
+                .unwrap_or_else(|e| {
+                    log::error!("搜索邮件失败：{e}");
+                    Vec::new()
+                });
             self.apply_search_hits(scope, &query, hits);
             return;
         }
         self.search_generation = self.search_generation.wrapping_add(1);
         self.searching_local = false;
         self.search_snippets.clear();
-        let Some(folder) = self.folder else {
+        let limit = self.list_page_limit.max(1);
+        let mut rows = if let Some(role) = self.unified_role {
+            self.store
+                .list_messages_by_role_limited(role, Some(limit.saturating_add(1)))
+                .unwrap_or_else(|e| {
+                    log::error!("读取统一视图邮件列表失败：{e}");
+                    Vec::new()
+                })
+        } else if let Some(folder) = self.folder {
+            self.store
+                .list_messages_limited(folder, Some(limit.saturating_add(1)))
+                .unwrap_or_else(|e| {
+                    log::error!("读取邮件列表失败：{e}");
+                    Vec::new()
+                })
+        } else {
             self.list.clear();
             self.list_has_more_local = false;
             self.mark_list_dirty();
             return;
         };
-        let limit = self.list_page_limit.max(1);
-        let mut rows = self
-            .store
-            .list_messages_limited(folder, Some(limit.saturating_add(1)))
-            .unwrap_or_else(|e| {
-                log::error!("读取邮件列表失败：{e}");
-                Vec::new()
-            });
         self.list_has_more_local = rows.len() > limit;
         if rows.len() > limit {
             rows.truncate(limit);
@@ -418,7 +455,11 @@ impl MailApp {
                 SyncEvent::MessagesUpdated { folder_id, .. } => {
                     need_folders = true;
                     self.contacts_dirty = true;
-                    if self.folder == Some(folder_id) || self.search_all_folders {
+                    let matches_unified = self
+                        .unified_role
+                        .is_some_and(|r| self.folder_by_id(folder_id).is_some_and(|f| f.role == r));
+                    if self.folder == Some(folder_id) || matches_unified || self.search_all_folders
+                    {
                         need_list = true;
                     }
                 }
@@ -545,13 +586,47 @@ impl MailApp {
         let Some(fid) = target else {
             return false;
         };
-        if self.folder != Some(fid) || self.search_all_folders {
+        if self.unified_role.is_some() || self.folder != Some(fid) || self.search_all_folders {
             self.select_folder(fid);
         }
         true
     }
 
+    pub(super) fn select_unified_role(&mut self, role: FolderRole) {
+        self.unified_role = Some(role);
+        self.folder = None;
+        self.list_page_limit = DEFAULT_LIST_PAGE_LIMIT;
+        self.list_has_more_local = false;
+        self.search_dirty_at = None;
+        self.search_all_folders = false;
+        self.search_filter_form.clear();
+        self.search_filter_error = None;
+        self.list_filter = ListFilter::All;
+        self.remote_search_hits = None;
+        self.selection_mode = false;
+        self.selected_ids.clear();
+        self.selection_anchor = None;
+        self.selected = None;
+        self.clear_opened_body();
+        self.reset_reader_scroll = true;
+        self.reload_list();
+        if !self.demo_mode
+            && let Some(engine) = &self.sync_engine
+        {
+            let targets: Vec<(AccountId, FolderId)> = self
+                .folders
+                .iter()
+                .filter(|f| f.role == role && f.selectable)
+                .map(|f| (f.account_id, f.id))
+                .collect();
+            for (acc_id, fid) in targets {
+                engine.sync_folder(acc_id, fid);
+            }
+        }
+    }
+
     pub(super) fn select_folder(&mut self, folder: FolderId) {
+        self.unified_role = None;
         self.folder = Some(folder);
         self.list_page_limit = DEFAULT_LIST_PAGE_LIMIT;
         self.list_has_more_local = false;
@@ -676,6 +751,7 @@ impl MailApp {
                 self.vault = Vault::in_memory();
                 self.demo_mode = true;
                 self.folder = None;
+                self.unified_role = None;
                 self.selected = None;
                 self.pending_create_group = None;
                 self.pending_rename_group = None;
@@ -702,6 +778,7 @@ impl MailApp {
         self.body_errors.clear();
         self.allowed_remote_messages.clear();
         self.folder = None;
+        self.unified_role = None;
         self.selected = None;
         self.pending_create_group = None;
         self.pending_rename_group = None;
@@ -793,6 +870,7 @@ impl MailApp {
         }
         self.query.clear();
         self.refresh_snapshot();
+        self.unified_role = None;
         self.folder = self
             .folders_of(saved.id)
             .into_iter()

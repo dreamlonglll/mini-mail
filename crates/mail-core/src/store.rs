@@ -47,6 +47,14 @@ pub struct FolderSyncState {
     pub max_uid: u32,
 }
 
+/// 邮件检索的作用域：全库、单个文件夹，或跨所有账户聚合的统一标准角色（如统一收件箱）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SearchScope {
+    All,
+    Folder(FolderId),
+    UnifiedRole(FolderRole),
+}
+
 /// 持久化在本地 `pending_ops` 表中的待回写 IMAP 操作。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PendingOpKind {
@@ -1273,6 +1281,48 @@ impl Store {
         }
     }
 
+    /// 跨所有账户列出指定标准角色（如收件箱、草稿箱、已发送等）下最近 `limit` 封邮件摘要，新的在前。
+    pub fn list_messages_by_role_limited(
+        &self,
+        role: FolderRole,
+        limit: Option<usize>,
+    ) -> Result<Vec<MessageSummary>> {
+        let role_str = role_to_str(role);
+        match limit {
+            Some(n) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT m.id, m.account_id, m.folder_id, m.uid, m.message_id, m.subject,
+                            m.from_name, m.from_email, m.reply_to_json, m.to_json, m.cc_json, m.date, m.preview,
+                            m.seen, m.flagged, m.answered, m.draft, m.has_attachments, m.size,
+                            m.in_reply_to, m.references_header, m.sender_auth_aligned, m.sender_auth_failed
+                       FROM messages m
+                       JOIN folders fl ON fl.id = m.folder_id
+                      WHERE fl.role = ?1
+                      ORDER BY m.date DESC, m.id DESC
+                      LIMIT ?2",
+                )?;
+                stmt.query_map(params![role_str, n as i64], map_message)?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .context("读取统一视图分页邮件列表失败")
+            }
+            None => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT m.id, m.account_id, m.folder_id, m.uid, m.message_id, m.subject,
+                            m.from_name, m.from_email, m.reply_to_json, m.to_json, m.cc_json, m.date, m.preview,
+                            m.seen, m.flagged, m.answered, m.draft, m.has_attachments, m.size,
+                            m.in_reply_to, m.references_header, m.sender_auth_aligned, m.sender_auth_failed
+                       FROM messages m
+                       JOIN folders fl ON fl.id = m.folder_id
+                      WHERE fl.role = ?1
+                      ORDER BY m.date DESC, m.id DESC",
+                )?;
+                stmt.query_map([role_str], map_message)?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .context("读取统一视图邮件列表失败")
+            }
+        }
+    }
+
     /// 列出文件夹里的邮件摘要，新的在前；`query` 非空时经 FTS5 + 正文全文过滤。
     pub fn list_messages(&self, folder: FolderId, query: &str) -> Result<Vec<MessageSummary>> {
         if !query.trim().is_empty() {
@@ -1310,11 +1360,21 @@ impl Store {
 
     /// 与 [`Store::search_messages`] 相同，另外给出正文/附件/收件人命中处的片段。
     pub fn search_hits(&self, folder: Option<FolderId>, query: &str) -> Result<Vec<SearchHit>> {
+        let scope = match folder {
+            Some(fid) => SearchScope::Folder(fid),
+            None => SearchScope::All,
+        };
+        self.search_hits_in_scope(scope, query)
+    }
+
+    /// 在指定 [`SearchScope`]（全库 / 单文件夹 / 统一角色目录）内检索邮件，并给出正文/附件/收件人命中片段。
+    pub fn search_hits_in_scope(&self, scope: SearchScope, query: &str) -> Result<Vec<SearchHit>> {
         let parsed = parse_query(query);
         if parsed.is_empty() {
-            let messages = match folder {
-                Some(fid) => self.list_messages(fid, "")?,
-                None => Vec::new(),
+            let messages = match scope {
+                SearchScope::Folder(fid) => self.list_messages(fid, "")?,
+                SearchScope::UnifiedRole(role) => self.list_messages_by_role_limited(role, None)?,
+                SearchScope::All => Vec::new(),
             };
             return Ok(messages
                 .into_iter()
@@ -1337,21 +1397,31 @@ impl Store {
             .simple_fts_terms()
             .and_then(|terms| build_fts_query(&terms));
         if let Some(fts_expr) = simple_fts_expr.as_deref() {
-            let sql = match folder {
-                Some(_) => {
+            let sql = match scope {
+                SearchScope::Folder(_) => {
                     "SELECT f.rowid
                        FROM messages_fts f
                        JOIN messages m ON m.id = f.rowid
                       WHERE m.folder_id = ?1 AND messages_fts MATCH ?2"
                 }
-                None => "SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?1",
+                SearchScope::UnifiedRole(_) => {
+                    "SELECT f.rowid
+                       FROM messages_fts f
+                       JOIN messages m ON m.id = f.rowid
+                       JOIN folders fl ON fl.id = m.folder_id
+                      WHERE fl.role = ?1 AND messages_fts MATCH ?2"
+                }
+                SearchScope::All => "SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?1",
             };
             if let Ok(mut stmt) = self.conn.prepare(sql) {
-                let ids: rusqlite::Result<Vec<MessageId>> = match folder {
-                    Some(fid) => stmt
+                let ids: rusqlite::Result<Vec<MessageId>> = match scope {
+                    SearchScope::Folder(fid) => stmt
                         .query_map(params![fid, fts_expr], |r| r.get(0))?
                         .collect(),
-                    None => stmt.query_map(params![fts_expr], |r| r.get(0))?.collect(),
+                    SearchScope::UnifiedRole(role) => stmt
+                        .query_map(params![role_to_str(role), fts_expr], |r| r.get(0))?
+                        .collect(),
+                    SearchScope::All => stmt.query_map(params![fts_expr], |r| r.get(0))?.collect(),
                 };
                 if let Ok(list) = ids {
                     fts_ids.extend(list);
@@ -1411,9 +1481,16 @@ impl Store {
             values.len()
         };
 
-        if let Some(fid) = folder {
-            let p = push_val(Value::Integer(fid));
-            wheres.push(format!("m.folder_id = ?{p}"));
+        match scope {
+            SearchScope::Folder(fid) => {
+                let p = push_val(Value::Integer(fid));
+                wheres.push(format!("m.folder_id = ?{p}"));
+            }
+            SearchScope::UnifiedRole(role) => {
+                let p = push_val(Value::Text(role_to_str(role).to_owned()));
+                wheres.push(format!("fl.role = ?{p}"));
+            }
+            SearchScope::All => {}
         }
         if let Some(seen) = constraints.seen {
             let p = push_val(Value::Integer(i64::from(seen)));
@@ -5885,5 +5962,85 @@ mod tests {
         let after_ids: Vec<AccountId> = after.iter().map(|a| a.id).collect();
         assert_eq!(after_ids, vec![a1.id, a2.id, a3.id]);
         assert_eq!(after[0].group_id, Some(g_personal.id));
+    }
+
+    #[test]
+    fn unified_role_listing_and_scoped_search_aggregate_across_accounts() {
+        let mut store = Store::open_in_memory().unwrap();
+        let a1 = store.add_account(&sample_account("a1@ex.com")).unwrap();
+        let a2 = store.add_account(&sample_account("a2@ex.com")).unwrap();
+        let a1_folders = store.folders_of(a1.id).unwrap();
+        let a2_folders = store.folders_of(a2.id).unwrap();
+        let a1_inbox = a1_folders
+            .iter()
+            .find(|f| f.role == FolderRole::Inbox)
+            .unwrap()
+            .id;
+        let a1_sent = a1_folders
+            .iter()
+            .find(|f| f.role == FolderRole::Sent)
+            .unwrap()
+            .id;
+        let a2_inbox = a2_folders
+            .iter()
+            .find(|f| f.role == FolderRole::Inbox)
+            .unwrap()
+            .id;
+
+        let make_msg = |account_id, folder_id, uid, subject: &str, date| MessageSummary {
+            id: 0,
+            account_id,
+            folder_id,
+            uid,
+            message_id: Some(format!("m-{uid}@ex.com")),
+            subject: subject.into(),
+            from: Some(Address::new("测试", "sender@ex.com")),
+            reply_to: Vec::new(),
+            to: vec![Address::new("", "me@ex.com")],
+            cc: Vec::new(),
+            date,
+            preview: subject.into(),
+            flags: Flags::default(),
+            has_attachments: false,
+            size: 128,
+            in_reply_to: None,
+            references: None,
+            sender_auth_aligned: false,
+            sender_auth_failed: false,
+        };
+        store
+            .upsert_message(&make_msg(a1.id, a1_inbox, 1, "项目报告 Alpha", 100), None)
+            .unwrap();
+        store
+            .upsert_message(&make_msg(a2.id, a2_inbox, 2, "项目报告 Beta", 200), None)
+            .unwrap();
+        store
+            .upsert_message(&make_msg(a1.id, a1_sent, 3, "项目报告 已发", 300), None)
+            .unwrap();
+
+        let unified_inbox = store
+            .list_messages_by_role_limited(FolderRole::Inbox, None)
+            .unwrap();
+        assert_eq!(unified_inbox.len(), 2);
+        assert_eq!(unified_inbox[0].subject, "项目报告 Beta");
+        assert_eq!(unified_inbox[1].subject, "项目报告 Alpha");
+
+        let limited = store
+            .list_messages_by_role_limited(FolderRole::Inbox, Some(1))
+            .unwrap();
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].subject, "项目报告 Beta");
+
+        let hits = store
+            .search_hits_in_scope(SearchScope::UnifiedRole(FolderRole::Inbox), "项目报告")
+            .unwrap();
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().all(|h| h.message.folder_id != a1_sent));
+
+        let sent_hits = store
+            .search_hits_in_scope(SearchScope::UnifiedRole(FolderRole::Sent), "项目报告")
+            .unwrap();
+        assert_eq!(sent_hits.len(), 1);
+        assert_eq!(sent_hits[0].message.folder_id, a1_sent);
     }
 }

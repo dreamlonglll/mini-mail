@@ -40,7 +40,7 @@ use mail_core::security::{
     sanitize_attachment_filename,
 };
 use mail_core::smtp::{OutgoingAttachment, build_mime_message};
-use mail_core::store::{Store, default_data_dir};
+use mail_core::store::{SearchScope, Store, default_data_dir};
 use mail_core::sync::{AccountSyncState, SyncConfig, SyncEngine, SyncEvent};
 use mail_core::update::{
     ReleaseInfo, compare_versions, resolve_include_prerelease, should_announce,
@@ -395,14 +395,14 @@ struct EditAccountNoteState {
 struct LocalSearchRequest {
     generation: u64,
     db_path: PathBuf,
-    scope: Option<FolderId>,
+    scope: SearchScope,
     query: String,
 }
 
 /// 后台本地搜索线程返回的命中结果。
 struct LocalSearchResponse {
     generation: u64,
-    scope: Option<FolderId>,
+    scope: SearchScope,
     query: String,
     hits: Vec<SearchHit>,
 }
@@ -548,13 +548,14 @@ struct FolderLookupCache {
     account_folders: HashMap<AccountId, Vec<(FolderId, String, IconName, FolderRole)>>,
 }
 
-/// 全局搜索时各行位置徽章的缓存。
+/// 全局搜索或统一视图下各行位置/账户徽章的缓存。
 #[derive(Default)]
 struct LocationBadgeCache {
     valid: bool,
     list_revision: u64,
     folders_revision: u64,
     show_location: bool,
+    account_only: bool,
     badges: Vec<Option<String>>,
 }
 
@@ -647,6 +648,10 @@ pub struct MailApp {
     inbox_unread: u32,
 
     folder: Option<FolderId>,
+    /// 统一视图（全部邮箱聚合的 5 个标准文件夹）；与 `folder` 互斥。
+    unified_role: Option<FolderRole>,
+    /// 侧栏顶部「全部邮箱」统一区是否折叠。
+    unified_collapsed: bool,
     selected: Option<MessageId>,
     /// 多选批量操作状态：是否显式开启多选模式、已勾选邮件集合及 Shift 连选锚点。
     selection_mode: bool,
@@ -666,6 +671,8 @@ pub struct MailApp {
     sidebar_account_rects: HashMap<AccountId, Rect>,
     #[cfg(test)]
     sidebar_group_rects: HashMap<AccountGroupId, Rect>,
+    #[cfg(test)]
+    sidebar_unified_rects: HashMap<FolderRole, Rect>,
     list_filter: ListFilter,
     filter_pill_paint: FilterPillPaint,
     collapsed_accounts: HashSet<AccountId>,
@@ -865,6 +872,8 @@ impl MailApp {
             location_badge_cache: LocationBadgeCache::default(),
             inbox_unread: 0,
             folder: None,
+            unified_role: None,
+            unified_collapsed: false,
             selected: None,
             selection_mode: false,
             selected_ids: HashSet::new(),
@@ -883,6 +892,8 @@ impl MailApp {
             sidebar_account_rects: HashMap::new(),
             #[cfg(test)]
             sidebar_group_rects: HashMap::new(),
+            #[cfg(test)]
+            sidebar_unified_rects: HashMap::new(),
             list_filter: ListFilter::All,
             filter_pill_paint: FilterPillPaint::default(),
             collapsed_accounts: HashSet::new(),
@@ -1527,7 +1538,7 @@ impl App for MailApp {
             if let Some(id) = key.strip_prefix("msg-").and_then(|id| id.parse().ok())
                 && let Some(folder) = self.message_by_id(id).map(|m| m.folder_id)
             {
-                if self.folder != Some(folder) {
+                if !self.list.iter().any(|m| m.id == id) && self.folder != Some(folder) {
                     self.select_folder(folder);
                 }
                 self.select_message(id);

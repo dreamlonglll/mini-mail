@@ -397,7 +397,11 @@ impl MailApp {
             ui.toast("当前文件夹已没有未读邮件");
             return;
         }
-        if self.folder == Some(folder_id) {
+        let matches_current = self.folder == Some(folder_id)
+            || self
+                .unified_role
+                .is_some_and(|r| self.folder_by_id(folder_id).is_some_and(|f| f.role == r));
+        if matches_current {
             for m in &mut self.list {
                 if m.folder_id == folder_id {
                     m.flags.seen = true;
@@ -407,6 +411,69 @@ impl MailApp {
         }
         self.refresh_folders_and_unread();
         ui.toast(format!("已将 {marked} 封未读邮件标为已读"))
+            .success();
+    }
+
+    /// 在统一视图下将所有账户对应标准角色文件夹中的未读邮件全部标为已读。
+    pub(super) fn mark_unified_role_all_seen_with_feedback(
+        &mut self,
+        ui: &mut Ui<'_>,
+        role: FolderRole,
+    ) {
+        let targets: Vec<(AccountId, FolderId)> = self
+            .folders
+            .iter()
+            .filter(|f| f.role == role && f.selectable)
+            .map(|f| (f.account_id, f.id))
+            .collect();
+        let mut total_marked = 0usize;
+        let mut accounts_to_flush = HashSet::new();
+        for (acc_id, fid) in &targets {
+            if self.demo_mode {
+                match self.store.mark_folder_all_seen(*fid) {
+                    Ok(n) => total_marked += n,
+                    Err(err) => {
+                        ui.toast(format!("全部标为已读失败：{err:#}")).danger();
+                        return;
+                    }
+                }
+            } else {
+                match self.store.queue_mark_folder_all_seen(*fid) {
+                    Ok((n, queued)) => {
+                        total_marked += n;
+                        if queued {
+                            accounts_to_flush.insert(*acc_id);
+                        }
+                    }
+                    Err(err) => {
+                        ui.toast(format!("全部标为已读失败：{err:#}")).danger();
+                        return;
+                    }
+                }
+            }
+        }
+        if let Some(engine) = &self.sync_engine {
+            for acc_id in accounts_to_flush {
+                engine.flush_pending_ops(acc_id);
+            }
+        }
+        if total_marked == 0 {
+            ui.toast("当前视图已没有未读邮件");
+            return;
+        }
+        let target_ids: HashSet<FolderId> = targets.iter().map(|(_, fid)| *fid).collect();
+        if self.unified_role == Some(role)
+            || self.folder.is_some_and(|fid| target_ids.contains(&fid))
+        {
+            for m in &mut self.list {
+                if target_ids.contains(&m.folder_id) {
+                    m.flags.seen = true;
+                }
+            }
+            self.mark_list_dirty();
+        }
+        self.refresh_folders_and_unread();
+        ui.toast(format!("已将 {total_marked} 封未读邮件标为已读"))
             .success();
     }
 

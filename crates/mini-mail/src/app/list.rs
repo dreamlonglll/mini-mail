@@ -85,18 +85,28 @@ impl MailApp {
         };
     }
 
-    pub(super) fn ensure_location_badge_cache(&mut self, show_location: bool) {
+    pub(super) fn ensure_location_badge_cache(&mut self, show_location: bool, account_only: bool) {
         if self.location_badge_cache.valid
             && self.location_badge_cache.list_revision == self.list_revision
             && self.location_badge_cache.folders_revision == self.folders_revision
             && self.location_badge_cache.show_location == show_location
+            && self.location_badge_cache.account_only == account_only
         {
             return;
         }
         let badges = if show_location {
             self.list
                 .iter()
-                .map(|m| self.message_location_badge(m))
+                .map(|m| {
+                    if account_only {
+                        self.accounts
+                            .iter()
+                            .find(|a| a.id == m.account_id)
+                            .map(|a| a.short_label().to_owned())
+                    } else {
+                        self.message_location_badge(m)
+                    }
+                })
                 .collect()
         } else {
             Vec::new()
@@ -106,6 +116,7 @@ impl MailApp {
             list_revision: self.list_revision,
             folders_revision: self.folders_revision,
             show_location,
+            account_only,
             badges,
         };
     }
@@ -320,10 +331,13 @@ impl MailApp {
         self.ensure_parsed_query_cache();
         self.ensure_list_entries_cache();
         let is_searching = !self.query.trim().is_empty();
-        let folder_name = self
-            .folder
-            .and_then(|id| self.folder_by_id(id))
-            .map_or_else(String::new, |f| f.display_name().to_owned());
+        let folder_name = if let Some(role) = self.unified_role {
+            format!("全部{}", role.label().unwrap_or("邮件"))
+        } else {
+            self.folder
+                .and_then(|id| self.folder_by_id(id))
+                .map_or_else(String::new, |f| f.display_name().to_owned())
+        };
         let title = if self.search_all_folders && is_searching {
             "全库搜索".to_owned()
         } else if is_searching {
@@ -341,12 +355,25 @@ impl MailApp {
         let current_account = current_folder_meta
             .as_ref()
             .and_then(|f| self.accounts.iter().find(|a| a.id == f.account_id))
-            .cloned();
+            .cloned()
+            .or_else(|| {
+                self.unified_role.and_then(|_| {
+                    self.accounts
+                        .iter()
+                        .find(|a| {
+                            matches!(
+                                self.account_states.get(&a.id),
+                                Some(AccountSyncState::AuthFailed(_) | AccountSyncState::Error(_))
+                            )
+                        })
+                        .cloned()
+                })
+            });
         let current_account_state = (!self.demo_mode)
             .then(|| {
-                current_folder_meta
+                current_account
                     .as_ref()
-                    .and_then(|f| self.account_states.get(&f.account_id))
+                    .and_then(|a| self.account_states.get(&a.id))
                     .cloned()
             })
             .flatten();
@@ -542,9 +569,11 @@ impl MailApp {
             // 未改动时为 O(1) 命中，不重复遍历与分配。
             self.ensure_parsed_query_cache();
             self.ensure_list_entries_cache();
-            let show_location = self.search_all_folders && !self.query.trim().is_empty();
+            let show_full_location = self.search_all_folders && !self.query.trim().is_empty();
+            let show_unified_account = !show_full_location && self.unified_role.is_some();
+            let show_location = show_full_location || show_unified_account;
             self.ensure_folder_lookup_cache();
-            self.ensure_location_badge_cache(show_location);
+            self.ensure_location_badge_cache(show_location, show_unified_account);
             let compact_list = self.settings.compact_list;
             if self.list_entries_cache.entries.is_empty() {
                 let p = motion::enter_on_change(
@@ -552,6 +581,7 @@ impl MailApp {
                     "list-empty",
                     (
                         self.folder,
+                        self.unified_role,
                         self.query.trim().is_empty(),
                         self.list_filter,
                         self.searching_local,
@@ -1120,8 +1150,12 @@ impl MailApp {
                     });
             });
         }
-        if trigger_mark_all_seen && let Some(fid) = self.folder {
-            self.mark_folder_all_seen_with_feedback(ui, fid);
+        if trigger_mark_all_seen {
+            if let Some(role) = self.unified_role {
+                self.mark_unified_role_all_seen_with_feedback(ui, role);
+            } else if let Some(fid) = self.folder {
+                self.mark_folder_all_seen_with_feedback(ui, fid);
+            }
         }
         if toggle_selection_mode {
             if self.selection_mode || !self.selected_ids.is_empty() {
@@ -1959,20 +1993,20 @@ pub(super) fn build_list_entries_threaded(
             for token in refs.split_whitespace() {
                 let k = token.trim_matches(|c| c == '<' || c == '>').trim();
                 if !k.is_empty() {
-                    keys.push(format!("id:{}", k.to_ascii_lowercase()));
+                    keys.push(format!("id:{}:{}", msg.account_id, k.to_ascii_lowercase()));
                 }
             }
         }
         if let Some(irt) = msg.in_reply_to.as_deref() {
             let k = irt.trim().trim_matches(|c| c == '<' || c == '>');
             if !k.is_empty() {
-                keys.push(format!("id:{}", k.to_ascii_lowercase()));
+                keys.push(format!("id:{}:{}", msg.account_id, k.to_ascii_lowercase()));
             }
         }
         if let Some(mid) = msg.message_id.as_deref() {
             let k = mid.trim().trim_matches(|c| c == '<' || c == '>');
             if !k.is_empty() {
-                keys.push(format!("id:{}", k.to_ascii_lowercase()));
+                keys.push(format!("id:{}:{}", msg.account_id, k.to_ascii_lowercase()));
             }
         }
         let norm_subj = normalize_thread_subject(&msg.subject);

@@ -945,10 +945,15 @@ fn stale_local_search_generation_response_is_discarded() {
     let orig_len = app.list.len();
 
     // 发送旧代际（gen=4）空结果，必须被丢弃，不能清掉当前列表，也不能提前关闭 searching_local。
+    let test_scope = app
+        .unified_role
+        .map(SearchScope::UnifiedRole)
+        .or_else(|| app.folder.map(SearchScope::Folder))
+        .unwrap_or(SearchScope::All);
     res_tx
         .send(LocalSearchResponse {
             generation: 4,
-            scope: app.folder,
+            scope: test_scope,
             query: "旧查询".into(),
             hits: Vec::new(),
         })
@@ -962,7 +967,7 @@ fn stale_local_search_generation_response_is_discarded() {
     res_tx
         .send(LocalSearchResponse {
             generation: 5,
-            scope: app.folder,
+            scope: test_scope,
             query: "进度同步".into(),
             hits: vec![SearchHit {
                 message: first.clone(),
@@ -980,8 +985,9 @@ fn stale_local_search_generation_response_is_discarded() {
 fn sync_error_and_auth_failed_states_render_actionable_banners_and_empty_states() {
     let mut app = MailApp::new(None, false, true);
     app.demo_mode = false;
-    let folder_id = app.folder.unwrap();
-    let acc_id = app.folder_by_id(folder_id).unwrap().account_id;
+    let acc_id = app.accounts[0].id;
+    assert!(app.open_account_inbox(acc_id));
+    assert!(app.folder.is_some());
 
     let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).expect("创建离屏画布失败");
     let mut ctx = cpui::Context::new(cpui::Theme::light());
@@ -1512,8 +1518,11 @@ fn clicking_account_header_opens_inbox_and_expands_collapsed_account() {
         .expect("Gmail 应有收件箱")
         .id;
 
-    // 初始在 QQ 收件箱，并把 Gmail 账户折叠。
+    // 多账户初始在统一收件箱，切到 QQ 收件箱并把 Gmail 账户折叠。
+    assert_eq!(app.unified_role, Some(FolderRole::Inbox));
+    app.select_folder(qq_inbox);
     assert_eq!(app.folder, Some(qq_inbox));
+    assert_eq!(app.unified_role, None);
     app.collapsed_accounts.insert(gmail_id);
 
     let mut harness = MainHarness { app };
@@ -2141,4 +2150,62 @@ fn tray_state_refreshes_immediately_on_ui_read_and_folder_actions() {
         Some(0),
         "refresh_folders_and_unread 后应立即刷新托盘未读数"
     );
+}
+
+#[test]
+fn unified_sidebar_renders_five_standard_roles_and_switches_cleanly() {
+    let mut app = MailApp::new(None, false, true);
+    assert!(app.accounts.len() >= 2, "演示模式应包含多个账户");
+    assert_eq!(
+        app.unified_role,
+        Some(FolderRole::Inbox),
+        "多账户启动应默认落入统一收件箱"
+    );
+    assert_eq!(app.folder, None);
+
+    // 统一收件箱列表应同时包含两个账户的收件箱邮件。
+    let account_set: HashSet<AccountId> = app.list.iter().map(|m| m.account_id).collect();
+    assert!(account_set.len() >= 2, "统一收件箱应聚合来自不同账户的邮件");
+
+    let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).unwrap();
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+    ctx.frame(&mut target, &mut app);
+
+    for role in [
+        FolderRole::Inbox,
+        FolderRole::Drafts,
+        FolderRole::Sent,
+        FolderRole::Junk,
+        FolderRole::Trash,
+    ] {
+        let rect = app
+            .sidebar_unified_rects
+            .get(&role)
+            .copied()
+            .unwrap_or_else(|| panic!("侧栏应渲染统一视图项 {role:?}"));
+        assert!(
+            rect.w > 20.0 && rect.h > 10.0,
+            "统一视图项矩形无效：{rect:?}"
+        );
+    }
+
+    // 切换到统一已发送，再切到具体账户的自定义文件夹，状态应互斥且准确。
+    app.select_unified_role(FolderRole::Sent);
+    assert_eq!(app.unified_role, Some(FolderRole::Sent));
+    assert_eq!(app.folder, None);
+    assert!(app.list.iter().all(|m| {
+        app.folder_by_id(m.folder_id)
+            .is_some_and(|f| f.role == FolderRole::Sent)
+    }));
+
+    let custom_folder = app
+        .folders
+        .iter()
+        .find(|f| f.role == FolderRole::Other && f.selectable)
+        .expect("演示邮箱应包含自定义文件夹")
+        .id;
+    app.select_folder(custom_folder);
+    assert_eq!(app.unified_role, None);
+    assert_eq!(app.folder, Some(custom_folder));
 }
