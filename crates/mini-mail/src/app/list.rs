@@ -102,9 +102,17 @@ impl MailApp {
                         self.accounts
                             .iter()
                             .find(|a| a.id == m.account_id)
-                            .map(|a| a.short_label().to_owned())
+                            .map(|a| (a.short_label().to_owned(), Some(avatar_hue(&a.email))))
                     } else {
-                        self.message_location_badge(m)
+                        let hue = (self.accounts.len() > 1)
+                            .then(|| {
+                                self.accounts
+                                    .iter()
+                                    .find(|a| a.id == m.account_id)
+                                    .map(|a| avatar_hue(&a.email))
+                            })
+                            .flatten();
+                        self.message_location_badge(m).map(|label| (label, hue))
                     }
                 })
                 .collect()
@@ -393,7 +401,7 @@ impl MailApp {
         let syncing = self.any_syncing();
         let visible_count = self.list_entries_cache.visible_count;
         let unread = self.list_entries_cache.unread_count;
-        let subtitle = if is_searching {
+        let count_subtitle = if is_searching {
             if self.searching_local {
                 "正在搜索…".to_owned()
             } else {
@@ -414,6 +422,15 @@ impl MailApp {
                 (n, 0) => format!("{n} 封"),
                 (n, u) => format!("{n} 封 · {u} 封未读"),
             }
+        };
+        let subtitle = if !self.search_all_folders
+            && self.unified_role.is_none()
+            && self.accounts.len() > 1
+            && let Some(acc) = &current_account
+        {
+            format!("{} · {count_subtitle}", acc.short_label())
+        } else {
+            count_subtitle
         };
 
         // 主窗口无弹窗且无输入控件占用方向键时，支持 ↑ / ↓ / Home / End / Enter 浏览列表。
@@ -863,21 +880,27 @@ impl MailApp {
                     })
                     .show(|ui, i| match entries[i] {
                         ListRowItem::Group(label) => {
+                            let line = ui.theme().border.alpha(0.45);
                             ui.row()
                                 .w_fill()
                                 .h(LIST_GROUP_HEADER_H)
                                 .px(14)
                                 .pt(6)
                                 .pb(2)
+                                .gap(8)
                                 .items_center()
                                 .children(|ui| {
                                     ui.text(label).text_size(11).font_semibold().muted();
+                                    ui.row().w_fill().h(1).bg(line).children(|_| {});
                                 });
                         }
                         ListRowItem::Message(idx) => {
                             let m = &list[idx];
                             let role = folder_roles.get(&m.folder_id).copied();
-                            let loc = locations.get(idx).and_then(Option::as_deref);
+                            let loc = locations
+                                .get(idx)
+                                .and_then(Option::as_ref)
+                                .map(|(s, c)| (s.as_str(), *c));
                             let date_label =
                                 date_labels.get(idx).map(String::as_str).unwrap_or_default();
                             let thread_count = thread_counts.get(&m.id).copied().unwrap_or(1);
@@ -1503,7 +1526,7 @@ pub(super) struct MessageRow<'m> {
     message: &'m MessageSummary,
     date_label: &'m str,
     folder_role: Option<FolderRole>,
-    location_badge: Option<&'m str>,
+    location_badge: Option<(&'m str, Option<Color>)>,
     selected: bool,
     multi_mode: bool,
     checked: bool,
@@ -1690,7 +1713,7 @@ pub(super) fn message_row(
     m: &MessageSummary,
     date_label: &str,
     folder_role: Option<FolderRole>,
-    location_badge: Option<&str>,
+    location_badge: Option<(&str, Option<Color>)>,
     hover_t: f32,
     multi_mode: bool,
     checked: bool,
@@ -1891,34 +1914,16 @@ pub(super) fn message_row(
         if compact {
             ui.row().w_fill().gap(6).items_center().children(|ui| {
                 match_line(ui, subject, &highlights.subject, mark, weight, true);
-                if let Some(loc) = location_badge {
+                if let Some((loc, hue)) = location_badge {
                     ui.spacer();
-                    ui.row()
-                        .px(5)
-                        .py(1)
-                        .rounded_sm()
-                        .bg(theme.muted)
-                        .border(1, theme.border)
-                        .layout_priority(1.0)
-                        .children(|ui| {
-                            ui.text(loc).text_size(11).muted().truncate();
-                        });
+                    render_location_badge(ui, loc, hue);
                 }
             });
         } else {
             match_line(ui, subject, &highlights.subject, mark, weight, false);
-            if let Some(loc) = location_badge {
+            if let Some((loc, hue)) = location_badge {
                 ui.row().w_fill().gap(6).items_center().children(|ui| {
-                    ui.row()
-                        .px(5)
-                        .py(1)
-                        .rounded_sm()
-                        .bg(theme.muted)
-                        .border(1, theme.border)
-                        .layout_priority(1.0)
-                        .children(|ui| {
-                            ui.text(loc).text_size(11).muted().truncate();
-                        });
+                    render_location_badge(ui, loc, hue);
                     match_line(ui, preview_text, &highlights.preview, mark, None, true);
                 });
             } else {
@@ -1926,6 +1931,41 @@ pub(super) fn message_row(
             }
         }
     });
+}
+
+fn render_location_badge(ui: &mut Ui<'_>, loc: &str, hue: Option<Color>) {
+    let t = ui.theme();
+    let (bg, border, fg) = if let Some(hue) = hue {
+        if t.is_dark() {
+            (
+                t.background.mix(hue, 0.24),
+                hue.alpha(0.36),
+                hue.mix(Color::hex(0xffffff), 0.55),
+            )
+        } else {
+            (
+                t.background.mix(hue, 0.11),
+                hue.alpha(0.24),
+                hue.mix(Color::hex(0x000000), 0.18),
+            )
+        }
+    } else {
+        (t.muted, t.border, t.muted_foreground)
+    };
+    ui.row()
+        .px(5)
+        .py(1)
+        .rounded(4)
+        .bg(bg)
+        .border(1, border)
+        .layout_priority(1.0)
+        .children(|ui| {
+            ui.text(loc)
+                .text_size(10)
+                .font_medium()
+                .text_color(fg)
+                .truncate();
+        });
 }
 
 /// 按筛选条件过滤邮件并插入时间分组标题（今天 / 昨天 / 本周 / 更早）。

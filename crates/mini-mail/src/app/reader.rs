@@ -14,15 +14,46 @@ impl MailApp {
                 reduced,
             );
             let dy = motion::settle_offset(4.0, p, reduced);
+            let t = ui.theme();
             ui.column()
                 .fill()
                 .center()
+                .px(24)
+                .gap(12)
                 .opacity(p)
                 .offset(0.0, dy)
                 .children(|ui| {
-                    ui.empty("选择一封邮件阅读")
-                        .icon(IconName::Mail)
-                        .description("在左侧列表中点选邮件，或用 Alt+↑ / Alt+↓ 切换");
+                    ui.row()
+                        .size(52, 52)
+                        .center()
+                        .rounded(14)
+                        .bg(t
+                            .background
+                            .mix(t.accent, if t.is_dark() { 0.16 } else { 0.08 }))
+                        .border(1, t.accent.alpha(if t.is_dark() { 0.28 } else { 0.18 }))
+                        .children(|ui| {
+                            ui.icon(IconName::Mail).size(24).text_color(t.accent);
+                        });
+                    ui.column().items_center().gap(4).children(|ui| {
+                        ui.text("选择一封邮件阅读").text_size(15).font_semibold();
+                        ui.text("在左侧列表中点选邮件，或使用快捷键快速浏览与跳转")
+                            .text_sm()
+                            .muted();
+                    });
+                    ui.flow().pt(4).gap(12).items_center().children(|ui| {
+                        ui.row().gap(4).items_center().children(|ui| {
+                            ui.kbd("Alt+↑/↓");
+                            ui.text("切换邮件").text_size(11).muted();
+                        });
+                        ui.row().gap(4).items_center().children(|ui| {
+                            ui.kbd("Ctrl+K");
+                            ui.text("命令面板").text_size(11).muted();
+                        });
+                        ui.row().gap(4).items_center().children(|ui| {
+                            ui.kbd("Ctrl+N");
+                            ui.text("写邮件").text_size(11).muted();
+                        });
+                    });
                 });
             return;
         };

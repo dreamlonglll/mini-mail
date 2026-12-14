@@ -84,14 +84,11 @@ const READER_COMPACT_W: f32 = 560.0;
 const SIDEBAR_MIN_W: f32 = 196.0;
 const LIST_MIN_W: f32 = 300.0;
 const READER_MIN_W: f32 = 360.0;
-/// 侧栏账户 / 文件夹树的网格：账户行左距、折叠箭头尺寸、每级子文件夹缩进。
-const TREE_ROW_PL: f32 = 2.0;
+/// 侧栏文件夹树的网格：折叠箭头尺寸、每级子文件夹缩进。
 const TREE_CHEVRON_W: f32 = 20.0;
-const TREE_INDENT: f32 = 28.0;
+const TREE_INDENT: f32 = 24.0;
 /// 侧栏分组内账户相对顶层的缩进。
-const GROUP_ACCOUNT_INDENT: f32 = 12.0;
-/// 顶层文件夹行左距：让出账户行的折叠箭头位，图标中心正好落在账户头像中心，文件夹名与邮箱文字对齐。
-const FOLDER_ROW_PL: f32 = TREE_ROW_PL + TREE_CHEVRON_W;
+const GROUP_ACCOUNT_INDENT: f32 = 10.0;
 /// 与 CPUI `sidebar_item` 的内边距一致（图标前 8px，图标与文字间 8px），用来对齐叠在上层的名称与连线。
 const SIDEBAR_ITEM_PAD: f32 = 8.0;
 /// 阅读区正文（Blitz 区域）左右留白；Blitz 自带 16px 页边距，合起来与标题区的 24px 左缘对齐。
@@ -554,7 +551,7 @@ struct FolderLookupCache {
     account_folders: HashMap<AccountId, Vec<(FolderId, String, IconName, FolderRole)>>,
 }
 
-/// 全局搜索或统一视图下各行位置/账户徽章的缓存。
+/// 全局搜索或统一视图下各行位置/账户徽章的缓存 `(文案, 可选账户主题色)`。
 #[derive(Default)]
 struct LocationBadgeCache {
     valid: bool,
@@ -562,7 +559,7 @@ struct LocationBadgeCache {
     folders_revision: u64,
     show_location: bool,
     account_only: bool,
-    badges: Vec<Option<String>>,
+    badges: Vec<Option<(String, Option<Color>)>>,
 }
 
 /// 可在 5 秒内撤销的移动或软删除操作（到期或退出前才提交给远端 IMAP）。
@@ -682,8 +679,6 @@ pub struct MailApp {
     folder: Option<FolderId>,
     /// 统一视图（全部邮箱聚合的 5 个标准文件夹）；与 `folder` 互斥。
     unified_role: Option<FolderRole>,
-    /// 侧栏顶部「全部邮箱」统一区是否折叠。
-    unified_collapsed: bool,
     selected: Option<MessageId>,
     /// 多选批量操作状态：是否显式开启多选模式、已勾选邮件集合及 Shift 连选锚点。
     selection_mode: bool,
@@ -915,7 +910,6 @@ impl MailApp {
             inbox_unread: 0,
             folder: None,
             unified_role: None,
-            unified_collapsed: false,
             selected: None,
             selection_mode: false,
             selected_ids: HashSet::new(),
@@ -941,7 +935,7 @@ impl MailApp {
             collapsed_accounts: HashSet::new(),
             collapsed_folders: HashSet::new(),
             demo_card_collapsed: false,
-            sidebar_width: 228.0,
+            sidebar_width: 244.0,
             list_width: 380.0,
             body: None,
             opened_cache: None,
