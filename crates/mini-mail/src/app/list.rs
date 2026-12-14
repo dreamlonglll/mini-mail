@@ -1,6 +1,104 @@
 use super::*;
 
 impl MailApp {
+    pub(super) fn ensure_parsed_query_cache(&mut self) {
+        if self.parsed_query_cache.query != self.query {
+            let parsed = parse_query(&self.query);
+            let highlights = parsed.highlight_terms();
+            self.parsed_query_cache = ParsedQueryCache {
+                query: self.query.clone(),
+                parsed,
+                highlights,
+            };
+        }
+    }
+
+    pub(super) fn ensure_list_entries_cache(&mut self) {
+        let today = Local::now().date_naive();
+        if self.list_entries_cache.valid
+            && self.list_entries_cache.list_revision == self.list_revision
+            && self.list_entries_cache.filter == self.list_filter
+            && self.list_entries_cache.today == today
+        {
+            return;
+        }
+        let entries = build_list_entries(&self.list, self.list_filter);
+        let visible_count = entries
+            .iter()
+            .filter(|e| matches!(e, ListRowItem::Message(_)))
+            .count();
+        let unread_count = self.list.iter().filter(|m| !m.flags.seen).count();
+        let date_labels = self
+            .list
+            .iter()
+            .map(|m| format::list_date(m.date))
+            .collect();
+        self.list_entries_cache = ListEntriesCache {
+            valid: true,
+            list_revision: self.list_revision,
+            filter: self.list_filter,
+            today,
+            entries,
+            visible_count,
+            unread_count,
+            date_labels,
+        };
+    }
+
+    pub(super) fn ensure_folder_lookup_cache(&mut self) {
+        if self.folder_lookup_cache.valid
+            && self.folder_lookup_cache.revision == self.folders_revision
+        {
+            return;
+        }
+        let roles: HashMap<FolderId, FolderRole> =
+            self.folders.iter().map(|f| (f.id, f.role)).collect();
+        let account_folders: HashMap<AccountId, Vec<(FolderId, String, IconName, FolderRole)>> =
+            self.accounts
+                .iter()
+                .map(|acc| {
+                    let items = self
+                        .folders_of(acc.id)
+                        .into_iter()
+                        .filter(|f| f.selectable)
+                        .map(|f| (f.id, f.display_name().to_owned(), folder_icon(f), f.role))
+                        .collect();
+                    (acc.id, items)
+                })
+                .collect();
+        self.folder_lookup_cache = FolderLookupCache {
+            valid: true,
+            revision: self.folders_revision,
+            roles,
+            account_folders,
+        };
+    }
+
+    pub(super) fn ensure_location_badge_cache(&mut self, show_location: bool) {
+        if self.location_badge_cache.valid
+            && self.location_badge_cache.list_revision == self.list_revision
+            && self.location_badge_cache.folders_revision == self.folders_revision
+            && self.location_badge_cache.show_location == show_location
+        {
+            return;
+        }
+        let badges = if show_location {
+            self.list
+                .iter()
+                .map(|m| self.message_location_badge(m))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.location_badge_cache = LocationBadgeCache {
+            valid: true,
+            list_revision: self.list_revision,
+            folders_revision: self.folders_revision,
+            show_location,
+            badges,
+        };
+    }
+
     pub(super) fn archive_folder_for(&self, account_id: AccountId) -> Option<FolderId> {
         self.folders
             .iter()
@@ -208,6 +306,8 @@ impl MailApp {
     pub(super) fn message_list(&mut self, ui: &mut Ui<'_>) {
         // 先兑现已到期的搜索防抖，确保标题计数与列表条目在同一帧保持同步。
         self.flush_search_debounce(ui);
+        self.ensure_parsed_query_cache();
+        self.ensure_list_entries_cache();
         let is_searching = !self.query.trim().is_empty();
         let folder_name = self
             .folder
@@ -222,33 +322,47 @@ impl MailApp {
         };
         let mut clicked = None;
         let mut trigger_load_older: Option<(AccountId, FolderId)> = None;
+        let mut trigger_load_more_local = false;
         let mut trigger_remote_search: Option<(AccountId, FolderId, String)> = None;
+        let mut trigger_reauth_account: Option<Account> = None;
+        let mut trigger_retry_account: Option<AccountId> = None;
         let current_folder_meta = self.folder.and_then(|id| self.folder_by_id(id)).cloned();
+        let current_account = current_folder_meta
+            .as_ref()
+            .and_then(|f| self.accounts.iter().find(|a| a.id == f.account_id))
+            .cloned();
+        let current_account_state = (!self.demo_mode)
+            .then(|| {
+                current_folder_meta
+                    .as_ref()
+                    .and_then(|f| self.account_states.get(&f.account_id))
+                    .cloned()
+            })
+            .flatten();
         let can_load_older = !self.demo_mode
             && self.query.trim().is_empty()
             && !self.list.is_empty()
             && current_folder_meta
                 .as_ref()
                 .is_some_and(|f| f.selectable && *self.folder_has_more.get(&f.id).unwrap_or(&true));
-        let mut parsed = parse_query(&self.query);
         let can_remote_search = !self.demo_mode
             && !self.query.trim().is_empty()
-            && !parsed.has_warnings()
+            && !self.parsed_query_cache.parsed.has_warnings()
             && !self.search_all_folders
             && current_folder_meta.as_ref().is_some_and(|f| f.selectable);
         let reduced = self.reduced_motion;
         let has_accounts = !self.accounts.is_empty();
         let syncing = self.any_syncing();
-        let mut entries = build_list_entries(&self.list, self.list_filter);
-        let visible_count = entries
-            .iter()
-            .filter(|e| matches!(e, ListRowItem::Message(_)))
-            .count();
-        let unread = self.list.iter().filter(|m| !m.flags.seen).count();
+        let visible_count = self.list_entries_cache.visible_count;
+        let unread = self.list_entries_cache.unread_count;
         let subtitle = if is_searching {
-            match visible_count {
-                0 => "没有匹配的邮件".to_owned(),
-                n => format!("匹配 {n} 封"),
+            if self.searching_local {
+                "正在搜索…".to_owned()
+            } else {
+                match visible_count {
+                    0 => "没有匹配的邮件".to_owned(),
+                    n => format!("匹配 {n} 封"),
+                }
             }
         } else if self.list_filter != ListFilter::All {
             format!(
@@ -323,11 +437,8 @@ impl MailApp {
                         });
                 });
             ui.separator();
-            self.search_bar(ui, &parsed);
-            parsed = parse_query(&self.query);
-            self.search_chips_bar(ui, &parsed);
-            parsed = parse_query(&self.query);
-            let highlights = parsed.highlight_terms();
+            self.search_bar(ui);
+            self.search_chips_bar(ui);
             self.filter_bar(ui);
             // 仅在筛选条件变更时对非空列表整体做 160ms 柔和淡入（起始 0.50、零位移），
             // 在空列表判断之前驱动，确保“空结果 → 切回有结果”也能衔接。
@@ -339,16 +450,24 @@ impl MailApp {
                 motion::fast(),
                 reduced,
             );
-            // search_bar / search_chips_bar / filter_bar 在本帧可能刷新 self.list 或变更筛选条件，
-            // 必须重新构建 entries，否则旧下标索引新 list 会越界 panic。
-            entries = build_list_entries(&self.list, self.list_filter);
+            // 若 search_bar / search_chips_bar / filter_bar 本帧改过列表或筛选，缓存会自动更新，
+            // 未改动时为 O(1) 命中，不重复遍历与分配。
+            self.ensure_parsed_query_cache();
+            self.ensure_list_entries_cache();
             let show_location = self.search_all_folders && !self.query.trim().is_empty();
+            self.ensure_folder_lookup_cache();
+            self.ensure_location_badge_cache(show_location);
             let compact_list = self.settings.compact_list;
-            if entries.is_empty() {
+            if self.list_entries_cache.entries.is_empty() {
                 let p = motion::enter_on_change(
                     ui,
                     "list-empty",
-                    (self.folder, self.query.trim().is_empty(), self.list_filter),
+                    (
+                        self.folder,
+                        self.query.trim().is_empty(),
+                        self.list_filter,
+                        self.searching_local,
+                    ),
                     0.0,
                     motion::fast(),
                     reduced,
@@ -361,15 +480,14 @@ impl MailApp {
                     .opacity(p)
                     .offset(0.0, dy)
                     .children(|ui| {
-                        let current_syncing = self
-                            .folder
-                            .and_then(|fid| self.folder_by_id(fid))
-                            .and_then(|f| self.account_states.get(&f.account_id))
-                            .and_then(|s| match s {
-                                AccountSyncState::Syncing(stage) => Some(stage.clone()),
-                                _ => None,
-                            });
-                        if let Some(stage) = current_syncing
+                        let current_syncing = match &current_account_state {
+                            Some(AccountSyncState::Syncing(stage)) => Some(stage.clone()),
+                            _ => None,
+                        };
+                        if self.searching_local && !self.query.trim().is_empty() {
+                            ui.spinner();
+                            ui.text("正在搜索本地邮件…").text_sm().muted();
+                        } else if let Some(stage) = current_syncing
                             && self.query.trim().is_empty()
                             && self.list_filter == ListFilter::All
                         {
@@ -379,18 +497,86 @@ impl MailApp {
                             ui.empty(format!("没有「{}」邮件", self.list_filter.label()))
                                 .icon(IconName::Filter)
                                 .children(|ui| {
-                                    if ui.button("显示全部").small().outline().clicked() {
+                                    if motion::animated_action(
+                                        ui,
+                                        "list-empty-clear-filter",
+                                        false,
+                                        reduced,
+                                        |ui| ui.button("显示全部").small().outline().response(),
+                                    )
+                                    .clicked()
+                                    {
                                         clear_filter = true;
+                                    }
+                                });
+                        } else if self.query.trim().is_empty()
+                            && let Some(AccountSyncState::AuthFailed(msg)) = &current_account_state
+                        {
+                            ui.empty("登录凭据已失效")
+                                .icon(IconName::Warning)
+                                .description(msg)
+                                .children(|ui| {
+                                    if let Some(acc) = &current_account
+                                        && motion::animated_action(
+                                            ui,
+                                            ("list-empty-reauth", acc.id),
+                                            false,
+                                            reduced,
+                                            |ui| {
+                                                ui.button("重新授权")
+                                                    .icon(IconName::Key)
+                                                    .small()
+                                                    .primary()
+                                                    .response()
+                                            },
+                                        )
+                                        .clicked()
+                                    {
+                                        trigger_reauth_account = Some(acc.clone());
+                                    }
+                                });
+                        } else if self.query.trim().is_empty()
+                            && let Some(AccountSyncState::Error(msg)) = &current_account_state
+                        {
+                            ui.empty("暂时无法连接服务器")
+                                .icon(IconName::Warning)
+                                .description(msg)
+                                .children(|ui| {
+                                    if let Some(acc) = &current_account
+                                        && motion::animated_action(
+                                            ui,
+                                            ("list-empty-retry", acc.id),
+                                            false,
+                                            reduced,
+                                            |ui| {
+                                                ui.button("重试连接")
+                                                    .icon(IconName::Refresh)
+                                                    .small()
+                                                    .outline()
+                                                    .response()
+                                            },
+                                        )
+                                        .clicked()
+                                    {
+                                        trigger_retry_account = Some(acc.id);
                                     }
                                 });
                         } else if self.query.trim().is_empty() {
                             ui.empty("这个文件夹是空的").icon(IconName::Inbox);
-                        } else if let Some(warn) = parsed.warnings.first() {
+                        } else if let Some(warn) = self.parsed_query_cache.parsed.warnings.first() {
                             ui.empty("搜索条件格式有误")
                                 .icon(IconName::Warning)
                                 .description(warn)
                                 .children(|ui| {
-                                    if ui.button("清除搜索").small().outline().clicked() {
+                                    if motion::animated_action(
+                                        ui,
+                                        "list-empty-clear-warn",
+                                        false,
+                                        reduced,
+                                        |ui| ui.button("清除搜索").small().outline().response(),
+                                    )
+                                    .clicked()
+                                    {
                                         clear_search = true;
                                     }
                                 });
@@ -405,7 +591,7 @@ impl MailApp {
                                 .description(hint)
                                 .children(|ui| {
                                     ui.row().gap(8).items_center().children(|ui| {
-                                        if parsed.has_structured_filters()
+                                        if self.parsed_query_cache.parsed.has_structured_filters()
                                             && ui.button("清除搜索条件").small().outline().clicked()
                                         {
                                             clear_search = true;
@@ -437,7 +623,102 @@ impl MailApp {
                     });
                 return;
             }
+            // 列表非空但当前账户同步失败 / 认证失效时，在列表顶部展示醒目但不遮挡内容的提示条。
+            if let Some(state) = &current_account_state
+                && matches!(
+                    state,
+                    AccountSyncState::AuthFailed(_) | AccountSyncState::Error(_)
+                )
+            {
+                let (is_auth, msg) = match state {
+                    AccountSyncState::AuthFailed(m) => (true, m.as_str()),
+                    AccountSyncState::Error(m) => (false, m.as_str()),
+                    _ => unreachable!(),
+                };
+                let banner_p = motion::enter_on_change(
+                    ui,
+                    "list-sync-alert-banner",
+                    (current_account.as_ref().map(|a| a.id), is_auth),
+                    0.0,
+                    motion::fast(),
+                    reduced,
+                );
+                let banner_dy = motion::settle_offset(4.0, banner_p, reduced);
+                let t = ui.theme();
+                let (tone, bg, border) = if is_auth {
+                    (t.warning, t.warning.alpha(0.12), t.warning.alpha(0.32))
+                } else {
+                    (t.danger, t.danger.alpha(0.10), t.danger.alpha(0.28))
+                };
+                ui.row()
+                    .w_fill()
+                    .px(12)
+                    .pb(6)
+                    .opacity(banner_p)
+                    .offset(0.0, banner_dy)
+                    .children(|ui| {
+                        ui.row()
+                            .w_fill()
+                            .px(10)
+                            .py(6)
+                            .gap(6)
+                            .items_center()
+                            .rounded_md()
+                            .bg(bg)
+                            .border(1, border)
+                            .children(|ui| {
+                                ui.icon(IconName::Warning).size(14).text_color(tone);
+                                ui.text(msg)
+                                    .text_size(12)
+                                    .text_color(tone)
+                                    .truncate()
+                                    .tooltip(msg);
+                                ui.spacer();
+                                if is_auth {
+                                    if let Some(acc) = &current_account
+                                        && motion::animated_action(
+                                            ui,
+                                            ("list-banner-reauth", acc.id),
+                                            false,
+                                            reduced,
+                                            |ui| {
+                                                ui.button("重新授权")
+                                                    .small()
+                                                    .outline()
+                                                    .tooltip(msg)
+                                                    .response()
+                                            },
+                                        )
+                                        .clicked()
+                                    {
+                                        trigger_reauth_account = Some(acc.clone());
+                                    }
+                                } else if let Some(acc) = &current_account
+                                    && motion::animated_action(
+                                        ui,
+                                        ("list-banner-retry", acc.id),
+                                        false,
+                                        reduced,
+                                        |ui| {
+                                            ui.button("重试")
+                                                .icon(IconName::Refresh)
+                                                .small()
+                                                .outline()
+                                                .tooltip(msg)
+                                                .response()
+                                        },
+                                    )
+                                    .clicked()
+                                {
+                                    trigger_retry_account = Some(acc.id);
+                                }
+                            });
+                    });
+            }
             let list = &self.list;
+            let entries = &self.list_entries_cache.entries;
+            let date_labels = &self.list_entries_cache.date_labels;
+            let highlights = &self.parsed_query_cache.highlights;
             let snippets = &self.search_snippets;
             let selected = self.selected;
             let row_h = if compact_list {
@@ -445,28 +726,9 @@ impl MailApp {
             } else {
                 MESSAGE_ROW_H
             };
-            let folder_roles: HashMap<FolderId, FolderRole> =
-                self.folders.iter().map(|f| (f.id, f.role)).collect();
-            let account_folders: HashMap<AccountId, Vec<(FolderId, String, IconName, FolderRole)>> =
-                self.accounts
-                    .iter()
-                    .map(|acc| {
-                        let items = self
-                            .folders_of(acc.id)
-                            .into_iter()
-                            .filter(|f| f.selectable)
-                            .map(|f| (f.id, f.display_name().to_owned(), folder_icon(f), f.role))
-                            .collect();
-                        (acc.id, items)
-                    })
-                    .collect();
-            let locations: Vec<Option<String>> = if show_location {
-                list.iter()
-                    .map(|m| self.message_location_badge(m))
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            let folder_roles = &self.folder_lookup_cache.roles;
+            let account_folders = &self.folder_lookup_cache.account_folders;
+            let locations = &self.location_badge_cache.badges;
             // 高频邮件列表绝不做逐行 stagger 入场；行内状态切换（选中/悬停/未读/星标）走 150ms 平滑过渡。
             let resp = ui.column().fill().opacity(filter_fade).children(|ui| {
                 let mut list_widget = ui.list(entries.len()).estimated_row_height(row_h).fill();
@@ -495,22 +757,25 @@ impl MailApp {
                             let m = &list[idx];
                             let role = folder_roles.get(&m.folder_id).copied();
                             let loc = locations.get(idx).and_then(Option::as_deref);
+                            let date_label =
+                                date_labels.get(idx).map(String::as_str).unwrap_or_default();
                             let mut quick_action = None;
                             let row = MessageRow {
                                 message: m,
+                                date_label,
                                 folder_role: role,
                                 location_badge: loc,
                                 selected: selected == Some(m.id),
                                 compact: compact_list,
                                 reduced_motion: reduced,
                                 quick_action: &mut quick_action,
-                                highlights: &highlights,
+                                highlights,
                                 snippet: snippets.get(&m.id).map(String::as_str),
                             };
                             let row = ui
                                 .add(row)
                                 .aria_role(Role::ListBoxOption)
-                                .aria_label(row_label(m, role))
+                                .aria_label(row_label(m, role, date_label))
                                 .response();
                             let is_draft = m.flags.draft || role == Some(FolderRole::Drafts);
                             let is_trash = role == Some(FolderRole::Trash);
@@ -631,6 +896,22 @@ impl MailApp {
                             Some((f.account_id, f.id, self.query.trim().to_owned()));
                     }
                 });
+            } else if self.list_has_more_local && self.query.trim().is_empty() {
+                ui.separator();
+                let more_label = format!("显示更多本地邮件（已显示 {} 封）", self.list.len());
+                ui.row().w_fill().px(12).py(6).center().children(|ui| {
+                    if motion::animated_action(ui, "list-load-more-local", false, reduced, |ui| {
+                        ui.button(&more_label)
+                            .icon(IconName::ChevronDown)
+                            .small()
+                            .ghost()
+                            .response()
+                    })
+                    .clicked()
+                    {
+                        trigger_load_more_local = true;
+                    }
+                });
             } else if can_load_older && let Some(f) = &current_folder_meta {
                 let loading = self.loading_older.contains(&f.id);
                 ui.separator();
@@ -656,6 +937,19 @@ impl MailApp {
         if clear_filter {
             self.list_filter = ListFilter::All;
         }
+        if let Some(acc) = trigger_reauth_account {
+            self.open_reauth_for_account(ui, acc);
+        }
+        if let Some(acc_id) = trigger_retry_account {
+            self.ensure_sync_engine();
+            if let Some(engine) = &self.sync_engine {
+                engine.sync_now(Some(acc_id));
+            }
+        }
+        if trigger_load_more_local {
+            self.list_page_limit = self.list_page_limit.saturating_add(DEFAULT_LIST_PAGE_LIMIT);
+            self.reload_list();
+        }
         if clear_search {
             self.query.clear();
             self.search_dirty_at = None;
@@ -674,7 +968,7 @@ impl MailApp {
         if self.pending_scroll_to_selected {
             self.pending_scroll_to_selected = false;
             if let (Some(resp), Some(sel_id)) = (list_resp, self.selected)
-                && let Some(row_idx) = entries.iter().position(
+                && let Some(row_idx) = self.list_entries_cache.entries.iter().position(
                     |e| matches!(*e, ListRowItem::Message(idx) if self.list[idx].id == sel_id),
                 )
             {
@@ -705,6 +999,7 @@ impl MailApp {
 /// 动效：选中/悬停/按压平滑混色、左侧 3px 选中竖条展开、未读圆点与星标柔和过渡（均 ≤ 160ms，可随时中断）。
 pub(super) struct MessageRow<'m> {
     message: &'m MessageSummary,
+    date_label: &'m str,
     folder_role: Option<FolderRole>,
     location_badge: Option<&'m str>,
     selected: bool,
@@ -794,6 +1089,7 @@ impl cpui::Widget for MessageRow<'_> {
                         message_row(
                             ui,
                             self.message,
+                            self.date_label,
                             self.folder_role,
                             self.location_badge,
                             hov,
@@ -853,7 +1149,7 @@ pub(super) fn row_correspondent(
 }
 
 /// 邮件行给辅助技术的名称：“未读，发件人/致：收件人，主题，时间”。
-pub(super) fn row_label(m: &MessageSummary, role: Option<FolderRole>) -> String {
+pub(super) fn row_label(m: &MessageSummary, role: Option<FolderRole>, date_label: &str) -> String {
     let (who, _, _) = row_correspondent(m, role);
     let subject = if m.subject.is_empty() {
         "（无主题）"
@@ -861,7 +1157,7 @@ pub(super) fn row_label(m: &MessageSummary, role: Option<FolderRole>) -> String 
         &m.subject
     };
     let unread = if m.flags.seen { "" } else { "未读，" };
-    format!("{unread}{who}，{subject}，{}", format::list_date(m.date))
+    format!("{unread}{who}，{subject}，{date_label}")
 }
 
 /// 邮件行的内容：未读圆点 | 头像 | 联系人、时间/悬停快捷操作 / 主题 / 预览（紧凑模式下隐藏预览）。
@@ -871,6 +1167,7 @@ pub(super) fn row_label(m: &MessageSummary, role: Option<FolderRole>) -> String 
 pub(super) fn message_row(
     ui: &mut Ui<'_>,
     m: &MessageSummary,
+    date_label: &str,
     folder_role: Option<FolderRole>,
     location_badge: Option<&str>,
     hover_t: f32,
@@ -1020,7 +1317,7 @@ pub(super) fn message_row(
                     }
                     // 未读邮件的时间用强调色，与左侧未读圆点呼应。
                     let time_color = theme.muted_foreground.mix(accent, unread_t);
-                    ui.text(format::list_date(m.date))
+                    ui.text(date_label)
                         .text_sm()
                         .tabular_nums(true)
                         .text_color(time_color);

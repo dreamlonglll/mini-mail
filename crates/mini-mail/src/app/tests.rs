@@ -864,3 +864,150 @@ fn structured_search_chips_popover_and_removal_work_end_to_end() {
     assert!(app.query.contains("filename:pdf"));
     assert_eq!(app.list.len(), 1);
 }
+
+#[test]
+fn downscale_thumbnail_shrinks_large_image_preserving_aspect_ratio() {
+    let big = Bitmap::from_rgba(512, 256, vec![200u8; 512 * 256 * 4]).unwrap();
+    let scaled = downscale_thumbnail(big, MAX_THUMB_SIDE);
+    assert_eq!(scaled.size(), (128, 64));
+    assert_eq!(scaled.rgba().len(), 128 * 64 * 4);
+
+    let small = Bitmap::from_rgba(64, 48, vec![120u8; 64 * 48 * 4]).unwrap();
+    let kept = downscale_thumbnail(small, MAX_THUMB_SIDE);
+    assert_eq!(kept.size(), (64, 48));
+}
+
+#[test]
+fn list_view_cache_invalidates_only_on_revision_or_filter_change() {
+    let mut app = MailApp::new(None, false, true);
+    app.ensure_list_entries_cache();
+    let rev1 = app.list_entries_cache.list_revision;
+    let total_visible = app.list_entries_cache.visible_count;
+    assert_eq!(total_visible, app.list.len());
+    assert_eq!(app.list_entries_cache.date_labels.len(), app.list.len());
+
+    // 切换未读筛选后缓存自动更新。
+    app.list_filter = ListFilter::Unread;
+    app.ensure_list_entries_cache();
+    assert_eq!(app.list_entries_cache.filter, ListFilter::Unread);
+    assert!(app.list_entries_cache.visible_count < total_visible);
+
+    // 标已读内存原地更新会递增 list_revision 并触发缓存失效。
+    let unseen = app.list.iter().find(|m| !m.flags.seen).unwrap().clone();
+    let prev_unread = app.list_entries_cache.unread_count;
+    app.apply_seen_in_memory(unseen.id, unseen.folder_id, true);
+    assert_ne!(app.list_revision, rev1);
+    app.ensure_list_entries_cache();
+    assert_eq!(app.list_entries_cache.unread_count, prev_unread - 1);
+}
+
+#[test]
+fn local_pagination_and_toast_queue_preserve_all_items() {
+    let mut app = MailApp::new(None, false, true);
+    let full_count = app.list.len();
+    assert!(full_count >= 4, "演示收件箱应至少包含 4 封邮件");
+
+    app.list_page_limit = 2;
+    app.reload_list();
+    assert_eq!(app.list.len(), 2);
+    assert!(app.list_has_more_local, "还有更多本地邮件时应显示展开入口");
+
+    app.list_page_limit = 100;
+    app.reload_list();
+    assert_eq!(app.list.len(), full_count);
+    assert!(!app.list_has_more_local);
+
+    app.push_main_toast("同步失败 A", false);
+    app.push_main_toast("同步成功 B", true);
+    assert_eq!(app.pending_main_toasts.len(), 2);
+    assert_eq!(
+        app.pending_main_toasts.pop_front(),
+        Some(("同步失败 A".into(), false))
+    );
+    assert_eq!(
+        app.pending_main_toasts.pop_front(),
+        Some(("同步成功 B".into(), true))
+    );
+}
+
+#[test]
+fn stale_local_search_generation_response_is_discarded() {
+    let mut app = MailApp::new(None, false, true);
+    let (req_tx, _req_rx) = mpsc::channel::<LocalSearchRequest>();
+    let (res_tx, res_rx) = mpsc::channel::<LocalSearchResponse>();
+    app.local_search_worker = Some(LocalSearchWorker {
+        tx: req_tx,
+        rx: res_rx,
+    });
+    app.query = "进度同步".into();
+    app.search_generation = 5;
+    app.searching_local = true;
+    let orig_len = app.list.len();
+
+    // 发送旧代际（gen=4）空结果，必须被丢弃，不能清掉当前列表，也不能提前关闭 searching_local。
+    res_tx
+        .send(LocalSearchResponse {
+            generation: 4,
+            scope: app.folder,
+            query: "旧查询".into(),
+            hits: Vec::new(),
+        })
+        .unwrap();
+    app.drain_local_search_results();
+    assert!(app.searching_local);
+    assert_eq!(app.list.len(), orig_len);
+
+    // 发送最新代际（gen=5）结果，正确应用。
+    let first = app.list[0].clone();
+    res_tx
+        .send(LocalSearchResponse {
+            generation: 5,
+            scope: app.folder,
+            query: "进度同步".into(),
+            hits: vec![SearchHit {
+                message: first.clone(),
+                snippet: None,
+            }],
+        })
+        .unwrap();
+    app.drain_local_search_results();
+    assert!(!app.searching_local);
+    assert_eq!(app.list.len(), 1);
+    assert_eq!(app.list[0].id, first.id);
+}
+
+#[test]
+fn sync_error_and_auth_failed_states_render_actionable_banners_and_empty_states() {
+    let mut app = MailApp::new(None, false, true);
+    app.demo_mode = false;
+    let folder_id = app.folder.unwrap();
+    let acc_id = app.folder_by_id(folder_id).unwrap().account_id;
+
+    let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).expect("创建离屏画布失败");
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+
+    // 1. 列表非空 + 同步错误：顶部出现错误提示条。
+    app.account_states.insert(
+        acc_id,
+        AccountSyncState::Error("无法连接 imap.example.com:993：网络不可达".into()),
+    );
+    ctx.frame(&mut target, &mut app);
+
+    // 2. 列表非空 + 认证失败：顶部出现重新授权提示条。
+    app.account_states.insert(
+        acc_id,
+        AccountSyncState::AuthFailed("授权码已失效，请重新登录".into()),
+    );
+    ctx.frame(&mut target, &mut app);
+
+    // 3. 列表为空 + 认证失败 / 离线错误：展示对应可操作空态而非「这个文件夹是空的」。
+    app.list.clear();
+    app.mark_list_dirty();
+    ctx.frame(&mut target, &mut app);
+    app.account_states.insert(
+        acc_id,
+        AccountSyncState::Error("离线：服务器连接超时".into()),
+    );
+    ctx.frame(&mut target, &mut app);
+}

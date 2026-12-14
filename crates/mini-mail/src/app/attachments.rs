@@ -241,7 +241,7 @@ pub(super) fn decode_attachment_thumbnail(
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
     let mime = mime_type.trim().to_ascii_lowercase();
-    if ext == "png" || mime == "image/png" {
+    let decoded = if ext == "png" || mime == "image/png" {
         Bitmap::from_png(bytes).ok()
     } else if matches!(ext.as_str(), "jpg" | "jpeg")
         || matches!(mime.as_str(), "image/jpeg" | "image/jpg")
@@ -251,7 +251,57 @@ pub(super) fn decode_attachment_thumbnail(
         Bitmap::from_webp(bytes).ok()
     } else {
         None
+    }?;
+    Some(downscale_thumbnail(decoded, MAX_THUMB_SIDE))
+}
+
+/// 将大尺寸图片附件按等比盒式滤波降采样到最大边不超过 `max_side` 像素，
+/// 避免 12MP 等高像素原图直接常驻数十 MB RGBA 内存。
+pub(super) fn downscale_thumbnail(bmp: Bitmap, max_side: u32) -> Bitmap {
+    let (src_w, src_h) = bmp.size();
+    if src_w == 0 || src_h == 0 || (src_w <= max_side && src_h <= max_side) || max_side == 0 {
+        return bmp;
     }
+    let scale = (src_w.max(src_h) as f64) / (max_side as f64);
+    let dst_w = ((src_w as f64) / scale).round().max(1.0) as u32;
+    let dst_h = ((src_h as f64) / scale).round().max(1.0) as u32;
+    let src = bmp.rgba();
+    let mut dst = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    for dy in 0..dh {
+        let y0 = (dy * sh) / dh;
+        let y1 = (((dy + 1) * sh) / dh).max(y0 + 1).min(sh);
+        for dx in 0..dw {
+            let x0 = (dx * sw) / dw;
+            let x1 = (((dx + 1) * sw) / dw).max(x0 + 1).min(sw);
+            let mut r = 0u64;
+            let mut g = 0u64;
+            let mut b = 0u64;
+            let mut a = 0u64;
+            let mut count = 0u64;
+            for sy in y0..y1 {
+                let row_off = sy * sw;
+                for sx in x0..x1 {
+                    let off = (row_off + sx) * 4;
+                    r += u64::from(src[off]);
+                    g += u64::from(src[off + 1]);
+                    b += u64::from(src[off + 2]);
+                    a += u64::from(src[off + 3]);
+                    count += 1;
+                }
+            }
+            let out = (dy * dw + dx) * 4;
+            let denom = count.max(1);
+            dst[out] = (r / denom) as u8;
+            dst[out + 1] = (g / denom) as u8;
+            dst[out + 2] = (b / denom) as u8;
+            dst[out + 3] = (a / denom) as u8;
+        }
+    }
+    Bitmap::from_rgba(dst_w, dst_h, dst).unwrap_or(bmp)
 }
 
 /// 按附件扩展名挑一个更贴切的图标。

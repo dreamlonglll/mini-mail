@@ -1,18 +1,61 @@
 use super::*;
 
 impl MailApp {
-    pub(super) fn refresh_snapshot(&mut self) {
-        self.accounts = self.store.list_accounts().unwrap_or_else(|e| {
-            log::error!("读取账户列表失败：{e}");
-            Vec::new()
-        });
+    pub(super) fn push_main_toast(&mut self, text: impl Into<String>, ok: bool) {
+        self.pending_main_toasts.push_back((text.into(), ok));
+    }
+
+    pub(super) fn mark_list_dirty(&mut self) {
+        self.list_revision = self.list_revision.wrapping_add(1);
+    }
+
+    pub(super) fn mark_folders_dirty(&mut self) {
+        self.folders_revision = self.folders_revision.wrapping_add(1);
+    }
+
+    /// `--background` 后台启动时延后到主窗口首次打开再加载当前文件夹邮件列表与信任发件人。
+    pub(super) fn ensure_ui_hydrated(&mut self) {
+        if self.ui_hydrated {
+            return;
+        }
+        self.ui_hydrated = true;
+        self.trusted_senders_cache = self.store.trusted_senders().unwrap_or_default();
+        self.pick_default_folder();
+        self.reload_list();
+    }
+
+    /// 仅刷新文件夹与未读计数（邮件增删、同步更新、草稿自动保存等高频路径使用）。
+    pub(super) fn refresh_folders_and_unread(&mut self) {
         self.folders = self.store.list_folders().unwrap_or_else(|e| {
             log::error!("读取文件夹列表失败：{e}");
             Vec::new()
         });
         self.inbox_unread = self.store.inbox_unread().unwrap_or(0);
-        self.trusted_senders_cache = self.store.trusted_senders().unwrap_or_default();
+        self.mark_folders_dirty();
+    }
+
+    /// 仅刷新账户、文件夹与未读计数（不重查信任发件人或 200 条联系人补全缓存）。
+    pub(super) fn refresh_accounts_and_folders(&mut self) {
+        self.accounts = self.store.list_accounts().unwrap_or_else(|e| {
+            log::error!("读取账户列表失败：{e}");
+            Vec::new()
+        });
+        self.refresh_folders_and_unread();
+    }
+
+    /// 按需刷新写信窗口用的联系人补全缓存，仅在打开写信窗口时调用。
+    pub(super) fn refresh_contacts_if_dirty(&mut self) {
+        if !self.contacts_dirty {
+            return;
+        }
         self.known_contacts_cache = self.store.known_contacts(200).unwrap_or_default();
+        self.contacts_dirty = false;
+    }
+
+    pub(super) fn refresh_snapshot(&mut self) {
+        self.refresh_accounts_and_folders();
+        self.trusted_senders_cache = self.store.trusted_senders().unwrap_or_default();
+        self.contacts_dirty = true;
     }
 
     pub(super) fn clear_opened_body(&mut self) {
@@ -56,8 +99,118 @@ impl MailApp {
             .map(|f| f.id);
     }
 
-    pub(super) fn reload_list(&mut self) {
+    fn ensure_local_search_worker(&mut self) -> Option<&LocalSearchWorker> {
+        if self.local_search_worker.is_none() {
+            let waker = self.waker.clone()?;
+            let (req_tx, req_rx) = mpsc::channel::<LocalSearchRequest>();
+            let (res_tx, res_rx) = mpsc::channel::<LocalSearchResponse>();
+            std::thread::Builder::new()
+                .name("mini-mail-search".into())
+                .spawn(move || {
+                    let mut cached_store: Option<(PathBuf, Store)> = None;
+                    while let Ok(mut req) = req_rx.recv() {
+                        // 合并积压的连续输入请求，只执行最新代际的那一条查询。
+                        while let Ok(newer) = req_rx.try_recv() {
+                            req = newer;
+                        }
+                        let need_open =
+                            cached_store.as_ref().is_none_or(|(p, _)| *p != req.db_path);
+                        if need_open {
+                            cached_store = Store::open(&req.db_path)
+                                .ok()
+                                .map(|s| (req.db_path.clone(), s));
+                        }
+                        let hits = match cached_store.as_ref() {
+                            Some((_, store)) => store
+                                .search_hits(req.scope, &req.query)
+                                .unwrap_or_else(|e| {
+                                    log::error!("后台搜索邮件失败：{e}");
+                                    Vec::new()
+                                }),
+                            None => Vec::new(),
+                        };
+                        let _ = res_tx.send(LocalSearchResponse {
+                            generation: req.generation,
+                            scope: req.scope,
+                            query: req.query,
+                            hits,
+                        });
+                        waker.wake();
+                    }
+                })
+                .ok()?;
+            self.local_search_worker = Some(LocalSearchWorker {
+                tx: req_tx,
+                rx: res_rx,
+            });
+        }
+        self.local_search_worker.as_ref()
+    }
+
+    pub(super) fn apply_search_hits(
+        &mut self,
+        scope: Option<FolderId>,
+        query: &str,
+        hits: Vec<SearchHit>,
+    ) {
         self.search_snippets.clear();
+        self.list_has_more_local = false;
+        self.list = hits
+            .into_iter()
+            .map(|hit| {
+                if let Some(snippet) = hit.snippet {
+                    self.search_snippets.insert(hit.message.id, snippet);
+                }
+                hit.message
+            })
+            .collect();
+        let trimmed = query.trim();
+        if let Some(folder) = scope
+            && let Some((hit_folder, hit_query, hit_ids)) = &self.remote_search_hits
+            && *hit_folder == folder
+            && hit_query == trimmed
+        {
+            let parsed = parse_query(query);
+            let mut seen_ids: HashSet<MessageId> = self.list.iter().map(|m| m.id).collect();
+            let mut added = false;
+            for &id in hit_ids {
+                if seen_ids.insert(id)
+                    && let Ok(Some(msg)) = self.store.message(id)
+                    && msg.folder_id == folder
+                    && parsed.matches_remote_summary(&msg)
+                {
+                    self.list.push(msg);
+                    added = true;
+                }
+            }
+            if added {
+                self.list
+                    .sort_by(|a, b| b.date.cmp(&a.date).then_with(|| b.id.cmp(&a.id)));
+            }
+        }
+        self.mark_list_dirty();
+    }
+
+    pub(super) fn drain_local_search_results(&mut self) {
+        let mut latest: Option<LocalSearchResponse> = None;
+        if let Some(worker) = &self.local_search_worker {
+            while let Ok(resp) = worker.rx.try_recv() {
+                // 按代际号丢弃过时搜索结果，只接收最新一次查询。
+                if resp.generation == self.search_generation {
+                    latest = Some(resp);
+                }
+            }
+        }
+        if let Some(resp) = latest {
+            self.searching_local = false;
+            if !self.query.trim().is_empty() && resp.query == self.query {
+                self.apply_search_hits(resp.scope, &resp.query, resp.hits);
+                self.prune_selection_if_filtered_out();
+            }
+        }
+    }
+
+    pub(super) fn reload_list(&mut self) {
         let scope = if self.search_all_folders {
             Some(None)
         } else {
@@ -66,59 +219,59 @@ impl MailApp {
         if let Some(scope) = scope
             && !self.query.trim().is_empty()
         {
-            let hits = self
-                .store
-                .search_hits(scope, &self.query)
-                .unwrap_or_else(|e| {
-                    log::error!("搜索邮件失败：{e}");
-                    Vec::new()
-                });
-            self.list = hits
-                .into_iter()
-                .map(|hit| {
-                    if let Some(snippet) = hit.snippet {
-                        self.search_snippets.insert(hit.message.id, snippet);
-                    }
-                    hit.message
-                })
-                .collect();
-            let trimmed = self.query.trim();
-            if let Some(folder) = scope
-                && let Some((hit_folder, hit_query, hit_ids)) = &self.remote_search_hits
-                && *hit_folder == folder
-                && hit_query == trimmed
-            {
-                let parsed = parse_query(&self.query);
-                let mut seen_ids: HashSet<MessageId> = self.list.iter().map(|m| m.id).collect();
-                let mut added = false;
-                for &id in hit_ids {
-                    if seen_ids.insert(id)
-                        && let Ok(Some(msg)) = self.store.message(id)
-                        && msg.folder_id == folder
-                        && parsed.matches_remote_summary(&msg)
-                    {
-                        self.list.push(msg);
-                        added = true;
-                    }
-                }
-                if added {
-                    self.list
-                        .sort_by(|a, b| b.date.cmp(&a.date).then_with(|| b.id.cmp(&a.id)));
+            self.search_generation = self.search_generation.wrapping_add(1);
+            let generation = self.search_generation;
+            let query = self.query.clone();
+            // 磁盘模式且存在 UI waker 时走后台搜索线程，避免大邮箱搜索阻塞主渲染线程；
+            // 演示模式（内存库）与无事件循环的同步单测走主线程同步执行。
+            if !self.demo_mode && self.storage_error.is_none() && self.waker.is_some() {
+                let db_path = self.data_dir.join("mail.db");
+                if let Some(worker) = self.ensure_local_search_worker()
+                    && worker
+                        .tx
+                        .send(LocalSearchRequest {
+                            generation,
+                            db_path,
+                            scope,
+                            query: query.clone(),
+                        })
+                        .is_ok()
+                {
+                    self.searching_local = true;
+                    return;
                 }
             }
+            self.searching_local = false;
+            let hits = self.store.search_hits(scope, &query).unwrap_or_else(|e| {
+                log::error!("搜索邮件失败：{e}");
+                Vec::new()
+            });
+            self.apply_search_hits(scope, &query, hits);
             return;
         }
+        self.search_generation = self.search_generation.wrapping_add(1);
+        self.searching_local = false;
+        self.search_snippets.clear();
         let Some(folder) = self.folder else {
             self.list.clear();
+            self.list_has_more_local = false;
+            self.mark_list_dirty();
             return;
         };
-        self.list = self
+        let limit = self.list_page_limit.max(1);
+        let mut rows = self
             .store
-            .list_messages(folder, &self.query)
+            .list_messages_limited(folder, Some(limit.saturating_add(1)))
             .unwrap_or_else(|e| {
                 log::error!("读取邮件列表失败：{e}");
                 Vec::new()
             });
+        self.list_has_more_local = rows.len() > limit;
+        if rows.len() > limit {
+            rows.truncate(limit);
+        }
+        self.list = rows;
+        self.mark_list_dirty();
     }
 
     pub(super) fn visible_message_ids(&self) -> Vec<MessageId> {
@@ -233,7 +386,8 @@ impl MailApp {
         if events.is_empty() {
             return;
         }
-        let mut need_snapshot = false;
+        let mut need_folders = false;
+        let mut need_pick_folder = false;
         let mut need_list = false;
         let mut new_mail_ids = Vec::new();
 
@@ -243,12 +397,14 @@ impl MailApp {
                     self.account_states.insert(account_id, state);
                 }
                 SyncEvent::FoldersUpdated { .. } => {
-                    need_snapshot = true;
+                    need_folders = true;
+                    need_pick_folder = true;
                     need_list = true;
                 }
                 SyncEvent::MessagesUpdated { folder_id, .. } => {
-                    need_snapshot = true;
-                    if self.folder == Some(folder_id) {
+                    need_folders = true;
+                    self.contacts_dirty = true;
+                    if self.folder == Some(folder_id) || self.search_all_folders {
                         need_list = true;
                     }
                 }
@@ -272,15 +428,15 @@ impl MailApp {
                     self.body_errors.insert(message_id, error);
                 }
                 SyncEvent::NewMail { message_ids, .. } => {
-                    need_snapshot = true;
+                    need_folders = true;
+                    self.contacts_dirty = true;
                     need_list = true;
                     new_mail_ids.extend(message_ids);
                 }
                 SyncEvent::OperationFailed { message, .. } => {
-                    need_snapshot = true;
+                    need_folders = true;
                     need_list = true;
-                    self.pending_main_toast =
-                        Some((format!("服务器拒绝操作，已恢复：{message}"), false));
+                    self.push_main_toast(format!("服务器拒绝操作，已恢复：{message}"), false);
                 }
                 SyncEvent::OlderLoaded {
                     folder_id,
@@ -290,15 +446,18 @@ impl MailApp {
                 } => {
                     self.loading_older.remove(&folder_id);
                     self.folder_has_more.insert(folder_id, has_more);
-                    need_snapshot = true;
+                    need_folders = true;
+                    self.contacts_dirty = true;
                     if self.folder == Some(folder_id) {
+                        if added > 0 {
+                            self.list_page_limit = self.list_page_limit.saturating_add(added);
+                        }
                         need_list = true;
                     }
                     if added > 0 {
-                        self.pending_main_toast =
-                            Some((format!("已加载 {added} 封更早邮件"), true));
+                        self.push_main_toast(format!("已加载 {added} 封更早邮件"), true);
                     } else if !has_more {
-                        self.pending_main_toast = Some(("没有更多更早的邮件了".into(), false));
+                        self.push_main_toast("没有更多更早的邮件了", false);
                     }
                 }
                 SyncEvent::RemoteSearchDone {
@@ -314,25 +473,26 @@ impl MailApp {
                         self.remote_search_hits =
                             Some((folder_id, query.trim().to_owned(), matched_ids));
                     }
-                    need_snapshot = true;
+                    need_folders = true;
                     if self.folder == Some(folder_id) {
                         need_list = true;
                     }
                     if let Some(err) = error {
-                        self.pending_main_toast = Some((format!("服务端搜索失败：{err}"), false));
+                        self.push_main_toast(format!("服务端搜索失败：{err}"), false);
                     } else {
-                        self.pending_main_toast =
-                            Some((format!("服务端搜索完成，找到 {matched} 封"), true));
+                        self.push_main_toast(format!("服务端搜索完成，找到 {matched} 封"), true);
                     }
                 }
             }
         }
 
-        if need_snapshot {
-            self.refresh_snapshot();
-            self.pick_default_folder();
+        if need_folders {
+            self.refresh_folders_and_unread();
+            if need_pick_folder {
+                self.pick_default_folder();
+            }
         }
-        if need_list {
+        if need_list && self.ui_hydrated {
             self.reload_list();
         }
         if !new_mail_ids.is_empty() {
@@ -342,6 +502,8 @@ impl MailApp {
 
     pub(super) fn select_folder(&mut self, folder: FolderId) {
         self.folder = Some(folder);
+        self.list_page_limit = DEFAULT_LIST_PAGE_LIMIT;
+        self.list_has_more_local = false;
         self.search_dirty_at = None;
         self.search_all_folders = false;
         self.search_filter_form.clear();
@@ -370,6 +532,7 @@ impl MailApp {
     ) {
         if let Some(m) = self.list.iter_mut().find(|m| m.id == id) {
             m.flags.seen = next_seen;
+            self.mark_list_dirty();
         }
         let mut is_inbox = false;
         if let Some(f) = self.folders.iter_mut().find(|f| f.id == folder_id) {

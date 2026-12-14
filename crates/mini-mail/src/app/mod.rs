@@ -8,12 +8,14 @@
 //! - `--demo` 参数或欢迎页“体验演示邮箱”使用内存 SQLite 与内存凭据，不碰磁盘上的真实数据。
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
+
+use chrono::{Local, NaiveDate};
 
 use cpui::accesskit::Role;
 use cpui::{
@@ -29,8 +31,8 @@ use mail_core::model::{
 };
 use mail_core::remote_fetch::RemoteImageLoader;
 use mail_core::search::{
-    DatePreset, HighlightTerms, SearchFilterForm, SearchQuery, match_ranges, parse_query,
-    remove_query_span,
+    DatePreset, HighlightTerms, SearchFilterForm, SearchHit, SearchQuery, match_ranges,
+    parse_query, remove_query_span,
 };
 use mail_core::security::{
     InspectedLink, build_references_chain, inspect_link, is_dangerous_attachment_ext,
@@ -112,6 +114,10 @@ const MAX_BODY_ZOOM: f32 = 2.5;
 const BODY_ZOOM_STEP: f32 = 0.1;
 /// 附件图片缩略图解码原始字节上限（10 MiB，避免超大图片占用过多内存）。
 const MAX_THUMB_RAW_BYTES: usize = 10 * 1024 * 1024;
+/// 附件图片缩略图降采样最大边长（像素），避免高像素原图直接常驻数十 MB 内存。
+const MAX_THUMB_SIDE: u32 = 128;
+/// 普通文件夹列表本地单页默认上限，避免数万封邮件一次全部拉进内存；用户可点击底部按钮翻倍展开。
+const DEFAULT_LIST_PAGE_LIMIT: usize = 200;
 
 #[derive(Clone, Debug)]
 struct StorageErrorInfo {
@@ -368,6 +374,93 @@ struct EditAccountNoteState {
     focus_requested: bool,
 }
 
+/// 后台本地搜索线程的请求（按代际号丢弃过时结果，避免大邮箱搜索阻塞 UI 渲染线程）。
+struct LocalSearchRequest {
+    generation: u64,
+    db_path: PathBuf,
+    scope: Option<FolderId>,
+    query: String,
+}
+
+/// 后台本地搜索线程返回的命中结果。
+struct LocalSearchResponse {
+    generation: u64,
+    scope: Option<FolderId>,
+    query: String,
+    hits: Vec<SearchHit>,
+}
+
+/// 独立线程承载 SQLite FTS5 / 结构化搜索，支持队列合并（只跑最新一次输入）。
+struct LocalSearchWorker {
+    tx: mpsc::Sender<LocalSearchRequest>,
+    rx: mpsc::Receiver<LocalSearchResponse>,
+}
+
+/// 搜索串解析与高亮关键词缓存，避免每帧重复调用 `parse_query`。
+struct ParsedQueryCache {
+    query: String,
+    parsed: SearchQuery,
+    highlights: HighlightTerms,
+}
+
+impl Default for ParsedQueryCache {
+    fn default() -> Self {
+        let parsed = parse_query("");
+        let highlights = parsed.highlight_terms();
+        Self {
+            query: String::new(),
+            parsed,
+            highlights,
+        }
+    }
+}
+
+/// 邮件列表扁平分组条目、未读计数与本地化短时间缓存，只在列表版本/筛选条件/本地日期变化时重算。
+struct ListEntriesCache {
+    valid: bool,
+    list_revision: u64,
+    filter: ListFilter,
+    today: NaiveDate,
+    entries: Vec<ListRowItem>,
+    visible_count: usize,
+    unread_count: usize,
+    date_labels: Vec<String>,
+}
+
+impl Default for ListEntriesCache {
+    fn default() -> Self {
+        Self {
+            valid: false,
+            list_revision: 0,
+            filter: ListFilter::All,
+            today: NaiveDate::MIN,
+            entries: Vec::new(),
+            visible_count: 0,
+            unread_count: 0,
+            date_labels: Vec::new(),
+        }
+    }
+}
+
+/// 文件夹角色与账户移动目标缓存，避免每帧在列表中重建多个 HashMap。
+#[derive(Default)]
+struct FolderLookupCache {
+    valid: bool,
+    revision: u64,
+    roles: HashMap<FolderId, FolderRole>,
+    account_folders: HashMap<AccountId, Vec<(FolderId, String, IconName, FolderRole)>>,
+}
+
+/// 全局搜索时各行位置徽章的缓存。
+#[derive(Default)]
+struct LocationBadgeCache {
+    valid: bool,
+    list_revision: u64,
+    folders_revision: u64,
+    show_location: bool,
+    badges: Vec<Option<String>>,
+}
+
 /// 可在 5 秒内撤销的移动或软删除操作（到期或退出前才提交给远端 IMAP）。
 struct PendingUndo {
     message_id: MessageId,
@@ -399,6 +492,10 @@ pub struct MailApp {
     settings_dialog: SettingsDialog,
     trusted_senders_cache: Vec<String>,
     known_contacts_cache: Vec<Address>,
+    /// 联系人补全缓存是否需要刷新（打开写信窗口时按需查询，写信自动保存不再触发）。
+    contacts_dirty: bool,
+    /// 主窗口首帧是否已完成界面数据加载（`--background` 启动时延后到窗口真正打开再加载列表）。
+    ui_hydrated: bool,
 
     data_dir: PathBuf,
     demo_mode: bool,
@@ -418,10 +515,23 @@ pub struct MailApp {
     /// 内存快照：界面按帧直接读，变更时从 `store` 同步刷新，避免 60fps 动效期间碰磁盘。
     accounts: Vec<Account>,
     folders: Vec<Folder>,
+    folders_revision: u64,
     /// 当前文件夹（或全局 FTS5 搜索）的邮件摘要，新的在前。
     list: Vec<MessageSummary>,
+    list_revision: u64,
+    /// 当前文件夹的本地分页加载上限，以及本地 SQLite 中是否还有更多未展示邮件。
+    list_page_limit: usize,
+    list_has_more_local: bool,
     /// 搜索结果里关键词只出现在正文中的邮件 → 正文命中处的片段（列表预览行显示它）。
     search_snippets: HashMap<MessageId, String>,
+    /// 后台本地搜索线程、当前代际号（用于丢弃过期搜索结果）与进行中标记。
+    local_search_worker: Option<LocalSearchWorker>,
+    search_generation: u64,
+    searching_local: bool,
+    parsed_query_cache: ParsedQueryCache,
+    list_entries_cache: ListEntriesCache,
+    folder_lookup_cache: FolderLookupCache,
+    location_badge_cache: LocationBadgeCache,
     inbox_unread: u32,
 
     folder: Option<FolderId>,
@@ -492,8 +602,8 @@ pub struct MailApp {
     compose: ComposeState,
     compose_open: bool,
     close_compose_requested: bool,
-    /// 发信成功或草稿变更后需要显示在主窗口的提示 `(文案, 是否成功态)`。
-    pending_main_toast: Option<(String, bool)>,
+    /// 需要在主窗口展示的提示队列 `(文案, 是否成功态)`，避免连续事件相互覆盖。
+    pending_main_toasts: VecDeque<(String, bool)>,
     incoming: u32,
     updater: UpdaterService,
     update_dialog_release: Option<ReleaseInfo>,
@@ -568,6 +678,8 @@ impl MailApp {
             settings_dialog: SettingsDialog::default(),
             trusted_senders_cache: Vec::new(),
             known_contacts_cache: Vec::new(),
+            contacts_dirty: true,
+            ui_hydrated: false,
             data_dir,
             demo_mode: backend.demo_mode,
             storage_error: backend.storage_error,
@@ -584,8 +696,19 @@ impl MailApp {
             remote_search_hits: None,
             accounts: Vec::new(),
             folders: Vec::new(),
+            folders_revision: 0,
             list: Vec::new(),
+            list_revision: 0,
+            list_page_limit: DEFAULT_LIST_PAGE_LIMIT,
+            list_has_more_local: false,
             search_snippets: HashMap::new(),
+            local_search_worker: None,
+            search_generation: 0,
+            searching_local: false,
+            parsed_query_cache: ParsedQueryCache::default(),
+            list_entries_cache: ListEntriesCache::default(),
+            folder_lookup_cache: FolderLookupCache::default(),
+            location_badge_cache: LocationBadgeCache::default(),
             inbox_unread: 0,
             folder: None,
             selected: None,
@@ -634,18 +757,27 @@ impl MailApp {
             compose: ComposeState::default(),
             compose_open: false,
             close_compose_requested: false,
-            pending_main_toast: None,
+            pending_main_toasts: VecDeque::new(),
             incoming: 0,
             updater: UpdaterService::new(),
             update_dialog_release: None,
         };
-        app.refresh_snapshot();
-        app.pick_default_folder();
-        app.reload_list();
+        if start_hidden && !app.demo_mode {
+            // `--background` 托盘启动时只读账户与未读数，列表与联系人延后到主窗口首次打开时再加载。
+            app.refresh_accounts_and_folders();
+            app.pick_default_folder();
+        } else {
+            app.refresh_snapshot();
+            app.pick_default_folder();
+            app.reload_list();
+            app.ui_hydrated = true;
+        }
         app
     }
 
     fn main_window(&mut self, ui: &mut Ui<'_>) {
+        self.ensure_ui_hydrated();
+        self.drain_local_search_results();
         self.apply_appearance(ui);
         let unread = self.inbox_unread;
         let title = match (self.demo_mode, unread > 0) {
@@ -901,7 +1033,7 @@ impl MailApp {
         self.confirm_dangerous_attachment_dialog(ui);
         self.confirm_link_dialog(ui);
         self.poll_attachment_dialogs(ui);
-        if let Some((text, ok)) = self.pending_main_toast.take() {
+        while let Some((text, ok)) = self.pending_main_toasts.pop_front() {
             if ok {
                 ui.toast(text).success();
             } else {
@@ -1160,6 +1292,7 @@ impl App for MailApp {
         self.compose_open = app.windows().contains(&compose_window());
         self.flush_expired_undo();
         self.drain_sync_events();
+        self.drain_local_search_results();
         if let Some(outcome) = self.compose.poll_send() {
             self.finish_sent_mail(outcome, false);
         }

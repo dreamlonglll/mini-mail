@@ -88,8 +88,14 @@ impl MailApp {
         match self.store.save_draft(&saved) {
             Ok(id) => {
                 self.compose.mark_saved(id);
-                self.refresh_snapshot();
-                self.reload_list();
+                self.refresh_folders_and_unread();
+                let viewing_drafts = self
+                    .folder
+                    .and_then(|fid| self.folder_by_id(fid))
+                    .is_some_and(|f| f.role == FolderRole::Drafts);
+                if viewing_drafts || (self.search_all_folders && !self.query.trim().is_empty()) {
+                    self.reload_list();
+                }
                 Ok(id)
             }
             Err(err) => Err(format!("保存草稿失败：{err}")),
@@ -118,6 +124,7 @@ impl MailApp {
         if draft.account_id.is_none() {
             draft.account_id = self.new_draft().account_id;
         }
+        self.refresh_contacts_if_dirty();
         draft.mark_clean();
         self.compose = draft;
         self.compose_open = true;
@@ -175,18 +182,19 @@ impl MailApp {
                 }
             }
         }
-        self.refresh_snapshot();
+        self.contacts_dirty = true;
+        self.refresh_folders_and_unread();
         self.reload_list();
         self.compose.allow_close();
         self.close_compose_requested = true;
-        self.pending_main_toast = Some((
+        self.push_main_toast(
             if demo {
-                "演示模式：邮件已保存到「已发送」".into()
+                "演示模式：邮件已保存到「已发送」"
             } else {
-                "邮件已发送并保存到「已发送」".into()
+                "邮件已发送并保存到「已发送」"
             },
             true,
-        ));
+        );
     }
 
     pub(super) fn compose(&mut self, ui: &mut Ui<'_>) {
@@ -218,7 +226,7 @@ impl MailApp {
                     if close_after {
                         self.compose.allow_close();
                         self.compose_open = false;
-                        self.pending_main_toast = Some(("草稿已保存到「草稿箱」".into(), true));
+                        self.push_main_toast("草稿已保存到「草稿箱」", true);
                         ui.close_window();
                     } else if !silent {
                         ui.toast("草稿已保存到「草稿箱」").success();
@@ -235,9 +243,9 @@ impl MailApp {
                         self.selected = None;
                         self.clear_opened_body();
                     }
-                    self.refresh_snapshot();
+                    self.refresh_folders_and_unread();
                     self.reload_list();
-                    self.pending_main_toast = Some(("草稿已丢弃".into(), false));
+                    self.push_main_toast("草稿已丢弃", false);
                 }
                 self.compose.allow_close();
                 self.compose_open = false;

@@ -166,7 +166,11 @@ impl MailApp {
                                     .text_sm()
                                     .font_semibold()
                                     .text_color(t.warning);
-                                ui.text(vault_err).text_sm().muted().truncate();
+                                ui.text(vault_err)
+                                    .text_sm()
+                                    .muted()
+                                    .truncate()
+                                    .tooltip(vault_err);
                                 if motion::animated_action(
                                     ui,
                                     "sidebar-reset-vault",
@@ -236,9 +240,23 @@ impl MailApp {
                                                 ui.text(msg)
                                                     .text_sm()
                                                     .text_color(t.warning)
-                                                    .truncate();
+                                                    .truncate()
+                                                    .tooltip(msg);
                                                 ui.spacer();
-                                                if ui.button("重新授权").small().link().clicked()
+                                                if motion::animated_action(
+                                                    ui,
+                                                    ("sidebar-reauth", account.id),
+                                                    false,
+                                                    self.reduced_motion,
+                                                    |ui| {
+                                                        ui.button("重新授权")
+                                                            .small()
+                                                            .link()
+                                                            .tooltip(msg)
+                                                            .response()
+                                                    },
+                                                )
+                                                .clicked()
                                                 {
                                                     reauth_account = Some(account.clone());
                                                 }
@@ -259,9 +277,24 @@ impl MailApp {
                                                 ui.text(msg)
                                                     .text_sm()
                                                     .text_color(t.danger)
-                                                    .truncate();
+                                                    .truncate()
+                                                    .tooltip(msg);
                                                 ui.spacer();
-                                                if ui.button("重试").small().link().clicked() {
+                                                if motion::animated_action(
+                                                    ui,
+                                                    ("sidebar-retry", account.id),
+                                                    false,
+                                                    self.reduced_motion,
+                                                    |ui| {
+                                                        ui.button("重试")
+                                                            .small()
+                                                            .link()
+                                                            .tooltip(msg)
+                                                            .response()
+                                                    },
+                                                )
+                                                .clicked()
+                                                {
                                                     sync_account = Some(account.id);
                                                 }
                                             });
@@ -364,15 +397,7 @@ impl MailApp {
             self.open_edit_account_note(ui, &acc);
         }
         if let Some(acc) = reauth_account {
-            let (cid, csec) = match self.vault.get(acc.id) {
-                Some(Credential::OAuth2 {
-                    client_id,
-                    client_secret,
-                    ..
-                }) => (Some(client_id.clone()), client_secret.clone()),
-                _ => (None, None),
-            };
-            self.reauth_dialog.open(ui, acc, cid, csec);
+            self.open_reauth_for_account(ui, acc);
         }
         if let Some(target) = ask_delete {
             self.pending_delete_account = Some(target);
@@ -381,6 +406,18 @@ impl MailApp {
         if open_wizard {
             self.wizard.open(ui);
         }
+    }
+
+    pub(super) fn open_reauth_for_account(&mut self, ui: &mut Ui<'_>, acc: Account) {
+        let (cid, csec) = match self.vault.get(acc.id) {
+            Some(Credential::OAuth2 {
+                client_id,
+                client_secret,
+                ..
+            }) => (Some(client_id.clone()), client_secret.clone()),
+            _ => (None, None),
+        };
+        self.reauth_dialog.open(ui, acc, cid, csec);
     }
 
     pub(crate) fn open_edit_account_note(&mut self, ui: &mut Ui<'_>, account: &Account) {
@@ -462,7 +499,7 @@ impl MailApp {
                 .update_account_note(state.account_id, &state.note)
             {
                 Ok(cleaned) => {
-                    self.refresh_snapshot();
+                    self.refresh_accounts_and_folders();
                     if cleaned.is_empty() {
                         ui.toast("已清除账户备注").success();
                     } else {
@@ -606,7 +643,7 @@ impl MailApp {
                 if self.selected == Some(id) {
                     self.finish_removal(next);
                 } else {
-                    self.refresh_snapshot();
+                    self.refresh_folders_and_unread();
                     self.reload_list();
                 }
                 ui.toast("草稿已丢弃");

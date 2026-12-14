@@ -66,6 +66,7 @@ impl MailApp {
                 Ok(flagged) => {
                     if let Some(m) = self.list.iter_mut().find(|m| m.id == id) {
                         m.flags.flagged = flagged;
+                        self.mark_list_dirty();
                     }
                 }
                 Err(e) => {
@@ -78,6 +79,7 @@ impl MailApp {
                 Ok(Some((flagged, queued))) => {
                     if let Some(m) = self.list.iter_mut().find(|m| m.id == id) {
                         m.flags.flagged = flagged;
+                        self.mark_list_dirty();
                     }
                     if queued && let Some(engine) = &self.sync_engine {
                         engine.flush_pending_ops(message.account_id);
@@ -164,7 +166,7 @@ impl MailApp {
             .move_message(undo.message_id, undo.orig_folder_id)
         {
             Ok(()) => {
-                self.refresh_snapshot();
+                self.refresh_folders_and_unread();
                 self.reload_list();
                 if self.list.iter().any(|m| m.id == undo.message_id) {
                     self.select_message(undo.message_id);
@@ -211,7 +213,7 @@ impl MailApp {
         if was_selected {
             self.finish_removal(next);
         } else {
-            self.refresh_snapshot();
+            self.refresh_folders_and_unread();
             self.reload_list();
         }
         ui.toast(format!("已移动到 {dest_name}"))
@@ -254,7 +256,7 @@ impl MailApp {
         if was_selected {
             self.finish_removal(next);
         } else {
-            self.refresh_snapshot();
+            self.refresh_folders_and_unread();
             self.reload_list();
         }
         ui.toast("已移至「已删除」")
@@ -292,7 +294,7 @@ impl MailApp {
         if was_selected {
             self.finish_removal(next);
         } else {
-            self.refresh_snapshot();
+            self.refresh_folders_and_unread();
             self.reload_list();
         }
         ui.toast("已永久删除邮件");
@@ -312,7 +314,7 @@ impl MailApp {
     }
 
     pub(super) fn finish_removal(&mut self, next: Option<MessageId>) {
-        self.refresh_snapshot();
+        self.refresh_folders_and_unread();
         self.reload_list();
         self.selected = None;
         self.clear_opened_body();

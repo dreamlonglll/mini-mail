@@ -15,10 +15,11 @@ impl MailApp {
     }
 
     /// 邮件列表顶部的搜索条：搜索框（内嵌清除按钮、200ms 防抖）+ 高级筛选面板入口 + “全库”范围开关。
-    pub(super) fn search_bar(&mut self, ui: &mut Ui<'_>, parsed: &SearchQuery) {
+    pub(super) fn search_bar(&mut self, ui: &mut Ui<'_>) {
         self.flush_search_debounce(ui);
+        self.ensure_parsed_query_cache();
         let has_accounts = !self.accounts.is_empty();
-        let structured_count = parsed.chips().len();
+        let structured_count = self.parsed_query_cache.parsed.chips().len();
         let has_structured = structured_count > 0;
         let t = ui.theme();
         let active_bg = t
@@ -335,9 +336,11 @@ impl MailApp {
     }
 
     /// 搜索框下方的结构化条件胶囊条与语法警告提示；无结构化条件且无警告时不占用空间。
-    pub(super) fn search_chips_bar(&mut self, ui: &mut Ui<'_>, parsed: &SearchQuery) {
-        let chips = parsed.chips();
-        if chips.is_empty() && parsed.warnings.is_empty() {
+    pub(super) fn search_chips_bar(&mut self, ui: &mut Ui<'_>) {
+        self.ensure_parsed_query_cache();
+        let chips = self.parsed_query_cache.parsed.chips();
+        let first_warn = self.parsed_query_cache.parsed.warnings.first().cloned();
+        if chips.is_empty() && first_warn.is_none() {
             return;
         }
         let t = ui.theme();
@@ -384,7 +387,7 @@ impl MailApp {
             });
         }
 
-        if let Some(warn) = parsed.warnings.first() {
+        if let Some(warn) = first_warn.as_deref() {
             ui.row()
                 .w_fill()
                 .px(12)
