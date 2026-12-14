@@ -1347,3 +1347,55 @@ fn load_older_remote_search_status_and_append_dedup_work_end_to_end() {
     );
     assert_eq!(g.mailboxes["Sent Messages"].mails.len(), 2);
 }
+
+#[test]
+fn idle_new_mail_prefetches_body_without_marking_seen_for_otp_detection() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = MockState::new();
+    let port = spawn_mock_server(Arc::clone(&state));
+    let _acc = setup_account(dir.path(), port);
+
+    let engine = SyncEngine::start_with_config(test_config(dir.path()), Arc::new(|| {})).unwrap();
+    assert!(wait_for_listening(&engine, Duration::from_secs(6)).0);
+
+    // 注入一封主题不含验证码、验证码仅在正文里的英文安全验证邮件。
+    let pushed_uid = MockState::inject_inbox_mail(
+        &state,
+        "Verify your sign-in",
+        "Verification code\r\n\r\nThis code will expire in 10 minutes.\r\n\r\nK7M9P2\r\n",
+    );
+
+    let mut received_ids = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && received_ids.is_empty() {
+        for ev in engine.drain_events() {
+            if let SyncEvent::NewMail { message_ids, .. } = ev {
+                received_ids.extend(message_ids);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(received_ids.len(), 1, "IDLE 推送后应产出 1 条 NewMail");
+
+    let store = Store::open(dir.path().join("mail.db")).unwrap();
+    let msg = store.message(received_ids[0]).unwrap().unwrap();
+    assert_eq!(msg.uid, pushed_uid);
+    assert!(
+        !msg.flags.seen,
+        "静默预取必须使用 BODY.PEEK[]，不得把邮件标为已读"
+    );
+    let body = store
+        .body(msg.id)
+        .unwrap()
+        .expect("收到新验证码邮件时应已静默预取正文");
+    let detected = mail_core::otp::extract_from_message(
+        &msg.subject,
+        body.text.as_deref(),
+        body.html.as_deref(),
+    );
+    assert_eq!(
+        detected.as_ref().map(|d| d.code.as_str()),
+        Some("K7M9P2"),
+        "应直接从静默预取的正文中识别出英文混合验证码"
+    );
+}

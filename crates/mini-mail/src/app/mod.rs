@@ -29,6 +29,7 @@ use mail_core::model::{
     Account, AccountId, Address, AppSettings, Attachment, Folder, FolderId, FolderRole, MessageId,
     MessageSummary, MotionPreference, ThemeMode,
 };
+use mail_core::otp::{self, DetectedOtp};
 use mail_core::remote_fetch::RemoteImageLoader;
 use mail_core::search::{
     DatePreset, HighlightTerms, SearchFilterForm, SearchHit, SearchQuery, match_ranges,
@@ -49,6 +50,9 @@ use mail_html::{Appearance as BodyAppearance, BodyScheme, FindMatch, LinkHit};
 
 use crate::body::{BODY_TAG, BodyView, render_fallback_body};
 use crate::compose::{ComposeAction, ComposeCommand, ComposeFocus, ComposeState, SendOutcome};
+use crate::notify_popup::{
+    IncomingNotice, NotifyPopupState, PopupAction, popup_options, popup_window,
+};
 use crate::reauth::ReauthDialog;
 use crate::settings::{self, SettingsAction, SettingsDialog};
 use crate::update_dialog::{self, UpdateDialogAction};
@@ -363,12 +367,13 @@ struct FolderTreeRow<'a> {
     rails: Vec<bool>,
 }
 
-/// 当前打开邮件的头部附件与图片缩略图缓存（避免每帧查 SQLite 与重复解码图片）。
+/// 当前打开邮件的头部附件、图片缩略图与验证码识别缓存（避免每帧查 SQLite 与重复解码/扫描）。
 struct OpenedMessageCache {
     message_id: MessageId,
     has_body: bool,
     attachments: Vec<Attachment>,
     thumbs: HashMap<usize, Bitmap>,
+    detected_otp: Option<DetectedOtp>,
 }
 
 /// 修改账户备注弹窗的编辑草稿。
@@ -531,6 +536,13 @@ pub struct MailApp {
     /// 托盘上一次显示的（未读数，是否开机自启，是否暂停提醒），变了才重设图标与菜单。
     tray_state: Option<(u32, bool, bool)>,
     notifications: Option<Notifications>,
+    /// `MINI_MAIL_NO_NOTIFY` 环境变量为非空时，同时静默系统原生通知与自定义通知弹窗（供无头 E2E 隔离）。
+    notify_suppressed_by_env: bool,
+    notify_popup: NotifyPopupState,
+    /// 自定义通知弹窗请求打开并聚焦主窗口。
+    pending_open_main: bool,
+    /// 阅读区一键复制验证码按钮的短暂“已复制”视觉反馈 `(message_id, expires_at)`。
+    otp_copied_feedback: Option<(MessageId, Instant)>,
     mute_until: Option<Instant>,
     close_hint_shown: bool,
     quit_requested: bool,
@@ -712,6 +724,7 @@ use self::sidebar::*;
 use self::system::*;
 #[allow(unused_imports)]
 use self::widgets::*;
+pub(crate) use self::widgets::{avatar_hue, avatar_initial};
 
 impl MailApp {
     pub fn new(instance: Option<SingleInstance>, start_hidden: bool, demo_mode: bool) -> MailApp {
@@ -742,6 +755,10 @@ impl MailApp {
             tray: None,
             tray_state: None,
             notifications: None,
+            notify_suppressed_by_env: false,
+            notify_popup: NotifyPopupState::default(),
+            pending_open_main: false,
+            otp_copied_feedback: None,
             mute_until: None,
             close_hint_shown: false,
             quit_requested: false,
@@ -1337,7 +1354,9 @@ impl App for MailApp {
             self.started = true;
             self.waker = Some(app.waker());
             // Toast 按用户会话投递：在隐藏桌面跑 E2E 时也会弹到用户的桌面上，用这个变量关掉。
-            let notify = std::env::var_os("MINI_MAIL_NO_NOTIFY").is_none_or(|v| v.is_empty());
+            self.notify_suppressed_by_env =
+                std::env::var_os("MINI_MAIL_NO_NOTIFY").is_some_and(|v| !v.is_empty());
+            let notify = !self.notify_suppressed_by_env;
             self.notifications = match notify.then(|| Notifications::new("mini-mail", app.waker()))
             {
                 Some(Ok(notifications)) => Some(notifications),
@@ -1455,6 +1474,27 @@ impl App for MailApp {
             Self::open_main(app);
         }
 
+        if std::mem::take(&mut self.pending_open_main) {
+            Self::open_main(app);
+            app.focus_window(Window::MAIN);
+        }
+
+        // 同步自定义通知弹窗的生命周期：有活跃卡片时弹出（不抢焦点），清空或超时后关闭。
+        let popup_open = app.windows().contains(&popup_window());
+        if !self.notify_popup.is_empty() {
+            let still_active = self.notify_popup.tick(Instant::now());
+            if still_active && !popup_open && !self.notify_suppressed_by_env {
+                let size = self.notify_popup.estimated_window_size(1.0);
+                app.open_window(popup_window(), popup_options(size));
+            } else if !still_active && popup_open {
+                app.close_window(popup_window());
+                self.notify_popup.reset_geometry();
+            }
+        } else if popup_open {
+            app.close_window(popup_window());
+            self.notify_popup.reset_geometry();
+        }
+
         self.refresh_tray();
         if self.quit_requested {
             self.flush_pending_undo();
@@ -1464,6 +1504,10 @@ impl App for MailApp {
     }
 
     fn close_requested(&mut self, window: Window) -> bool {
+        if window == popup_window() {
+            self.notify_popup.clear();
+            return true;
+        }
         if window == compose_window() {
             if self.compose.is_sending() {
                 self.compose.set_error("邮件正在发送中，请等待完成");
@@ -1496,6 +1540,10 @@ impl App for MailApp {
     }
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        if ui.window() == popup_window() {
+            self.render_notify_popup(ui);
+            return;
+        }
         if ui.window() == compose_window() {
             self.compose(ui);
             return;

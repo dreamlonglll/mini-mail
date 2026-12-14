@@ -32,7 +32,7 @@ const AVATAR_HUES: [u32; 8] = [
     0x2563eb, 0x7c3aed, 0xdb2777, 0xea580c, 0x059669, 0x0891b2, 0x4f46e5, 0xca8a04,
 ];
 
-pub(super) fn avatar_hue(key: &str) -> Color {
+pub(crate) fn avatar_hue(key: &str) -> Color {
     // FNV-1a：稳定、跨平台一致，不受 HashMap 随机种子影响。
     let hash = key
         .trim()
@@ -45,7 +45,7 @@ pub(super) fn avatar_hue(key: &str) -> Color {
 }
 
 /// 头像上的字：名字里第一个字母或汉字（英文转大写）；没有就用 `?`。
-pub(super) fn avatar_initial(name: &str) -> String {
+pub(crate) fn avatar_initial(name: &str) -> String {
     name.chars()
         .find(|c| c.is_alphanumeric())
         .map_or_else(|| "?".to_owned(), |c| c.to_uppercase().collect())

@@ -1269,3 +1269,85 @@ fn reader_html_drag_selects_text_on_geek_weekly() {
         "快速划词在松手同帧完成位移时也应保留文本选区"
     );
 }
+
+#[test]
+fn demo_seed_emails_have_zero_otp_false_positives() {
+    let app = MailApp::new(None, false, true);
+    for folder in &app.folders {
+        let messages = app.store.list_messages(folder.id, "").unwrap();
+        for msg in &messages {
+            let detected = app.detect_otp_for_message(msg);
+            assert_eq!(
+                detected, None,
+                "演示邮箱中的普通邮件不应被误判为验证码：subject={:?}",
+                msg.subject
+            );
+        }
+    }
+}
+
+#[test]
+fn custom_notification_popup_receives_otp_and_normal_incoming_and_respects_toggle() {
+    let mut app = MailApp::new(None, false, true);
+    assert!(app.settings.custom_notifications);
+
+    // 1. 第 1 封模拟来信：英文带空格数字验证码（Link 041 305 -> 041305）
+    assert!(app.fetch_now().is_some());
+    assert_eq!(app.notify_popup.cards().len(), 1);
+    assert_eq!(
+        app.notify_popup.cards()[0]
+            .otp
+            .as_ref()
+            .map(|o| o.code.as_str()),
+        Some("041305")
+    );
+    let link_id = app.notify_popup.cards()[0].message_id.unwrap();
+
+    // 2. 第 2 封模拟来信：英文仅正文混合验证码（GitHub K7M9P2）
+    assert!(app.fetch_now().is_some());
+    assert_eq!(app.notify_popup.cards().len(), 2);
+    assert_eq!(
+        app.notify_popup.cards()[1]
+            .otp
+            .as_ref()
+            .map(|o| o.code.as_str()),
+        Some("K7M9P2")
+    );
+
+    // 3. 第 3 封模拟来信：普通邮件（无验证码）
+    assert!(app.fetch_now().is_some());
+    assert_eq!(app.notify_popup.cards().len(), 3);
+    assert_eq!(app.notify_popup.cards()[2].otp, None);
+
+    // 4. 在阅读区打开验证码邮件，应缓存出验证码并能无报错渲染阅读区横条。
+    app.select_message(link_id);
+    app.ensure_opened_cache(link_id);
+    assert_eq!(
+        app.opened_cache
+            .as_ref()
+            .and_then(|c| c.detected_otp.as_ref())
+            .map(|o| o.code.as_str()),
+        Some("041305")
+    );
+    let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).unwrap();
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut app);
+    }
+
+    // 5. 关闭自定义系统通知后，新邮件不应再推入自定义弹窗。
+    app.notify_popup.clear();
+    app.settings.custom_notifications = false;
+    assert!(app.fetch_now().is_some());
+    assert!(app.notify_popup.is_empty());
+
+    // 6. 静默标为已读应同步更新数据库、内存列表与未读计数。
+    app.settings.custom_notifications = true;
+    assert!(app.fetch_now().is_some());
+    let new_id = app.notify_popup.cards()[0].message_id.unwrap();
+    assert!(!app.message_by_id(new_id).unwrap().flags.seen);
+    app.mark_message_seen_silent(new_id);
+    assert!(app.message_by_id(new_id).unwrap().flags.seen);
+    assert!(!app.notify_popup.cards()[0].unread);
+}

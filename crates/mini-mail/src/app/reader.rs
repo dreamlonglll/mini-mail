@@ -306,6 +306,7 @@ impl MailApp {
                             .children(|ui| {
                                 self.reader_thread_strip(ui, &message);
                                 self.reader_header(ui, &message);
+                                self.reader_otp_banner(ui, &message);
                                 link = self.reader_body(ui, &message);
                             });
                     });
@@ -1220,6 +1221,123 @@ impl MailApp {
                 self.pending_save_all = Some(message.id);
                 let dialog = FileDialog::open_folder().title("选择附件保存目录");
                 ui.show_file_dialog(SAVE_ALL_ATTACHMENTS_DIALOG, dialog);
+            }
+        }
+    }
+
+    /// 邮件含验证码时，在阅读区邮件头下方展示醒目的一键复制横条。
+    pub(super) fn reader_otp_banner(&mut self, ui: &mut Ui<'_>, message: &MessageSummary) {
+        self.ensure_opened_cache(message.id);
+        let Some(otp) = self
+            .opened_cache
+            .as_ref()
+            .filter(|c| c.message_id == message.id)
+            .and_then(|c| c.detected_otp.clone())
+        else {
+            return;
+        };
+
+        let now = Instant::now();
+        let mut copied_recently = false;
+        if let Some((msg_id, expires_at)) = self.otp_copied_feedback {
+            if msg_id == message.id && now < expires_at {
+                copied_recently = true;
+                ui.request_repaint_after(expires_at.saturating_duration_since(now));
+            } else if now >= expires_at {
+                self.otp_copied_feedback = None;
+            }
+        }
+
+        let reduced = self.reduced_motion;
+        let t = ui.theme();
+        let dark = t.is_dark();
+        let banner_bg = if copied_recently {
+            t.success.alpha(if dark { 0.14 } else { 0.08 })
+        } else {
+            t.accent.alpha(if dark { 0.14 } else { 0.07 })
+        };
+        let banner_border = if copied_recently {
+            t.success.alpha(0.36)
+        } else {
+            t.accent.alpha(0.28)
+        };
+        let pill_bg = if copied_recently {
+            t.success.alpha(if dark { 0.22 } else { 0.14 })
+        } else {
+            t.surface
+        };
+        let mut copy_clicked = false;
+
+        ui.row().w_fill().px(24).pb(8).children(|ui| {
+            ui.row()
+                .w_fill()
+                .px(12)
+                .py(8)
+                .gap(10)
+                .items_center()
+                .bg(banner_bg)
+                .border(1, banner_border)
+                .rounded_md()
+                .children(|ui| {
+                    ui.icon(IconName::Key)
+                        .size(16)
+                        .text_color(if copied_recently { t.success } else { t.accent });
+                    ui.text("检测到验证码").text_sm().font_medium();
+                    ui.row()
+                        .px(10)
+                        .py(3)
+                        .rounded(6)
+                        .bg(pill_bg)
+                        .border(1, banner_border)
+                        .children(|ui| {
+                            ui.text(&otp.code)
+                                .text_size(15)
+                                .font_semibold()
+                                .mono()
+                                .tabular_nums(true)
+                                .selectable();
+                        });
+                    ui.spacer();
+                    if copied_recently {
+                        let mut ok_theme = t;
+                        ok_theme.foreground = t.success;
+                        ok_theme.border_strong = t.success.alpha(0.5);
+                        if ui.with_theme(ok_theme, |ui| {
+                            ui.button("已复制")
+                                .icon(IconName::Check)
+                                .small()
+                                .outline()
+                                .clicked()
+                        }) {
+                            copy_clicked = true;
+                        }
+                    } else if motion::animated_action(
+                        ui,
+                        ("reader-copy-otp", message.id),
+                        false,
+                        reduced,
+                        |ui| {
+                            ui.button("复制验证码")
+                                .icon(IconName::Copy)
+                                .small()
+                                .primary()
+                                .tooltip("一键复制验证码到剪贴板")
+                                .response()
+                        },
+                    )
+                    .clicked()
+                    {
+                        copy_clicked = true;
+                    }
+                });
+        });
+
+        if copy_clicked {
+            ui.copy_text(&otp.code);
+            self.otp_copied_feedback = Some((message.id, Instant::now() + Duration::from_secs(2)));
+            ui.toast(format!("已复制验证码 {}", otp.code)).success();
+            if self.settings.mark_read_on_copy_otp && !message.flags.seen {
+                self.mark_message_seen_silent(message.id);
             }
         }
     }

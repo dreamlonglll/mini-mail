@@ -21,6 +21,7 @@ enum Scene {
     Settings(SettingsTab),
     Wizard,
     EditNote,
+    NotifyPopup,
 }
 
 struct Harness {
@@ -59,6 +60,9 @@ impl App for Harness {
                     }
                 }
                 self.app.main_window(ui);
+            }
+            Scene::NotifyPopup => {
+                self.app.render_notify_popup(ui);
             }
         }
     }
@@ -332,6 +336,42 @@ fn settings_tab_snapshots() {
         Scene::Settings(SettingsTab::Accounts),
         full,
     );
+}
+
+#[test]
+#[ignore = "生成自定义通知弹窗与阅读区验证码横条快照 PNG，用于人工肉眼检视"]
+fn otp_and_notify_snapshots() {
+    let full = (1240.0, 780.0);
+    for (suffix, mode) in [("light", ThemeMode::Light), ("dark", ThemeMode::Dark)] {
+        let mut app = demo_app(mode);
+        let _ = app.fetch_now(); // Link 041 305 -> 041305
+        let _ = app.fetch_now(); // GitHub K7M9P2
+        let _ = app.fetch_now(); // 普通新邮件
+        let size = app.notify_popup.estimated_window_size(1.0);
+        render(
+            &format!("otp-notify-popup-{suffix}"),
+            app,
+            Scene::NotifyPopup,
+            size,
+        );
+
+        let mut reader_app = demo_app(mode);
+        let _ = reader_app.fetch_now();
+        if let Some(link_id) = reader_app
+            .list
+            .iter()
+            .find(|m| m.subject.contains("Link verification code"))
+            .map(|m| m.id)
+        {
+            reader_app.select_message(link_id);
+        }
+        render(
+            &format!("otp-reader-{suffix}"),
+            reader_app,
+            Scene::Main,
+            full,
+        );
+    }
 }
 
 #[test]

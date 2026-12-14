@@ -11,6 +11,17 @@ impl MailApp {
         }
         let body = self.store.body(message_id).ok().flatten();
         let has_body = self.demo_mode || body.is_some();
+        let detected_otp = self.message_by_id(message_id).and_then(|msg| {
+            let sender_name = msg.from.as_ref().and_then(|a| a.name.as_deref());
+            let sender_email = msg.from.as_ref().map(|a| a.email.as_str());
+            otp::extract_from_message_with_sender(
+                &msg.subject,
+                body.as_ref().and_then(|b| b.text.as_deref()),
+                body.as_ref().and_then(|b| b.html.as_deref()),
+                sender_name,
+                sender_email,
+            )
+        });
         let attachments: Vec<Attachment> = body
             .map(|b| b.attachments)
             .unwrap_or_default()
@@ -33,6 +44,7 @@ impl MailApp {
             has_body,
             attachments,
             thumbs,
+            detected_otp,
         });
     }
 

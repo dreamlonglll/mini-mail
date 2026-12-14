@@ -403,25 +403,43 @@ pub fn simulate_incoming(store: &mut Store, serial: u32) -> Result<Option<Messag
     };
     let samples = [
         (
-            "王芳",
-            "wangfang@example.com",
-            "周报已更新，请查收",
-            "本周完成了账户向导、加密凭据和 SQLite 本地缓存，下周开始 IMAP 同步。",
+            "Link",
+            "notifications@link.com",
+            "Your Link verification code: 041 305",
+            "This code will expire in 10 minutes and can only be used once. Never share this code with anyone.",
+            Some(
+                "<div style=\"font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; padding: 24px; background: #f8fafc;\">\
+                 <div style=\"max-width: 420px; margin: 0 auto; background: #ffffff; border-radius: 16px; padding: 32px; text-align: center;\">\
+                 <h2 style=\"margin: 0 0 12px; color: #111827;\">Verification code</h2>\
+                 <p style=\"margin: 0 0 24px; color: #6b7280; line-height: 1.6;\">This code will expire in 10 minutes and can only be used once. Never share this code with anyone.</p>\
+                 <div style=\"font-size: 36px; font-weight: 600; letter-spacing: 2px; color: #111827;\">041305</div>\
+                 </div></div>",
+            ),
         ),
         (
             "GitHub",
             "noreply@github.com",
-            "[mini-mail] 新的 Issue：托盘图标在高 DPI 下模糊",
-            "dreamlonglll opened an issue: 托盘图标在 150% 缩放下有锯齿……",
+            "Verify your sign-in",
+            "Enter the security code below to complete sign-in: K7M9P2 (expires in 15 minutes).",
+            None,
         ),
         (
-            "12306",
-            "12306@rails.com.cn",
-            "购票成功通知",
-            "您已成功购买 12 月 20 日 G1 次列车车票，请按时乘车。",
+            "王芳",
+            "wangfang@example.com",
+            "周报已更新，请查收",
+            "本周完成了账户向导、加密凭据和 SQLite 本地缓存，下周开始 IMAP 同步。",
+            None,
+        ),
+        (
+            "阿里云安全",
+            "security@notice.aliyun.example",
+            "登录验证码",
+            "【阿里云】您的登录验证码为 628491，5 分钟内有效，请勿泄露给他人。",
+            None,
         ),
     ];
-    let (name, email, subject, text) = samples[serial as usize % samples.len()];
+    let (name, email, subject, text, html_body) =
+        samples[(serial.saturating_sub(1)) as usize % samples.len()];
     let id = push(
         store,
         first.id,
@@ -433,9 +451,8 @@ pub fn simulate_incoming(store: &mut Store, serial: u32) -> Result<Option<Messag
         chrono::Utc::now().timestamp(),
         Flags::default(),
         MessageBody {
-            text: Some(format!(
-                "{text}\n\n—— 这是一封由“立即收取”模拟的新邮件（第 {serial} 封）。"
-            )),
+            text: Some(text.to_owned()),
+            html: html_body.map(str::to_owned),
             ..MessageBody::default()
         },
     )?;

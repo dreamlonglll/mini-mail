@@ -25,9 +25,9 @@ use crate::updater::{self, ManualCheckState, UpdateStage, UpdaterService};
 pub const DIALOG_KEY: &str = "settings";
 
 /// 设置弹窗分页内容区的默认目标高度（逻辑像素，按字号缩放）：
-/// 刚好完整容纳「常规」页（约 392px，另留少量跨平台字体余量）而不出现滚动条，
+/// 刚好完整容纳「常规」页（含自定义系统通知与验证码设置项，另留少量跨平台字体余量）而不出现滚动条，
 /// 并让 5 个分页保持等高，切换时不上下跳动。
-const TAB_BODY_TARGET_H: f32 = 412.0;
+const TAB_BODY_TARGET_H: f32 = 492.0;
 /// 窗口较矮时内容区允许收缩到的最小高度，避免弹窗整体滚出标题栏和底部按钮。
 const TAB_BODY_MIN_H: f32 = 180.0;
 /// 滚动容器内边距，用来容纳焦点环（3px）与右侧悬浮滚动条，避免裁切焦点环或遮挡卡片内容。
@@ -540,11 +540,41 @@ impl SettingsDialog {
             setting_row(
                 ui,
                 "新邮件通知",
-                "新邮件到达时弹出系统通知",
+                "新邮件到达时发送桌面提醒",
                 |ui| {
                     ui.segmented(&mut next.notifications_enabled)
                         .small()
                         .aria_label("新邮件桌面通知")
+                        .children(|g| {
+                            g.item(true, "开启");
+                            g.item(false, "关闭");
+                        });
+                },
+            );
+            ui.separator();
+            setting_row(
+                ui,
+                "自定义系统通知",
+                "在右下角弹出自定义卡片，含验证码时支持一键复制",
+                |ui| {
+                    ui.segmented(&mut next.custom_notifications)
+                        .small()
+                        .aria_label("自定义系统通知")
+                        .children(|g| {
+                            g.item(true, "开启");
+                            g.item(false, "关闭");
+                        });
+                },
+            );
+            ui.separator();
+            setting_row(
+                ui,
+                "复制验证码后标为已读",
+                "一键复制验证码后自动将对应邮件标为已读",
+                |ui| {
+                    ui.segmented(&mut next.mark_read_on_copy_otp)
+                        .small()
+                        .aria_label("复制验证码后标为已读")
                         .children(|g| {
                             g.item(true, "开启");
                             g.item(false, "关闭");
@@ -1338,7 +1368,7 @@ fn settings_group(ui: &mut Ui<'_>, content: impl FnOnce(&mut Ui<'_>)) {
 fn setting_row(ui: &mut Ui<'_>, title: &str, hint: &str, control: impl FnOnce(&mut Ui<'_>)) {
     ui.row()
         .w_fill()
-        .py(10)
+        .py(8)
         .gap(16)
         .items_center()
         .children(|ui| {

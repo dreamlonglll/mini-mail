@@ -378,6 +378,10 @@ pub struct AppSettings {
     pub motion: MotionPreference,
     /// 是否启用新邮件系统通知。
     pub notifications_enabled: bool,
+    /// 是否使用自定义右下角桌面通知弹窗（开启后替代系统默认通知，含验证码时提供一键复制）。
+    pub custom_notifications: bool,
+    /// 一键复制验证码后是否自动将该邮件标为已读。
+    pub mark_read_on_copy_otp: bool,
     /// 阅读区是否默认以纯文本安全视图打开邮件。
     pub default_plain_text: bool,
     /// 邮件列表是否使用紧凑行高（隐藏预览行）。
@@ -406,6 +410,8 @@ impl Default for AppSettings {
             theme: ThemeMode::System,
             motion: MotionPreference::System,
             notifications_enabled: true,
+            custom_notifications: true,
+            mark_read_on_copy_otp: false,
             default_plain_text: false,
             compact_list: false,
             thread_view: false,

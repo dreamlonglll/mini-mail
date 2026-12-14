@@ -47,10 +47,91 @@ impl MailApp {
         None
     }
 
-    pub(super) fn notify_batch(&self, ids: &[MessageId]) {
-        if !self.settings.notifications_enabled || self.notifications_muted() || ids.is_empty() {
+    /// 从指定邮件的主题与已缓存正文中提取验证码（无网络请求）。
+    pub(super) fn detect_otp_for_message(&self, message: &MessageSummary) -> Option<DetectedOtp> {
+        let body = self.store.body(message.id).ok().flatten();
+        let sender_name = message.from.as_ref().and_then(|a| a.name.as_deref());
+        let sender_email = message.from.as_ref().map(|a| a.email.as_str());
+        otp::extract_from_message_with_sender(
+            &message.subject,
+            body.as_ref().and_then(|b| b.text.as_deref()),
+            body.as_ref().and_then(|b| b.html.as_deref()),
+            sender_name,
+            sender_email,
+        )
+    }
+
+    /// 静默将指定邮件标为已读（供自定义通知弹窗按钮与“复制验证码后自动标为已读”共用）。
+    pub(super) fn mark_message_seen_silent(&mut self, id: MessageId) {
+        let Some(message) = self.message_by_id(id) else {
+            return;
+        };
+        if message.flags.seen {
+            self.notify_popup.mark_message_read(id);
             return;
         }
+        if self.demo_mode {
+            if let Err(err) = self.store.set_seen(id, true) {
+                log::warn!("静默标记已读失败：{err:#}");
+                return;
+            }
+        } else {
+            match self.store.queue_set_seen(id, true) {
+                Ok(queued) => {
+                    if queued && let Some(engine) = &self.sync_engine {
+                        engine.flush_pending_ops(message.account_id);
+                    }
+                }
+                Err(err) => {
+                    log::warn!("本地静默标记已读失败，已取消远端回写：{err:#}");
+                    return;
+                }
+            }
+        }
+        self.apply_seen_in_memory(id, message.folder_id, true);
+        self.refresh_tray();
+    }
+
+    pub(super) fn notify_batch(&mut self, ids: &[MessageId]) {
+        if !self.settings.notifications_enabled
+            || self.notifications_muted()
+            || self.notify_suppressed_by_env
+            || ids.is_empty()
+        {
+            return;
+        }
+
+        if self.settings.custom_notifications {
+            let mut notices = Vec::with_capacity(ids.len());
+            for &id in ids {
+                let Some(message) = self.message_by_id(id) else {
+                    continue;
+                };
+                let otp = self.detect_otp_for_message(&message);
+                let (sender, sender_email) = match &message.from {
+                    Some(addr) => (addr.short().to_owned(), addr.email.clone()),
+                    None => ("（无发件人）".to_owned(), String::new()),
+                };
+                notices.push(IncomingNotice {
+                    message_id: id,
+                    sender,
+                    sender_email,
+                    subject: message.subject.clone(),
+                    preview: message.preview.clone(),
+                    otp,
+                    unread: !message.flags.seen,
+                });
+            }
+            if !notices.is_empty() {
+                self.notify_popup.push_batch(notices);
+                if let Some(waker) = &self.waker {
+                    waker.wake();
+                }
+            }
+            // 开启自定义系统通知时抑制系统原生 Toast，避免右下角叠出双弹窗。
+            return;
+        }
+
         let Some(notifications) = &self.notifications else {
             return;
         };
@@ -66,15 +147,51 @@ impl MailApp {
             return;
         };
         let from = message.from.as_ref().map_or("（无发件人）", |a| a.short());
-        let body = if message.preview.is_empty() {
-            message.subject.clone()
-        } else {
-            format!("{}\n{}", message.subject, message.preview)
+        let otp = self.detect_otp_for_message(&message);
+        let body = match (otp, message.preview.is_empty()) {
+            (Some(otp), _) => format!("验证码：{}\n{}", otp.code, message.subject),
+            (None, true) => message.subject.clone(),
+            (None, false) => format!("{}\n{}", message.subject, message.preview),
         };
         if let Err(error) =
             notifications.send(format!("msg-{id}"), Notification::new(from).body(body))
         {
             log::warn!("发送新邮件提醒失败：{error}");
+        }
+    }
+
+    /// 渲染自定义右下角通知弹窗，并分发复制验证码 / 标为已读 / 查看邮件动作。
+    pub(super) fn render_notify_popup(&mut self, ui: &mut Ui<'_>) {
+        self.apply_appearance(ui);
+        let actions = self.notify_popup.show(ui, self.reduced_motion);
+        for action in actions {
+            match action {
+                PopupAction::OpenMessage(msg_id) => {
+                    if let Some(id) = msg_id
+                        && let Some(folder) = self.message_by_id(id).map(|m| m.folder_id)
+                    {
+                        if self.folder != Some(folder) {
+                            self.select_folder(folder);
+                        }
+                        self.select_message(id);
+                        self.pending_scroll_to_selected = true;
+                    }
+                    self.pending_open_main = true;
+                    if let Some(waker) = &self.waker {
+                        waker.wake();
+                    }
+                }
+                PopupAction::CopiedOtp { message_id, .. } => {
+                    if self.settings.mark_read_on_copy_otp
+                        && let Some(id) = message_id
+                    {
+                        self.mark_message_seen_silent(id);
+                    }
+                }
+                PopupAction::MarkRead(id) => {
+                    self.mark_message_seen_silent(id);
+                }
+            }
         }
     }
 
@@ -123,6 +240,9 @@ impl MailApp {
                     next.include_prerelease_updates != self.settings.include_prerelease_updates;
                 let mirror_changed = next.update_download_url != self.settings.update_download_url;
                 self.settings = next.clone();
+                if !self.settings.notifications_enabled || !self.settings.custom_notifications {
+                    self.notify_popup.clear();
+                }
                 self.reduced_motion = effective_reduced_motion(self.settings.motion);
                 if plain_changed {
                     self.prefer_plain_text = self.settings.default_plain_text;

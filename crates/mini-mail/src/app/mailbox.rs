@@ -555,6 +555,9 @@ impl MailApp {
                 f.unread = f.unread.saturating_add(1);
             }
         }
+        if next_seen {
+            self.notify_popup.mark_message_read(id);
+        }
         if is_inbox {
             if next_seen {
                 self.inbox_unread = self.inbox_unread.saturating_sub(1);

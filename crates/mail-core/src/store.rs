@@ -4729,6 +4729,8 @@ mod tests {
         settings.theme = crate::model::ThemeMode::Dark;
         settings.motion = crate::model::MotionPreference::Reduced;
         settings.notifications_enabled = false;
+        settings.custom_notifications = false;
+        settings.mark_read_on_copy_otp = true;
         settings.default_plain_text = true;
         store.save_settings(&settings).unwrap();
         assert_eq!(store.load_settings().unwrap(), settings);
@@ -5065,6 +5067,8 @@ mod tests {
         assert!(!partial.close_to_tray);
         assert_eq!(partial.poll_interval_mins, 5);
         assert!(partial.notifications_enabled);
+        assert!(partial.custom_notifications);
+        assert!(!partial.mark_read_on_copy_otp);
     }
 
     #[test]

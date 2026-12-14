@@ -2072,6 +2072,7 @@ async fn sync_single_folder(
     let is_initial = prev.uidvalidity.is_none() || invalidated;
     let mut updated_any = invalidated;
     let mut new_unseen_ids = Vec::new();
+    let mut new_unseen_prefetch: Vec<(MessageId, u32, u32, bool)> = Vec::new();
 
     if selected.exists == 0 {
         let removed = store
@@ -2137,15 +2138,30 @@ async fn sync_single_folder(
             new_summaries.push(fetched_to_summary(account, folder.id, item));
         }
         if !new_summaries.is_empty() {
+            let prefetch_meta: Vec<(u32, u32, bool)> = new_summaries
+                .iter()
+                .map(|s| {
+                    let otp_hint = crate::otp::extract_from_subject(&s.subject).is_none()
+                        && crate::otp::looks_like_otp_header(
+                            &s.subject,
+                            s.from.as_ref().map(|a| a.email.as_str()),
+                            s.from.as_ref().and_then(|a| a.name.as_deref()),
+                        );
+                    (s.uid, s.size, otp_hint)
+                })
+                .collect();
             let uv = selected.uidvalidity;
             let saved = store
                 .run(move |s| s.upsert_messages_batch(&new_summaries, uv))
                 .await?;
             updated_any = true;
             if notify_new && !is_initial {
-                for ((id, is_new), unseen) in saved.into_iter().zip(unseen_flags) {
+                for (((id, is_new), unseen), (uid, size, otp_hint)) in
+                    saved.into_iter().zip(unseen_flags).zip(prefetch_meta)
+                {
                     if is_new && unseen {
                         new_unseen_ids.push(id);
+                        new_unseen_prefetch.push((id, uid, size, otp_hint));
                     }
                 }
             }
@@ -2169,6 +2185,12 @@ async fn sync_single_folder(
                 updated_any = true;
             }
         }
+
+        // 对刚到达收件箱的少量未读新邮件（或疑似验证码邮件）使用 `BODY.PEEK[]` 静默预取正文，
+        // 既不改动 `\Seen` 状态，又能立刻填充通知预览并识别只出现在正文里的验证码。
+        if !new_unseen_prefetch.is_empty() {
+            prefetch_new_mail_bodies(account, store, client, &new_unseen_prefetch).await;
+        }
     }
 
     if updated_any {
@@ -2185,6 +2207,94 @@ async fn sync_single_folder(
         });
     }
     Ok(())
+}
+
+/// 增量同步单次最多静默预取正文的未读新邮件封数。
+const MAX_NEW_MAIL_PREFETCH: usize = 3;
+/// 疑似验证码邮件静默预取体积上限（256 KiB）。
+const MAX_OTP_PREFETCH_BYTES: u32 = 256 * 1024;
+/// 普通少量未读新邮件静默预取体积上限（128 KiB）。
+const MAX_GENERAL_PREFETCH_BYTES: u32 = 128 * 1024;
+
+/// 静默预取刚到达收件箱的少量未读新邮件正文（`BODY.PEEK[]`，绝不标记 `\Seen`），
+/// 以便通知弹窗即时显示正文预览并识别仅位于正文中的验证码。
+/// 任何单封失败都仅记 debug 日志，不阻断正常文件夹同步与 `NewMail` 事件投递。
+async fn prefetch_new_mail_bodies(
+    account: &Account,
+    store: &AsyncStore,
+    client: &mut ImapClient,
+    candidates: &[(MessageId, u32, u32, bool)],
+) {
+    let small_batch = candidates.len() <= MAX_NEW_MAIL_PREFETCH;
+    let mut picked: Vec<(MessageId, u32)> = Vec::new();
+    // 优先预取主题/发件人疑似验证码的邮件，再补充少量小体积新邮件。
+    for &(id, uid, size, otp_hint) in candidates {
+        if otp_hint && size <= MAX_OTP_PREFETCH_BYTES {
+            picked.push((id, uid));
+            if picked.len() >= MAX_NEW_MAIL_PREFETCH {
+                break;
+            }
+        }
+    }
+    if small_batch && picked.len() < MAX_NEW_MAIL_PREFETCH {
+        for &(id, uid, size, _) in candidates {
+            if size <= MAX_GENERAL_PREFETCH_BYTES && !picked.iter().any(|&(pid, _)| pid == id) {
+                picked.push((id, uid));
+                if picked.len() >= MAX_NEW_MAIL_PREFETCH {
+                    break;
+                }
+            }
+        }
+    }
+
+    for (message_id, uid) in picked {
+        if store
+            .run(move |s| s.has_body(message_id))
+            .await
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        match client.fetch_body(uid).await {
+            Ok(Some((raw, _flags))) => {
+                let parsed =
+                    match tokio::task::spawn_blocking(move || mime::parse_message_full(&raw)).await
+                    {
+                        Ok(p) => p,
+                        Err(err) => {
+                            log::debug!("静默预取正文解析异常（uid={uid}）：{err}");
+                            continue;
+                        }
+                    };
+                let (headers, body, attachments, preview) = parsed;
+                let auth_status = headers.from.as_ref().map(|a| {
+                    evaluate_sender_auth(&headers.auth_results, &a.email, Some(&account.imap.host))
+                });
+                if let Err(err) = store
+                    .run(move |s| {
+                        s.save_message_content(
+                            message_id,
+                            &body,
+                            &attachments,
+                            &preview,
+                            auth_status,
+                        )
+                    })
+                    .await
+                {
+                    log::debug!("静默预取正文落库失败（id={message_id}）：{err:#}");
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                log::debug!("静默预取新邮件正文失败（uid={uid}）：{err:#}");
+                if !imap::is_command_rejected(&err) {
+                    // 传输层错误不再继续预取，留待下次重连或按需下载。
+                    break;
+                }
+            }
+        }
+    }
 }
 
 /// 分页加载早于当前本地最小 UID 的历史邮件。

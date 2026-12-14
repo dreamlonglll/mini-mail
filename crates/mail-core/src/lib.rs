@@ -3,6 +3,7 @@ pub mod imap;
 pub mod mime;
 pub mod model;
 pub mod oauth;
+pub mod otp;
 pub mod preset;
 pub mod probe;
 pub(crate) mod proxy;
