@@ -325,6 +325,10 @@ pub struct ComposeState {
     error: Option<String>,
     error_seq: u64,
     sending: Option<Receiver<Result<SendOutcome, String>>>,
+    #[cfg(test)]
+    last_body_rect: Rect,
+    #[cfg(test)]
+    last_send_rect: Rect,
 }
 
 impl ComposeState {
@@ -389,6 +393,10 @@ impl ComposeState {
             error: None,
             error_seq: 0,
             sending: None,
+            #[cfg(test)]
+            last_body_rect: Rect::default(),
+            #[cfg(test)]
+            last_send_rect: Rect::default(),
         };
         state.mark_clean();
         state
@@ -728,6 +736,7 @@ impl ComposeState {
         let mut bcc_resp = None;
         let mut subject_resp = None;
         let mut body_resp = None;
+        let mut send_resp = None;
 
         let mut next_focused_recipient: Option<RecipientKind> = None;
         let mut active_overlay: Option<(RecipientKind, Rect, Vec<Address>)> = None;
@@ -932,19 +941,25 @@ impl ComposeState {
                     });
                 }
 
-                ui.column().w_fill().h_fill().px(16).py(10).children(|ui| {
-                    body_resp = Some(
-                        ui.text_input(&mut self.body)
-                            .placeholder("输入正文…（也可将文件直接拖入此窗口添加为附件）")
-                            .aria_label("邮件正文")
-                            .multiline(12)
-                            .unframed()
-                            .disabled(sending)
-                            .w_fill()
-                            .h_fill()
-                            .response(),
-                    );
-                });
+                ui.column()
+                    .w_fill()
+                    .h_fill()
+                    .min_h(120)
+                    .px(16)
+                    .py(10)
+                    .children(|ui| {
+                        body_resp = Some(
+                            ui.text_input(&mut self.body)
+                                .placeholder("输入正文…（也可将文件直接拖入此窗口添加为附件）")
+                                .aria_label("邮件正文")
+                                .multiline(12)
+                                .unframed()
+                                .disabled(sending)
+                                .w_fill()
+                                .h_fill()
+                                .response(),
+                        );
+                    });
 
                 if self.quoted_html.is_some() {
                     let quote_p = motion::enter_on_change(
@@ -1050,19 +1065,14 @@ impl ComposeState {
                                     }
                                 });
                             if self.show_html_quote_preview {
-                                let preview_body = if !self.quoted_plain.trim().is_empty() {
-                                    self.quoted_plain.trim().to_owned()
-                                } else {
-                                    self.quoted_html
-                                        .as_deref()
-                                        .unwrap_or_default()
-                                        .chars()
-                                        .take(400)
-                                        .collect()
-                                };
-                                let shown: String = preview_body.chars().take(600).collect();
-                                ui.column()
+                                let (header, shown) = quote_preview_parts(
+                                    &self.quote_header,
+                                    &self.quoted_plain,
+                                    self.quoted_html.as_deref(),
+                                );
+                                ui.scroll()
                                     .w_fill()
+                                    .max_h(140)
                                     .px(10)
                                     .py(8)
                                     .gap(4)
@@ -1070,13 +1080,12 @@ impl ComposeState {
                                     .bg(t.muted)
                                     .border(1, t.border)
                                     .children(|ui| {
-                                        if !self.quote_header.trim().is_empty() {
-                                            ui.text(self.quote_header.trim())
-                                                .text_size(11)
-                                                .font_semibold()
-                                                .muted();
+                                        if let Some(header) = header {
+                                            ui.text(header).text_size(11).font_semibold().muted();
                                         }
-                                        ui.text(shown).text_sm().muted();
+                                        if !shown.is_empty() {
+                                            ui.text(shown).text_sm().muted();
+                                        }
                                     });
                             }
                         });
@@ -1086,6 +1095,7 @@ impl ComposeState {
                     if toggle_html_quote {
                         if self.preserve_html_quote {
                             self.preserve_html_quote = false;
+                            self.show_html_quote_preview = false;
                             // 切到纯文本模式时把原邮件纯文本引用并入编辑框，方便用户直接删改。
                             if !self.quoted_plain.trim().is_empty()
                                 && !self.body.contains(self.quoted_plain.trim())
@@ -1191,16 +1201,17 @@ impl ComposeState {
                             request_close = true;
                         }
                         let send_label = if sending { "正在发送…" } else { "发送" };
-                        if ui
+                        let send_btn = ui
                             .button(send_label)
                             .icon(IconName::Send)
                             .primary()
                             .loading(sending)
                             .tooltip("发送邮件 (Ctrl+Enter)")
-                            .clicked()
-                        {
+                            .response();
+                        if send_btn.clicked() {
                             trigger_send = true;
                         }
+                        send_resp = Some(send_btn);
                     });
             });
 
@@ -1230,6 +1241,18 @@ impl ComposeState {
                     });
             }
         });
+
+        #[cfg(test)]
+        {
+            if let Some(r) = &body_resp {
+                self.last_body_rect = r.rect();
+            }
+            if let Some(r) = &send_resp {
+                self.last_send_rect = r.rect();
+            }
+        }
+        #[cfg(not(test))]
+        let _ = &send_resp;
 
         // 历史联系人自动补全浮层（锚定在当前聚焦收件人行下方）。
         let mut picked_contact: Option<(RecipientKind, Address)> = None;
@@ -1840,6 +1863,30 @@ fn send_with_credential(
     })
 }
 
+/// 将引用抬头与正文拆分为预览区两段，避免 `quoted_plain` 开头自带抬头时重复渲染。
+fn quote_preview_parts<'a>(
+    quote_header: &'a str,
+    quoted_plain: &str,
+    quoted_html: Option<&str>,
+) -> (Option<&'a str>, String) {
+    let header = quote_header.trim();
+    let header_opt = (!header.is_empty()).then_some(header);
+    let plain_trimmed = quoted_plain.trim();
+    let raw_body = if !plain_trimmed.is_empty() {
+        if let Some(h) = header_opt
+            && let Some(rest) = plain_trimmed.strip_prefix(h)
+        {
+            rest.trim_start_matches(['\r', '\n'])
+        } else {
+            plain_trimmed
+        }
+    } else {
+        quoted_html.unwrap_or_default().trim()
+    };
+    let shown: String = raw_body.chars().take(1200).collect();
+    (header_opt, shown)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1958,5 +2005,61 @@ mod tests {
         ctx.input.push_shortcut(Shortcut::new(Key::Escape));
         ctx.frame(&mut target, &mut app);
         assert!(!app.dialog_open, "在关闭确认弹窗打开时再按 Esc 应关闭弹窗");
+    }
+
+    #[test]
+    fn quote_preview_strips_duplicate_header() {
+        let header = "在 2026年12月13日 周日 09:35，极客周刊 <weekly@example.com> 写道：";
+        let plain = format!("{header}\n> 第一行\n> 第二行\n");
+        let (h, body) = quote_preview_parts(header, &plain, Some("<p>raw</p>"));
+        assert_eq!(h, Some(header));
+        assert!(
+            !body.starts_with(header),
+            "预览正文不应再重复显示抬头：{body:?}"
+        );
+        assert!(body.starts_with("> 第一行"));
+    }
+
+    #[test]
+    fn quote_preview_panel_stays_bounded_and_keeps_editor_and_footer_in_view() {
+        struct Harness {
+            compose: ComposeState,
+        }
+        impl cpui::App for Harness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let _ = self.compose.show(ui, &[], &[], true, true);
+            }
+        }
+
+        let header = "在 2026年12月13日 周日 09:35，极客周刊 <weekly@example.com> 写道：";
+        let long_lines: String = (0..60)
+            .map(|i| format!("> 第 {i} 行很长的引用内容测试滚动上限\n"))
+            .collect();
+        let mut compose = ComposeState {
+            quoted_html: Some("<p>长引用</p>".into()),
+            quote_header: header.into(),
+            quoted_plain: format!("{header}\n{long_lines}"),
+            preserve_html_quote: true,
+            show_html_quote_preview: true,
+            ..Default::default()
+        };
+        compose.mark_clean();
+
+        let mut target = cpui::Offscreen::new(720.0, 600.0, 1.0).expect("创建离屏画布失败");
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        ctx.set_keymap(crate::app::keymap());
+        let mut app = Harness { compose };
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        let body_r = app.compose.last_body_rect;
+        let send_r = app.compose.last_send_rect;
+        assert!(
+            body_r.h >= 100.0,
+            "展开 60 行引用预览后，正文编辑框仍应保留至少 100px 高度，实际={body_r:?}"
+        );
+        assert!(
+            send_r.h > 0.0 && send_r.y + send_r.h <= 600.0,
+            "展开 60 行引用预览后，底部发送按钮应完整位于 600px 窗内，实际={send_r:?}"
+        );
     }
 }

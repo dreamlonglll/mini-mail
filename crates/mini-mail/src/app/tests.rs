@@ -1197,3 +1197,75 @@ fn reader_find_in_body_highlights_steps_and_clears_selection() {
     assert!(!app.body_find_open);
     assert!(!app.body.as_ref().unwrap().has_selection());
 }
+
+#[test]
+fn reader_html_drag_selects_text_on_geek_weekly() {
+    let mut app = MailApp::new(None, false, true);
+    let newsletter_id = app
+        .list
+        .iter()
+        .find(|m| m.subject.contains("极客周刊"))
+        .expect("演示数据应含极客周刊")
+        .id;
+    app.select_message(newsletter_id);
+
+    let mut target = cpui::Offscreen::new(1384.0, 861.0, 1.0).expect("创建离屏画布失败");
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut app);
+    }
+    let body_rect = app.body_rect.expect("正文区域矩形应已就绪");
+    // 先查到正文「CPUI」匹配项的相对 Y 坐标，确保拖拽落在真实文本行上。
+    let matches = app.body.as_ref().unwrap().find_matches("CPUI");
+    assert!(!matches.is_empty(), "极客周刊应包含 CPUI 字样");
+    let target_y = body_rect.y + matches[0].y + 8.0;
+    let start_x = body_rect.x + 120.0;
+    let end_x = body_rect.x + 480.0;
+
+    // 1. 悬停并按下鼠标左键
+    ctx.input.pointer = Some((start_x, target_y));
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(&mut target, &mut app);
+
+    // 2. 拖动至终点
+    ctx.input.pressed = false;
+    ctx.input.pointer = Some((end_x, target_y + 12.0));
+    ctx.input.down = true;
+    ctx.frame(&mut target, &mut app);
+
+    // 3. 松开鼠标左键
+    ctx.input.down = false;
+    ctx.input.released = true;
+    ctx.frame(&mut target, &mut app);
+
+    let selected = app
+        .body
+        .as_ref()
+        .and_then(BodyView::selected_text)
+        .unwrap_or_default();
+    assert!(
+        app.body.as_ref().unwrap().has_selection() && !selected.trim().is_empty(),
+        "鼠标拖拽极客周刊 HTML 正文后应选中非空文字（body_rect={body_rect:?}, match={:?}, selected={selected:?}）",
+        matches[0]
+    );
+
+    // 验证快速划词：按下后在松手同一帧才到达终点（down=false, released=true）也应选中文字而不被误清空。
+    app.body.as_mut().unwrap().clear_selection();
+    ctx.input.released = false;
+    ctx.input.pointer = Some((start_x, target_y));
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(&mut target, &mut app);
+
+    ctx.input.pressed = false;
+    ctx.input.down = false;
+    ctx.input.released = true;
+    ctx.input.pointer = Some((end_x, target_y));
+    ctx.frame(&mut target, &mut app);
+    assert!(
+        app.body.as_ref().unwrap().has_selection(),
+        "快速划词在松手同帧完成位移时也应保留文本选区"
+    );
+}

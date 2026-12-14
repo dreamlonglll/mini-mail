@@ -596,7 +596,7 @@ impl MailApp {
                                     item.from.as_ref().map_or("", |a| a.email.as_str()),
                                     20.0,
                                 );
-                                ui.text(who).text_sm().font_semibold().truncate();
+                                ui.text(who).text_sm().font_semibold();
                                 if is_current {
                                     ui.row()
                                         .px(5)
@@ -609,10 +609,12 @@ impl MailApp {
                                                 .font_semibold()
                                                 .text_color(t.accent);
                                         });
+                                    ui.spacer();
+                                } else if is_expanded {
+                                    ui.spacer();
                                 } else {
-                                    ui.text(preview).text_sm().muted().truncate();
+                                    ui.text(preview).text_sm().muted().w_fill().truncate();
                                 }
-                                ui.spacer();
                                 ui.text(&date_str).text_size(11).muted().tabular_nums(true);
                                 if !is_current {
                                     if motion::animated_action(
@@ -1773,7 +1775,7 @@ impl MailApp {
                     body.start_selection(local_x, local_y);
                 }
             } else if let Some((ox, oy)) = self.body_select_origin
-                && ui.input().down
+                && (ui.input().down || ui.input().released)
                 && let Some((px, py)) = pointer
             {
                 let local_x = px - rect.x;
