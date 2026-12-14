@@ -1359,6 +1359,24 @@ fn custom_notification_popup_receives_otp_and_normal_incoming_and_respects_toggl
 }
 
 #[test]
+fn incoming_mail_is_not_notified_while_another_app_is_fullscreen() {
+    let mut app = MailApp::new(None, false, true);
+    assert!(app.settings.custom_notifications);
+    let unread_before = app.inbox_unread;
+
+    // 前台有应用全屏：新邮件照常入库、计入未读，但不推入自定义弹窗。
+    app.fullscreen_probe = || true;
+    assert!(app.fetch_now().is_some());
+    assert!(app.notify_popup.is_empty());
+    assert_eq!(app.inbox_unread, unread_before + 1);
+
+    // 退出全屏后，下一封新邮件恢复提醒。
+    app.fullscreen_probe = || false;
+    assert!(app.fetch_now().is_some());
+    assert_eq!(app.notify_popup.cards().len(), 1);
+}
+
+#[test]
 fn add_account_wizard_ignores_mask_click_and_blocks_main_shortcuts() {
     struct OpenWizardOnce {
         app: MailApp,

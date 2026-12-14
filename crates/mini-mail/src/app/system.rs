@@ -99,6 +99,15 @@ impl MailApp {
         {
             return;
         }
+        // 有其他应用全屏（看视频、玩游戏、放映演示）时不打扰：自定义弹窗与系统 Toast 都不发，
+        // 新邮件照常入库，未读计数、托盘与任务栏角标照常更新。
+        if (self.fullscreen_probe)() {
+            log::info!(
+                "检测到有应用处于全屏状态，跳过 {} 封新邮件的提醒",
+                ids.len()
+            );
+            return;
+        }
 
         if self.settings.custom_notifications {
             let mut notices = Vec::with_capacity(ids.len());

@@ -155,6 +155,31 @@ pub fn prefers_reduced_motion() -> bool {
     imp::prefers_reduced_motion()
 }
 
+/// 前台是否有其他应用处于全屏状态（全屏视频、浏览器 F11、游戏、演示文稿放映等）。
+/// 新邮件到达时若为 `true` 则不弹提醒，避免打扰；mini-mail 自己的窗口不计入。
+/// 目前只在 Windows 上检测，其他平台始终返回 `false`。
+pub fn foreground_fullscreen() -> bool {
+    imp::foreground_fullscreen()
+}
+
+/// 铺满整块显示器的系统外壳界面（桌面、Alt+Tab / 任务视图），不算“应用全屏”。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_shell_surface_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Progman" | "WorkerW" | "XamlExplorerHostIslandWindow" | "MultitaskingViewFrame"
+    )
+}
+
+/// 窗口客户区（屏幕坐标 `[left, top, right, bottom]`）是否完整覆盖所在显示器。
+/// 用客户区而非整窗判断：任务栏自动隐藏时，普通最大化窗口的外框也会铺满显示器，但标题栏占掉了客户区顶部。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn client_covers_monitor(client: [i32; 4], monitor: [i32; 4]) -> bool {
+    let [cl, ct, cr, cb] = client;
+    let [ml, mt, mr, mb] = monitor;
+    mr > ml && mb > mt && cl <= ml && ct <= mt && cr >= mr && cb >= mb
+}
+
 #[cfg(windows)]
 mod imp {
     use std::ffi::{OsStr, OsString};
@@ -163,14 +188,22 @@ mod imp {
     use std::process::Command;
     use std::ptr::{null, null_mut};
 
-    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{
+        ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow,
+    };
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegCloseKey,
         RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     };
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::Shell::{
+        QUERY_USER_NOTIFICATION_STATE, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+        SHQueryUserNotificationState, ShellExecuteW,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SPI_GETCLIENTAREAANIMATION, SW_SHOWNORMAL, SystemParametersInfoW,
+        GetClassNameW, GetClientRect, GetDesktopWindow, GetForegroundWindow, GetShellWindow,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, SPI_GETCLIENTAREAANIMATION,
+        SW_SHOWNORMAL, SystemParametersInfoW,
     };
 
     use super::RUN_VALUE;
@@ -431,6 +464,82 @@ mod imp {
         };
         ok != 0 && enabled == 0
     }
+
+    pub fn foreground_fullscreen() -> bool {
+        // D3D 独占全屏与“演示模式”由系统直接报告。QUNS_BUSY 在桌面获得焦点等场景会误报，
+        // 所以普通全屏（浏览器 F11、全屏播放器、无边框游戏）改为下面自己检查前台窗口。
+        let mut state: QUERY_USER_NOTIFICATION_STATE = 0;
+        if unsafe { SHQueryUserNotificationState(&mut state) } >= 0
+            && matches!(state, QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE)
+        {
+            return true;
+        }
+
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.is_null()
+            || hwnd == unsafe { GetShellWindow() }
+            || hwnd == unsafe { GetDesktopWindow() }
+            || unsafe { IsWindowVisible(hwnd) } == 0
+            || unsafe { IsIconic(hwnd) } != 0
+        {
+            return false;
+        }
+        let mut pid: u32 = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if pid == std::process::id() {
+            return false;
+        }
+        let mut class = [0u16; 128];
+        let len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
+        if len > 0
+            && super::is_shell_surface_class(&String::from_utf16_lossy(&class[..len as usize]))
+        {
+            return false;
+        }
+
+        let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) };
+        if monitor.is_null() {
+            return false;
+        }
+        const EMPTY: RECT = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            rcMonitor: EMPTY,
+            rcWork: EMPTY,
+            dwFlags: 0,
+        };
+        if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+            return false;
+        }
+
+        let mut client = EMPTY;
+        if unsafe { GetClientRect(hwnd, &mut client) } == 0 {
+            return false;
+        }
+        let mut top_left = POINT {
+            x: client.left,
+            y: client.top,
+        };
+        let mut bottom_right = POINT {
+            x: client.right,
+            y: client.bottom,
+        };
+        if unsafe { ClientToScreen(hwnd, &mut top_left) } == 0
+            || unsafe { ClientToScreen(hwnd, &mut bottom_right) } == 0
+        {
+            return false;
+        }
+        let m = info.rcMonitor;
+        super::client_covers_monitor(
+            [top_left.x, top_left.y, bottom_right.x, bottom_right.y],
+            [m.left, m.top, m.right, m.bottom],
+        )
+    }
 }
 
 #[cfg(not(windows))]
@@ -554,6 +663,10 @@ mod imp {
     pub fn prefers_reduced_motion() -> bool {
         false
     }
+
+    pub fn foreground_fullscreen() -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -638,6 +751,43 @@ mod tests {
         );
         assert!(mac.contains("<string>--background</string>"));
         assert!(mac.contains("<key>RunAtLoad</key>"));
+    }
+
+    #[test]
+    fn client_covers_monitor_detects_fullscreen_but_not_maximized_windows() {
+        let primary = [0, 0, 1920, 1080];
+        // 全屏：客户区与显示器完全重合，或略超出（外框挤出屏幕的老式全屏）。
+        assert!(client_covers_monitor([0, 0, 1920, 1080], primary));
+        assert!(client_covers_monitor([-8, -8, 1928, 1088], primary));
+        // 副屏（负坐标）上的全屏窗口。
+        let left = [-2560, 0, 0, 1440];
+        assert!(client_covers_monitor([-2560, 0, 0, 1440], left));
+        // 普通最大化：底部让出任务栏；任务栏自动隐藏时顶部仍有标题栏。
+        assert!(!client_covers_monitor([0, 0, 1920, 1032], primary));
+        assert!(!client_covers_monitor([0, 31, 1920, 1080], primary));
+        // Chromium 系在自动隐藏任务栏一侧留出 1px。
+        assert!(!client_covers_monitor([0, 0, 1920, 1079], primary));
+        // 退化的显示器矩形不算覆盖。
+        assert!(!client_covers_monitor([0, 0, 100, 100], [0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn shell_surfaces_are_not_treated_as_fullscreen_apps() {
+        for class in [
+            "Progman",
+            "WorkerW",
+            "XamlExplorerHostIslandWindow",
+            "MultitaskingViewFrame",
+        ] {
+            assert!(is_shell_surface_class(class), "{class} 应视为系统外壳");
+        }
+        for class in [
+            "Chrome_WidgetWin_1",
+            "ApplicationFrameWindow",
+            "UnityWndClass",
+        ] {
+            assert!(!is_shell_surface_class(class), "{class} 是普通应用窗口");
+        }
     }
 
     #[cfg(windows)]
