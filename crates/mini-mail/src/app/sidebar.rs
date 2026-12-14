@@ -228,56 +228,60 @@ impl MailApp {
                             })
                         })
                         .flatten();
-                    let acc_shuttle_active = acc_shuttle_target.is_some();
+                    let acc_rail_active = acc_shuttle_target.is_some();
                     let mut measured_acc_rects: Vec<(AccountId, Rect)> =
                         Vec::with_capacity(self.accounts.len());
 
                     let (_, acc_stack_resp) = ui.stack().w_fill().children_with_response(|ui| {
-                        ui.key("acc-shuttle", |ui| {
+                        let acc_rail = ui.key("acc-shuttle", |ui| {
                             if let Some((aid, target_rect)) = acc_shuttle_target {
-                                let pill = motion::glide_rect(
+                                let bar_h = (target_rect.h - 14.0).clamp(14.0, 20.0);
+                                let rail_x = target_rect.x + 4.0;
+                                let top = target_rect.y + (target_rect.h - bar_h) * 0.5;
+                                let bottom = top + bar_h;
+                                Some(motion::glide_liquid_rail(
                                     ui,
-                                    "sb-acc-shuttle",
+                                    "sb-acc-rail",
                                     aid,
-                                    target_rect,
-                                    motion::glide(),
+                                    rail_x,
+                                    top,
+                                    bottom,
                                     self.reduced_motion,
-                                );
-                                let pill_bg =
-                                    pane_bg.mix(t.accent, if t.is_dark() { 0.20 } else { 0.10 });
-                                let bar_h = (pill.h - 12.0).clamp(14.0, 20.0);
-                                ui.row()
-                                    .absolute()
-                                    .left(pill.x)
-                                    .top(pill.y)
-                                    .w(pill.w)
-                                    .h(pill.h)
-                                    .pl(4)
-                                    .items_center()
-                                    .rounded(7)
-                                    .bg(pill_bg)
-                                    .children(|ui| {
-                                        ui.row()
-                                            .w(3)
-                                            .h(bar_h)
-                                            .rounded(1.5)
-                                            .bg(t.accent)
-                                            .children(|_| {});
-                                    });
+                                ))
                             } else {
-                                motion::reset_rect_track::<AccountId>(ui, "sb-acc-shuttle");
+                                motion::reset_liquid_rail::<AccountId>(ui, "sb-acc-rail");
+                                None
                             }
                         });
+                        let acc_rail_dir = acc_rail.map_or(1.0, |(_, _, _, d)| d);
+                        let acc_kick_p = match selected_account_id {
+                            Some(aid) => motion::fade_on_change(
+                                ui,
+                                "sb-acc-kick",
+                                aid,
+                                0.0,
+                                motion::popover_in(),
+                                self.reduced_motion,
+                            ),
+                            None => 1.0,
+                        };
+                        let acc_kick_dy = motion::settle_offset(
+                            -2.5 * acc_rail_dir,
+                            acc_kick_p,
+                            self.reduced_motion,
+                        );
 
                         ui.key("acc-items", |ui| {
                             if self.account_groups.is_empty() {
                                 ui.column().w_fill().gap(2).children(|ui| {
                                     for account in &self.accounts {
+                                        let is_cur = selected_account_id == Some(account.id);
                                         let row_rect = self.render_sidebar_account(
                                             ui,
                                             account,
-                                            selected_account_id == Some(account.id),
-                                            acc_shuttle_active,
+                                            is_cur,
+                                            acc_rail_active,
+                                            if is_cur { acc_kick_dy } else { 0.0 },
                                             active_account_drag.as_ref(),
                                             pane_bg,
                                             &mut actions,
@@ -418,13 +422,19 @@ impl MailApp {
                                                         } else {
                                                             for &acc_idx in member_indices {
                                                                 let acc = &self.accounts[acc_idx];
+                                                                let is_cur = selected_account_id
+                                                                    == Some(acc.id);
                                                                 let row_rect = self
                                                                     .render_sidebar_account(
                                                                         ui,
                                                                         acc,
-                                                                        selected_account_id
-                                                                            == Some(acc.id),
-                                                                        acc_shuttle_active,
+                                                                        is_cur,
+                                                                        acc_rail_active,
+                                                                        if is_cur {
+                                                                            acc_kick_dy
+                                                                        } else {
+                                                                            0.0
+                                                                        },
                                                                         active_account_drag
                                                                             .as_ref(),
                                                                         pane_bg,
@@ -572,11 +582,14 @@ impl MailApp {
                                                     });
                                                 for &acc_idx in &ungrouped_indices {
                                                     let acc = &self.accounts[acc_idx];
+                                                    let is_cur =
+                                                        selected_account_id == Some(acc.id);
                                                     let row_rect = self.render_sidebar_account(
                                                         ui,
                                                         acc,
-                                                        selected_account_id == Some(acc.id),
-                                                        acc_shuttle_active,
+                                                        is_cur,
+                                                        acc_rail_active,
+                                                        if is_cur { acc_kick_dy } else { 0.0 },
                                                         active_account_drag.as_ref(),
                                                         pane_bg,
                                                         &mut actions,
@@ -605,11 +618,26 @@ impl MailApp {
                                 });
                             }
                         });
+
+                        // 液态弹性强调色竖条绘制在行底色之上（非交互节点，完全不拦截点击与拖拽）。
+                        ui.key("acc-rail-overlay", |ui| {
+                            if let Some((rx, ry, rh, _)) = acc_rail {
+                                ui.row()
+                                    .absolute()
+                                    .left(rx)
+                                    .top(ry)
+                                    .w(3.5)
+                                    .h(rh)
+                                    .rounded(1.75)
+                                    .bg(t.accent)
+                                    .children(|_| {});
+                            }
+                        });
                     });
 
                     let acc_origin_now = acc_stack_resp.rect();
                     let need_acc_shuttle_init = !self.reduced_motion
-                        && !acc_shuttle_active
+                        && !acc_rail_active
                         && acc_origin_now.w > 0.0
                         && selected_account_id.is_some_and(|aid| {
                             measured_acc_rects
@@ -1167,45 +1195,47 @@ impl MailApp {
                 })
             })
             .flatten();
-        let shuttle_active = shuttle_target.is_some();
+        let rail_active = shuttle_target.is_some();
         let hover_tint = t.foreground.alpha(if t.is_dark() { 0.06 } else { 0.045 });
+        let active_tint_alpha = if t.is_dark() { 0.22 } else { 0.11 };
+        let accent_text_mix = if t.is_dark() { 0.85 } else { 0.92 };
         let mut measured_rects: Vec<(FolderShuttleKey, Rect)> = Vec::new();
 
         let (_, stack_resp) = ui.stack().w_fill().children_with_response(|ui| {
-            ui.key("folder-shuttle", |ui| {
+            let folder_rail = ui.key("folder-shuttle", |ui| {
                 if let Some((key, target_rect)) = shuttle_target {
-                    let pill = motion::glide_rect(
+                    let bar_h = (target_rect.h - 12.0).clamp(14.0, 18.0);
+                    let rail_x = target_rect.x + 1.5;
+                    let top = target_rect.y + (target_rect.h - bar_h) * 0.5;
+                    let bottom = top + bar_h;
+                    Some(motion::glide_liquid_rail(
                         ui,
-                        "sb-folder-shuttle",
+                        "sb-folder-rail",
                         key,
-                        target_rect,
-                        motion::glide(),
+                        rail_x,
+                        top,
+                        bottom,
                         self.reduced_motion,
-                    );
-                    let pill_bg = pane_bg.mix(t.accent, if t.is_dark() { 0.24 } else { 0.12 });
-                    let bar_h = (pill.h - 12.0).clamp(12.0, 20.0);
-                    ui.row()
-                        .absolute()
-                        .left(pill.x)
-                        .top(pill.y)
-                        .w(pill.w)
-                        .h(pill.h)
-                        .pl(1)
-                        .items_center()
-                        .rounded(t.radius_sm)
-                        .bg(pill_bg)
-                        .children(|ui| {
-                            ui.row()
-                                .w(3)
-                                .h(bar_h)
-                                .rounded(1.5)
-                                .bg(t.accent)
-                                .children(|_| {});
-                        });
+                    ))
                 } else {
-                    motion::reset_rect_track::<FolderShuttleKey>(ui, "sb-folder-shuttle");
+                    motion::reset_liquid_rail::<FolderShuttleKey>(ui, "sb-folder-rail");
+                    None
                 }
             });
+            let rail_dir = folder_rail.map_or(1.0, |(_, _, _, d)| d);
+            let folder_kick_p = match active_key {
+                Some(key) => motion::fade_on_change(
+                    ui,
+                    "sb-folder-kick",
+                    key,
+                    0.0,
+                    motion::popover_in(),
+                    self.reduced_motion,
+                ),
+                None => 1.0,
+            };
+            let folder_kick_dy =
+                motion::settle_offset(-2.5 * rail_dir, folder_kick_p, self.reduced_motion);
 
             ui.key("folder-items", |ui| {
                 ui.column().w_fill().gap(1).children(|ui| {
@@ -1236,11 +1266,24 @@ impl MailApp {
                             } else {
                                 None
                             };
-                            let mut item_theme = if subdued { subdued_badge_theme } else { t };
-                            if shuttle_active {
-                                item_theme.muted = t.background.alpha(0.0);
-                            }
                             let is_cur = active_slot == role;
+                            let sel = ui.animate_with(
+                                ("sb-uni-sel", role),
+                                if is_cur { 1.0 } else { 0.0 },
+                                motion::press(),
+                            );
+                            let mut item_theme = if subdued { subdued_badge_theme } else { t };
+                            item_theme.muted = t.background.alpha(0.0);
+                            if sel > 0.01 {
+                                item_theme.foreground =
+                                    t.foreground.mix(t.accent, sel * accent_text_mix);
+                            }
+                            let row_bg = if sel > 0.01 {
+                                pane_bg.mix(t.accent, active_tint_alpha * sel)
+                            } else {
+                                pane_bg.alpha(0.0)
+                            };
+                            let item_dy = if is_cur { folder_kick_dy } else { 0.0 };
                             let mut build_item = |ui: &mut Ui<'_>| {
                                 if pill {
                                     let (resp, _) =
@@ -1268,15 +1311,19 @@ impl MailApp {
                                     item.response()
                                 }
                             };
-                            // 始终使用相同外层行结构，保持控件 ID 与测量矩形跨帧稳定，避免穿梭首帧翻转振荡。
-                            let (resp, wrap_resp) = ui
-                                .row()
-                                .w_fill()
-                                .rounded(t.radius_sm)
-                                .when(shuttle_active && !is_cur, |c| c.hover(|s| s.bg(hover_tint)))
-                                .children_with_response(|ui| {
-                                    ui.with_theme(item_theme, &mut build_item)
-                                });
+                            // 始终使用相同外层行结构，保持控件 ID 与测量矩形跨帧稳定；
+                            // 140ms 干脆底色淡切 + 图标顺向微弹配合左侧液态弹性竖条。
+                            let (resp, wrap_resp) =
+                                ui.row()
+                                    .w_fill()
+                                    .rounded(t.radius_sm)
+                                    .bg(row_bg)
+                                    .when(!is_cur, |c| c.hover(|s| s.bg(hover_tint)))
+                                    .children_with_response(|ui| {
+                                        ui.row().w_fill().offset(0.0, item_dy).children(|ui| {
+                                            ui.with_theme(item_theme, &mut build_item)
+                                        })
+                                    });
                             if wrap_resp.rect().w > 0.0 {
                                 measured_rects
                                     .push((FolderShuttleKey::Unified(role), wrap_resp.rect()));
@@ -1296,13 +1343,15 @@ impl MailApp {
                         let (standard, _) = self.split_account_folders(account_id);
                         for f in standard {
                             ui.key(("std-folder", f.id), |ui| {
+                                let is_cur = actions.folder == f.id;
                                 let ev = folder_item(
                                     ui,
                                     f,
                                     &mut actions.folder,
                                     None,
                                     subdued_badge_theme,
-                                    shuttle_active,
+                                    pane_bg,
+                                    if is_cur { folder_kick_dy } else { 0.0 },
                                 );
                                 if ev.rect.w > 0.0 {
                                     measured_rects.push((FolderShuttleKey::Folder(f.id), ev.rect));
@@ -1328,7 +1377,8 @@ impl MailApp {
                                 ui,
                                 &tree_rows,
                                 subdued_badge_theme,
-                                shuttle_active,
+                                pane_bg,
+                                folder_kick_dy,
                                 &mut tree_rects,
                                 actions,
                             );
@@ -1339,11 +1389,26 @@ impl MailApp {
                     }
                 });
             });
+
+            // 液态弹性强调色竖条绘制在顶层（非交互节点，不拦截点击与拖拽）。
+            ui.key("folder-rail-overlay", |ui| {
+                if let Some((rx, ry, rh, _)) = folder_rail {
+                    ui.row()
+                        .absolute()
+                        .left(rx)
+                        .top(ry)
+                        .w(3.5)
+                        .h(rh)
+                        .rounded(1.75)
+                        .bg(t.accent)
+                        .children(|_| {});
+                }
+            });
         });
 
         let origin_now = stack_resp.rect();
         let need_shuttle_init = !self.reduced_motion
-            && !shuttle_active
+            && !rail_active
             && origin_now.w > 0.0
             && active_key
                 .is_some_and(|key| measured_rects.iter().any(|(k, r)| *k == key && r.w > 0.0));
@@ -1365,12 +1430,14 @@ impl MailApp {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_folder_tree_rows(
         &self,
         ui: &mut Ui<'_>,
         tree_rows: &[FolderTreeRow<'_>],
         subdued_badge_theme: cpui::Theme,
-        shuttle_active: bool,
+        pane_bg: Color,
+        active_kick_dy: f32,
         measured: &mut Vec<(FolderId, Rect)>,
         actions: &mut SidebarFrameActions,
     ) {
@@ -1381,13 +1448,15 @@ impl MailApp {
                     .has_children
                     .then(|| self.collapsed_folders.contains(&f.id));
                 ui.key(f.id, |ui| {
+                    let is_cur = actions.folder == f.id;
                     let ev = folder_tree_row(
                         ui,
                         node,
                         &mut actions.folder,
                         chevron,
                         subdued_badge_theme,
-                        shuttle_active,
+                        pane_bg,
+                        if is_cur { active_kick_dy } else { 0.0 },
                     );
                     if ev.rect.w > 0.0 {
                         measured.push((f.id, ev.rect));
@@ -1413,7 +1482,8 @@ impl MailApp {
         ui: &mut Ui<'_>,
         account: &Account,
         is_active: bool,
-        shuttle_active: bool,
+        rail_active: bool,
+        kick_dy: f32,
         active_account_drag: Option<&DraggedAccount>,
         card_bg: Color,
         actions: &mut SidebarFrameActions,
@@ -1456,7 +1526,8 @@ impl MailApp {
                         (!self.demo_mode).then_some(sync_state.as_ref()).flatten(),
                         account_unread,
                         is_active,
-                        shuttle_active,
+                        rail_active,
+                        kick_dy,
                         self.accounts.len() > 1,
                         !account_has_archive,
                         card_bg,
@@ -2795,13 +2866,15 @@ pub(super) struct FolderRowEvents {
 }
 
 /// 侧栏文件夹树的一行：祖先竖线 + 接到父文件夹的拐角 + 文件夹项；展开的父文件夹从图标下方伸出竖线。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn folder_tree_row(
     ui: &mut Ui<'_>,
     node: &FolderTreeRow<'_>,
     current: &mut FolderId,
     chevron: Option<bool>,
     subdued: cpui::Theme,
-    shuttle_active: bool,
+    pane_bg: Color,
+    kick_dy: f32,
 ) -> FolderRowEvents {
     let t = ui.theme();
     let line = t.border;
@@ -2833,7 +2906,7 @@ pub(super) fn folder_tree_row(
         }
         ui.stack().w_fill().children(|ui| {
             ui.column().w_fill().pb(1).children(|ui| {
-                events = folder_item(ui, node.folder, current, chevron, subdued, shuttle_active);
+                events = folder_item(ui, node.folder, current, chevron, subdued, pane_bg, kick_dy);
             });
             if chevron == Some(false) {
                 // 展开的父文件夹：从图标下方一路画到行底，接上第一个子项的连线。
@@ -2850,13 +2923,15 @@ pub(super) fn folder_tree_row(
 }
 
 /// 文件夹项：图标 + 名称 + 未读数 + 拖拽投放目标 + 右键管理菜单。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn folder_item(
     ui: &mut Ui<'_>,
     f: &Folder,
     current: &mut FolderId,
     chevron: Option<bool>,
     subdued: cpui::Theme,
-    shuttle_active: bool,
+    pane_bg: Color,
+    kick_dy: f32,
 ) -> FolderRowEvents {
     let name = f.display_name();
     // 收件箱未读用高辨识度的强调色徽标；草稿箱展示草稿总数；垃圾邮件 / 已删除的未读弱化对比度。
@@ -2873,11 +2948,25 @@ pub(super) fn folder_item(
         FolderRole::Junk | FolderRole::Trash | FolderRole::Drafts
     ) && count_badge.is_some();
     let base_t = ui.theme();
-    let mut theme = if dim { subdued } else { base_t };
-    if shuttle_active {
-        theme.muted = base_t.background.alpha(0.0);
-    }
     let is_selected = *current == f.id;
+    let sel = ui.animate_with(
+        ("folder-item-sel", f.id),
+        if is_selected { 1.0 } else { 0.0 },
+        motion::press(),
+    );
+    let accent = base_t.accent;
+    let accent_text_mix = if base_t.is_dark() { 0.85 } else { 0.92 };
+    let mut theme = if dim { subdued } else { base_t };
+    theme.muted = base_t.background.alpha(0.0);
+    if sel > 0.01 {
+        theme.foreground = base_t.foreground.mix(accent, sel * accent_text_mix);
+    }
+    let active_tint_alpha = if base_t.is_dark() { 0.22 } else { 0.11 };
+    let sel_bg = if sel > 0.01 {
+        pane_bg.mix(accent, active_tint_alpha * sel)
+    } else {
+        pane_bg.alpha(0.0)
+    };
     let hover_tint = base_t
         .foreground
         .alpha(if base_t.is_dark() { 0.06 } else { 0.045 });
@@ -2900,78 +2989,82 @@ pub(super) fn folder_item(
         if was_drop_hovered { 1.0 } else { 0.0 },
         motion::fast(),
     );
-    let accent = base_t.accent;
     let drop_ring_bg = accent.alpha(if base_t.is_dark() { 0.20 } else { 0.12 });
 
     let (_, container_resp) = ui.with_theme(theme, |ui| {
         ui.column()
             .w_fill()
             .rounded(base_t.radius_sm)
-            .when(shuttle_active && !is_selected && drop_t <= 0.01, |c| {
+            .bg(if drop_t > 0.01 {
+                drop_ring_bg.alpha(drop_ring_bg.a * drop_t)
+            } else {
+                sel_bg
+            })
+            .when(!is_selected && drop_t <= 0.01, |c| {
                 c.hover(|s| s.bg(hover_tint))
             })
-            .when(drop_t > 0.01, |c| {
-                c.bg(drop_ring_bg.alpha(drop_ring_bg.a * drop_t))
-                    .border(1, accent.alpha(drop_t))
-            })
+            .when(drop_t > 0.01, |c| c.border(1, accent.alpha(drop_t)))
             .children_with_response(|ui| {
-                let Some(collapsed) = chevron else {
-                    if pill {
-                        ui.stack().w_fill().items_center().children(|ui| {
-                            ui.sidebar_item(current, f.id, name).icon(folder_icon(f));
-                            ui.row()
-                                .justify_self_end()
-                                .pr(8)
-                                .children(|ui| unread_pill(ui, f.unread));
-                        });
-                    } else {
-                        let mut item = ui.sidebar_item(current, f.id, name).icon(folder_icon(f));
-                        if let Some(n) = count_badge {
-                            item = item.badge(n);
-                        }
-                        let _ = item.response();
-                    }
-                    return;
-                };
-                // 有子文件夹：sidebar_item 只画图标与选中底色（无障碍名称照旧），名称、折叠箭头、
-                // 未读数叠在上层一行，箭头紧跟名称；名称过长时先截断名称，箭头始终可见。
-                let t = ui.theme();
-                let text_x = SIDEBAR_ITEM_PAD * 2.0 + t.font_size + 2.0;
-                ui.stack().w_fill().items_center().children(|ui| {
-                    ui.sidebar_item(current, f.id, "")
-                        .icon(folder_icon(f))
-                        .aria_label(name);
-                    ui.row()
-                        .w_fill()
-                        .pl(text_x)
-                        .pr(8)
-                        .gap(2)
-                        .items_center()
-                        .children(|ui| {
-                            ui.text(name).text_color(t.foreground).truncate();
-                            let (icon, tip) = if collapsed {
-                                (IconName::ChevronRight, "展开子文件夹")
-                            } else {
-                                (IconName::ChevronDown, "收起子文件夹")
-                            };
-                            let mut tiny = t;
-                            tiny.control_height_sm = TREE_CHEVRON_W;
-                            events.toggled = ui.with_theme(tiny, |ui| {
-                                ui.button(format!("{tip} {name}"))
-                                    .icon(icon)
-                                    .small()
-                                    .ghost()
-                                    .icon_only()
-                                    .tooltip(tip)
-                                    .clicked()
+                ui.row().w_fill().offset(0.0, kick_dy).children(|ui| {
+                    let Some(collapsed) = chevron else {
+                        if pill {
+                            ui.stack().w_fill().items_center().children(|ui| {
+                                ui.sidebar_item(current, f.id, name).icon(folder_icon(f));
+                                ui.row()
+                                    .justify_self_end()
+                                    .pr(8)
+                                    .children(|ui| unread_pill(ui, f.unread));
                             });
-                            ui.spacer();
-                            if pill {
-                                unread_pill(ui, f.unread);
-                            } else if f.unread > 0 {
-                                ui.text(f.unread).text_sm().muted();
+                        } else {
+                            let mut item =
+                                ui.sidebar_item(current, f.id, name).icon(folder_icon(f));
+                            if let Some(n) = count_badge {
+                                item = item.badge(n);
                             }
-                        });
+                            let _ = item.response();
+                        }
+                        return;
+                    };
+                    // 有子文件夹：sidebar_item 只画图标与选中底色（无障碍名称照旧），名称、折叠箭头、
+                    // 未读数叠在上层一行，箭头紧跟名称；名称过长时先截断名称，箭头始终可见。
+                    let t = ui.theme();
+                    let text_x = SIDEBAR_ITEM_PAD * 2.0 + t.font_size + 2.0;
+                    ui.stack().w_fill().items_center().children(|ui| {
+                        ui.sidebar_item(current, f.id, "")
+                            .icon(folder_icon(f))
+                            .aria_label(name);
+                        ui.row()
+                            .w_fill()
+                            .pl(text_x)
+                            .pr(8)
+                            .gap(2)
+                            .items_center()
+                            .children(|ui| {
+                                ui.text(name).text_color(t.foreground).truncate();
+                                let (icon, tip) = if collapsed {
+                                    (IconName::ChevronRight, "展开子文件夹")
+                                } else {
+                                    (IconName::ChevronDown, "收起子文件夹")
+                                };
+                                let mut tiny = t;
+                                tiny.control_height_sm = TREE_CHEVRON_W;
+                                events.toggled = ui.with_theme(tiny, |ui| {
+                                    ui.button(format!("{tip} {name}"))
+                                        .icon(icon)
+                                        .small()
+                                        .ghost()
+                                        .icon_only()
+                                        .tooltip(tip)
+                                        .clicked()
+                                });
+                                ui.spacer();
+                                if pill {
+                                    unread_pill(ui, f.unread);
+                                } else if f.unread > 0 {
+                                    ui.text(f.unread).text_sm().muted();
+                                }
+                            });
+                    });
                 });
             })
     });
@@ -3533,7 +3626,8 @@ pub(super) enum AccountMenu {
 struct AccountHeaderButton<'a> {
     account: &'a Account,
     active: bool,
-    shuttle_active: bool,
+    rail_active: bool,
+    kick_dy: f32,
     pane_bg: Color,
     reduced_motion: bool,
 }
@@ -3553,34 +3647,22 @@ impl cpui::Widget for AccountHeaderButton<'_> {
         let sel = ui.animate_with(
             ("acc-hdr-sel", key),
             if self.active { 1.0 } else { 0.0 },
-            motion::fast(),
+            motion::press(),
         );
-        let bg = if self.shuttle_active {
-            // 穿梭底卡已由外层 stack 统一绘制，行内保持透明底，只叠加悬停与按压微透色，避免遮挡滑移胶囊。
-            let hover_alpha = hov * if t.is_dark() { 0.07 } else { 0.045 };
-            let press_alpha = prs * 0.035;
-            let total = (hover_alpha + press_alpha).min(0.14);
-            if total > 0.002 {
-                t.foreground.alpha(total)
-            } else {
-                self.pane_bg.alpha(0.0)
-            }
+        // 选中底色交由外层 `account_header` 按 140ms 干脆淡切，按钮内只叠加悬停与按压微透色，
+        // 避免与左侧液态弹性竖条抢戏或盖住底色。
+        let hover_alpha = hov * if t.is_dark() { 0.07 } else { 0.045 };
+        let press_alpha = prs * 0.035;
+        let total = (hover_alpha + press_alpha).min(0.14);
+        let bg = if total > 0.002 {
+            t.foreground.alpha(total)
         } else {
-            let active_bg = self
-                .pane_bg
-                .mix(t.accent, if t.is_dark() { 0.20 } else { 0.10 });
-            let hover_bg = self
-                .pane_bg
-                .mix(t.foreground, if t.is_dark() { 0.07 } else { 0.04 });
-            self.pane_bg
-                .mix(hover_bg, hov)
-                .mix(active_bg, sel)
-                .mix(t.foreground, prs * 0.03)
+            self.pane_bg.alpha(0.0)
         };
-        let dy = motion::press_offset(prs * 0.5, self.reduced_motion);
+        let dy = motion::press_offset(prs * 0.5, self.reduced_motion) + self.kick_dy;
         let accent = t.accent;
         let reduced = self.reduced_motion;
-        let show_local_bar = !self.shuttle_active;
+        let show_local_bar = !self.rail_active;
 
         let (_, resp) = ui
             .row()
@@ -3732,7 +3814,8 @@ pub(super) fn account_header(
     state: Option<&AccountSyncState>,
     unread: u32,
     is_active: bool,
-    shuttle_active: bool,
+    rail_active: bool,
+    kick_dy: f32,
     multi_account: bool,
     offer_create_archive: bool,
     pane_bg: Color,
@@ -3742,8 +3825,13 @@ pub(super) fn account_header(
     let mut target_rect = Rect::default();
     let note = account.normalized_note();
     let t = ui.theme();
-    let row_bg = if is_active && !shuttle_active {
-        pane_bg.mix(t.accent, if t.is_dark() { 0.20 } else { 0.10 })
+    let sel = ui.animate_with(
+        ("acc-row-sel", account.id),
+        if is_active { 1.0 } else { 0.0 },
+        motion::press(),
+    );
+    let row_bg = if sel > 0.01 {
+        pane_bg.mix(t.accent, (if t.is_dark() { 0.22 } else { 0.11 }) * sel)
     } else {
         pane_bg.alpha(0.0)
     };
@@ -3760,7 +3848,8 @@ pub(super) fn account_header(
                 .add(AccountHeaderButton {
                     account,
                     active: is_active,
-                    shuttle_active,
+                    rail_active,
+                    kick_dy,
                     pane_bg,
                     reduced_motion,
                 })

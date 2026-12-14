@@ -511,6 +511,207 @@ pub fn reset_rect_track<T: PartialEq + Copy + 'static>(ui: &mut Ui<'_>, key: imp
     let _ = ui.animate_with(("rect-p", key), 1.0, Motion::new(0.0));
 }
 
+/// 液态弹性竖条指示器状态（Windows 11 Fluent 风格）：
+/// 适用于矮行竖向菜单（如 30px 侧栏文件夹与账户列表）：
+/// - 向下切换时下边缘（头端）按 135ms 强 `EASE_OUT` 先行抵达目标，上边缘（尾端）按 240ms 强 `EASE_IN_OUT`
+///   拉长追赶并回弹收拢；向上切换时反向对称；
+/// - 即使相邻两行仅隔 30px，中段也会拉长至静止高度的 2 倍以上，上下流动方向感清晰利落；
+/// - 支持半途打断（从当前实际视觉 `[top, bottom]` 连续折返）与滚动/缩进变化同步贴合。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LiquidRailTrack<T> {
+    target: T,
+    from_x: f32,
+    from_top: f32,
+    from_bottom: f32,
+    to_x: f32,
+    to_top: f32,
+    to_bottom: f32,
+    shown_x: f32,
+    shown_top: f32,
+    shown_bottom: f32,
+    moving_down: bool,
+}
+
+impl<T: PartialEq + Copy> LiquidRailTrack<T> {
+    pub fn new(target: T, x: f32, top: f32, bottom: f32) -> Self {
+        let bottom = bottom.max(top + 4.0);
+        Self {
+            target,
+            from_x: x,
+            from_top: top,
+            from_bottom: bottom,
+            to_x: x,
+            to_top: top,
+            to_bottom: bottom,
+            shown_x: x,
+            shown_top: top,
+            shown_bottom: bottom,
+            moving_down: true,
+        }
+    }
+
+    /// 同步最新目标区间 `(x, top, bottom)`；返回 `(是否重启双通道动画, 方向 +1 向下 / -1 向上)`。
+    pub fn sync(&mut self, target: T, x: f32, top: f32, bottom: f32, reduced: bool) -> (bool, f32) {
+        let bottom = bottom.max(top + 4.0);
+        if reduced {
+            self.target = target;
+            self.from_x = x;
+            self.from_top = top;
+            self.from_bottom = bottom;
+            self.to_x = x;
+            self.to_top = top;
+            self.to_bottom = bottom;
+            self.shown_x = x;
+            self.shown_top = top;
+            self.shown_bottom = bottom;
+            return (false, 1.0);
+        }
+        if self.target != target {
+            let cur_mid = (self.shown_top + self.shown_bottom) * 0.5;
+            let next_mid = (top + bottom) * 0.5;
+            self.moving_down = next_mid >= cur_mid;
+            self.target = target;
+            self.from_x = self.shown_x;
+            self.from_top = self.shown_top;
+            self.from_bottom = self.shown_bottom;
+            self.to_x = x;
+            self.to_top = top;
+            self.to_bottom = bottom;
+            return (true, if self.moving_down { 1.0 } else { -1.0 });
+        }
+        let dx = x - self.to_x;
+        let dtop = top - self.to_top;
+        let dbot = bottom - self.to_bottom;
+        if dx.abs() > 0.01 || dtop.abs() > 0.01 || dbot.abs() > 0.01 {
+            let settled = (self.shown_x - self.to_x).abs() <= 0.01
+                && (self.shown_top - self.to_top).abs() <= 0.01
+                && (self.shown_bottom - self.to_bottom).abs() <= 0.01;
+            self.to_x = x;
+            self.to_top = top;
+            self.to_bottom = bottom;
+            if settled {
+                self.from_x = x;
+                self.from_top = top;
+                self.from_bottom = bottom;
+                self.shown_x = x;
+                self.shown_top = top;
+                self.shown_bottom = bottom;
+            } else {
+                // 滚动平移时保持轨迹连续不漂移。
+                let dy = (dtop + dbot) * 0.5;
+                self.from_x += dx;
+                self.from_top += dy;
+                self.from_bottom += dy;
+                self.shown_x += dx;
+                self.shown_top += dy;
+                self.shown_bottom += dy;
+            }
+        }
+        (false, if self.moving_down { 1.0 } else { -1.0 })
+    }
+
+    /// 按头端进度 `lead_p` 与尾端进度 `trail_p` 计算当前帧 `(x, top, height)`。
+    pub fn sample(&mut self, lead_p: f32, trail_p: f32) -> (f32, f32, f32) {
+        let lp = lead_p.clamp(0.0, 1.0);
+        let tp = trail_p.clamp(0.0, 1.0);
+        let (top_p, bot_p) = if self.moving_down { (tp, lp) } else { (lp, tp) };
+        let x = self.from_x + (self.to_x - self.from_x) * tp;
+        let top = self.from_top + (self.to_top - self.from_top) * top_p;
+        let bottom =
+            (self.from_bottom + (self.to_bottom - self.from_bottom) * bot_p).max(top + 4.0);
+        self.shown_x = x;
+        self.shown_top = top;
+        self.shown_bottom = bottom;
+        (x, top, bottom - top)
+    }
+
+    pub fn direction(&self) -> f32 {
+        if self.moving_down { 1.0 } else { -1.0 }
+    }
+}
+
+/// 驱动液态弹性竖条指示器，返回 `(x, y, height, direction)`（`direction`: +1 向下 / -1 向上）。
+#[allow(clippy::too_many_arguments)]
+pub fn glide_liquid_rail<T: PartialEq + Copy + 'static>(
+    ui: &mut Ui<'_>,
+    key: impl Hash + Copy,
+    target: T,
+    target_x: f32,
+    target_top: f32,
+    target_bottom: f32,
+    reduced: bool,
+) -> (f32, f32, f32, f32) {
+    let (retarget, dir) = ui.local_mut(
+        ("liquid-rail-track", key),
+        || None::<LiquidRailTrack<T>>,
+        |slot| match slot {
+            Some(track) => track.sync(target, target_x, target_top, target_bottom, reduced),
+            None => {
+                *slot = Some(LiquidRailTrack::new(
+                    target,
+                    target_x,
+                    target_top,
+                    target_bottom,
+                ));
+                (false, 1.0)
+            }
+        },
+    );
+    if reduced {
+        let _ = ui.animate_with(("liquid-rail-lead", key), 1.0, Motion::new(0.0));
+        let _ = ui.animate_with(("liquid-rail-trail", key), 1.0, Motion::new(0.0));
+        return (
+            target_x,
+            target_top,
+            (target_bottom - target_top).max(4.0),
+            dir,
+        );
+    }
+    if retarget {
+        let _ = ui.animate_with(("liquid-rail-lead", key), 0.0, Motion::new(0.0));
+        let _ = ui.animate_with(("liquid-rail-trail", key), 0.0, Motion::new(0.0));
+    }
+    // 头端 135ms 强 ease-out 瞬达目标，尾端 240ms 强 ease-in-out 弹性收拢。
+    let lead_p = ui.animate_with(
+        ("liquid-rail-lead", key),
+        1.0,
+        Motion::new(0.135).easing(EASE_OUT),
+    );
+    let trail_p = ui.animate_with(("liquid-rail-trail", key), 1.0, glide());
+    let (x, y, h, d) = ui.local_mut(
+        ("liquid-rail-track", key),
+        || {
+            Some(LiquidRailTrack::new(
+                target,
+                target_x,
+                target_top,
+                target_bottom,
+            ))
+        },
+        |slot| {
+            let track = slot.get_or_insert_with(|| {
+                LiquidRailTrack::new(target, target_x, target_top, target_bottom)
+            });
+            let (x, y, h) = track.sample(lead_p, trail_p);
+            (x, y, h, track.direction())
+        },
+    );
+    (x, y, h, d)
+}
+
+/// 清空液态弹性竖条轨迹。
+pub fn reset_liquid_rail<T: PartialEq + Copy + 'static>(ui: &mut Ui<'_>, key: impl Hash + Copy) {
+    ui.local_mut(
+        ("liquid-rail-track", key),
+        || None::<LiquidRailTrack<T>>,
+        |slot| {
+            *slot = None;
+        },
+    );
+    let _ = ui.animate_with(("liquid-rail-lead", key), 1.0, Motion::new(0.0));
+    let _ = ui.animate_with(("liquid-rail-trail", key), 1.0, Motion::new(0.0));
+}
+
 /// 通用确认弹窗渲染规格，用于配合 [`retained_alert_dialog`] 在关闭后保留退场动画。
 #[derive(Clone, Debug)]
 pub struct AlertDialogSpec {
@@ -776,5 +977,38 @@ mod tests {
         // 减弱动效下直接落位，不重启进度。
         assert!(!track.sync(5, Rect::new(0.0, 136.0, 200.0, 32.0), true));
         assert_eq!(track.sample(0.0), Rect::new(0.0, 136.0, 200.0, 32.0));
+    }
+
+    #[test]
+    fn liquid_rail_stretches_on_adjacent_switch_and_interrupts_smoothly() {
+        // 相邻 31px 矮行切换：静止态高度 16px，中段（lead=0.92, trail=0.22）应拉长至 35px+。
+        let mut rail = LiquidRailTrack::new(0usize, 2.0, 7.0, 23.0);
+        let (retarget, dir) = rail.sync(1, 2.0, 38.0, 54.0, false);
+        assert!(retarget);
+        assert_eq!(dir, 1.0);
+        let (_, mid_top, mid_h) = rail.sample(0.92, 0.22);
+        assert!(
+            mid_h > 35.0,
+            "相邻矮行向下切换中段应产生明显的液态拉伸，实际高度={mid_h}"
+        );
+        assert!(mid_top > 7.0 && mid_top < 38.0);
+
+        // 半途向上打断回到第 0 行：应从当前拉伸区间连续折返而不跳变。
+        let (rev_retarget, rev_dir) = rail.sync(0, 2.0, 7.0, 23.0, false);
+        assert!(rev_retarget);
+        assert_eq!(rev_dir, -1.0);
+        let (_, start_top, start_h) = rail.sample(0.0, 0.0);
+        assert!((start_top - mid_top).abs() < 1e-4);
+        assert!((start_h - mid_h).abs() < 1e-4);
+
+        let (_, end_top, end_h) = rail.sample(1.0, 1.0);
+        assert!((end_top - 7.0).abs() < 1e-4);
+        assert!((end_h - 16.0).abs() < 1e-4);
+
+        // 减弱动效下直接落位不拉伸。
+        let (red_retarget, _) = rail.sync(3, 18.0, 100.0, 116.0, true);
+        assert!(!red_retarget);
+        let (rx, ry, rh) = rail.sample(0.0, 0.0);
+        assert_eq!((rx, ry, rh), (18.0, 100.0, 16.0));
     }
 }
