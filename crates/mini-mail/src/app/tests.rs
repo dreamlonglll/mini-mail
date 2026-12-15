@@ -3201,14 +3201,16 @@ fn executable_attachment_is_refused_without_asking() {
 
 #[test]
 fn moving_pointer_onto_link_changes_cursor_without_other_input() {
-    for plain_text in [false, true] {
+    // 「极客周刊」的正文超过一个渲染块（512px），链接分布在不同的块里。
+    for (sender, plain_text) in [("韩梅梅", false), ("极客周刊", false), ("韩梅梅", true)]
+    {
         let mut app = MailApp::new(None, false, true);
         app.prefer_plain_text = plain_text;
         let id = app
             .list
             .iter()
-            .find(|m| m.from.as_ref().is_some_and(|a| a.short() == "韩梅梅"))
-            .expect("演示收件箱应有韩梅梅的邮件")
+            .find(|m| m.from.as_ref().is_some_and(|a| a.short() == sender))
+            .expect("演示收件箱应有这封邮件")
             .id;
         app.select_message(id);
         let mut target = cpui::Offscreen::new(1240.0, 1000.0, 1.0).unwrap();
@@ -3221,7 +3223,8 @@ fn moving_pointer_onto_link_changes_cursor_without_other_input() {
         // 与 CPUI 真实窗口一致：鼠标移动只有 `hover_changed` 时才出帧，否则沿用上一帧的指针形状。
         let mut cursor = CursorIcon::Default;
         let (mut on_link, mut frames, mut moves) = (0, 0, 0);
-        for y in (180..700).step_by(3) {
+        let (mut sensed, mut in_body) = (HashSet::new(), HashSet::new());
+        for y in (100..960).step_by(3) {
             for x in (650..1230).step_by(7) {
                 ctx.input.pointer = Some((x as f32, y as f32));
                 moves += 1;
@@ -3235,19 +3238,45 @@ fn moving_pointer_onto_link_changes_cursor_without_other_input() {
                 }
                 let rect = app.body_rect.expect("应已排版 HTML 正文");
                 let (bx, by) = (x as f32 - rect.x, y as f32 - rect.y);
-                let expected = app.body.as_mut().unwrap().link_areas().iter().any(|link| {
-                    link.rects.iter().any(|&[lx, ly, lw, lh]| {
-                        bx > lx + 1.0 && bx < lx + lw - 1.0 && by > ly + 1.0 && by < ly + lh - 1.0
+                let body = app.body.as_mut().unwrap();
+                // 指针不能停在旧形状上：离边缘 1px 以内不判断。
+                let inside = |pad: f32, areas: &[mail_html::LinkArea]| {
+                    areas.iter().flat_map(|a| &a.rects).any(|&[l, t, w, h]| {
+                        bx > l - pad && bx < l + w + pad && by > t - pad && by < t + h + pad
                     })
-                });
-                if expected {
+                };
+                let areas = body.link_areas();
+                if inside(-1.0, &areas) {
+                    assert_eq!(cursor, CursorIcon::Pointer, "{sender} ({x}, {y}) 在链接上");
+                } else if !inside(1.0, &areas) {
+                    assert!(app.hovered_link.is_none(), "{sender} ({x}, {y}) 已离开链接");
+                }
+                // 感应区的位置用正文逐点命中独立核对：两边必须是同一个链接。
+                let near: Vec<String> = [
+                    (0.0, 0.0),
+                    (-3.0, -3.0),
+                    (3.0, -3.0),
+                    (-3.0, 3.0),
+                    (3.0, 3.0),
+                ]
+                .iter()
+                .filter_map(|(dx, dy)| body.link_hit_at(bx + dx, by + dy))
+                .map(|hit| inspect_link(&hit.href, None).unwrap().normalized_url)
+                .collect();
+                in_body.extend(near.iter().cloned());
+                if let Some(hovered) = &app.hovered_link {
                     on_link += 1;
-                    assert_eq!(cursor, CursorIcon::Pointer, "({x}, {y}) 在链接上");
-                    assert!(app.hovered_link.is_some(), "({x}, {y}) 应显示链接预览");
+                    assert!(
+                        near.contains(&hovered.normalized_url),
+                        "{sender} ({x}, {y}) 悬停在 {}，正文该处是 {near:?}",
+                        hovered.normalized_url
+                    );
+                    sensed.insert(hovered.normalized_url.clone());
                 }
             }
         }
-        assert!(on_link > 50, "应扫到链接，plain_text={plain_text}");
+        assert_eq!(sensed, in_body, "{sender}：每个链接都应能悬停");
+        assert!(on_link > 20, "应扫到链接：{sender} plain_text={plain_text}");
         assert!(frames * 4 < moves, "只在进出链接时重绘：{frames}/{moves}");
     }
 }
@@ -3316,7 +3345,7 @@ fn dragging_from_link_selects_text_instead_of_opening() {
     ctx.input.down = true;
     ctx.frame(&mut target, &mut app);
     ctx.input.pressed = false;
-    ctx.input.pointer = Some((left + w / 2.0, mid));
+    ctx.input.pointer = Some((left + w - 8.0, mid));
     ctx.frame(&mut target, &mut app);
     ctx.input.down = false;
     ctx.input.released = true;

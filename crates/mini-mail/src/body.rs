@@ -365,7 +365,7 @@ impl BodyView {
 
     /// 全部链接在正文里的区域，供界面叠放悬停感应区。
     pub fn link_areas(&mut self) -> Arc<[LinkArea]> {
-        let Some(view) = &self.view else {
+        let Some(view) = &mut self.view else {
             return Arc::default();
         };
         Arc::clone(self.link_areas.get_or_insert_with(|| {

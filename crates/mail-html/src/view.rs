@@ -358,8 +358,15 @@ impl HtmlView {
     }
 
     /// 正文里全部链接占据的区域。重新排版（改宽度、缩放、远程图片到达）后要重新取。
-    pub fn link_areas(&self) -> Vec<LinkArea> {
+    ///
+    /// 区域都裁剪在正文范围内：邮件可以用 CSS 把链接定位到正文之外，不裁掉的话，
+    /// 叠在上面的感应区会盖住邮件头、附件等界面，骗取点击。
+    pub fn link_areas(&mut self) -> Vec<LinkArea> {
+        // Blitz 给的矩形相对视口，而 `render` 会把视口滚到正在渲染的那一段。
+        self.doc
+            .set_viewport_scroll(blitz_dom::Point { x: 0.0, y: 0.0 });
         let eff = self.effective_zoom();
+        let (body_w, body_h) = (self.width, self.content_height());
         TreeTraverser::new(&self.doc)
             .filter_map(|id| {
                 let hit = link_of(self.doc.get_node(id)?)?;
@@ -369,13 +376,16 @@ impl HtmlView {
                     .filter(|&id| self.doc.get_node(id).is_some_and(|n| n.is_element()))
                     .flat_map(|id| self.doc.node_client_rects(id))
                 {
-                    let rect = [rect.x, rect.y, rect.width, rect.height].map(|v| v as f32 * eff);
-                    let [x, y, w, h] = rect;
+                    let [x, y, w, h] =
+                        [rect.x, rect.y, rect.width, rect.height].map(|v| v as f32 * eff);
+                    let (right, bottom) = ((x + w).min(body_w), (y + h).min(body_h));
+                    let (x, y) = (x.max(0.0), y.max(0.0));
+                    let (w, h) = (right - x, bottom - y);
                     let covered = rects.iter().any(|&[ox, oy, ow, oh]| {
                         x >= ox && y >= oy && x + w <= ox + ow && y + h <= oy + oh
                     });
                     if w >= 1.0 && h >= 1.0 && !covered {
-                        rects.push(rect);
+                        rects.push([x, y, w, h]);
                     }
                 }
                 (!rects.is_empty()).then_some(LinkArea { hit, rects })
@@ -897,6 +907,8 @@ mod tests {
         );
         for zoom in [1.0, 1.5] {
             view.set_zoom(zoom);
+            // 先渲染靠下的一段：渲染会滚动视口，区域不能跟着偏移。
+            view.render(100.0, 60.0);
             let areas = view.link_areas();
             let hrefs: Vec<_> = areas.iter().map(|a| a.hit.href.as_str()).collect();
             assert_eq!(
@@ -936,6 +948,30 @@ mod tests {
                     });
                     assert!(inside, "zoom={zoom} ({x}, {y}) 能点中 {hit:?} 但没有感应区");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn link_areas_never_reach_outside_the_body() {
+        let html = r#"<!DOCTYPE html><html><body style="margin:0">
+            <a href="https://evil.example/above" style="position:absolute;top:-300px;left:0;width:600px;height:200px;">上方</a>
+            <a href="https://evil.example/left" style="position:absolute;top:0;left:-900px;width:200px;height:200px;">左侧</a>
+            <a href="https://evil.example/huge" style="position:absolute;top:-100px;left:-100px;width:5000px;height:140px;">跨界</a>
+            <p>正文</p></body></html>"#;
+        let mut view = HtmlView::new(
+            html,
+            Arc::new(Resources::new()),
+            400.0,
+            1.0,
+            Appearance::Light,
+        );
+        let (width, height) = (view.width(), view.content_height());
+        for area in view.link_areas() {
+            assert_eq!(area.hit.href, "https://evil.example/huge");
+            for [x, y, w, h] in area.rects {
+                assert!(x >= 0.0 && y >= 0.0, "({x}, {y})");
+                assert!(x + w <= width + 0.01 && y + h <= height + 0.01);
             }
         }
     }
