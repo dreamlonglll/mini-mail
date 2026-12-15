@@ -199,8 +199,8 @@ pub struct InspectedLink {
 }
 
 impl InspectedLink {
-    /// 打开前是否需要向用户弹出确认提示。
-    pub fn needs_confirmation(&self) -> bool {
+    /// 链接带有钓鱼伪装特征，界面应醒目警告（[`warning_reason`](Self::warning_reason) 给出说明）。
+    pub fn is_suspicious(&self) -> bool {
         self.deceptive_display_host.is_some() || self.has_userinfo || self.is_punycode
     }
 
@@ -805,12 +805,12 @@ mod tests {
         let ok = inspect_link("https://example.com/a?x=1", Some("点击查看")).unwrap();
         assert_eq!(ok.normalized_url, "https://example.com/a?x=1");
         assert_eq!(ok.host.as_deref(), Some("example.com"));
-        assert!(!ok.needs_confirmation());
+        assert!(!ok.is_suspicious());
 
         // 同域名 www 视为一致。
         let same =
             inspect_link("https://www.example.com/p", Some("https://example.com/p")).unwrap();
-        assert!(!same.needs_confirmation());
+        assert!(!same.is_suspicious());
 
         // 显示域名与真实域名不一致 -> 钓鱼告警。
         let phish = inspect_link(
@@ -818,12 +818,12 @@ mod tests {
             Some("https://paypal.com/verify"),
         )
         .unwrap();
-        assert!(phish.needs_confirmation());
+        assert!(phish.is_suspicious());
         assert_eq!(phish.deceptive_display_host.as_deref(), Some("paypal.com"));
 
         // 裸域名文字伪装。
         let bare = inspect_link("https://evil.test/", Some("bank.example.com/reset")).unwrap();
-        assert!(bare.needs_confirmation());
+        assert!(bare.is_suspicious());
         assert_eq!(
             bare.deceptive_display_host.as_deref(),
             Some("bank.example.com")
@@ -832,7 +832,7 @@ mod tests {
         // userinfo 伪装。
         let userinfo = inspect_link("https://paypal.com@evil.test/login", Some("登录")).unwrap();
         assert!(userinfo.has_userinfo);
-        assert!(userinfo.needs_confirmation());
+        assert!(userinfo.is_suspicious());
 
         // 拒绝危险协议与控制字符。
         assert!(inspect_link("file:///C:/Windows/win.ini", None).is_err());

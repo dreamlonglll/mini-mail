@@ -48,12 +48,14 @@ impl MailApp {
         });
     }
 
-    pub(super) fn open_attachment_directly(
+    /// 点击附件：可执行类型直接拒绝，其余先展示完整文件名与路径请用户确认。
+    pub(super) fn request_open_attachment(
         &mut self,
         ui: &mut Ui<'_>,
         message_id: MessageId,
         index: usize,
         filename: &str,
+        size: usize,
     ) {
         let safe = sanitize_filename(filename);
         if !platform::is_safe_to_open_directly(Path::new(&safe)) {
@@ -63,10 +65,30 @@ impl MailApp {
             .warning();
             return;
         }
+        self.request_open(
+            ui,
+            OpenTarget::Attachment {
+                message_id,
+                index,
+                safe_name: safe,
+                size,
+            },
+        );
+    }
+
+    /// 把附件写到临时目录并用系统默认程序打开，只在用户确认后调用。
+    pub(super) fn open_attachment(
+        &mut self,
+        ui: &mut Ui<'_>,
+        message_id: MessageId,
+        index: usize,
+        safe_name: &str,
+    ) {
         let data = match self.store.attachment_data(message_id, index) {
             Ok(Some(data)) => data,
             Ok(None) => {
-                ui.toast(format!("本地未找到附件「{safe}」的数据")).danger();
+                ui.toast(format!("本地未找到附件「{safe_name}」的数据"))
+                    .danger();
                 return;
             }
             Err(err) => {
@@ -74,14 +96,13 @@ impl MailApp {
                 return;
             }
         };
-        let dir = std::env::temp_dir()
-            .join("mini-mail-attachments")
-            .join(format!("msg-{message_id}-{index}"));
-        if let Err(err) = std::fs::create_dir_all(&dir) {
+        let target = attachment_open_path(message_id, index, safe_name);
+        if let Some(dir) = target.parent()
+            && let Err(err) = std::fs::create_dir_all(dir)
+        {
             ui.toast(format!("创建临时目录失败：{err}")).danger();
             return;
         }
-        let target = dir.join(&safe);
         if let Err(err) = platform::write_file_with_motw(&target, &data.data) {
             ui.toast(format!("写出临时附件失败：{err}")).danger();
             return;
@@ -225,6 +246,18 @@ impl MailApp {
             _ => {}
         }
     }
+}
+
+/// 打开附件时写出的临时文件完整路径（确认弹窗里展示的就是它）。
+pub(super) fn attachment_open_path(
+    message_id: MessageId,
+    index: usize,
+    safe_name: &str,
+) -> PathBuf {
+    std::env::temp_dir()
+        .join("mini-mail-attachments")
+        .join(format!("msg-{message_id}-{index}"))
+        .join(safe_name)
 }
 
 pub(super) enum SaveAttachmentError {

@@ -22,6 +22,10 @@ enum Scene {
     Wizard,
     EditNote,
     NotifyPopup,
+    /// 点击正文链接 `(href, 可见文字)` 后的打开确认。
+    OpenLink(&'static str, &'static str),
+    /// 点击附件（文件名）后的打开确认。
+    OpenAttachment(&'static str),
 }
 
 struct Harness {
@@ -58,6 +62,24 @@ impl App for Harness {
                     if let Some(acc) = self.app.accounts.first().cloned() {
                         self.app.open_edit_account_note(ui, &acc);
                     }
+                }
+                self.app.main_window(ui);
+            }
+            Scene::OpenLink(href, text) => {
+                if !self.opened {
+                    self.opened = true;
+                    let hit = mail_html::LinkHit {
+                        href: href.into(),
+                        text: text.into(),
+                    };
+                    self.app.follow_link(ui, &hit);
+                }
+                self.app.main_window(ui);
+            }
+            Scene::OpenAttachment(filename) => {
+                if !self.opened {
+                    self.opened = true;
+                    self.app.request_open_attachment(ui, 1, 0, filename, 48_620);
                 }
                 self.app.main_window(ui);
             }
@@ -218,6 +240,63 @@ fn ui_snapshots() {
     let mut edit_note = demo_app(ThemeMode::Light);
     select_first(&mut edit_note);
     render("16-edit-account-note", edit_note, Scene::EditNote, full);
+}
+
+#[test]
+#[ignore = "生成打开链接 / 附件确认弹窗快照 PNG，用于人工肉眼检视排版"]
+fn open_confirm_snapshots() {
+    let long_url: &'static str = Box::leak(
+        format!(
+            "https://click.example.com/track?utm_source=newsletter&token={}",
+            "a1B2c3D4".repeat(250)
+        )
+        .into_boxed_str(),
+    );
+    let phishing = Scene::OpenLink(
+        "https://paypal.com@evil.example/login?next=%2Faccount",
+        "https://paypal.com/verify",
+    );
+    let full = (1240.0, 780.0);
+    for (name, theme, scene, size) in [
+        (
+            "link",
+            ThemeMode::Light,
+            Scene::OpenLink("https://example.com/read?id=128", "阅读全文 →"),
+            full,
+        ),
+        (
+            "link-long-narrow",
+            ThemeMode::Light,
+            Scene::OpenLink(long_url, "查看"),
+            (860.0, 580.0),
+        ),
+        ("link-phishing", ThemeMode::Light, phishing, full),
+        ("link-phishing-dark", ThemeMode::Dark, phishing, full),
+        (
+            "mailto",
+            ThemeMode::Light,
+            Scene::OpenLink("mailto:service@example.com?subject=hi", "联系客服"),
+            full,
+        ),
+        (
+            "attachment",
+            ThemeMode::Light,
+            Scene::OpenAttachment(
+                "2026年第四季度华东区域销售数据汇总与同比环比分析报告（财务部终审版）.pdf",
+            ),
+            full,
+        ),
+        (
+            "attachment-risky-dark",
+            ThemeMode::Dark,
+            Scene::OpenAttachment("报价单.docm"),
+            full,
+        ),
+    ] {
+        let mut app = demo_app(theme);
+        select_first(&mut app);
+        render(&format!("open-confirm-{name}"), app, scene, size);
+    }
 }
 
 #[test]

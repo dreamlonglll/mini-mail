@@ -960,7 +960,7 @@ impl MailApp {
             .find(|a| a.id == message.account_id)
             .map(|a| a.email.clone())
             .unwrap_or_default();
-        let mut open_one: Option<(usize, String)> = None;
+        let mut open_one: Option<(usize, String, usize)> = None;
         let mut save_one: Option<(usize, String)> = None;
         let mut save_all = false;
         let mut toggle_details = false;
@@ -1182,10 +1182,10 @@ impl MailApp {
                                         }
                                         ui.tooltip(
                                             &open_resp,
-                                            format!("点击直接打开「{}」", a.filename),
+                                            format!("点击打开「{}」（需确认）", a.filename),
                                         );
                                         if open_resp.clicked() {
-                                            open_one = Some((a.index, a.filename.clone()));
+                                            open_one = Some((a.index, a.filename.clone(), a.size));
                                         }
                                         if ui
                                             .button(format!("另存为 {}", a.filename))
@@ -1222,8 +1222,8 @@ impl MailApp {
         if toggle_details {
             self.header_details_expanded = !self.header_details_expanded;
         }
-        if let Some((idx, filename)) = open_one {
-            self.open_attachment_directly(ui, message.id, idx, &filename);
+        if let Some((idx, filename, size)) = open_one {
+            self.request_open_attachment(ui, message.id, idx, &filename, size);
         } else if let Some((idx, filename)) = save_one {
             let safe = sanitize_filename(&filename);
             if is_dangerous_attachment_ext(&safe) {
@@ -1534,6 +1534,7 @@ impl MailApp {
         let fit_pct = (body.fit_scale() * 100.0).round() as u32;
         let height = body.height();
         let revision = body.revision();
+        let links = body.link_areas();
         let current_zoom = self.body_zoom;
         let user_zoomed = (current_zoom - 1.0).abs() > 0.01;
         let zoom_pct = (current_zoom * 100.0).round() as u32;
@@ -1543,6 +1544,8 @@ impl MailApp {
         let mut trust_sender = false;
         let mut untrust_sender = false;
         let mut fallback_link: Option<LinkHit> = None;
+        let mut hovered_link: Option<&LinkHit> = None;
+        let mut clicked_link: Option<&LinkHit> = None;
         let mut zoom_delta: Option<f32> = None;
         let mut zoom_reset = false;
         let mut pinch_factor: Option<f32> = None;
@@ -1824,11 +1827,37 @@ impl MailApp {
                     // 宽度用 FILL 跟随容器，而不是把量到的宽度写死：写死的宽度会反过来撑住滚动内容，
                     // 量出来的永远是首帧的窗口宽度（阅读区比它窄时右侧内容被裁掉，也再缩不回去）。
                     Some(ui.row().w_fill().px(BODY_GUTTER).children(|ui| {
-                        ui.custom_area(BODY_TAG, Sizing::FILL, height)
-                            .revision(revision)
-                            .aria_role(Role::Document)
-                            .aria_label("邮件正文")
-                            .response()
+                        ui.stack().w_fill().children(|ui| {
+                            let area = ui
+                                .custom_area(BODY_TAG, Sizing::FILL, height)
+                                .revision(revision)
+                                .aria_role(Role::Document)
+                                .aria_label("邮件正文")
+                                .response();
+                            // 鼠标移动时，CPUI 只在指针换到另一个控件上才重绘，而整篇正文是一个控件。
+                            // 给每个链接叠一块透明感应区，指针进出链接才会立即换形状、更新链接预览。
+                            let rects = links
+                                .iter()
+                                .flat_map(|link| link.rects.iter().map(move |rect| (link, rect)));
+                            for (i, (link, &[x, y, w, h])) in rects.enumerate() {
+                                ui.key(("body-link", i), |ui| {
+                                    let (_, resp) = ui
+                                        .row()
+                                        .size(w, h)
+                                        .self_start()
+                                        .justify_self_start()
+                                        .offset(x, y)
+                                        .children_with_response(|_| {});
+                                    if resp.hovered() {
+                                        hovered_link = Some(&link.hit);
+                                    }
+                                    if resp.clicked() {
+                                        clicked_link = Some(&link.hit);
+                                    }
+                                });
+                            }
+                            area
+                        })
                     }))
                 }
             });
@@ -1894,28 +1923,27 @@ impl MailApp {
                 self.body_zoom =
                     (self.body_zoom * pinch.factor).clamp(MIN_BODY_ZOOM, MAX_BODY_ZOOM);
             }
-            let hovered = if area.hovered()
-                && let Some((x, y)) = ui.input().pointer
-                && let Some(body) = &self.body
-            {
-                body.link_hit_at(x - rect.x, y - rect.y)
-            } else {
-                None
-            };
-            if let Some(hit) = &hovered {
-                ui.set_cursor(CursorIcon::Pointer);
-                self.hovered_link = inspect_link(&hit.href, Some(&hit.text)).ok();
-            } else {
-                if area.hovered() {
-                    ui.set_cursor(CursorIcon::Text);
-                }
-                self.hovered_link = None;
+            // 是否悬停在链接上只看感应区，不逐点命中正文：两者边界差几像素，混用时指针会停在旧形状上。
+            let over_body = area.hovered() || hovered_link.is_some();
+            if over_body {
+                ui.set_cursor(if hovered_link.is_some() {
+                    CursorIcon::Pointer
+                } else {
+                    CursorIcon::Text
+                });
+            }
+            let inspected =
+                hovered_link.and_then(|hit| inspect_link(&hit.href, Some(&hit.text)).ok());
+            if self.hovered_link != inspected {
+                self.hovered_link = inspected;
+                // 链接预览条在正文之前声明，要再画一帧才会出现或消失。
+                ui.request_repaint();
             }
 
             // HTML 正文鼠标拖拽划词选区：位移超过 4px 进入选区，避免干扰正常点击链接。
             let pointer = ui.input().pointer;
             if ui.input().pressed
-                && area.hovered()
+                && over_body
                 && let Some((px, py)) = pointer
             {
                 let local_x = px - rect.x;
@@ -1943,7 +1971,7 @@ impl MailApp {
             let was_selecting = self.body_selecting;
             if ui.input().released {
                 if !was_selecting
-                    && hovered.is_none()
+                    && hovered_link.is_none()
                     && self.body_select_origin.is_some()
                     && !self.body_find_open
                     && let Some(body) = &mut self.body
@@ -1954,6 +1982,9 @@ impl MailApp {
                 self.body_selecting = false;
             }
 
+            if !was_selecting && let Some(hit) = clicked_link {
+                return Some(hit.clone());
+            }
             if !was_selecting
                 && area.clicked()
                 && let Some((x, y)) = pointer
@@ -1968,60 +1999,13 @@ impl MailApp {
         None
     }
 
+    /// 点击正文链接：先展示完整链接请用户确认，确认后才打开。
     pub(super) fn follow_link(&mut self, ui: &mut Ui<'_>, hit: &LinkHit) {
-        let inspected = match inspect_link(&hit.href, Some(&hit.text)) {
-            Ok(info) => info,
+        match inspect_link(&hit.href, Some(&hit.text)) {
+            Ok(link) => self.request_open(ui, OpenTarget::Link(link)),
             Err(err) => {
                 ui.toast(err).danger();
-                return;
             }
-        };
-        if inspected.is_mailto {
-            let address = inspected
-                .normalized_url
-                .strip_prefix("mailto:")
-                .unwrap_or_default();
-            let to = address.split('?').next().unwrap_or_default().to_owned();
-            let mut draft = self.new_draft();
-            draft.to.set_raw(&to);
-            self.open_compose(ui, draft);
-            return;
-        }
-        if inspected.needs_confirmation() {
-            self.pending_confirm_link = Some(inspected);
-            ui.open_dialog(CONFIRM_LINK_DIALOG);
-            return;
-        }
-        if let Err(error) = platform::open_url(&inspected.normalized_url) {
-            ui.toast(error).danger();
-        }
-    }
-
-    pub(super) fn confirm_link_dialog(&mut self, ui: &mut Ui<'_>) {
-        let spec = self.pending_confirm_link.as_ref().map(|link| {
-            let warning = link
-                .warning_reason()
-                .unwrap_or_else(|| "请确认是否打开该外部链接。".into());
-            motion::AlertDialogSpec {
-                title: "确认打开外部链接？".to_owned(),
-                description: format!("{warning}\n\n实际将打开的地址：\n{}", link.normalized_url),
-                confirm: "仍然打开".to_owned(),
-                cancel: "取消".to_owned(),
-                danger: true,
-            }
-        });
-        match motion::retained_alert_dialog(ui, CONFIRM_LINK_DIALOG, spec) {
-            motion::AlertOutcome::Confirmed => {
-                if let Some(link) = self.pending_confirm_link.take()
-                    && let Err(err) = platform::open_url(&link.normalized_url)
-                {
-                    ui.toast(err).danger();
-                }
-            }
-            motion::AlertOutcome::Dismissed => {
-                self.pending_confirm_link = None;
-            }
-            motion::AlertOutcome::None => {}
         }
     }
 
@@ -2036,7 +2020,8 @@ impl MailApp {
     }
 }
 
-/// 把 URL 拆成 `(协议前缀, 加粗域名/目标, 路径后缀)`，供阅读区左下角防钓鱼链接状态栏渲染。
+/// 把 URL 拆成 `(协议前缀, 加粗域名/目标, 路径后缀)`，供防钓鱼链接状态栏与打开确认弹窗渲染。
+/// `user@host` 里的用户名片段常被用来冒充域名，归入前缀，只突出真实主机。
 pub(super) fn split_url_for_display(url: &str) -> (&str, &str, &str) {
     let trimmed = url.trim();
     if let Some(rest) = trimmed.strip_prefix("mailto:") {
@@ -2044,10 +2029,17 @@ pub(super) fn split_url_for_display(url: &str) -> (&str, &str, &str) {
         return ("mailto:", &rest[..end], &rest[end..]);
     }
     if let Some(scheme_pos) = trimmed.find("://") {
-        let prefix_end = scheme_pos + 3;
-        let rest = &trimmed[prefix_end..];
-        let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        return (&trimmed[..prefix_end], &rest[..host_end], &rest[host_end..]);
+        let authority_start = scheme_pos + 3;
+        let rest = &trimmed[authority_start..];
+        let host_end = authority_start + rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let host_start = trimmed[authority_start..host_end]
+            .rfind('@')
+            .map_or(authority_start, |at| authority_start + at + 1);
+        return (
+            &trimmed[..host_start],
+            &trimmed[host_start..host_end],
+            &trimmed[host_end..],
+        );
     }
     ("", trimmed, "")
 }
@@ -2057,7 +2049,7 @@ pub(super) fn render_link_status_bar(ui: &mut Ui<'_>, hovered: &InspectedLink, m
     let t = ui.theme();
     let (prefix, host, tail) = split_url_for_display(&hovered.normalized_url);
     let bg = t.surface.mix(t.background, 0.08);
-    let warn = hovered.needs_confirmation();
+    let warn = hovered.is_suspicious();
     let border = if warn { t.warning } else { t.border_strong };
     ui.row()
         .self_end()

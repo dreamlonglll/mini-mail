@@ -44,6 +44,11 @@ fn split_url_highlights_domain_for_phishing_check() {
         ("https://", "example.com:8443", "/team?a=1")
     );
     assert_eq!(
+        split_url_for_display("https://paypal.com@evil.example/login?to=a@b.c"),
+        ("https://paypal.com@", "evil.example", "/login?to=a@b.c"),
+        "冒充域名的用户名片段不能被突出显示"
+    );
+    assert_eq!(
         split_url_for_display("mailto:han@example.com?subject=hi"),
         ("mailto:", "han@example.com", "?subject=hi")
     );
@@ -3000,4 +3005,327 @@ fn sidebar_collapse_shortcut_snaps_instantly_and_reduced_motion_skips_sweep() {
         "减弱动效下指针展开应跳过横向扫动直接落位到 244px，实际={}",
         app.sidebar_pane_rect.w
     );
+}
+
+/// 在指定位置完成一次完整的按下 + 松开。
+fn click_at(
+    ctx: &mut cpui::Context,
+    target: &mut cpui::Offscreen,
+    app: &mut impl App,
+    pos: (f32, f32),
+) {
+    ctx.input.pointer = Some(pos);
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(target, app);
+    ctx.input.pressed = false;
+    ctx.input.down = false;
+    ctx.input.released = true;
+    ctx.frame(target, app);
+    ctx.input.released = false;
+    ctx.frame(target, app);
+}
+
+#[test]
+fn clicking_plain_body_link_asks_before_opening() {
+    const URL: &str = "https://example.com/read?id=128";
+    let mut app = MailApp::new(None, false, true);
+    let id = app
+        .list
+        .iter()
+        .find(|m| m.from.as_ref().is_some_and(|a| a.short() == "极客周刊"))
+        .expect("演示收件箱应有极客周刊")
+        .id;
+    app.select_message(id);
+    let mut target = cpui::Offscreen::new(1240.0, 1400.0, 1.0).unwrap();
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+    for _ in 0..5 {
+        ctx.frame(&mut target, &mut app);
+    }
+
+    let rect = app.body_rect.expect("应已排版 HTML 正文");
+    let body = app.body.as_ref().unwrap();
+    let pos = (0..rect.h as i32)
+        .step_by(4)
+        .flat_map(|y| {
+            (0..rect.w as i32)
+                .step_by(8)
+                .map(move |x| (x as f32, y as f32))
+        })
+        .find(|&(x, y)| body.link_hit_at(x, y).is_some_and(|hit| hit.href == URL))
+        .map(|(x, y)| (rect.x + x, rect.y + y))
+        .expect("正文里应有「阅读全文」链接");
+    click_at(&mut ctx, &mut target, &mut app, pos);
+
+    let pending = app.pending_open.as_ref().expect("普通链接也必须先弹出确认");
+    let OpenTarget::Link(link) = &pending.target else {
+        panic!("应是链接目标：{:?}", pending.target);
+    };
+    assert_eq!(link.normalized_url, URL);
+}
+
+#[test]
+fn clicking_attachment_card_asks_before_opening() {
+    let mut app = MailApp::new(None, false, true);
+    let id = app
+        .list
+        .iter()
+        .find(|m| m.has_attachments && m.subject.contains("订单"))
+        .expect("演示收件箱应有带附件的订单邮件")
+        .id;
+    app.select_message(id);
+    let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).unwrap();
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+    for _ in 0..5 {
+        ctx.frame(&mut target, &mut app);
+    }
+
+    // 附件卡片在邮件头下方、阅读区左侧，逐行向下找到第一张。
+    for y in (100..320).step_by(12) {
+        click_at(&mut ctx, &mut target, &mut app, (700.0, y as f32));
+        if app.pending_open.is_some() {
+            break;
+        }
+    }
+    let pending = app.pending_open.as_ref().expect("点击附件必须先弹出确认");
+    let OpenTarget::Attachment {
+        message_id,
+        index,
+        safe_name,
+        ..
+    } = &pending.target
+    else {
+        panic!("应是附件目标：{:?}", pending.target);
+    };
+    assert_eq!((*message_id, *index), (id, 0));
+    assert_eq!(safe_name, "电子发票-202612120042.pdf");
+}
+
+#[test]
+fn open_confirm_requires_explicit_confirmation() {
+    /// 只跑确认弹窗本身，记录确认结果而不真正打开，测试不会拉起浏览器。
+    struct ConfirmHarness {
+        app: MailApp,
+        request: Option<OpenTarget>,
+        confirmed: Vec<OpenTarget>,
+    }
+    impl App for ConfirmHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            if let Some(target) = self.request.take() {
+                self.app.request_open(ui, target);
+            }
+            self.confirmed.extend(self.app.confirm_open_dialog(ui));
+        }
+    }
+    let press = |ctx: &mut cpui::Context, target: &mut _, h: &mut ConfirmHarness, key: Key| {
+        ctx.input.keys.push(key);
+        ctx.frame(target, h);
+        ctx.input.keys.clear();
+        ctx.frame(target, h);
+    };
+    let link = |href: &str, text: &str| OpenTarget::Link(inspect_link(href, Some(text)).unwrap());
+    let safe = link("https://example.com/a", "查看");
+    let risky = link("https://evil.example/login", "https://paypal.com/verify");
+    let corner = (10.0, 10.0);
+
+    let mut target = cpui::Offscreen::new(900.0, 600.0, 1.0).unwrap();
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    let mut h = ConfirmHarness {
+        app: MailApp::new(None, false, true),
+        request: None,
+        confirmed: Vec::new(),
+    };
+    let open = |ctx: &mut cpui::Context, target: &mut _, h: &mut ConfirmHarness, t: &OpenTarget| {
+        h.request = Some(t.clone());
+        for _ in 0..3 {
+            ctx.frame(target, h);
+        }
+        assert!(h.app.pending_open.is_some());
+    };
+    let expire_guard = |h: &mut ConfirmHarness| {
+        h.app.pending_open.as_mut().unwrap().opened_at -= Duration::from_secs(1);
+    };
+
+    // 刚弹出时（双击的第二下）：遮罩点击不关闭，确认也不生效。
+    open(&mut ctx, &mut target, &mut h, &safe);
+    click_at(&mut ctx, &mut target, &mut h, corner);
+    assert!(
+        h.app.pending_open.is_some(),
+        "双击的第二下不应把确认弹窗关掉"
+    );
+    press(&mut ctx, &mut target, &mut h, Key::Enter);
+    assert!(h.confirmed.is_empty(), "刚弹出时不应立即确认");
+    assert!(h.app.pending_open.is_some());
+
+    // 防误触时间过后：普通链接默认聚焦确认按钮，Enter 打开。
+    expire_guard(&mut h);
+    press(&mut ctx, &mut target, &mut h, Key::Enter);
+    assert_eq!(h.confirmed, vec![safe.clone()]);
+    assert!(h.app.pending_open.is_none());
+    h.confirmed.clear();
+
+    // 可疑链接默认聚焦取消按钮，Enter 不会打开。
+    open(&mut ctx, &mut target, &mut h, &risky);
+    expire_guard(&mut h);
+    press(&mut ctx, &mut target, &mut h, Key::Enter);
+    assert!(h.app.pending_open.is_none());
+    assert!(h.confirmed.is_empty(), "可疑链接按 Enter 应取消而不是打开");
+
+    // Esc 与遮罩点击都等同取消。
+    open(&mut ctx, &mut target, &mut h, &safe);
+    press(&mut ctx, &mut target, &mut h, Key::Escape);
+    assert!(h.app.pending_open.is_none());
+    open(&mut ctx, &mut target, &mut h, &safe);
+    expire_guard(&mut h);
+    click_at(&mut ctx, &mut target, &mut h, corner);
+    assert!(h.app.pending_open.is_none());
+    assert!(h.confirmed.is_empty());
+}
+
+#[test]
+fn executable_attachment_is_refused_without_asking() {
+    struct RequestHarness(MailApp);
+    impl App for RequestHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0
+                .request_open_attachment(ui, 1, 0, "invoice.pdf.exe", 10);
+        }
+    }
+    let mut h = RequestHarness(MailApp::new(None, false, true));
+    let mut target = cpui::Offscreen::new(400.0, 300.0, 1.0).unwrap();
+    cpui::Context::new(cpui::Theme::light()).frame(&mut target, &mut h);
+    assert!(h.0.pending_open.is_none());
+}
+
+#[test]
+fn moving_pointer_onto_link_changes_cursor_without_other_input() {
+    for plain_text in [false, true] {
+        let mut app = MailApp::new(None, false, true);
+        app.prefer_plain_text = plain_text;
+        let id = app
+            .list
+            .iter()
+            .find(|m| m.from.as_ref().is_some_and(|a| a.short() == "韩梅梅"))
+            .expect("演示收件箱应有韩梅梅的邮件")
+            .id;
+        app.select_message(id);
+        let mut target = cpui::Offscreen::new(1240.0, 1000.0, 1.0).unwrap();
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        ctx.set_keymap(keymap());
+        for _ in 0..5 {
+            ctx.frame(&mut target, &mut app);
+        }
+
+        // 与 CPUI 真实窗口一致：鼠标移动只有 `hover_changed` 时才出帧，否则沿用上一帧的指针形状。
+        let mut cursor = CursorIcon::Default;
+        let (mut on_link, mut frames, mut moves) = (0, 0, 0);
+        for y in (180..700).step_by(3) {
+            for x in (650..1230).step_by(7) {
+                ctx.input.pointer = Some((x as f32, y as f32));
+                moves += 1;
+                if ctx.hover_changed() {
+                    cursor = ctx.frame(&mut target, &mut app).cursor;
+                    frames += 1;
+                }
+                if plain_text {
+                    on_link += usize::from(cursor == CursorIcon::Pointer);
+                    continue;
+                }
+                let rect = app.body_rect.expect("应已排版 HTML 正文");
+                let (bx, by) = (x as f32 - rect.x, y as f32 - rect.y);
+                let expected = app.body.as_mut().unwrap().link_areas().iter().any(|link| {
+                    link.rects.iter().any(|&[lx, ly, lw, lh]| {
+                        bx > lx + 1.0 && bx < lx + lw - 1.0 && by > ly + 1.0 && by < ly + lh - 1.0
+                    })
+                });
+                if expected {
+                    on_link += 1;
+                    assert_eq!(cursor, CursorIcon::Pointer, "({x}, {y}) 在链接上");
+                    assert!(app.hovered_link.is_some(), "({x}, {y}) 应显示链接预览");
+                }
+            }
+        }
+        assert!(on_link > 50, "应扫到链接，plain_text={plain_text}");
+        assert!(frames * 4 < moves, "只在进出链接时重绘：{frames}/{moves}");
+    }
+}
+
+#[test]
+fn only_project_pages_open_without_confirmation() {
+    for url in [
+        GITHUB_REPO_URL,
+        "https://github.com/dreamlonglll/mini-mail/releases/tag/v0.2.3",
+    ] {
+        assert!(is_builtin_url(url), "{url}");
+    }
+    for url in [
+        "https://github.com/dreamlonglll/mini-mail-evil",
+        "https://github.com/dreamlonglll/mini-mail/../../evil/repo",
+        "https://github.com/",
+        "https://mirror.example/dreamlonglll/mini-mail",
+    ] {
+        let link = inspect_link(url, None).unwrap();
+        assert!(!is_builtin_url(&link.normalized_url), "{url}");
+    }
+
+    // 更新弹窗里的地址来自网络，不在本项目页面下时也要确认。
+    struct AppUrlHarness(MailApp);
+    impl App for AppUrlHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.handle_update_dialog_action(
+                ui,
+                UpdateDialogAction::OpenUrl("https://mirror.example/release".into()),
+            );
+        }
+    }
+    let mut h = AppUrlHarness(MailApp::new(None, false, true));
+    let mut target = cpui::Offscreen::new(400.0, 300.0, 1.0).unwrap();
+    cpui::Context::new(cpui::Theme::light()).frame(&mut target, &mut h);
+    assert!(h.0.pending_open.is_some());
+}
+
+#[test]
+fn dragging_from_link_selects_text_instead_of_opening() {
+    let mut app = MailApp::new(None, false, true);
+    let id = app
+        .list
+        .iter()
+        .find(|m| m.from.as_ref().is_some_and(|a| a.short() == "韩梅梅"))
+        .expect("演示收件箱应有韩梅梅的邮件")
+        .id;
+    app.select_message(id);
+    let mut target = cpui::Offscreen::new(1240.0, 1000.0, 1.0).unwrap();
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+    for _ in 0..5 {
+        ctx.frame(&mut target, &mut app);
+    }
+    let body = app.body_rect.expect("应已排版 HTML 正文");
+    let areas = app.body.as_mut().unwrap().link_areas();
+    let [x, y, w, h] = areas
+        .iter()
+        .find(|a| a.hit.href.contains("figma"))
+        .expect("应有设计稿链接")
+        .rects[0];
+    let (left, mid) = (body.x + x + 4.0, body.y + y + h / 2.0);
+
+    ctx.input.pointer = Some((left, mid));
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(&mut target, &mut app);
+    ctx.input.pressed = false;
+    ctx.input.pointer = Some((left + w / 2.0, mid));
+    ctx.frame(&mut target, &mut app);
+    ctx.input.down = false;
+    ctx.input.released = true;
+    ctx.frame(&mut target, &mut app);
+
+    let selected = app.body.as_ref().and_then(BodyView::selected_text);
+    assert!(
+        selected.as_deref().is_some_and(|t| t.contains("figma")),
+        "从链接上开始拖拽应能选中文字：{selected:?}"
+    );
+    assert!(app.pending_open.is_none(), "拖选链接文字不应弹出打开确认");
 }
