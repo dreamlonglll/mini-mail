@@ -5152,6 +5152,11 @@ mod tests {
         // 应用设置读写往返。
         let mut settings = store.load_settings().unwrap();
         assert!(settings.close_to_tray);
+        assert_eq!(
+            settings.motion,
+            crate::model::MotionPreference::Standard,
+            "未保存过设置时应默认使用标准动效"
+        );
         settings.close_to_tray = false;
         settings.poll_interval_mins = 15;
         settings.theme = crate::model::ThemeMode::Dark;

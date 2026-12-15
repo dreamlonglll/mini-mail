@@ -2192,6 +2192,22 @@ fn tray_state_refreshes_immediately_on_ui_read_and_folder_actions() {
     );
 }
 
+#[test]
+fn motion_preference_applies_unless_env_forces_it() {
+    let forced = platform::reduced_motion_override();
+    for (pref, reduced) in [
+        (MotionPreference::default(), false),
+        (MotionPreference::Standard, false),
+        (MotionPreference::Reduced, true),
+    ] {
+        assert_eq!(
+            effective_reduced_motion(pref),
+            forced.unwrap_or(reduced),
+            "{pref:?}"
+        );
+    }
+}
+
 /// 断言侧栏高亮、当前文件夹与邮件列表都属于同一个账户。
 fn assert_view_belongs_to(app: &MailApp, account_id: AccountId, role: FolderRole) {
     assert_eq!(app.selected_sidebar_account(), Some(account_id));

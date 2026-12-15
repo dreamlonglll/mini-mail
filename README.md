@@ -126,7 +126,7 @@ macOS 上 `Ctrl` 对应 `Cmd`。
 | `MINI_MAIL_MICROSOFT_CLIENT_ID` / `MINI_MAIL_MICROSOFT_CLIENT_SECRET` | 预设 Outlook OAuth2 客户端 |
 | `MINI_MAIL_NO_NOTIFY=1` | 关闭系统通知 |
 | `MINI_MAIL_NO_UPDATE_CHECK=1` | 关闭启动时的更新检查 |
-| `MINI_MAIL_REDUCED_MOTION` | `1` 强制减弱动效，`0` 强制关闭减弱；不设置时在 Windows 上跟随系统动画设置 |
+| `MINI_MAIL_REDUCED_MOTION` | `1` 强制减弱动效，`0` 强制关闭减弱；不设置时按「设置」里的动效偏好（默认标准） |
 | `RUST_LOG` | 日志级别，默认 `info` |
 | `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` | 检查更新和下载更新包时使用的代理（Windows 上还会读取系统代理） |
 

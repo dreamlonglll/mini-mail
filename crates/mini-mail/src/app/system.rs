@@ -700,7 +700,11 @@ impl MailApp {
     }
 }
 
+/// 最终是否减弱动效：环境变量的强制值优先，其次才是设置里的动效偏好。
 pub(super) fn effective_reduced_motion(pref: MotionPreference) -> bool {
+    if let Some(forced) = platform::reduced_motion_override() {
+        return forced;
+    }
     match pref {
         MotionPreference::System => platform::prefers_reduced_motion(),
         MotionPreference::Standard => false,
