@@ -397,8 +397,8 @@ pub enum ThemeMode {
 /// 界面动效偏好。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum MotionPreference {
-    #[default]
     System,
+    #[default]
     Standard,
     Reduced,
 }
@@ -441,7 +441,7 @@ pub struct AppSettings {
     pub poll_interval_mins: u32,
     /// 界面外观主题（跟随系统 / 浅色 / 深色）。
     pub theme: ThemeMode,
-    /// 动效偏好（跟随系统 / 标准动效 / 减弱动效）。
+    /// 动效偏好（跟随系统 / 标准动效 / 减弱动效，默认标准）。
     pub motion: MotionPreference,
     /// 是否启用新邮件系统通知。
     pub notifications_enabled: bool,
@@ -487,7 +487,7 @@ impl Default for AppSettings {
             close_to_tray: true,
             poll_interval_mins: 5,
             theme: ThemeMode::System,
-            motion: MotionPreference::System,
+            motion: MotionPreference::Standard,
             notifications_enabled: true,
             custom_notifications: true,
             mark_read_on_copy_otp: false,

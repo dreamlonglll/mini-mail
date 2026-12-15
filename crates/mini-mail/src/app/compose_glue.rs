@@ -124,11 +124,10 @@ impl MailApp {
             Ok(id) => {
                 self.compose.mark_saved(id);
                 self.refresh_folders_and_unread();
-                let viewing_drafts = self.unified_role == Some(FolderRole::Drafts)
-                    || self
-                        .folder
-                        .and_then(|fid| self.folder_by_id(fid))
-                        .is_some_and(|f| f.role == FolderRole::Drafts);
+                let viewing_drafts = self
+                    .folder
+                    .and_then(|fid| self.folder_by_id(fid))
+                    .is_some_and(|f| f.role == FolderRole::Drafts);
                 if viewing_drafts || (self.search_all_folders && !self.query.trim().is_empty()) {
                     self.reload_list();
                 }

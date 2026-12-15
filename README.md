@@ -15,7 +15,7 @@
 - 添加账户向导内置 QQ 邮箱、网易 163 / 126、Gmail、Outlook 预设，输入邮箱地址后自动识别服务商；其他邮箱可手动填写 IMAP / SMTP 服务器。
 - 通用 IMAP / SMTP，用密码或授权码登录，支持 TLS 与 STARTTLS。
 - Gmail 与 Outlook / Microsoft 365 支持浏览器 OAuth2 登录（回环端口 + PKCE S256，IMAP / SMTP 走 `XOAUTH2`），令牌到期自动刷新；也可以改用应用专用密码。
-- 多账户，支持侧栏顶部「全部邮箱」统一标准目录（聚合收件箱 / 草稿箱 / 已发送 / 垃圾邮件 / 已删除），下方保留邮箱分组、拖拽排序与各账户自定义文件夹树；每个账户可单独设置发件人名称、备注、签名，并可随时在设置中修改登录用户名与 IMAP / SMTP 服务器参数。
+- 多账户，支持邮箱分组与拖拽排序；点击侧栏账户即可切换，收件箱 / 草稿箱 / 已发送 / 垃圾邮件 / 已删除与自定义文件夹树都只展示当前选中账户的内容，需要跨账户查找时用「全库」搜索；每个账户可单独设置发件人名称、备注、签名，并可随时在设置中修改登录用户名与 IMAP / SMTP 服务器参数。
 
 **收信与阅读**
 
@@ -126,7 +126,7 @@ macOS 上 `Ctrl` 对应 `Cmd`。
 | `MINI_MAIL_MICROSOFT_CLIENT_ID` / `MINI_MAIL_MICROSOFT_CLIENT_SECRET` | 预设 Outlook OAuth2 客户端 |
 | `MINI_MAIL_NO_NOTIFY=1` | 关闭系统通知 |
 | `MINI_MAIL_NO_UPDATE_CHECK=1` | 关闭启动时的更新检查 |
-| `MINI_MAIL_REDUCED_MOTION` | `1` 强制减弱动效，`0` 强制关闭减弱；不设置时在 Windows 上跟随系统动画设置 |
+| `MINI_MAIL_REDUCED_MOTION` | `1` 强制减弱动效，`0` 强制关闭减弱；不设置时按「设置」里的动效偏好（默认标准） |
 | `RUST_LOG` | 日志级别，默认 `info` |
 | `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` | 检查更新和下载更新包时使用的代理（Windows 上还会读取系统代理） |
 

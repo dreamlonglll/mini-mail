@@ -556,14 +556,13 @@ struct FolderLookupCache {
     account_folders: HashMap<AccountId, Vec<(FolderId, String, IconName, FolderRole)>>,
 }
 
-/// 全局搜索或统一视图下各行位置/账户徽章的缓存 `(文案, 可选账户主题色)`。
+/// 全库搜索下各行位置徽章的缓存 `(文案, 可选账户主题色)`。
 #[derive(Default)]
 struct LocationBadgeCache {
     valid: bool,
     list_revision: u64,
     folders_revision: u64,
     show_location: bool,
-    account_only: bool,
     badges: Vec<Option<(String, Option<Color>)>>,
 }
 
@@ -684,9 +683,7 @@ pub struct MailApp {
     inbox_unread: u32,
 
     folder: Option<FolderId>,
-    /// 统一视图（全部邮箱聚合的 5 个标准文件夹）；与 `folder` 互斥。
-    unified_role: Option<FolderRole>,
-    /// 顶部 `Accounts` 块当前选中的账户：控制紧接「已删除」下方展示哪个邮箱自己的自定义/扩展文件夹。
+    /// 顶部 `Accounts` 块当前选中的账户：侧栏标准目录、自定义文件夹与邮件列表都只展示它的内容。
     sidebar_account: Option<AccountId>,
     selected: Option<MessageId>,
     /// 多选批量操作状态：是否显式开启多选模式、已勾选邮件集合及 Shift 连选锚点。
@@ -708,7 +705,7 @@ pub struct MailApp {
     #[cfg(test)]
     sidebar_group_rects: HashMap<AccountGroupId, Rect>,
     #[cfg(test)]
-    sidebar_unified_rects: HashMap<FolderRole, Rect>,
+    sidebar_role_rects: HashMap<FolderRole, Rect>,
     #[cfg(test)]
     sidebar_toggle_rect: Rect,
     #[cfg(test)]
@@ -934,7 +931,6 @@ impl MailApp {
             location_badge_cache: LocationBadgeCache::default(),
             inbox_unread: 0,
             folder: None,
-            unified_role: None,
             sidebar_account: None,
             selected: None,
             selection_mode: false,
@@ -955,7 +951,7 @@ impl MailApp {
             #[cfg(test)]
             sidebar_group_rects: HashMap::new(),
             #[cfg(test)]
-            sidebar_unified_rects: HashMap::new(),
+            sidebar_role_rects: HashMap::new(),
             #[cfg(test)]
             sidebar_toggle_rect: Rect::default(),
             #[cfg(test)]

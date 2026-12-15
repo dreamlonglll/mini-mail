@@ -85,12 +85,11 @@ impl MailApp {
         };
     }
 
-    pub(super) fn ensure_location_badge_cache(&mut self, show_location: bool, account_only: bool) {
+    pub(super) fn ensure_location_badge_cache(&mut self, show_location: bool) {
         if self.location_badge_cache.valid
             && self.location_badge_cache.list_revision == self.list_revision
             && self.location_badge_cache.folders_revision == self.folders_revision
             && self.location_badge_cache.show_location == show_location
-            && self.location_badge_cache.account_only == account_only
         {
             return;
         }
@@ -98,22 +97,15 @@ impl MailApp {
             self.list
                 .iter()
                 .map(|m| {
-                    if account_only {
-                        self.accounts
-                            .iter()
-                            .find(|a| a.id == m.account_id)
-                            .map(|a| (a.short_label().to_owned(), Some(avatar_hue(&a.email))))
-                    } else {
-                        let hue = (self.accounts.len() > 1)
-                            .then(|| {
-                                self.accounts
-                                    .iter()
-                                    .find(|a| a.id == m.account_id)
-                                    .map(|a| avatar_hue(&a.email))
-                            })
-                            .flatten();
-                        self.message_location_badge(m).map(|label| (label, hue))
-                    }
+                    let hue = (self.accounts.len() > 1)
+                        .then(|| {
+                            self.accounts
+                                .iter()
+                                .find(|a| a.id == m.account_id)
+                                .map(|a| avatar_hue(&a.email))
+                        })
+                        .flatten();
+                    self.message_location_badge(m).map(|label| (label, hue))
                 })
                 .collect()
         } else {
@@ -124,7 +116,6 @@ impl MailApp {
             list_revision: self.list_revision,
             folders_revision: self.folders_revision,
             show_location,
-            account_only,
             badges,
         };
     }
@@ -339,13 +330,10 @@ impl MailApp {
         self.ensure_parsed_query_cache();
         self.ensure_list_entries_cache();
         let is_searching = !self.query.trim().is_empty();
-        let folder_name = if let Some(role) = self.unified_role {
-            format!("全部{}", role.label().unwrap_or("邮件"))
-        } else {
-            self.folder
-                .and_then(|id| self.folder_by_id(id))
-                .map_or_else(String::new, |f| f.display_name().to_owned())
-        };
+        let folder_name = self
+            .folder
+            .and_then(|id| self.folder_by_id(id))
+            .map_or_else(String::new, |f| f.display_name().to_owned());
         let title = if self.search_all_folders && is_searching {
             "全库搜索".to_owned()
         } else if is_searching {
@@ -360,23 +348,10 @@ impl MailApp {
         let mut trigger_reauth_account: Option<Account> = None;
         let mut trigger_retry_account: Option<AccountId> = None;
         let current_folder_meta = self.folder.and_then(|id| self.folder_by_id(id)).cloned();
-        let current_account = current_folder_meta
-            .as_ref()
-            .and_then(|f| self.accounts.iter().find(|a| a.id == f.account_id))
-            .cloned()
-            .or_else(|| {
-                self.unified_role.and_then(|_| {
-                    self.accounts
-                        .iter()
-                        .find(|a| {
-                            matches!(
-                                self.account_states.get(&a.id),
-                                Some(AccountSyncState::AuthFailed(_) | AccountSyncState::Error(_))
-                            )
-                        })
-                        .cloned()
-                })
-            });
+        let current_account = self
+            .selected_sidebar_account()
+            .and_then(|id| self.accounts.iter().find(|a| a.id == id))
+            .cloned();
         let current_account_state = (!self.demo_mode)
             .then(|| {
                 current_account
@@ -424,7 +399,6 @@ impl MailApp {
             }
         };
         let subtitle = if !self.search_all_folders
-            && self.unified_role.is_none()
             && self.accounts.len() > 1
             && let Some(acc) = &current_account
         {
@@ -586,11 +560,9 @@ impl MailApp {
             // 未改动时为 O(1) 命中，不重复遍历与分配。
             self.ensure_parsed_query_cache();
             self.ensure_list_entries_cache();
-            let show_full_location = self.search_all_folders && !self.query.trim().is_empty();
-            let show_unified_account = !show_full_location && self.unified_role.is_some();
-            let show_location = show_full_location || show_unified_account;
+            let show_location = self.search_all_folders && !self.query.trim().is_empty();
             self.ensure_folder_lookup_cache();
-            self.ensure_location_badge_cache(show_location, show_unified_account);
+            self.ensure_location_badge_cache(show_location);
             let compact_list = self.settings.compact_list;
             if self.list_entries_cache.entries.is_empty() {
                 let p = motion::enter_on_change(
@@ -598,7 +570,6 @@ impl MailApp {
                     "list-empty",
                     (
                         self.folder,
-                        self.unified_role,
                         self.query.trim().is_empty(),
                         self.list_filter,
                         self.searching_local,
@@ -1410,12 +1381,8 @@ impl MailApp {
                     });
             });
         }
-        if trigger_mark_all_seen {
-            if let Some(role) = self.unified_role {
-                self.mark_unified_role_all_seen_with_feedback(ui, role);
-            } else if let Some(fid) = self.folder {
-                self.mark_folder_all_seen_with_feedback(ui, fid);
-            }
+        if trigger_mark_all_seen && let Some(fid) = self.folder {
+            self.mark_folder_all_seen_with_feedback(ui, fid);
         }
         if toggle_selection_mode {
             if self.selection_mode || !self.selected_ids.is_empty() {

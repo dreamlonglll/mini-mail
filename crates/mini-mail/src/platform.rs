@@ -141,17 +141,21 @@ pub(crate) fn render_macos_launch_agent_plist(exe: &Path) -> String {
     )
 }
 
-/// 系统是否偏好减弱动效（Windows“在 Windows 中显示动画”关闭，或设置 `MINI_MAIL_REDUCED_MOTION=1`）。
-pub fn prefers_reduced_motion() -> bool {
-    if let Some(v) = std::env::var_os("MINI_MAIL_REDUCED_MOTION") {
-        let s = v.to_string_lossy();
-        if s == "1" || s.eq_ignore_ascii_case("true") {
-            return true;
-        }
-        if s == "0" || s.eq_ignore_ascii_case("false") {
-            return false;
-        }
+/// 环境变量 `MINI_MAIL_REDUCED_MOTION` 的强制值：`1` 减弱、`0` 不减弱；未设置或无法识别时为 `None`。
+pub fn reduced_motion_override() -> Option<bool> {
+    let v = std::env::var_os("MINI_MAIL_REDUCED_MOTION")?;
+    let s = v.to_string_lossy();
+    if s == "1" || s.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if s == "0" || s.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
     }
+}
+
+/// 系统是否偏好减弱动效（Windows“在 Windows 中显示动画”关闭）。
+pub fn prefers_reduced_motion() -> bool {
     imp::prefers_reduced_motion()
 }
 

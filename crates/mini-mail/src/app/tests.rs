@@ -945,11 +945,7 @@ fn stale_local_search_generation_response_is_discarded() {
     let orig_len = app.list.len();
 
     // 发送旧代际（gen=4）空结果，必须被丢弃，不能清掉当前列表，也不能提前关闭 searching_local。
-    let test_scope = app
-        .unified_role
-        .map(SearchScope::UnifiedRole)
-        .or_else(|| app.folder.map(SearchScope::Folder))
-        .unwrap_or(SearchScope::All);
+    let test_scope = app.folder.map_or(SearchScope::All, SearchScope::Folder);
     res_tx
         .send(LocalSearchResponse {
             generation: 4,
@@ -1523,12 +1519,6 @@ fn clicking_account_header_opens_inbox_and_expands_collapsed_account() {
     let mut app = MailApp::new(None, false, true);
     let qq_id = app.accounts[0].id;
     let gmail_id = app.accounts[1].id;
-    let qq_inbox = app
-        .folders_of(qq_id)
-        .into_iter()
-        .find(|f| f.role == FolderRole::Inbox)
-        .expect("QQ 应有收件箱")
-        .id;
     let gmail_inbox = app
         .folders_of(gmail_id)
         .into_iter()
@@ -1536,11 +1526,14 @@ fn clicking_account_header_opens_inbox_and_expands_collapsed_account() {
         .expect("Gmail 应有收件箱")
         .id;
 
-    // 多账户初始在统一收件箱，切到 QQ 收件箱并把 Gmail 账户折叠。
-    assert_eq!(app.unified_role, Some(FolderRole::Inbox));
-    app.select_folder(qq_inbox);
-    assert_eq!(app.folder, Some(qq_inbox));
-    assert_eq!(app.unified_role, None);
+    // 从 QQ 的自定义文件夹出发，并把 Gmail 账户折叠。
+    let qq_custom = app
+        .folders_of(qq_id)
+        .into_iter()
+        .find(|f| f.role == FolderRole::Other && f.selectable)
+        .expect("QQ 应有自定义文件夹")
+        .id;
+    app.select_folder(qq_custom);
     app.collapsed_accounts.insert(gmail_id);
 
     let mut harness = MainHarness { app };
@@ -1560,7 +1553,7 @@ fn clicking_account_header_opens_inbox_and_expands_collapsed_account() {
         "账户标题区矩形应有效：{gmail_rect:?}"
     );
 
-    // 模拟鼠标左键单击 Gmail 账户行：切换侧栏自定义文件夹归属账户，不打断当前列表浏览。
+    // 模拟鼠标左键单击 Gmail 账户行：侧栏与邮件列表一起切到 Gmail。
     let center = (
         gmail_rect.x + gmail_rect.w * 0.5,
         gmail_rect.y + gmail_rect.h * 0.5,
@@ -1583,19 +1576,31 @@ fn clicking_account_header_opens_inbox_and_expands_collapsed_account() {
     assert_eq!(
         harness.app.sidebar_account,
         Some(gmail_id),
-        "单击 Accounts 中的账户应切换侧栏自定义文件夹归属邮箱"
+        "单击 Accounts 中的账户应切换当前邮箱"
     );
     assert_eq!(
         harness.app.folder,
-        Some(qq_inbox),
-        "多账户模式下单击账户只切自定义文件夹，不应打断当前邮件列表"
+        Some(gmail_inbox),
+        "从自定义文件夹切换账户时应打开新账户的收件箱"
+    );
+    assert!(
+        harness.app.list.iter().all(|m| m.account_id == gmail_id),
+        "切换账户后列表不应残留其他账户的邮件"
     );
     assert!(
         !harness.app.collapsed_accounts.contains(&gmail_id),
         "单击账户后应自动展开该账户的文件夹列表"
     );
 
-    // 紧接着第二次点击（双击）：直达 Gmail 单账户收件箱。
+    // 在 Gmail「已发送」里双击账户行：首击已是当前账户不动，第二击直达收件箱。
+    let gmail_sent = harness
+        .app
+        .folders_of(gmail_id)
+        .into_iter()
+        .find(|f| f.role == FolderRole::Sent)
+        .expect("Gmail 应有已发送")
+        .id;
+    harness.app.select_folder(gmail_sent);
     click_once(&mut ctx, &mut target, &mut harness);
     assert_eq!(
         harness.app.folder,
@@ -2188,61 +2193,145 @@ fn tray_state_refreshes_immediately_on_ui_read_and_folder_actions() {
 }
 
 #[test]
-fn unified_sidebar_renders_five_standard_roles_and_switches_cleanly() {
-    let mut app = MailApp::new(None, false, true);
-    assert!(app.accounts.len() >= 2, "演示模式应包含多个账户");
-    assert_eq!(
-        app.unified_role,
-        Some(FolderRole::Inbox),
-        "多账户启动应默认落入统一收件箱"
-    );
-    assert_eq!(app.folder, None);
+fn motion_preference_applies_unless_env_forces_it() {
+    let forced = platform::reduced_motion_override();
+    for (pref, reduced) in [
+        (MotionPreference::default(), false),
+        (MotionPreference::Standard, false),
+        (MotionPreference::Reduced, true),
+    ] {
+        assert_eq!(
+            effective_reduced_motion(pref),
+            forced.unwrap_or(reduced),
+            "{pref:?}"
+        );
+    }
+}
 
-    // 统一收件箱列表应同时包含两个账户的收件箱邮件。
-    let account_set: HashSet<AccountId> = app.list.iter().map(|m| m.account_id).collect();
-    assert!(account_set.len() >= 2, "统一收件箱应聚合来自不同账户的邮件");
+/// 断言侧栏高亮、当前文件夹与邮件列表都属于同一个账户。
+fn assert_view_belongs_to(app: &MailApp, account_id: AccountId, role: FolderRole) {
+    assert_eq!(app.selected_sidebar_account(), Some(account_id));
+    let folder = app
+        .folder
+        .and_then(|id| app.folder_by_id(id))
+        .expect("应有当前文件夹");
+    assert_eq!((folder.account_id, folder.role), (account_id, role));
+    assert!(
+        app.list.iter().all(|m| m.folder_id == folder.id),
+        "列表只应包含当前账户该文件夹的邮件"
+    );
+}
+
+#[test]
+fn standard_folders_follow_selected_account() {
+    let mut app = MailApp::new(None, false, true);
+    let first = app.accounts[0].id;
+    let second = app.accounts[1].id;
+    let inbox_len = |app: &MailApp, acc: AccountId| {
+        let inbox = app
+            .folders_of(acc)
+            .into_iter()
+            .find(|f| f.role == FolderRole::Inbox)
+            .expect("账户应有收件箱")
+            .id;
+        app.store.list_messages_limited(inbox, None).unwrap().len()
+    };
+
+    // 启动默认落入首个账户的收件箱，而不是跨账户聚合。
+    assert_view_belongs_to(&app, first, FolderRole::Inbox);
+    assert_eq!(app.list.len(), inbox_len(&app, first));
+    assert!(
+        inbox_len(&app, second) > 0,
+        "演示数据的第二个账户也应有收件箱邮件，否则本用例测不出混入"
+    );
 
     let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).unwrap();
     let mut ctx = cpui::Context::new(cpui::Theme::light());
     ctx.set_keymap(keymap());
-    ctx.frame(&mut target, &mut app);
-
-    for role in [
-        FolderRole::Inbox,
-        FolderRole::Drafts,
-        FolderRole::Sent,
-        FolderRole::Junk,
-        FolderRole::Trash,
-    ] {
-        let rect = app
-            .sidebar_unified_rects
-            .get(&role)
-            .copied()
-            .unwrap_or_else(|| panic!("侧栏应渲染统一视图项 {role:?}"));
-        assert!(
-            rect.w > 20.0 && rect.h > 10.0,
-            "统一视图项矩形无效：{rect:?}"
-        );
+    for account in [first, second] {
+        app.switch_account(account);
+        assert_view_belongs_to(&app, account, FolderRole::Inbox);
+        assert_eq!(app.list.len(), inbox_len(&app, account));
+        ctx.frame(&mut target, &mut app);
+        for role in STANDARD_ROLES {
+            let rect = app
+                .sidebar_role_rects
+                .get(&role)
+                .unwrap_or_else(|| panic!("侧栏应渲染标准目录 {role:?}"));
+            assert!(rect.w > 20.0 && rect.h > 10.0, "标准目录矩形无效：{rect:?}");
+        }
     }
 
-    // 切换到统一已发送，再切到具体账户的自定义文件夹，状态应互斥且准确。
-    app.select_unified_role(FolderRole::Sent);
-    assert_eq!(app.unified_role, Some(FolderRole::Sent));
-    assert_eq!(app.folder, None);
-    assert!(app.list.iter().all(|m| {
-        app.folder_by_id(m.folder_id)
-            .is_some_and(|f| f.role == FolderRole::Sent)
-    }));
-
-    let custom_folder = app
-        .folders
-        .iter()
-        .find(|f| f.role == FolderRole::Other && f.selectable)
-        .expect("演示邮箱应包含自定义文件夹")
+    // 停在「已发送」时切换账户，应停在新账户的「已发送」。
+    let second_sent = app
+        .folders_of(second)
+        .into_iter()
+        .find(|f| f.role == FolderRole::Sent)
+        .expect("应有已发送")
         .id;
-    app.select_folder(custom_folder);
-    assert_eq!(app.unified_role, None);
-    assert_eq!(app.folder, Some(custom_folder));
+    app.select_folder(second_sent);
+    app.switch_account(first);
+    assert_view_belongs_to(&app, first, FolderRole::Sent);
+
+    // 再次点击当前账户不应打断浏览；直达收件箱走 open_account_inbox。
+    app.selected = app.list.first().map(|m| m.id);
+    let reading = app.selected;
+    app.switch_account(first);
+    assert_view_belongs_to(&app, first, FolderRole::Sent);
+    assert_eq!(app.selected, reading, "点击当前账户不应清空阅读区");
+
+    // 移除当前账户后回落到剩余账户的收件箱。
+    app.switch_account(second);
+    app.remove_account(second).unwrap();
+    assert_view_belongs_to(&app, first, FolderRole::Inbox);
+}
+
+#[test]
+fn mark_all_seen_only_touches_selected_account() {
+    struct MarkHarness {
+        app: MailApp,
+        folder: Option<FolderId>,
+    }
+    impl App for MarkHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            if let Some(folder) = self.folder.take() {
+                self.app.mark_folder_all_seen_with_feedback(ui, folder);
+            }
+            self.app.main_window(ui);
+        }
+    }
+
+    let app = MailApp::new(None, false, true);
+    let first = app.accounts[0].id;
+    let second = app.accounts[1].id;
+    let unread = |app: &MailApp, acc: AccountId| {
+        app.folders_of(acc)
+            .into_iter()
+            .find(|f| f.role == FolderRole::Inbox)
+            .map_or(0, |f| f.unread)
+    };
+    let second_before = unread(&app, second);
+    assert!(unread(&app, first) > 0 && second_before > 0);
+
+    let mut harness = MarkHarness {
+        folder: app.folder,
+        app,
+    };
+    let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).unwrap();
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+    ctx.frame(&mut target, &mut harness);
+
+    assert_eq!(unread(&harness.app, first), 0);
+    assert_eq!(
+        unread(&harness.app, second),
+        second_before,
+        "全部标为已读不应影响其他账户"
+    );
+    assert_eq!(
+        harness.app.inbox_unread, second_before,
+        "托盘与角标的未读数仍汇总全部账户"
+    );
 }
 
 #[test]
@@ -2470,7 +2559,7 @@ fn vertical_sidebar_folder_and_account_shuttles_glide_and_settle_cleanly() {
     );
 
     // 1. 竖向切换侧栏标准文件夹（收件箱 → 已删除）：应触发 240ms 穿梭动效并在结束后归于静止。
-    let trash_rect = app.sidebar_unified_rects[&FolderRole::Trash];
+    let trash_rect = app.sidebar_role_rects[&FolderRole::Trash];
     ctx.input.pointer = Some((
         trash_rect.x + trash_rect.w * 0.5,
         trash_rect.y + trash_rect.h * 0.5,
@@ -2482,7 +2571,8 @@ fn vertical_sidebar_folder_and_account_shuttles_glide_and_settle_cleanly() {
     step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
     ctx.input.released = false;
     ctx.input.pointer = None;
-    assert_eq!(app.unified_role, Some(FolderRole::Trash));
+    let first_acc_id = app.accounts[0].id;
+    assert_view_belongs_to(&app, first_acc_id, FolderRole::Trash);
 
     // 80ms 处仍在 240ms 穿梭途中。
     for _ in 0..4 {
@@ -2510,7 +2600,7 @@ fn vertical_sidebar_folder_and_account_shuttles_glide_and_settle_cleanly() {
     step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
     ctx.input.released = false;
     ctx.input.pointer = None;
-    assert_eq!(app.sidebar_account, Some(second_acc_id));
+    assert_view_belongs_to(&app, second_acc_id, FolderRole::Trash);
 
     for _ in 0..4 {
         step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
@@ -2848,14 +2938,12 @@ fn sidebar_collapse_pointer_animates_interrupts_and_keeps_toggle_anchored() {
         "折叠落定后顶部切换按钮仍应精准停在原像素位置"
     );
 
-    let sent_rect = app.sidebar_unified_rects[&FolderRole::Sent];
+    let sent_rect = app.sidebar_role_rects[&FolderRole::Sent];
     assert!(sent_rect.w > 20.0 && sent_rect.h > 20.0);
     click_rect(&mut ctx, &mut target, &mut app, &mut now, sent_rect);
-    assert_eq!(
-        app.unified_role,
-        Some(FolderRole::Sent),
-        "紧凑图标栏内点击已发送图标应直接切换文件夹"
-    );
+    // 紧凑图标栏内点击已发送图标应直接切换文件夹。
+    let first_acc_id = app.accounts[0].id;
+    assert_view_belongs_to(&app, first_acc_id, FolderRole::Sent);
 }
 
 #[test]
