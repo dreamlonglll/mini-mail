@@ -44,7 +44,7 @@ use mail_core::smtp::{OutgoingAttachment, OutgoingMessage, build_mime_message};
 use mail_core::store::{SearchScope, Store, default_data_dir};
 use mail_core::sync::{AccountSyncState, SyncConfig, SyncEngine, SyncEvent};
 use mail_core::update::{
-    ReleaseInfo, compare_versions, resolve_include_prerelease, should_announce,
+    GITHUB_REPO_URL, ReleaseInfo, compare_versions, resolve_include_prerelease, should_announce,
 };
 use mail_core::vault::{Credential, Vault};
 use mail_html::{Appearance as BodyAppearance, BodyScheme, FindMatch, LinkHit};
@@ -122,7 +122,7 @@ const DISCARD_DRAFT_DIALOG: &str = "confirm-discard-draft";
 const SAVE_ATTACHMENT_DIALOG: &str = "save-attachment";
 const SAVE_ALL_ATTACHMENTS_DIALOG: &str = "save-all-attachments";
 const DANGEROUS_ATTACHMENT_DIALOG: &str = "confirm-dangerous-attachment";
-const CONFIRM_LINK_DIALOG: &str = "confirm-suspicious-link";
+const CONFIRM_OPEN_DIALOG: &str = "confirm-open-target";
 /// 软删除与移动的撤销窗口时长。
 const UNDO_WINDOW: Duration = Duration::from_secs(5);
 /// 搜索输入防抖延迟：打字停顿后触发 FTS5 查询，避免每个按键都全库检索。
@@ -747,8 +747,8 @@ pub struct MailApp {
     pending_save_all: Option<MessageId>,
     /// 危险扩展名附件保存前的二次确认。
     pending_dangerous_attachment: Option<PendingDangerousSave>,
-    /// 可疑钓鱼链接打开前的二次确认。
-    pending_confirm_link: Option<InspectedLink>,
+    /// 正文链接或附件打开前的二次确认。
+    pending_open: Option<PendingOpen>,
     /// 鼠标当前悬停在正文链接上的规范化信息（用于在阅读区底部预览真实域名与地址）。
     hovered_link: Option<InspectedLink>,
     /// 上一帧阅读区滚动视口与正文区域在窗口里的位置，用来算该渲染哪几块。
@@ -820,6 +820,7 @@ mod attachments;
 mod compose_glue;
 mod list;
 mod mailbox;
+mod open_confirm;
 mod reader;
 mod search;
 mod sidebar;
@@ -834,6 +835,8 @@ use self::compose_glue::*;
 use self::list::*;
 #[allow(unused_imports)]
 use self::mailbox::*;
+#[allow(unused_imports)]
+use self::open_confirm::*;
 #[allow(unused_imports)]
 use self::reader::*;
 #[allow(unused_imports)]
@@ -983,7 +986,7 @@ impl MailApp {
             pending_save_attachment: None,
             pending_save_all: None,
             pending_dangerous_attachment: None,
-            pending_confirm_link: None,
+            pending_open: None,
             hovered_link: None,
             reader_viewport: None,
             body_rect: None,
@@ -1378,7 +1381,9 @@ impl MailApp {
         self.confirm_rebuild_storage_dialog(ui);
         self.confirm_discard_draft_dialog(ui);
         self.confirm_dangerous_attachment_dialog(ui);
-        self.confirm_link_dialog(ui);
+        if let Some(target) = self.confirm_open_dialog(ui) {
+            self.open_confirmed_target(ui, target);
+        }
         self.poll_attachment_dialogs(ui);
         while let Some((text, ok)) = self.pending_main_toasts.pop_front() {
             if ok {

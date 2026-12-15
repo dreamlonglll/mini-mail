@@ -960,7 +960,7 @@ impl MailApp {
             .find(|a| a.id == message.account_id)
             .map(|a| a.email.clone())
             .unwrap_or_default();
-        let mut open_one: Option<(usize, String)> = None;
+        let mut open_one: Option<(usize, String, usize)> = None;
         let mut save_one: Option<(usize, String)> = None;
         let mut save_all = false;
         let mut toggle_details = false;
@@ -1182,10 +1182,10 @@ impl MailApp {
                                         }
                                         ui.tooltip(
                                             &open_resp,
-                                            format!("点击直接打开「{}」", a.filename),
+                                            format!("点击打开「{}」（需确认）", a.filename),
                                         );
                                         if open_resp.clicked() {
-                                            open_one = Some((a.index, a.filename.clone()));
+                                            open_one = Some((a.index, a.filename.clone(), a.size));
                                         }
                                         if ui
                                             .button(format!("另存为 {}", a.filename))
@@ -1222,8 +1222,8 @@ impl MailApp {
         if toggle_details {
             self.header_details_expanded = !self.header_details_expanded;
         }
-        if let Some((idx, filename)) = open_one {
-            self.open_attachment_directly(ui, message.id, idx, &filename);
+        if let Some((idx, filename, size)) = open_one {
+            self.request_open_attachment(ui, message.id, idx, &filename, size);
         } else if let Some((idx, filename)) = save_one {
             let safe = sanitize_filename(&filename);
             if is_dangerous_attachment_ext(&safe) {
@@ -1968,60 +1968,13 @@ impl MailApp {
         None
     }
 
+    /// 点击正文链接：先展示完整链接请用户确认，确认后才打开。
     pub(super) fn follow_link(&mut self, ui: &mut Ui<'_>, hit: &LinkHit) {
-        let inspected = match inspect_link(&hit.href, Some(&hit.text)) {
-            Ok(info) => info,
+        match inspect_link(&hit.href, Some(&hit.text)) {
+            Ok(link) => self.request_open(ui, OpenTarget::Link(link)),
             Err(err) => {
                 ui.toast(err).danger();
-                return;
             }
-        };
-        if inspected.is_mailto {
-            let address = inspected
-                .normalized_url
-                .strip_prefix("mailto:")
-                .unwrap_or_default();
-            let to = address.split('?').next().unwrap_or_default().to_owned();
-            let mut draft = self.new_draft();
-            draft.to.set_raw(&to);
-            self.open_compose(ui, draft);
-            return;
-        }
-        if inspected.needs_confirmation() {
-            self.pending_confirm_link = Some(inspected);
-            ui.open_dialog(CONFIRM_LINK_DIALOG);
-            return;
-        }
-        if let Err(error) = platform::open_url(&inspected.normalized_url) {
-            ui.toast(error).danger();
-        }
-    }
-
-    pub(super) fn confirm_link_dialog(&mut self, ui: &mut Ui<'_>) {
-        let spec = self.pending_confirm_link.as_ref().map(|link| {
-            let warning = link
-                .warning_reason()
-                .unwrap_or_else(|| "请确认是否打开该外部链接。".into());
-            motion::AlertDialogSpec {
-                title: "确认打开外部链接？".to_owned(),
-                description: format!("{warning}\n\n实际将打开的地址：\n{}", link.normalized_url),
-                confirm: "仍然打开".to_owned(),
-                cancel: "取消".to_owned(),
-                danger: true,
-            }
-        });
-        match motion::retained_alert_dialog(ui, CONFIRM_LINK_DIALOG, spec) {
-            motion::AlertOutcome::Confirmed => {
-                if let Some(link) = self.pending_confirm_link.take()
-                    && let Err(err) = platform::open_url(&link.normalized_url)
-                {
-                    ui.toast(err).danger();
-                }
-            }
-            motion::AlertOutcome::Dismissed => {
-                self.pending_confirm_link = None;
-            }
-            motion::AlertOutcome::None => {}
         }
     }
 
@@ -2036,7 +1989,8 @@ impl MailApp {
     }
 }
 
-/// 把 URL 拆成 `(协议前缀, 加粗域名/目标, 路径后缀)`，供阅读区左下角防钓鱼链接状态栏渲染。
+/// 把 URL 拆成 `(协议前缀, 加粗域名/目标, 路径后缀)`，供防钓鱼链接状态栏与打开确认弹窗渲染。
+/// `user@host` 里的用户名片段常被用来冒充域名，归入前缀，只突出真实主机。
 pub(super) fn split_url_for_display(url: &str) -> (&str, &str, &str) {
     let trimmed = url.trim();
     if let Some(rest) = trimmed.strip_prefix("mailto:") {
@@ -2044,10 +1998,17 @@ pub(super) fn split_url_for_display(url: &str) -> (&str, &str, &str) {
         return ("mailto:", &rest[..end], &rest[end..]);
     }
     if let Some(scheme_pos) = trimmed.find("://") {
-        let prefix_end = scheme_pos + 3;
-        let rest = &trimmed[prefix_end..];
-        let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        return (&trimmed[..prefix_end], &rest[..host_end], &rest[host_end..]);
+        let authority_start = scheme_pos + 3;
+        let rest = &trimmed[authority_start..];
+        let host_end = authority_start + rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let host_start = trimmed[authority_start..host_end]
+            .rfind('@')
+            .map_or(authority_start, |at| authority_start + at + 1);
+        return (
+            &trimmed[..host_start],
+            &trimmed[host_start..host_end],
+            &trimmed[host_end..],
+        );
     }
     ("", trimmed, "")
 }
@@ -2057,7 +2018,7 @@ pub(super) fn render_link_status_bar(ui: &mut Ui<'_>, hovered: &InspectedLink, m
     let t = ui.theme();
     let (prefix, host, tail) = split_url_for_display(&hovered.normalized_url);
     let bg = t.surface.mix(t.background, 0.08);
-    let warn = hovered.needs_confirmation();
+    let warn = hovered.is_suspicious();
     let border = if warn { t.warning } else { t.border_strong };
     ui.row()
         .self_end()

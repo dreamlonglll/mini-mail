@@ -510,9 +510,7 @@ impl MailApp {
                 }
             }
             SettingsAction::OpenUrl(url) => {
-                if let Err(err) = platform::open_url(&url) {
-                    ui.toast(err).danger();
-                }
+                self.open_app_url(ui, &url);
             }
         }
     }
@@ -557,9 +555,7 @@ impl MailApp {
                 self.set_ignored_update_version(ui, Some(version));
             }
             UpdateDialogAction::OpenUrl(url) => {
-                if let Err(err) = platform::open_url(&url) {
-                    ui.toast(err).danger();
-                }
+                self.open_app_url(ui, &url);
             }
             UpdateDialogAction::StartDownload(release) => {
                 self.updater.start_download(release);

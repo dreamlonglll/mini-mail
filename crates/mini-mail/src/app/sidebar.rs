@@ -3419,7 +3419,7 @@ impl MailApp {
             || ui.is_dialog_open(REBUILD_STORAGE_DIALOG)
             || ui.is_dialog_open(DISCARD_DRAFT_DIALOG)
             || ui.is_dialog_open(DANGEROUS_ATTACHMENT_DIALOG)
-            || ui.is_dialog_open(CONFIRM_LINK_DIALOG)
+            || ui.is_dialog_open(CONFIRM_OPEN_DIALOG)
     }
 }
 
