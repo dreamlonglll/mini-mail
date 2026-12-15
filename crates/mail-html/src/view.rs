@@ -917,8 +917,9 @@ mod tests {
                     assert_eq!(hit.as_ref(), Some(&area.hit), "zoom={zoom} {area:?}");
                 }
             }
-            // 反过来，能点中链接的位置也应落在区域里（行距造成的几像素边缘除外）。
-            let slack = 6.0 * zoom;
+            // 反过来，能点中链接的位置也应落在区域里。例外是行内图片下方给文字下沿留的空白：
+            // 它也能点中链接，高度随字体变化，但不超过半个行高（14px × 1.6 ÷ 2）。
+            let slack = 14.0 * 1.6 / 2.0 * zoom;
             for y in (0..view.content_height() as i32).step_by(3) {
                 for x in (0..260).step_by(3) {
                     let (x, y) = (x as f32, y as f32);
