@@ -17,4 +17,4 @@ mod view;
 pub use dark::{Appearance, BodyScheme};
 pub use resources::{RemoteFetcher, Resources};
 pub use text::plain_text_to_html;
-pub use view::{FindMatch, HtmlView, LinkHit, Pixels};
+pub use view::{FindMatch, HtmlView, LinkArea, LinkHit, Pixels};

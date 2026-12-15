@@ -1534,6 +1534,7 @@ impl MailApp {
         let fit_pct = (body.fit_scale() * 100.0).round() as u32;
         let height = body.height();
         let revision = body.revision();
+        let links = body.link_areas();
         let current_zoom = self.body_zoom;
         let user_zoomed = (current_zoom - 1.0).abs() > 0.01;
         let zoom_pct = (current_zoom * 100.0).round() as u32;
@@ -1543,6 +1544,8 @@ impl MailApp {
         let mut trust_sender = false;
         let mut untrust_sender = false;
         let mut fallback_link: Option<LinkHit> = None;
+        let mut hovered_link: Option<&LinkHit> = None;
+        let mut clicked_link: Option<&LinkHit> = None;
         let mut zoom_delta: Option<f32> = None;
         let mut zoom_reset = false;
         let mut pinch_factor: Option<f32> = None;
@@ -1824,11 +1827,37 @@ impl MailApp {
                     // 宽度用 FILL 跟随容器，而不是把量到的宽度写死：写死的宽度会反过来撑住滚动内容，
                     // 量出来的永远是首帧的窗口宽度（阅读区比它窄时右侧内容被裁掉，也再缩不回去）。
                     Some(ui.row().w_fill().px(BODY_GUTTER).children(|ui| {
-                        ui.custom_area(BODY_TAG, Sizing::FILL, height)
-                            .revision(revision)
-                            .aria_role(Role::Document)
-                            .aria_label("邮件正文")
-                            .response()
+                        ui.stack().w_fill().children(|ui| {
+                            let area = ui
+                                .custom_area(BODY_TAG, Sizing::FILL, height)
+                                .revision(revision)
+                                .aria_role(Role::Document)
+                                .aria_label("邮件正文")
+                                .response();
+                            // 鼠标移动时，CPUI 只在指针换到另一个控件上才重绘，而整篇正文是一个控件。
+                            // 给每个链接叠一块透明感应区，指针进出链接才会立即换形状、更新链接预览。
+                            let rects = links
+                                .iter()
+                                .flat_map(|link| link.rects.iter().map(move |rect| (link, rect)));
+                            for (i, (link, &[x, y, w, h])) in rects.enumerate() {
+                                ui.key(("body-link", i), |ui| {
+                                    let (_, resp) = ui
+                                        .row()
+                                        .size(w, h)
+                                        .self_start()
+                                        .justify_self_start()
+                                        .offset(x, y)
+                                        .children_with_response(|_| {});
+                                    if resp.hovered() {
+                                        hovered_link = Some(&link.hit);
+                                    }
+                                    if resp.clicked() {
+                                        clicked_link = Some(&link.hit);
+                                    }
+                                });
+                            }
+                            area
+                        })
                     }))
                 }
             });
@@ -1894,28 +1923,27 @@ impl MailApp {
                 self.body_zoom =
                     (self.body_zoom * pinch.factor).clamp(MIN_BODY_ZOOM, MAX_BODY_ZOOM);
             }
-            let hovered = if area.hovered()
-                && let Some((x, y)) = ui.input().pointer
-                && let Some(body) = &self.body
-            {
-                body.link_hit_at(x - rect.x, y - rect.y)
-            } else {
-                None
-            };
-            if let Some(hit) = &hovered {
-                ui.set_cursor(CursorIcon::Pointer);
-                self.hovered_link = inspect_link(&hit.href, Some(&hit.text)).ok();
-            } else {
-                if area.hovered() {
-                    ui.set_cursor(CursorIcon::Text);
-                }
-                self.hovered_link = None;
+            // 是否悬停在链接上只看感应区，不逐点命中正文：两者边界差几像素，混用时指针会停在旧形状上。
+            let over_body = area.hovered() || hovered_link.is_some();
+            if over_body {
+                ui.set_cursor(if hovered_link.is_some() {
+                    CursorIcon::Pointer
+                } else {
+                    CursorIcon::Text
+                });
+            }
+            let inspected =
+                hovered_link.and_then(|hit| inspect_link(&hit.href, Some(&hit.text)).ok());
+            if self.hovered_link != inspected {
+                self.hovered_link = inspected;
+                // 链接预览条在正文之前声明，要再画一帧才会出现或消失。
+                ui.request_repaint();
             }
 
             // HTML 正文鼠标拖拽划词选区：位移超过 4px 进入选区，避免干扰正常点击链接。
             let pointer = ui.input().pointer;
             if ui.input().pressed
-                && area.hovered()
+                && over_body
                 && let Some((px, py)) = pointer
             {
                 let local_x = px - rect.x;
@@ -1943,7 +1971,7 @@ impl MailApp {
             let was_selecting = self.body_selecting;
             if ui.input().released {
                 if !was_selecting
-                    && hovered.is_none()
+                    && hovered_link.is_none()
                     && self.body_select_origin.is_some()
                     && !self.body_find_open
                     && let Some(body) = &mut self.body
@@ -1954,6 +1982,9 @@ impl MailApp {
                 self.body_selecting = false;
             }
 
+            if !was_selecting && let Some(hit) = clicked_link {
+                return Some(hit.clone());
+            }
             if !was_selecting
                 && area.clicked()
                 && let Some((x, y)) = pointer

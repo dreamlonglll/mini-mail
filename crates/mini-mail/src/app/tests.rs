@@ -3200,6 +3200,59 @@ fn executable_attachment_is_refused_without_asking() {
 }
 
 #[test]
+fn moving_pointer_onto_link_changes_cursor_without_other_input() {
+    for plain_text in [false, true] {
+        let mut app = MailApp::new(None, false, true);
+        app.prefer_plain_text = plain_text;
+        let id = app
+            .list
+            .iter()
+            .find(|m| m.from.as_ref().is_some_and(|a| a.short() == "韩梅梅"))
+            .expect("演示收件箱应有韩梅梅的邮件")
+            .id;
+        app.select_message(id);
+        let mut target = cpui::Offscreen::new(1240.0, 1000.0, 1.0).unwrap();
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        ctx.set_keymap(keymap());
+        for _ in 0..5 {
+            ctx.frame(&mut target, &mut app);
+        }
+
+        // 与 CPUI 真实窗口一致：鼠标移动只有 `hover_changed` 时才出帧，否则沿用上一帧的指针形状。
+        let mut cursor = CursorIcon::Default;
+        let (mut on_link, mut frames, mut moves) = (0, 0, 0);
+        for y in (180..700).step_by(3) {
+            for x in (650..1230).step_by(7) {
+                ctx.input.pointer = Some((x as f32, y as f32));
+                moves += 1;
+                if ctx.hover_changed() {
+                    cursor = ctx.frame(&mut target, &mut app).cursor;
+                    frames += 1;
+                }
+                if plain_text {
+                    on_link += usize::from(cursor == CursorIcon::Pointer);
+                    continue;
+                }
+                let rect = app.body_rect.expect("应已排版 HTML 正文");
+                let (bx, by) = (x as f32 - rect.x, y as f32 - rect.y);
+                let expected = app.body.as_mut().unwrap().link_areas().iter().any(|link| {
+                    link.rects.iter().any(|&[lx, ly, lw, lh]| {
+                        bx > lx + 1.0 && bx < lx + lw - 1.0 && by > ly + 1.0 && by < ly + lh - 1.0
+                    })
+                });
+                if expected {
+                    on_link += 1;
+                    assert_eq!(cursor, CursorIcon::Pointer, "({x}, {y}) 在链接上");
+                    assert!(app.hovered_link.is_some(), "({x}, {y}) 应显示链接预览");
+                }
+            }
+        }
+        assert!(on_link > 50, "应扫到链接，plain_text={plain_text}");
+        assert!(frames * 4 < moves, "只在进出链接时重绘：{frames}/{moves}");
+    }
+}
+
+#[test]
 fn only_project_pages_open_without_confirmation() {
     for url in [
         GITHUB_REPO_URL,
@@ -3231,4 +3284,48 @@ fn only_project_pages_open_without_confirmation() {
     let mut target = cpui::Offscreen::new(400.0, 300.0, 1.0).unwrap();
     cpui::Context::new(cpui::Theme::light()).frame(&mut target, &mut h);
     assert!(h.0.pending_open.is_some());
+}
+
+#[test]
+fn dragging_from_link_selects_text_instead_of_opening() {
+    let mut app = MailApp::new(None, false, true);
+    let id = app
+        .list
+        .iter()
+        .find(|m| m.from.as_ref().is_some_and(|a| a.short() == "韩梅梅"))
+        .expect("演示收件箱应有韩梅梅的邮件")
+        .id;
+    app.select_message(id);
+    let mut target = cpui::Offscreen::new(1240.0, 1000.0, 1.0).unwrap();
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+    for _ in 0..5 {
+        ctx.frame(&mut target, &mut app);
+    }
+    let body = app.body_rect.expect("应已排版 HTML 正文");
+    let areas = app.body.as_mut().unwrap().link_areas();
+    let [x, y, w, h] = areas
+        .iter()
+        .find(|a| a.hit.href.contains("figma"))
+        .expect("应有设计稿链接")
+        .rects[0];
+    let (left, mid) = (body.x + x + 4.0, body.y + y + h / 2.0);
+
+    ctx.input.pointer = Some((left, mid));
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(&mut target, &mut app);
+    ctx.input.pressed = false;
+    ctx.input.pointer = Some((left + w / 2.0, mid));
+    ctx.frame(&mut target, &mut app);
+    ctx.input.down = false;
+    ctx.input.released = true;
+    ctx.frame(&mut target, &mut app);
+
+    let selected = app.body.as_ref().and_then(BodyView::selected_text);
+    assert!(
+        selected.as_deref().is_some_and(|t| t.contains("figma")),
+        "从链接上开始拖拽应能选中文字：{selected:?}"
+    );
+    assert!(app.pending_open.is_none(), "拖选链接文字不应弹出打开确认");
 }

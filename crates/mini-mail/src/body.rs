@@ -17,8 +17,8 @@ use mail_core::model::{MessageBody, MessageId};
 use mail_core::remote_fetch::RemoteImageLoader;
 use mail_core::search::match_ranges;
 use mail_html::{
-    Appearance, BodyScheme, FindMatch, HtmlView, LinkHit, Pixels, RemoteFetcher, Resources,
-    plain_text_to_html,
+    Appearance, BodyScheme, FindMatch, HtmlView, LinkArea, LinkHit, Pixels, RemoteFetcher,
+    Resources, plain_text_to_html,
 };
 
 /// `custom_area` 的标签（阅读区正文与写信实时预览区区分）。
@@ -97,6 +97,8 @@ pub struct BodyView {
     tiles: HashMap<u32, Pixels>,
     /// 内容或像素变化时递增，作为 `custom_area` 的 revision。
     revision: u64,
+    /// 当前排版下全部链接的区域，重新排版后清空、用到时再取。
+    link_areas: Option<Arc<[LinkArea]>>,
     /// 是否放行了远程图片。
     allow_remote: bool,
     /// 排版时的外观；界面主题或“原样显示”切换后与之不符，就要重建。
@@ -162,6 +164,7 @@ impl BodyView {
             view,
             tiles: HashMap::new(),
             revision: next_revision(),
+            link_areas: None,
             allow_remote,
             appearance,
             remote_dirty,
@@ -214,6 +217,7 @@ impl BodyView {
                 log::error!("Blitz 轮询远程图片重排失败（message_id={}）", self.message);
             }
             self.tiles.clear();
+            self.link_areas = None;
             self.revision = next_revision();
             return true;
         }
@@ -251,6 +255,7 @@ impl BodyView {
             return;
         }
         self.tiles.clear();
+        self.link_areas = None;
         self.revision = next_revision();
     }
 
@@ -356,6 +361,21 @@ impl BodyView {
     /// 正文坐标处的链接（含真实 href 与显示文字）。
     pub fn link_hit_at(&self, x: f32, y: f32) -> Option<LinkHit> {
         self.view.as_ref()?.link_hit_at(x, y)
+    }
+
+    /// 全部链接在正文里的区域，供界面叠放悬停感应区。
+    pub fn link_areas(&mut self) -> Arc<[LinkArea]> {
+        let Some(view) = &self.view else {
+            return Arc::default();
+        };
+        Arc::clone(self.link_areas.get_or_insert_with(|| {
+            std::panic::catch_unwind(AssertUnwindSafe(|| view.link_areas()))
+                .unwrap_or_else(|_| {
+                    log::error!("计算正文链接区域失败（message_id={}）", self.message);
+                    Vec::new()
+                })
+                .into()
+        }))
     }
 
     /// 结构化纯文本（“复制全文”与转发引用用）。

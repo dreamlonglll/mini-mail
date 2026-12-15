@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use anyrender::{AntiAliasing, ImageRenderer, PaintScene};
 use anyrender_vello_cpu::VelloCpuImageRenderer;
+use blitz_dom::traversal::TreeTraverser;
 use blitz_dom::{DocumentConfig, NodeId, UserAgentStylesheet, local_name};
 use blitz_html::HtmlDocument;
 use blitz_paint::paint_scene;
@@ -56,6 +57,14 @@ pub struct Pixels {
 pub struct LinkHit {
     pub href: String,
     pub text: String,
+}
+
+/// 一个链接在正文里占据的区域。跨行的链接、带图片的链接会有多块。
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinkArea {
+    pub hit: LinkHit,
+    /// `[x, y, 宽, 高]`，展示坐标逻辑像素。
+    pub rects: Vec<[f32; 4]>,
 }
 
 /// 正文内查找命中的单个位置（`y` 与 `height` 为阅读区展示坐标逻辑像素）。
@@ -340,17 +349,38 @@ impl HtmlView {
         let hit = self.doc.hit(doc_x, doc_y)?;
         let mut node = self.doc.get_node(hit.node_id);
         while let Some(current) = node {
-            if current.data.is_element_with_tag_name(&local_name!("a"))
-                && let Some(href) = current.attr(local_name!("href"))
-            {
-                return Some(LinkHit {
-                    href: href.trim().to_owned(),
-                    text: current.text_content().trim().to_owned(),
-                });
+            if let Some(hit) = link_of(current) {
+                return Some(hit);
             }
             node = current.parent.and_then(|parent| self.doc.get_node(parent));
         }
         None
+    }
+
+    /// 正文里全部链接占据的区域。重新排版（改宽度、缩放、远程图片到达）后要重新取。
+    pub fn link_areas(&self) -> Vec<LinkArea> {
+        let eff = self.effective_zoom();
+        TreeTraverser::new(&self.doc)
+            .filter_map(|id| {
+                let hit = link_of(self.doc.get_node(id)?)?;
+                let mut rects: Vec<[f32; 4]> = Vec::new();
+                // 链接自身只有文字片段的位置，里面的图片、按钮等子元素要另外取。
+                for rect in TreeTraverser::new_with_root(&self.doc, id)
+                    .filter(|&id| self.doc.get_node(id).is_some_and(|n| n.is_element()))
+                    .flat_map(|id| self.doc.node_client_rects(id))
+                {
+                    let rect = [rect.x, rect.y, rect.width, rect.height].map(|v| v as f32 * eff);
+                    let [x, y, w, h] = rect;
+                    let covered = rects.iter().any(|&[ox, oy, ow, oh]| {
+                        x >= ox && y >= oy && x + w <= ox + ow && y + h <= oy + oh
+                    });
+                    if w >= 1.0 && h >= 1.0 && !covered {
+                        rects.push(rect);
+                    }
+                }
+                (!rects.is_empty()).then_some(LinkArea { hit, rects })
+            })
+            .collect()
     }
 
     /// 正文的全部文字，用于“复制全文”与搜索。
@@ -439,6 +469,18 @@ impl HtmlView {
             .set_text_selection(matched.node_id, matched.start, matched.node_id, matched.end);
         true
     }
+}
+
+/// `node` 是带 `href` 的 `<a>` 时返回其目标与显示文字。
+fn link_of(node: &blitz_dom::Node) -> Option<LinkHit> {
+    if !node.data.is_element_with_tag_name(&local_name!("a")) {
+        return None;
+    }
+    let href = node.attr(local_name!("href"))?;
+    Some(LinkHit {
+        href: href.trim().to_owned(),
+        text: node.text_content().trim().to_owned(),
+    })
 }
 
 /// 沿布局树（包含 `layout_children` 中的匿名块节点）先序收集所有文本匹配，确保混合块/行内内容也能被完整查找到。
@@ -831,5 +873,69 @@ mod tests {
         assert!(view.clear_selection());
         assert!(!view.has_selection());
         assert!(view.selected_text().is_none());
+    }
+
+    #[test]
+    fn link_areas_match_hit_testing_for_wrapped_image_and_button_links() {
+        const PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let html = format!(
+            r#"<!DOCTYPE html><html><body>
+            <p>前面的文字 <a href="https://example.com/wrap">一个很长很长、在窄正文里一定会折成好几行的链接文字，继续凑长度继续凑长度</a> 后面的文字</p>
+            <p><a href="https://example.com/image"><img src="{PNG}" style="width:80px;height:40px;"></a></p>
+            <p><a href="https://example.com/button" style="display:inline-block;padding:10px 20px;background:#2563eb;">按钮</a></p>
+            <p><a href="https://example.com/bold">普通<b>加粗</b>文字</a></p>
+            <p><a name="anchor">没有 href 的锚点</a></p>
+            <p style="display:none"><a href="https://example.com/hidden">隐藏链接</a></p>
+            </body></html>"#
+        );
+        let mut view = HtmlView::new(
+            &html,
+            Arc::new(Resources::new()),
+            260.0,
+            1.0,
+            Appearance::Light,
+        );
+        for zoom in [1.0, 1.5] {
+            view.set_zoom(zoom);
+            let areas = view.link_areas();
+            let hrefs: Vec<_> = areas.iter().map(|a| a.hit.href.as_str()).collect();
+            assert_eq!(
+                hrefs,
+                [
+                    "https://example.com/wrap",
+                    "https://example.com/image",
+                    "https://example.com/button",
+                    "https://example.com/bold",
+                ],
+                "锚点与隐藏链接不应有区域"
+            );
+            assert!(areas[0].rects.len() >= 2, "折行的链接应逐行给出区域");
+            // 每块区域的中心都应命中同一个链接。
+            for area in &areas {
+                for &[x, y, w, h] in &area.rects {
+                    let hit = view.link_hit_at(x + w / 2.0, y + h / 2.0);
+                    assert_eq!(hit.as_ref(), Some(&area.hit), "zoom={zoom} {area:?}");
+                }
+            }
+            // 反过来，能点中链接的位置也应落在区域里（行距造成的几像素边缘除外）。
+            let slack = 6.0 * zoom;
+            for y in (0..view.content_height() as i32).step_by(3) {
+                for x in (0..260).step_by(3) {
+                    let (x, y) = (x as f32, y as f32);
+                    let Some(hit) = view.link_hit_at(x, y) else {
+                        continue;
+                    };
+                    let inside = areas.iter().filter(|a| a.hit == hit).any(|a| {
+                        a.rects.iter().any(|&[rx, ry, w, h]| {
+                            x >= rx - slack
+                                && x <= rx + w + slack
+                                && y >= ry - slack
+                                && y <= ry + h + slack
+                        })
+                    });
+                    assert!(inside, "zoom={zoom} ({x}, {y}) 能点中 {hit:?} 但没有感应区");
+                }
+            }
+        }
     }
 }
