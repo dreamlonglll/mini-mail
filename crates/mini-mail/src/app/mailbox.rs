@@ -99,43 +99,28 @@ impl MailApp {
         }
     }
 
+    /// 当前文件夹仍存在时保持不变，否则落到当前选中账户的收件箱。
     pub(super) fn pick_default_folder(&mut self) {
-        if self.accounts.len() > 1 {
-            if self.unified_role.is_some() {
-                self.folder = None;
-                return;
-            }
-            if let Some(current) = self.folder
-                && self.folders.iter().any(|f| f.id == current)
-            {
-                return;
-            }
-            self.unified_role = Some(FolderRole::Inbox);
-            self.folder = None;
-            return;
-        }
-        // 单账户（或无账户）时退出统一视图，避免与下方单账户目录重复。
-        if let Some(role) = self.unified_role.take() {
-            self.folder = self
-                .folders
-                .iter()
-                .find(|f| f.role == role && f.selectable)
-                .or_else(|| self.folders.iter().find(|f| f.role == FolderRole::Inbox))
-                .or_else(|| self.folders.first())
-                .map(|f| f.id);
-            return;
-        }
         if let Some(current) = self.folder
             && self.folders.iter().any(|f| f.id == current)
         {
             return;
         }
         self.folder = self
-            .folders
+            .selected_sidebar_account()
+            .and_then(|id| self.default_folder_of(id));
+    }
+
+    /// 账户的默认落点：收件箱优先，没有收件箱时回退到首个可选文件夹。
+    fn default_folder_of(&self, account_id: AccountId) -> Option<FolderId> {
+        let folders = self.folders_of(account_id);
+        folders
             .iter()
-            .find(|f| f.role == FolderRole::Inbox)
-            .or_else(|| self.folders.first())
-            .map(|f| f.id);
+            .find(|f| f.role == FolderRole::Inbox && f.selectable)
+            .or_else(|| folders.iter().find(|f| f.role == FolderRole::Inbox))
+            .or_else(|| folders.iter().find(|f| f.selectable))
+            .or_else(|| folders.first())
+            .map(|f| f.id)
     }
 
     fn ensure_local_search_worker(&mut self) -> Option<&LocalSearchWorker> {
@@ -252,8 +237,6 @@ impl MailApp {
     pub(super) fn reload_list(&mut self) {
         let scope = if self.search_all_folders {
             Some(SearchScope::All)
-        } else if let Some(role) = self.unified_role {
-            Some(SearchScope::UnifiedRole(role))
         } else {
             self.folder.map(SearchScope::Folder)
         };
@@ -297,26 +280,19 @@ impl MailApp {
         self.searching_local = false;
         self.search_snippets.clear();
         let limit = self.list_page_limit.max(1);
-        let mut rows = if let Some(role) = self.unified_role {
-            self.store
-                .list_messages_by_role_limited(role, Some(limit.saturating_add(1)))
-                .unwrap_or_else(|e| {
-                    log::error!("读取统一视图邮件列表失败：{e}");
-                    Vec::new()
-                })
-        } else if let Some(folder) = self.folder {
-            self.store
-                .list_messages_limited(folder, Some(limit.saturating_add(1)))
-                .unwrap_or_else(|e| {
-                    log::error!("读取邮件列表失败：{e}");
-                    Vec::new()
-                })
-        } else {
+        let Some(folder) = self.folder else {
             self.list.clear();
             self.list_has_more_local = false;
             self.mark_list_dirty();
             return;
         };
+        let mut rows = self
+            .store
+            .list_messages_limited(folder, Some(limit.saturating_add(1)))
+            .unwrap_or_else(|e| {
+                log::error!("读取邮件列表失败：{e}");
+                Vec::new()
+            });
         self.list_has_more_local = rows.len() > limit;
         if rows.len() > limit {
             rows.truncate(limit);
@@ -455,11 +431,7 @@ impl MailApp {
                 SyncEvent::MessagesUpdated { folder_id, .. } => {
                     need_folders = true;
                     self.contacts_dirty = true;
-                    let matches_unified = self
-                        .unified_role
-                        .is_some_and(|r| self.folder_by_id(folder_id).is_some_and(|f| f.role == r));
-                    if self.folder == Some(folder_id) || matches_unified || self.search_all_folders
-                    {
+                    if self.folder == Some(folder_id) || self.search_all_folders {
                         need_list = true;
                     }
                 }
@@ -576,77 +548,48 @@ impl MailApp {
                 g.collapsed = false;
             }
         }
-        let acc_folders = self.folders_of(account_id);
-        let target = acc_folders
-            .iter()
-            .find(|f| f.role == FolderRole::Inbox && f.selectable)
-            .or_else(|| acc_folders.iter().find(|f| f.role == FolderRole::Inbox))
-            .or_else(|| acc_folders.iter().find(|f| f.selectable))
-            .or_else(|| acc_folders.first())
-            .map(|f| f.id);
-        let Some(fid) = target else {
+        let Some(fid) = self.default_folder_of(account_id) else {
+            // 账户还没有任何文件夹：清空列表，不残留上一个账户的邮件。
+            self.show_folder(None);
             return false;
         };
-        if self.unified_role.is_some() || self.folder != Some(fid) || self.search_all_folders {
+        if self.folder != Some(fid) || self.search_all_folders {
             self.select_folder(fid);
         }
         true
     }
 
-    pub(super) fn select_unified_role(&mut self, role: FolderRole) {
-        self.unified_role = Some(role);
-        self.folder = None;
-        self.list_page_limit = DEFAULT_LIST_PAGE_LIMIT;
-        self.list_has_more_local = false;
-        self.search_dirty_at = None;
-        self.search_all_folders = false;
-        self.search_filter_form.clear();
-        self.search_filter_error = None;
-        self.list_filter = ListFilter::All;
-        self.remote_search_hits = None;
-        self.selection_mode = false;
-        self.selected_ids.clear();
-        self.selection_anchor = None;
-        self.selected = None;
-        self.clear_opened_body();
-        self.reset_reader_scroll = true;
-        self.reload_list();
-        if !self.demo_mode
-            && let Some(engine) = &self.sync_engine
-        {
-            let targets: Vec<(AccountId, FolderId)> = self
-                .folders
-                .iter()
-                .filter(|f| f.role == role && f.selectable)
-                .map(|f| (f.account_id, f.id))
-                .collect();
-            for (acc_id, fid) in targets {
-                engine.sync_folder(acc_id, fid);
+    /// 切换当前账户：正在看标准目录时停在新账户的同类目录（如「已发送」→「已发送」），
+    /// 正在看自定义文件夹或新账户没有对应目录时打开新账户的收件箱。
+    pub(super) fn switch_account(&mut self, account_id: AccountId) {
+        self.collapsed_accounts.remove(&account_id);
+        let current = self.folder.and_then(|id| self.folder_by_id(id));
+        if !self.search_all_folders && current.is_some_and(|f| f.account_id == account_id) {
+            self.sidebar_account = Some(account_id);
+            return;
+        }
+        let same_role = current
+            .map(|f| f.role)
+            .filter(|role| STANDARD_ROLES.contains(role))
+            .and_then(|role| {
+                self.folders_of(account_id)
+                    .into_iter()
+                    .find(|f| f.role == role && f.selectable)
+                    .map(|f| f.id)
+            });
+        match same_role {
+            Some(fid) => self.select_folder(fid),
+            None => {
+                self.open_account_inbox(account_id);
             }
         }
     }
 
     pub(super) fn select_folder(&mut self, folder: FolderId) {
-        self.unified_role = None;
-        self.folder = Some(folder);
         if let Some(acc_id) = self.folder_by_id(folder).map(|f| f.account_id) {
             self.sidebar_account = Some(acc_id);
         }
-        self.list_page_limit = DEFAULT_LIST_PAGE_LIMIT;
-        self.list_has_more_local = false;
-        self.search_dirty_at = None;
-        self.search_all_folders = false;
-        self.search_filter_form.clear();
-        self.search_filter_error = None;
-        self.list_filter = ListFilter::All;
-        self.remote_search_hits = None;
-        self.selection_mode = false;
-        self.selected_ids.clear();
-        self.selection_anchor = None;
-        self.selected = None;
-        self.clear_opened_body();
-        self.reset_reader_scroll = true;
-        self.reload_list();
+        self.show_folder(Some(folder));
         if !self.demo_mode
             && let Some(f) = self.folder_by_id(folder)
             && f.selectable
@@ -654,6 +597,26 @@ impl MailApp {
         {
             engine.sync_folder(f.account_id, f.id);
         }
+    }
+
+    /// 切换列表展示的文件夹：复位分页、搜索筛选、多选与阅读区后重新加载列表。
+    fn show_folder(&mut self, folder: Option<FolderId>) {
+        self.folder = folder;
+        self.list_page_limit = DEFAULT_LIST_PAGE_LIMIT;
+        self.list_has_more_local = false;
+        self.search_dirty_at = None;
+        self.search_all_folders = false;
+        self.search_filter_form.clear();
+        self.search_filter_error = None;
+        self.list_filter = ListFilter::All;
+        self.remote_search_hits = None;
+        self.selection_mode = false;
+        self.selected_ids.clear();
+        self.selection_anchor = None;
+        self.selected = None;
+        self.clear_opened_body();
+        self.reset_reader_scroll = true;
+        self.reload_list();
     }
 
     /// 内存中原地更新邮件已读状态与文件夹/收件箱未读计数，避免切信时整库重查。
@@ -758,7 +721,7 @@ impl MailApp {
                 self.vault = Vault::in_memory();
                 self.demo_mode = true;
                 self.folder = None;
-                self.unified_role = None;
+                self.sidebar_account = None;
                 self.selected = None;
                 self.pending_create_group = None;
                 self.pending_rename_group = None;
@@ -785,7 +748,7 @@ impl MailApp {
         self.body_errors.clear();
         self.allowed_remote_messages.clear();
         self.folder = None;
-        self.unified_role = None;
+        self.sidebar_account = None;
         self.selected = None;
         self.pending_create_group = None;
         self.pending_rename_group = None;
@@ -879,12 +842,8 @@ impl MailApp {
         }
         self.query.clear();
         self.refresh_snapshot();
-        self.unified_role = None;
-        self.folder = self
-            .folders_of(saved.id)
-            .into_iter()
-            .find(|f| f.role == FolderRole::Inbox)
-            .map(|f| f.id);
+        self.sidebar_account = Some(saved.id);
+        self.folder = self.default_folder_of(saved.id);
         self.selected = None;
         self.clear_opened_body();
         self.reload_list();

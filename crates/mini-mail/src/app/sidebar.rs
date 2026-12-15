@@ -404,7 +404,7 @@ impl MailApp {
                 }
 
                 // 顶部 Accounts 块：平铺展示各邮箱（无外层卡片包裹、不展示「全部」行）。
-                // 单击切换下方「已删除」之后展示的自定义文件夹归属邮箱，双击或菜单可直达该邮箱收件箱。
+                // 单击切换当前邮箱：下方标准目录、自定义文件夹与邮件列表随之切换；双击或菜单可直达该邮箱收件箱。
                 ui.row()
                     .w_fill()
                     .px(8)
@@ -967,7 +967,7 @@ impl MailApp {
                     motion::sync_flag(ui, "ungrouped-drop-hov", false);
                 }
 
-                // 连续文件夹列表：5 项统一标准目录（收件箱～已删除）+ 紧接其后的当前选中邮箱自定义文件夹（无卡片包裹）。
+                // 连续文件夹列表：当前选中邮箱的 5 项标准目录（收件箱～已删除）+ 紧接其后的自定义文件夹（无卡片包裹）。
                 ui.row().w_fill().px(4).pt(8).pb(6).children(|ui| {
                     ui.separator();
                 });
@@ -1047,7 +1047,6 @@ impl MailApp {
             .chain(ungrouped_indices)
             .collect();
         let selected_account_id = self.selected_sidebar_account();
-        let is_multi_account = self.accounts.len() > 1;
 
         // 顶部写邮件主按钮（32×32 居中，与顶部 32×32 折叠开关同轴对齐）。
         ui.row().w_fill().pt(2).pb(8).center().children(|ui| {
@@ -1213,8 +1212,8 @@ impl MailApp {
                                     });
                                 });
                                 match acc_action {
-                                    Some(AccountMenu::SelectForFolders) => {
-                                        actions.select_sidebar_account = Some(acc.id);
+                                    Some(AccountMenu::Switch) => {
+                                        actions.switch_account = Some(acc.id);
                                     }
                                     Some(AccountMenu::OpenInbox) => {
                                         actions.open_inbox_account = Some(acc.id);
@@ -1284,37 +1283,22 @@ impl MailApp {
                     ui.separator();
                 });
 
-                // 标准目录图标区（5 项标准目录 + 有自定义文件夹时的快捷展开图标）
-                let extra_folders: Vec<&Folder> = selected_account_id
-                    .map(|aid| self.split_account_folders(aid).1)
+                // 标准目录图标区（当前选中邮箱的 5 项标准目录 + 有自定义文件夹时的快捷展开图标）
+                let (standard_folders, extra_folders) = selected_account_id
+                    .map(|aid| self.split_account_folders(aid))
                     .unwrap_or_default();
                 let has_extra_folders = !extra_folders.is_empty();
                 let extra_unread: u32 = extra_folders.iter().map(|f| f.unread).sum();
-                let active_is_extra = self
-                    .folder
-                    .is_some_and(|fid| extra_folders.iter().any(|f| f.id == fid));
-
-                let active_folder_key = if is_multi_account {
-                    if let Some(role) = self.unified_role {
-                        STANDARD_ROLES
-                            .contains(&role)
-                            .then_some(RailFolderKey::Role(role))
-                    } else if active_is_extra {
+                let active_folder_key = self.folder.and_then(|fid| {
+                    if extra_folders.iter().any(|f| f.id == fid) {
                         Some(RailFolderKey::Custom)
                     } else {
-                        None
+                        standard_folders
+                            .iter()
+                            .find(|f| f.id == fid)
+                            .map(|f| RailFolderKey::Role(f.role))
                     }
-                } else if active_is_extra {
-                    Some(RailFolderKey::Custom)
-                } else {
-                    self.folder
-                        .and_then(|fid| self.folder_by_id(fid))
-                        .and_then(|f| {
-                            STANDARD_ROLES
-                                .contains(&f.role)
-                                .then_some(RailFolderKey::Role(f.role))
-                        })
-                };
+                });
 
                 let prev_f_origin = ui.local("sb-rail-folder-origin", Rect::default);
                 let prev_f_rects =
@@ -1381,39 +1365,12 @@ impl MailApp {
 
                     ui.key("rail-folder-items", |ui| {
                         ui.column().w_fill().gap(2).children(|ui| {
-                            for role in STANDARD_ROLES {
+                            for &f in &standard_folders {
+                                let role = f.role;
                                 let label = role.label().unwrap_or("文件夹");
-                                let single_folder = (!is_multi_account)
-                                    .then(|| {
-                                        selected_account_id.and_then(|aid| {
-                                            self.folders
-                                                .iter()
-                                                .find(|f| f.account_id == aid && f.role == role)
-                                        })
-                                    })
-                                    .flatten();
-                                if !is_multi_account && single_folder.is_none() {
-                                    continue;
-                                }
-                                let unread: u32 = if let Some(f) = single_folder {
-                                    f.unread
-                                } else {
-                                    self.folders
-                                        .iter()
-                                        .filter(|f| f.role == role)
-                                        .map(|f| f.unread)
-                                        .sum()
-                                };
-                                let drafts_total: u32 = if role == FolderRole::Drafts {
-                                    if let Some(f) = single_folder {
-                                        f.total
-                                    } else {
-                                        self.folders
-                                            .iter()
-                                            .filter(|f| f.role == FolderRole::Drafts)
-                                            .map(|f| f.total)
-                                            .sum()
-                                    }
+                                let unread = f.unread;
+                                let drafts_total = if role == FolderRole::Drafts {
+                                    f.total
                                 } else {
                                     0
                                 };
@@ -1435,12 +1392,10 @@ impl MailApp {
                                 };
                                 let key = RailFolderKey::Role(role);
                                 let is_cur = active_folder_key == Some(key);
-                                let can_accept_drop = single_folder.is_some_and(|f| {
-                                    f.selectable
-                                        && ui.drag_payload::<DraggedMessages>().is_some_and(|d| {
-                                            d.account_id == f.account_id && d.from_folder != f.id
-                                        })
-                                });
+                                let can_accept_drop = f.selectable
+                                    && ui.drag_payload::<DraggedMessages>().is_some_and(|d| {
+                                        d.account_id == f.account_id && d.from_folder != f.id
+                                    });
                                 let was_drop_hov = ui
                                     .local(("rail-folder-drop-hov", role), || false)
                                     && can_accept_drop;
@@ -1470,23 +1425,15 @@ impl MailApp {
                                         measured_f_rects.push((key, resp.rect()));
                                     }
                                     #[cfg(test)]
-                                    if is_multi_account {
-                                        actions.unified_rects.insert(role, resp.rect());
-                                    }
+                                    actions.role_rects.insert(role, resp.rect());
                                     if !ui.is_dragging() {
                                         ui.tooltip(&resp, tip);
                                     }
                                     if resp.clicked() {
-                                        if let Some(f) = single_folder {
-                                            actions.folder = f.id;
-                                        } else {
-                                            actions.select_unified = Some(role);
-                                        }
+                                        actions.folder = f.id;
                                     }
                                     let mut drop_hovered_now = false;
-                                    if let Some(f) = single_folder
-                                        && f.selectable
-                                    {
+                                    if f.selectable {
                                         let mut target = ui.drop_target::<DraggedMessages>(&resp);
                                         drop_hovered_now = target.hovered();
                                         if let Some(dragged) = target.drop()
@@ -1508,13 +1455,8 @@ impl MailApp {
                                                 .icon(IconName::Check)
                                                 .clicked()
                                             {
-                                                if let Some(f) = single_folder {
-                                                    actions.folder_ctx_action = Some(
-                                                        FolderContextAction::MarkAllSeen(f.id),
-                                                    );
-                                                } else {
-                                                    actions.unified_mark_all_seen = Some(role);
-                                                }
+                                                actions.folder_ctx_action =
+                                                    Some(FolderContextAction::MarkAllSeen(f.id));
                                             }
                                         });
                                     }
@@ -1797,37 +1739,24 @@ impl MailApp {
         {
             self.sidebar_account_rects = actions.account_rects;
             self.sidebar_group_rects = actions.group_rects;
-            self.sidebar_unified_rects = actions.unified_rects;
+            self.sidebar_role_rects = actions.role_rects;
         }
 
         if let Some(rel) = actions.open_update {
             self.open_update_dialog(ui, rel);
         }
 
-        if let Some(role) = actions.unified_mark_all_seen {
-            self.mark_unified_role_all_seen_with_feedback(ui, role);
-        }
-        if let Some(role) = actions.select_unified {
-            if self.unified_role != Some(role) || self.search_all_folders {
-                self.select_unified_role(role);
-            }
-        } else if let Some(id) = actions.open_inbox_account {
+        if let Some(id) = actions.open_inbox_account {
             self.open_account_inbox(id);
-        } else if let Some(id) = actions.select_sidebar_account {
-            self.sidebar_account = Some(id);
-            self.collapsed_accounts.remove(&id);
+        } else if let Some(id) = actions.switch_account {
+            self.switch_account(id);
+        } else if Some(actions.folder) != self.folder && actions.folder != 0 {
+            self.select_folder(actions.folder);
         }
         if let Some(id) = actions.toggle_folder
             && !self.collapsed_folders.remove(&id)
         {
             self.collapsed_folders.insert(id);
-        }
-        if actions.select_unified.is_none()
-            && actions.open_inbox_account.is_none()
-            && Some(actions.folder) != self.folder
-            && actions.folder != 0
-        {
-            self.select_folder(actions.folder);
         }
         if let Some((ids, dest_id)) = actions.dropped_move {
             self.batch_move_to(ui, &ids, dest_id);
@@ -1963,8 +1892,8 @@ impl MailApp {
             .sum()
     }
 
-    /// 顶部 `Accounts` 块当前选中的账户（控制紧接「已删除」下方展示哪个邮箱的自定义/扩展文件夹）。
-    fn selected_sidebar_account(&self) -> Option<AccountId> {
+    /// 顶部 `Accounts` 块当前选中的账户：侧栏文件夹与邮件列表都只展示它的内容。
+    pub(super) fn selected_sidebar_account(&self) -> Option<AccountId> {
         self.sidebar_account
             .filter(|id| self.accounts.iter().any(|a| a.id == *id))
             .or_else(|| {
@@ -1993,9 +1922,8 @@ impl MailApp {
         (standard, extra)
     }
 
-    /// 渲染侧栏连续文件夹列表：
-    /// 1. 顶部 5 项标准目录（多账户时固定为「全部邮箱」统一聚合，单账户时对应本账户 5 项）；
-    /// 2. 直接续接在「已删除」后面渲染当前选中账户自己的扩展与自定义文件夹（无卡片包裹）。
+    /// 渲染当前选中账户的连续文件夹列表：先是 5 项标准目录，
+    /// 再直接续接在「已删除」后面渲染扩展与自定义文件夹（无卡片包裹）。
     fn render_folders_continuous_list(
         &self,
         ui: &mut Ui<'_>,
@@ -2004,21 +1932,24 @@ impl MailApp {
         subdued_badge_theme: cpui::Theme,
         actions: &mut SidebarFrameActions,
     ) {
+        /// 标准目录按角色而非文件夹 ID 追踪：切换账户后仍是同一行，竖条原地不动、不重播动效。
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum FolderShuttleKey {
-            Unified(FolderRole),
+            Standard(FolderRole),
             Folder(FolderId),
         }
 
-        let is_multi_account = self.accounts.len() > 1;
-        let mut active_slot = self.unified_role.unwrap_or(FolderRole::Other);
-        let active_key = if is_multi_account {
-            self.unified_role
-                .map(FolderShuttleKey::Unified)
-                .or_else(|| self.folder.map(FolderShuttleKey::Folder))
-        } else {
-            self.folder.map(FolderShuttleKey::Folder)
-        };
+        let (standard, extra) = selected_account_id
+            .map(|id| self.split_account_folders(id))
+            .unwrap_or_default();
+        let active_key = self.folder.map(|fid| {
+            standard
+                .iter()
+                .find(|f| f.id == fid)
+                .map_or(FolderShuttleKey::Folder(fid), |f| {
+                    FolderShuttleKey::Standard(f.role)
+                })
+        });
 
         let t = ui.theme();
         let prev_origin = ui.local("sb-folder-origin", Rect::default);
@@ -2039,9 +1970,6 @@ impl MailApp {
             })
             .flatten();
         let rail_active = shuttle_target.is_some();
-        let hover_tint = t.foreground.alpha(if t.is_dark() { 0.06 } else { 0.045 });
-        let active_tint_alpha = if t.is_dark() { 0.22 } else { 0.11 };
-        let accent_text_mix = if t.is_dark() { 0.85 } else { 0.92 };
         let mut measured_rects: Vec<(FolderShuttleKey, Rect)> = Vec::new();
 
         let (_, stack_resp) = ui.stack().w_fill().children_with_response(|ui| {
@@ -2082,152 +2010,48 @@ impl MailApp {
 
             ui.key("folder-items", |ui| {
                 ui.column().w_fill().gap(1).children(|ui| {
-                    if is_multi_account {
-                        for role in STANDARD_ROLES {
-                            let label = role.label().unwrap_or("文件夹");
-                            let unread: u32 = self
-                                .folders
-                                .iter()
-                                .filter(|f| f.role == role)
-                                .map(|f| f.unread)
-                                .sum();
-                            let pill = role == FolderRole::Inbox && unread > 0;
-                            let subdued = matches!(
-                                role,
-                                FolderRole::Junk | FolderRole::Trash | FolderRole::Drafts
-                            );
-                            let badge_text = if role == FolderRole::Drafts {
-                                let total: u32 = self
-                                    .folders
-                                    .iter()
-                                    .filter(|f| f.role == FolderRole::Drafts)
-                                    .map(|f| f.total)
-                                    .sum();
-                                (total > 0).then(|| total.to_string())
-                            } else if !pill {
-                                (unread > 0).then(|| unread.to_string())
-                            } else {
-                                None
-                            };
-                            let is_cur = active_slot == role;
-                            let sel = ui.animate_with(
-                                ("sb-uni-sel", role),
-                                if is_cur { 1.0 } else { 0.0 },
-                                motion::press(),
-                            );
-                            let mut item_theme = if subdued { subdued_badge_theme } else { t };
-                            item_theme.muted = t.background.alpha(0.0);
-                            if sel > 0.01 {
-                                item_theme.foreground =
-                                    t.foreground.mix(t.accent, sel * accent_text_mix);
-                            }
-                            let row_bg = if sel > 0.01 {
-                                pane_bg.mix(t.accent, active_tint_alpha * sel)
-                            } else {
-                                pane_bg.alpha(0.0)
-                            };
-                            let item_dy = if is_cur { folder_kick_dy } else { 0.0 };
-                            let mut build_item = |ui: &mut Ui<'_>| {
-                                if pill {
-                                    let (resp, _) =
-                                        ui.stack().w_fill().items_center().children_with_response(
-                                            |ui| {
-                                                let r = ui
-                                                    .sidebar_item(&mut active_slot, role, label)
-                                                    .icon(role_icon(role))
-                                                    .response();
-                                                ui.row()
-                                                    .justify_self_end()
-                                                    .pr(8)
-                                                    .children(|ui| unread_pill(ui, unread));
-                                                r
-                                            },
-                                        );
-                                    resp
-                                } else {
-                                    let mut item = ui
-                                        .sidebar_item(&mut active_slot, role, label)
-                                        .icon(role_icon(role));
-                                    if let Some(b) = &badge_text {
-                                        item = item.badge(b);
-                                    }
-                                    item.response()
-                                }
-                            };
-                            // 始终使用相同外层行结构，保持控件 ID 与测量矩形跨帧稳定；
-                            // 140ms 干脆底色淡切 + 图标顺向微弹配合左侧液态弹性竖条。
-                            let (resp, wrap_resp) =
-                                ui.row()
-                                    .w_fill()
-                                    .rounded(t.radius_sm)
-                                    .bg(row_bg)
-                                    .when(!is_cur, |c| c.hover(|s| s.bg(hover_tint)))
-                                    .children_with_response(|ui| {
-                                        ui.row().w_fill().offset(0.0, item_dy).children(|ui| {
-                                            ui.with_theme(item_theme, &mut build_item)
-                                        })
-                                    });
-                            if wrap_resp.rect().w > 0.0 {
-                                measured_rects
-                                    .push((FolderShuttleKey::Unified(role), wrap_resp.rect()));
-                            }
-                            #[cfg(test)]
-                            actions.unified_rects.insert(role, resp.rect());
-                            if unread > 0 {
-                                ui.context_menu(&resp).children(|ui| {
-                                    if ui.menu_item("全部标为已读").icon(IconName::Check).clicked()
-                                    {
-                                        actions.unified_mark_all_seen = Some(role);
-                                    }
-                                });
-                            }
-                        }
-                    } else if let Some(account_id) = selected_account_id {
-                        let (standard, _) = self.split_account_folders(account_id);
-                        for f in standard {
-                            ui.key(("std-folder", f.id), |ui| {
-                                let is_cur = actions.folder == f.id;
-                                let ev = folder_item(
-                                    ui,
-                                    f,
-                                    &mut actions.folder,
-                                    None,
-                                    subdued_badge_theme,
-                                    pane_bg,
-                                    if is_cur { folder_kick_dy } else { 0.0 },
-                                );
-                                if ev.rect.w > 0.0 {
-                                    measured_rects.push((FolderShuttleKey::Folder(f.id), ev.rect));
-                                }
-                                if let Some((dragged, dest_id)) = ev.dropped {
-                                    actions.dropped_move = Some((dragged.ids, dest_id));
-                                }
-                                if let Some(ctx) = ev.context {
-                                    actions.folder_ctx_action = Some(ctx);
-                                }
-                            });
-                        }
-                    }
-
-                    // 直接续接在「已删除」后面渲染当前选中邮箱自己的扩展与自定义文件夹（无外层卡片包裹）。
-                    if let Some(account_id) = selected_account_id {
-                        let (_, extra) = self.split_account_folders(account_id);
-                        if !extra.is_empty() {
-                            let tree_rows = visible_folder_tree(&extra, &self.collapsed_folders);
-                            let mut tree_rects: Vec<(FolderId, Rect)> =
-                                Vec::with_capacity(tree_rows.len());
-                            self.render_folder_tree_rows(
+                    for f in standard {
+                        ui.key(("std-folder", f.role), |ui| {
+                            let is_cur = actions.folder == f.id;
+                            let ev = folder_item(
                                 ui,
-                                &tree_rows,
+                                f,
+                                &mut actions.folder,
+                                None,
                                 subdued_badge_theme,
                                 pane_bg,
-                                folder_kick_dy,
-                                &mut tree_rects,
-                                actions,
+                                if is_cur { folder_kick_dy } else { 0.0 },
                             );
-                            for (fid, rect) in tree_rects {
-                                measured_rects.push((FolderShuttleKey::Folder(fid), rect));
+                            if ev.rect.w > 0.0 {
+                                measured_rects.push((FolderShuttleKey::Standard(f.role), ev.rect));
                             }
+                            #[cfg(test)]
+                            actions.role_rects.insert(f.role, ev.rect);
+                            if let Some((dragged, dest_id)) = ev.dropped {
+                                actions.dropped_move = Some((dragged.ids, dest_id));
+                            }
+                            if let Some(ctx) = ev.context {
+                                actions.folder_ctx_action = Some(ctx);
+                            }
+                        });
+                    }
+
+                    // 直接续接在「已删除」后面渲染扩展与自定义文件夹（无外层卡片包裹）。
+                    if !extra.is_empty() {
+                        let tree_rows = visible_folder_tree(&extra, &self.collapsed_folders);
+                        let mut tree_rects: Vec<(FolderId, Rect)> =
+                            Vec::with_capacity(tree_rows.len());
+                        self.render_folder_tree_rows(
+                            ui,
+                            &tree_rows,
+                            subdued_badge_theme,
+                            pane_bg,
+                            folder_kick_dy,
+                            &mut tree_rects,
+                            actions,
+                        );
+                        for (fid, rect) in tree_rects {
+                            measured_rects.push((FolderShuttleKey::Folder(fid), rect));
                         }
                     }
                 });
@@ -2263,13 +2087,6 @@ impl MailApp {
         );
         if need_shuttle_init {
             ui.request_repaint();
-        }
-
-        if is_multi_account
-            && active_slot != FolderRole::Other
-            && Some(active_slot) != self.unified_role
-        {
-            actions.select_unified = Some(active_slot);
         }
     }
 
@@ -2382,8 +2199,8 @@ impl MailApp {
                     #[cfg(not(test))]
                     let _ = hdr_rect;
                     match action {
-                        Some(AccountMenu::SelectForFolders) => {
-                            actions.select_sidebar_account = Some(account.id);
+                        Some(AccountMenu::Switch) => {
+                            actions.switch_account = Some(account.id);
                         }
                         Some(AccountMenu::OpenInbox) => {
                             actions.open_inbox_account = Some(account.id);
@@ -4012,7 +3829,7 @@ pub(super) fn account_status_dot(ui: &mut Ui<'_>, account_id: AccountId, state: 
 }
 
 /// 侧栏固定展示的 5 项标准目录。
-const STANDARD_ROLES: [FolderRole; 5] = [
+pub(super) const STANDARD_ROLES: [FolderRole; 5] = [
     FolderRole::Inbox,
     FolderRole::Drafts,
     FolderRole::Sent,
@@ -4024,9 +3841,7 @@ const STANDARD_ROLES: [FolderRole; 5] = [
 #[derive(Default)]
 struct SidebarFrameActions {
     folder: FolderId,
-    select_unified: Option<FolderRole>,
-    unified_mark_all_seen: Option<FolderRole>,
-    select_sidebar_account: Option<AccountId>,
+    switch_account: Option<AccountId>,
     open_inbox_account: Option<AccountId>,
     ask_delete: Option<(AccountId, String)>,
     edit_note_account: Option<Account>,
@@ -4053,7 +3868,7 @@ struct SidebarFrameActions {
     #[cfg(test)]
     group_rects: HashMap<AccountGroupId, Rect>,
     #[cfg(test)]
-    unified_rects: HashMap<FolderRole, Rect>,
+    role_rects: HashMap<FolderRole, Rect>,
 }
 
 /// 拖拽邮箱时当前悬停的投放目标提示（用于渲染跟随鼠标卡片的底部上下文徽章）。
@@ -4453,8 +4268,8 @@ fn group_header(
 
 /// 侧栏账户标题上的操作。
 pub(super) enum AccountMenu {
-    /// 单击：选中该邮箱以切换「已删除」下方展示的自定义文件夹。
-    SelectForFolders,
+    /// 单击：切换到该邮箱，侧栏文件夹与邮件列表随之切换。
+    Switch,
     /// 双击或菜单：直接打开该邮箱的收件箱。
     OpenInbox,
     Sync,
@@ -4467,7 +4282,7 @@ pub(super) enum AccountMenu {
     Remove,
 }
 
-/// 侧栏 Accounts 块内的可点击账户区（左侧激活条 + 头像 + 备注/邮箱）：单击切换下方自定义文件夹，双击直达该邮箱收件箱，也支持拖拽排序或归组。
+/// 侧栏 Accounts 块内的可点击账户区（左侧激活条 + 头像 + 备注/邮箱）：单击切换到该邮箱，双击直达其收件箱，也支持拖拽排序或归组。
 struct AccountHeaderButton<'a> {
     account: &'a Account,
     active: bool,
@@ -4709,11 +4524,11 @@ pub(super) fn account_header(
             let title_tip = if multi_account {
                 match note {
                     Some(note) => format!(
-                        "{note} · {}（单击切换自定义文件夹，双击打开该邮箱收件箱，拖拽可排序或归组）",
+                        "{note} · {}（单击切换到该邮箱，双击打开收件箱，拖拽可排序或归组）",
                         account.email
                     ),
                     None => format!(
-                        "{}（单击切换自定义文件夹，双击打开该邮箱收件箱，拖拽可排序或归组）",
+                        "{}（单击切换到该邮箱，双击打开收件箱，拖拽可排序或归组）",
                         account.email
                     ),
                 }
@@ -4734,15 +4549,23 @@ pub(super) fn account_header(
                         now.saturating_duration_since(prev) <= Duration::from_millis(400)
                     });
                     if is_double {
-                        ui.local_mut(("acc-last-click", account.id), || None::<Instant>, |v| {
-                            *v = None;
-                        });
+                        ui.local_mut(
+                            ("acc-last-click", account.id),
+                            || None::<Instant>,
+                            |v| {
+                                *v = None;
+                            },
+                        );
                         action = Some(AccountMenu::OpenInbox);
                     } else {
-                        ui.local_mut(("acc-last-click", account.id), || None::<Instant>, |v| {
-                            *v = Some(now);
-                        });
-                        action = Some(AccountMenu::SelectForFolders);
+                        ui.local_mut(
+                            ("acc-last-click", account.id),
+                            || None::<Instant>,
+                            |v| {
+                                *v = Some(now);
+                            },
+                        );
+                        action = Some(AccountMenu::Switch);
                     }
                 } else {
                     action = Some(AccountMenu::OpenInbox);
