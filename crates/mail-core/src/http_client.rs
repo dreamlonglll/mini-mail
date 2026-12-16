@@ -269,16 +269,14 @@ where
     }
     head.push_str("\r\n");
 
+    // 请求头与请求体合并成一次写出：分开写时，服务器若不等请求体就应答并关闭连接，迟到的请求体会触发
+    // RST，把已经发来的应答一起丢掉；同时也避免小包分写带来的 Nagle 延迟。
+    let mut request = head.into_bytes();
+    request.extend_from_slice(&req.body);
     stream
-        .write_all(head.as_bytes())
+        .write_all(&request)
         .await
-        .context("发送 HTTP 请求头失败")?;
-    if !req.body.is_empty() {
-        stream
-            .write_all(&req.body)
-            .await
-            .context("发送 HTTP 请求体失败")?;
-    }
+        .context("发送 HTTP 请求失败")?;
     stream.flush().await.context("刷新 HTTP 请求失败")?;
 
     let mut reader = BufReader::new(stream);
