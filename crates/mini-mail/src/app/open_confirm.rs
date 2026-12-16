@@ -1,6 +1,6 @@
 //! 打开链接、附件前的二次确认：完整展示即将打开的地址，用户确认后才真正打开。
 //!
-//! 除程序内置的地址（本项目 GitHub 页面、OAuth 授权页）外，跳转外部浏览器的链接都要经过这里，
+//! 除程序内置的地址（本项目 GitHub 页面、OAuth 授权页、预设服务商授权码申请页）外，跳转外部浏览器的链接都要经过这里，
 //! 不要在别处直接调用 `platform::open_url`。
 
 use super::*;
@@ -80,13 +80,14 @@ struct OpenConfirmClicks {
     copy: bool,
 }
 
-/// 是否为程序内置的地址：本项目 GitHub 仓库及其下的页面。
+/// 是否为程序内置的地址：本项目 GitHub 仓库及其下的页面，或预设邮箱服务商的官方授权码 / 应用密码申请页。
 ///
 /// 更新说明里的发布页地址来自网络接口，不能只凭来源就当成内置，要按规范化后的地址核对。
 pub(super) fn is_builtin_url(normalized_url: &str) -> bool {
-    normalized_url
+    let is_repo_page = normalized_url
         .strip_prefix(GITHUB_REPO_URL)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']));
+    is_repo_page || mail_core::preset::is_builtin_secret_apply_url(normalized_url)
 }
 
 impl MailApp {

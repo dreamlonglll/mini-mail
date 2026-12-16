@@ -8,21 +8,33 @@ use mail_core::model::{Account, AccountId, AuthMethod, OAuthProvider};
 use mail_core::oauth::{
     OAuthCancel, OAuthConfig, OAuthToken, authorize_loopback_blocking, cancel_pair,
 };
+use mail_core::preset::{
+    ProviderId, detect_preset_for_account, normalize_secret_for_provider, preset_by_id,
+};
 use mail_core::probe::{ProbeConfig, ProbeReport, probe_account_blocking};
 use mail_core::vault::Credential;
 use zeroize::Zeroize;
 
 use crate::motion;
 use crate::platform;
+use crate::wizard::render_secret_apply_guide;
 
 pub const DIALOG_KEY: &str = "reauth-account";
 const REAUTH_DIALOG_KEY: &str = DIALOG_KEY;
+
+/// 更新账户凭据弹窗本帧产出的动作。
+pub enum ReauthAction {
+    None,
+    Completed(AccountId, Credential),
+    OpenUrl(String),
+}
 
 /// 关闭退场期只读展示快照（仅保留非敏感 UI 文案，绝不缓存密码或 Client Secret）。
 #[derive(Clone)]
 struct ReauthClosingSnapshot {
     title: String,
     auth: AuthMethod,
+    preset_id: Option<ProviderId>,
     error: Option<String>,
 }
 
@@ -32,6 +44,11 @@ pub struct ReauthDialog {
     secret: String,
     oauth_client_id: String,
     oauth_client_secret: String,
+    guide_opened: bool,
+    #[cfg(test)]
+    last_guide_open_rect: Option<cpui::Rect>,
+    #[cfg(test)]
+    last_save_only_rect: Option<cpui::Rect>,
     error: Option<String>,
     probing: bool,
     probe_rx: Option<mpsc::Receiver<ProbeReport>>,
@@ -84,6 +101,7 @@ impl ReauthDialog {
         }
         self.account = None;
         self.oauth_client_id.clear();
+        self.guide_opened = false;
         self.error = None;
         self.probing = false;
         self.probe_rx = None;
@@ -91,12 +109,8 @@ impl ReauthDialog {
         self.oauth_rx = None;
     }
 
-    /// 渲染更新凭据弹窗；成功获取并验证新凭据时返回 `Some((account_id, credential))`。
-    pub fn show(
-        &mut self,
-        ui: &mut Ui<'_>,
-        reduced_motion: bool,
-    ) -> Option<(AccountId, Credential)> {
+    /// 渲染更新凭据弹窗；返回本帧产出的动作（写入新凭据或打开官方申请页）。
+    pub fn show(&mut self, ui: &mut Ui<'_>, reduced_motion: bool) -> ReauthAction {
         let Some(account) = self.account.clone() else {
             motion::render_closing_dialog::<ReauthClosingSnapshot>(
                 ui,
@@ -106,18 +120,29 @@ impl ReauthDialog {
                     let mut dummy_secret = String::new();
                     let mut dummy_cid = String::new();
                     let mut dummy_csec = String::new();
-                    ui.column().w(420).gap(12).children(|ui| {
+                    let preset = snap.preset_id.map(preset_by_id);
+                    ui.column().w(456).gap(12).children(|ui| {
                         if let Some(err) = &snap.error {
                             ui.alert(err).danger();
                         }
                         match snap.auth {
                             AuthMethod::Password => {
-                                ui.text("请输入新的密码或邮箱客户端授权码：")
-                                    .text_sm()
-                                    .muted();
-                                ui.field("密码 / 授权码").children(|ui| {
+                                if let Some(guide) = preset.and_then(|p| p.secret_guide) {
+                                    let _ = render_secret_apply_guide(
+                                        ui,
+                                        &guide,
+                                        false,
+                                        reduced_motion,
+                                    );
+                                } else {
+                                    ui.text("请输入新的密码或邮箱客户端授权码：")
+                                        .text_sm()
+                                        .muted();
+                                }
+                                let label = preset.map_or("密码 / 授权码", |p| p.secret_label);
+                                ui.field(label).children(|ui| {
                                     ui.text_input(&mut dummy_secret)
-                                        .placeholder("请输入新密码或授权码")
+                                        .placeholder(format!("请输入新的{label}"))
                                         .password()
                                         .w_fill();
                                 });
@@ -167,9 +192,11 @@ impl ReauthDialog {
                     });
                 },
             );
-            return None;
+            return ReauthAction::None;
         };
-        let mut completed: Option<(AccountId, Credential)> = None;
+        let preset = detect_preset_for_account(&account.email, &account.imap.host);
+        let preset_id = preset.map_or(ProviderId::Custom, |p| p.id);
+        let mut action = ReauthAction::None;
         let mut close_now = false;
 
         // 轮询异步密码验证结果。
@@ -179,12 +206,12 @@ impl ReauthDialog {
             self.probing = false;
             self.probe_rx = None;
             if report.imap_ok {
-                completed = Some((
+                action = ReauthAction::Completed(
                     account.id,
                     Credential::Password {
-                        secret: self.secret.clone(),
+                        secret: normalize_secret_for_provider(preset_id, &self.secret),
                     },
-                ));
+                );
                 close_now = true;
             } else {
                 self.error = Some(format!("验证失败：{}", report.imap_detail));
@@ -209,10 +236,10 @@ impl ReauthDialog {
                         ),
                         AuthMethod::Password => unreachable!(),
                     };
-                    completed = Some((
+                    action = ReauthAction::Completed(
                         account.id,
                         tok.into_credential_with_secret(cid, cfg.client_secret),
-                    ));
+                    );
                     close_now = true;
                 }
                 Err(err) => {
@@ -229,7 +256,7 @@ impl ReauthDialog {
         let title = format!("更新账户凭据 · {}", account.title_label());
         ui.key(REAUTH_DIALOG_KEY, |ui| {
             ui.dialog(REAUTH_DIALOG_KEY).title(&title).children(|ui| {
-                ui.column().w(420).gap(12).children(|ui| {
+                ui.column().w(456).gap(12).children(|ui| {
                     if let Some(err) = &self.error {
                         let rev = motion::enter_on_change(
                             ui,
@@ -251,15 +278,40 @@ impl ReauthDialog {
 
                     match account.auth {
                         AuthMethod::Password => {
-                            ui.text("请输入新的密码或邮箱客户端授权码：")
-                                .text_sm()
-                                .muted();
-                            ui.field("密码 / 授权码").children(|ui| {
+                            if let Some(guide) = preset.and_then(|p| p.secret_guide) {
+                                let outcome = render_secret_apply_guide(
+                                    ui,
+                                    &guide,
+                                    self.guide_opened,
+                                    reduced_motion,
+                                );
+                                #[cfg(test)]
+                                {
+                                    self.last_guide_open_rect = Some(outcome.open_btn.rect());
+                                }
+                                if outcome.open_clicked {
+                                    self.guide_opened = true;
+                                    self.error = None;
+                                    action = ReauthAction::OpenUrl(guide.url.to_owned());
+                                } else if outcome.copy_clicked {
+                                    ui.copy_text(guide.url);
+                                    ui.toast("已复制申请页链接，可粘贴到浏览器中打开").success();
+                                }
+                            } else {
+                                ui.text("请输入新的密码或邮箱客户端授权码：")
+                                    .text_sm()
+                                    .muted();
+                            }
+                            let secret_label =
+                                preset.map_or("密码 / 授权码", |p| p.secret_label);
+                            ui.field(secret_label).children(|ui| {
                                 ui.text_input(&mut self.secret)
-                                    .placeholder("请输入新密码或授权码")
+                                    .placeholder(format!("请输入新的{secret_label}"))
                                     .password()
                                     .w_fill();
                             });
+                            let secret_empty =
+                                normalize_secret_for_provider(preset_id, &self.secret).is_empty();
                             ui.row().w_fill().gap(8).items_center().children(|ui| {
                                 ui.spacer();
                                 if motion::animated_action(
@@ -273,7 +325,7 @@ impl ReauthDialog {
                                 {
                                     close_now = true;
                                 }
-                                if motion::animated_action(
+                                let save_only = motion::animated_action(
                                     ui,
                                     "reauth-save-only",
                                     false,
@@ -281,12 +333,15 @@ impl ReauthDialog {
                                     |ui| {
                                         ui.button("仅保存")
                                             .outline()
-                                            .disabled(self.secret.is_empty() || self.probing)
+                                            .disabled(secret_empty || self.probing)
                                             .response()
                                     },
-                                )
-                                .clicked()
+                                );
+                                #[cfg(test)]
                                 {
+                                    self.last_save_only_rect = Some(save_only.rect());
+                                }
+                                if save_only.clicked() {
                                     save_direct = true;
                                 }
                                 if motion::animated_action(
@@ -302,7 +357,7 @@ impl ReauthDialog {
                                         })
                                         .primary()
                                         .loading(self.probing)
-                                        .disabled(self.secret.is_empty() || self.probing)
+                                        .disabled(secret_empty || self.probing)
                                         .response()
                                     },
                                 )
@@ -399,6 +454,7 @@ impl ReauthDialog {
             &ReauthClosingSnapshot {
                 title,
                 auth: account.auth,
+                preset_id: preset.map(|p| p.id),
                 error: self.error.clone(),
             },
         );
@@ -410,7 +466,7 @@ impl ReauthDialog {
                 imap: account.imap.clone(),
                 smtp: account.smtp.clone(),
                 login: account.login.clone(),
-                secret: self.secret.clone(),
+                secret: normalize_secret_for_provider(preset_id, &self.secret),
                 use_xoauth2: false,
                 timeout: Duration::from_secs(15),
             };
@@ -425,12 +481,12 @@ impl ReauthDialog {
         }
 
         if save_direct {
-            completed = Some((
+            action = ReauthAction::Completed(
                 account.id,
                 Credential::Password {
-                    secret: self.secret.clone(),
+                    secret: normalize_secret_for_provider(preset_id, &self.secret),
                 },
-            ));
+            );
             close_now = true;
         }
 
@@ -479,6 +535,143 @@ impl ReauthDialog {
             self.reset();
         }
 
-        completed
+        action
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cpui::{App, Context, Offscreen, Theme};
+    use mail_core::preset::{ProviderId, preset_by_id};
+
+    struct ReauthHarness {
+        dialog: ReauthDialog,
+        open_account: Option<Account>,
+        opened_urls: Vec<String>,
+        completed: Vec<(AccountId, Credential)>,
+    }
+
+    impl App for ReauthHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            if let Some(acc) = self.open_account.take() {
+                self.dialog.open(ui, acc, None, None);
+            }
+            match self.dialog.show(ui, true) {
+                ReauthAction::None => {}
+                ReauthAction::OpenUrl(url) => self.opened_urls.push(url),
+                ReauthAction::Completed(id, cred) => self.completed.push((id, cred)),
+            }
+        }
+    }
+
+    fn step(
+        ctx: &mut Context,
+        target: &mut Offscreen,
+        app: &mut impl App,
+        now: &mut std::time::Instant,
+    ) {
+        *now += Duration::from_millis(16);
+        ctx.input.time = Some(*now);
+        ctx.frame(target, app);
+    }
+
+    fn click(
+        ctx: &mut Context,
+        target: &mut Offscreen,
+        app: &mut impl App,
+        now: &mut std::time::Instant,
+        pos: (f32, f32),
+    ) {
+        ctx.input.pointer = Some(pos);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        step(ctx, target, app, now);
+
+        ctx.input.pressed = false;
+        ctx.input.down = false;
+        ctx.input.released = true;
+        step(ctx, target, app, now);
+
+        ctx.input.released = false;
+        step(ctx, target, app, now);
+    }
+
+    #[test]
+    fn reauth_password_dialog_guides_browser_apply_and_strips_app_password_spaces() {
+        let preset = preset_by_id(ProviderId::Gmail);
+        let account = Account {
+            id: 7,
+            display_name: "Alice".into(),
+            email: "alice@gmail.com".into(),
+            login: "alice@gmail.com".into(),
+            imap: preset.imap_config(),
+            smtp: preset.smtp_config(),
+            auth: AuthMethod::Password,
+            signature: String::new(),
+            note: String::new(),
+            group_id: None,
+            sort_order: 0,
+        };
+        let mut harness = ReauthHarness {
+            dialog: ReauthDialog::default(),
+            open_account: Some(account),
+            opened_urls: Vec::new(),
+            completed: Vec::new(),
+        };
+        let mut target = Offscreen::new(1240.0, 780.0, 1.0).unwrap();
+        let mut ctx = Context::new(Theme::light());
+        let mut now = std::time::Instant::now();
+
+        for _ in 0..30 {
+            step(&mut ctx, &mut target, &mut harness, &mut now);
+        }
+        let open_rect = harness
+            .dialog
+            .last_guide_open_rect
+            .expect("Gmail 应用密码更新弹窗应渲染去浏览器申请按钮");
+        click(
+            &mut ctx,
+            &mut target,
+            &mut harness,
+            &mut now,
+            (
+                open_rect.x + open_rect.w * 0.5,
+                open_rect.y + open_rect.h * 0.5,
+            ),
+        );
+        assert_eq!(
+            harness.opened_urls,
+            vec!["https://myaccount.google.com/apppasswords".to_owned()]
+        );
+        assert!(harness.dialog.guide_opened);
+
+        harness.dialog.secret = "abcd efgh ijkl mnop".into();
+        for _ in 0..10 {
+            step(&mut ctx, &mut target, &mut harness, &mut now);
+        }
+        let save_rect = harness
+            .dialog
+            .last_save_only_rect
+            .expect("应测量到「仅保存」按钮");
+        click(
+            &mut ctx,
+            &mut target,
+            &mut harness,
+            &mut now,
+            (
+                save_rect.x + save_rect.w * 0.5,
+                save_rect.y + save_rect.h * 0.5,
+            ),
+        );
+        assert_eq!(
+            harness.completed,
+            vec![(
+                7,
+                Credential::Password {
+                    secret: "abcdefghijklmnop".into()
+                }
+            )]
+        );
     }
 }

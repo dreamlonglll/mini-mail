@@ -18,7 +18,8 @@ use mail_core::oauth::{
     OAuthCancel, OAuthConfig, OAuthToken, authorize_loopback_blocking, cancel_pair,
 };
 use mail_core::preset::{
-    PRESETS, ProviderId, ProviderPreset, detect_preset_by_email, preset_by_id,
+    PRESETS, ProviderId, ProviderPreset, SecretApplyGuide, detect_preset_by_email,
+    normalize_secret_for_provider, preset_by_id,
 };
 use mail_core::probe::{ProbeConfig, ProbeReport, probe_account_blocking};
 use mail_core::vault::Credential;
@@ -35,6 +36,13 @@ const DIALOG_RISE: f32 = 8.0;
 pub struct WizardSubmission {
     pub account: Account,
     pub credential: Credential,
+}
+
+/// 添加账户向导本帧产出的动作，由主应用统一执行。
+pub enum WizardAction {
+    None,
+    Submit(Box<WizardSubmission>),
+    OpenUrl(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -83,6 +91,10 @@ pub struct AccountWizard {
     smtp_port: String,
     smtp_security: Security,
     advanced_open: bool,
+    /// 当前服务商是否已点击「前往浏览器申请」，用于展示贴心回填提示。
+    guide_opened: bool,
+    #[cfg(test)]
+    last_guide_open_rect: Option<Rect>,
     error: Option<String>,
     probe: ProbeState,
     /// 供连接测试结果面板入场过渡使用。
@@ -114,6 +126,9 @@ impl Default for AccountWizard {
             smtp_port: String::new(),
             smtp_security: Security::Tls,
             advanced_open: false,
+            guide_opened: false,
+            #[cfg(test)]
+            last_guide_open_rect: None,
             error: None,
             probe: ProbeState::Idle,
             probe_seq: 0,
@@ -163,16 +178,16 @@ impl AccountWizard {
         self.open_seq = open_seq;
     }
 
-    /// 渲染弹窗；如果用户提交了账户，返回待写入 SQLite 与 Vault 的数据。
-    pub fn show(&mut self, ui: &mut Ui<'_>, reduced_motion: bool) -> Option<WizardSubmission> {
+    /// 渲染弹窗；返回本帧需主应用处理的动作（提交账户或打开内置申请页）。
+    pub fn show(&mut self, ui: &mut Ui<'_>, reduced_motion: bool) -> WizardAction {
         if !self.open {
-            return None;
+            return WizardAction::None;
         }
 
         self.poll_oauth();
         self.poll_probe();
 
-        let mut submission = None;
+        let mut action = WizardAction::None;
         let mut close = false;
         let mut focus = FocusRing::default();
 
@@ -282,13 +297,14 @@ impl AccountWizard {
                                     ),
                                     1 => self.step_credentials(
                                         ui,
+                                        &mut action,
                                         &mut close,
                                         &mut focus,
                                         reduced_motion,
                                     ),
                                     _ => self.step_verify(
                                         ui,
-                                        &mut submission,
+                                        &mut action,
                                         &mut close,
                                         &mut focus,
                                         reduced_motion,
@@ -309,7 +325,25 @@ impl AccountWizard {
             ui.clear_focus();
         }
 
-        submission
+        action
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_step_for_test(
+        &mut self,
+        ui: &mut Ui<'_>,
+        provider: ProviderId,
+        use_password_mode: bool,
+        step: usize,
+        guide_opened: bool,
+    ) {
+        self.open(ui);
+        self.apply_preset(provider);
+        if use_password_mode {
+            self.auth_mode = WizardAuthMode::Password;
+        }
+        self.step = step;
+        self.guide_opened = guide_opened;
     }
 
     fn oauth_provider(&self) -> Option<OAuthProvider> {
@@ -357,6 +391,7 @@ impl AccountWizard {
         self.smtp_port = preset.smtp_port.to_string();
         self.smtp_security = preset.smtp_security;
         self.advanced_open = id == ProviderId::Custom;
+        self.guide_opened = false;
         self.error = None;
         self.probe = ProbeState::Idle;
     }
@@ -364,7 +399,12 @@ impl AccountWizard {
     fn goto(&mut self, next: usize) {
         self.direction = if next >= self.step { 1 } else { -1 };
         self.step = next;
+        self.guide_opened = false;
         self.error = None;
+    }
+
+    fn normalized_secret(&self) -> String {
+        normalize_secret_for_provider(self.provider, &self.secret)
     }
 
     fn step_provider(
@@ -430,47 +470,86 @@ impl AccountWizard {
     fn step_credentials(
         &mut self,
         ui: &mut Ui<'_>,
+        action: &mut WizardAction,
         close: &mut bool,
         focus: &mut FocusRing,
         reduced_motion: bool,
     ) {
         let preset = preset_by_id(self.provider);
         let oauth_provider = self.oauth_provider();
-        ui.alert(preset.secret_hint);
+        let prev_mode = self.auth_mode;
+
+        // 支持 OAuth2 的服务商将认证方式切换固定在顶行，切换时开关位置不动，避免下方引导区变化导致控件跳动。
+        if oauth_provider.is_some() {
+            ui.row().w_fill().gap(10).items_center().children(|ui| {
+                ui.text("认证方式").text_sm().font_medium();
+                ui.spacer();
+                let mut r_oauth = None;
+                let mut r_pwd = None;
+                ui.segmented(&mut self.auth_mode)
+                    .small()
+                    .aria_label("选择认证方式")
+                    .children(|group| {
+                        r_oauth = Some(
+                            group
+                                .item(WizardAuthMode::OAuth2, "浏览器 OAuth2")
+                                .response(),
+                        );
+                        r_pwd = Some(group.item(WizardAuthMode::Password, "应用密码").response());
+                    });
+                if let (Some(a), Some(b)) = (r_oauth, r_pwd) {
+                    let stop = match self.auth_mode {
+                        WizardAuthMode::OAuth2 => a,
+                        WizardAuthMode::Password => b,
+                    };
+                    focus.track_group(stop, &[a, b]);
+                }
+            });
+        }
+
+        if prev_mode != self.auth_mode {
+            self.cancel_oauth();
+            self.guide_opened = false;
+            self.error = None;
+            self.probe = ProbeState::Idle;
+        }
+
+        if self.is_oauth_active() {
+            #[cfg(test)]
+            {
+                self.last_guide_open_rect = None;
+            }
+            ui.alert(preset.secret_hint);
+        } else if let Some(guide) = &preset.secret_guide {
+            let outcome = render_secret_apply_guide(ui, guide, self.guide_opened, reduced_motion);
+            #[cfg(test)]
+            {
+                self.last_guide_open_rect = Some(outcome.open_btn.rect());
+            }
+            focus.track(outcome.open_btn);
+            focus.track(outcome.copy_btn);
+            if outcome.open_clicked {
+                self.guide_opened = true;
+                self.error = None;
+                *action = WizardAction::OpenUrl(guide.url.to_owned());
+            } else if outcome.copy_clicked {
+                ui.copy_text(guide.url);
+                ui.toast("已复制申请页链接，可粘贴到浏览器中打开").success();
+            }
+        } else {
+            #[cfg(test)]
+            {
+                self.last_guide_open_rect = None;
+            }
+            ui.alert(preset.secret_hint);
+        }
 
         let mut email_changed = false;
         let mut login_changed = false;
         let mut start_oauth = false;
         let mut cancel_oauth = false;
-        let prev_mode = self.auth_mode;
 
         ui.form().children(|ui| {
-            if oauth_provider.is_some() {
-                ui.field("认证方式").children(|ui| {
-                    let mut r_oauth = None;
-                    let mut r_pwd = None;
-                    ui.segmented(&mut self.auth_mode)
-                        .small()
-                        .aria_label("选择认证方式")
-                        .children(|group| {
-                            r_oauth = Some(
-                                group
-                                    .item(WizardAuthMode::OAuth2, "浏览器 OAuth2")
-                                    .response(),
-                            );
-                            r_pwd =
-                                Some(group.item(WizardAuthMode::Password, "应用密码").response());
-                        });
-                    if let (Some(a), Some(b)) = (r_oauth, r_pwd) {
-                        let stop = match self.auth_mode {
-                            WizardAuthMode::OAuth2 => a,
-                            WizardAuthMode::Password => b,
-                        };
-                        focus.track_group(stop, &[a, b]);
-                    }
-                });
-            }
-
             ui.field("邮箱地址").children(|ui| {
                 let res = ui
                     .text_input(&mut self.email)
@@ -531,12 +610,6 @@ impl AccountWizard {
                 focus.track(res);
             });
         });
-
-        if prev_mode != self.auth_mode {
-            self.cancel_oauth();
-            self.error = None;
-            self.probe = ProbeState::Idle;
-        }
 
         if self.is_oauth_active() {
             match &self.oauth_state {
@@ -770,7 +843,7 @@ impl AccountWizard {
     fn step_verify(
         &mut self,
         ui: &mut Ui<'_>,
-        submission: &mut Option<WizardSubmission>,
+        action: &mut WizardAction,
         close: &mut bool,
         focus: &mut FocusRing,
         reduced_motion: bool,
@@ -935,10 +1008,10 @@ impl AccountWizard {
                 match self.validate() {
                     Ok(()) => {
                         let credential = self.build_credential();
-                        *submission = Some(WizardSubmission {
+                        *action = WizardAction::Submit(Box::new(WizardSubmission {
                             account: self.build_account(),
                             credential,
-                        });
+                        }));
                         *close = true;
                     }
                     Err(msg) => self.error = Some(msg),
@@ -1024,7 +1097,7 @@ impl AccountWizard {
             };
             (tok, true)
         } else {
-            (self.secret.clone(), false)
+            (self.normalized_secret(), false)
         };
         let config = ProbeConfig {
             imap: account.imap,
@@ -1079,11 +1152,15 @@ impl AccountWizard {
                     "请先点击「打开浏览器授权」完成 OAuth2 登录，或切换为「应用密码」".into(),
                 );
             }
-        } else if self.secret.is_empty() {
-            return Err(format!(
-                "请输入{}",
-                preset_by_id(self.provider).secret_label
-            ));
+        } else if self.normalized_secret().is_empty() {
+            let preset = preset_by_id(self.provider);
+            if preset.secret_guide.is_some() {
+                return Err(format!(
+                    "请输入{}（可点击上方按钮前往浏览器申请）",
+                    preset.secret_label
+                ));
+            }
+            return Err(format!("请输入{}", preset.secret_label));
         }
         if self.imap_host.trim().is_empty() {
             return Err("请填写 IMAP 服务器主机名".into());
@@ -1154,8 +1231,123 @@ impl AccountWizard {
                 .into_credential_with_secret(self.oauth_client_id.trim(), cfg.client_secret);
         }
         Credential::Password {
-            secret: self.secret.clone(),
+            secret: self.normalized_secret(),
         }
+    }
+}
+
+/// 浏览器中申请授权码 / 应用专用密码的引导卡片交互结果。
+pub(crate) struct SecretGuideOutcome {
+    pub open_clicked: bool,
+    pub copy_clicked: bool,
+    pub open_btn: Response,
+    pub copy_btn: Response,
+}
+
+/// 渲染「在浏览器中申请授权码 / 应用专用密码」引导卡片（添加账户向导与更新凭据弹窗共用）。
+pub(crate) fn render_secret_apply_guide(
+    ui: &mut Ui<'_>,
+    guide: &SecretApplyGuide,
+    opened: bool,
+    reduced_motion: bool,
+) -> SecretGuideOutcome {
+    let t = ui.theme();
+    let card_bg = t
+        .background
+        .mix(t.muted, if t.is_dark() { 0.55 } else { 0.7 });
+    let mut open_btn = None;
+    let mut copy_btn = None;
+
+    ui.column()
+        .w_fill()
+        .p(12)
+        .gap(8)
+        .bg(card_bg)
+        .border(1, t.border)
+        .rounded_md()
+        .children(|ui| {
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                ui.icon(IconName::Key).text_color(t.accent);
+                ui.text(guide.title).font_semibold();
+            });
+            ui.column().w_fill().gap(3).children(|ui| {
+                for (idx, step) in guide.steps.iter().enumerate() {
+                    ui.text(format!("{}. {step}", idx + 1)).text_sm().muted();
+                }
+            });
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                let open = motion::animated_action(
+                    ui,
+                    ("secret-guide-open", guide.url),
+                    false,
+                    reduced_motion,
+                    |ui| {
+                        ui.button(guide.action_label)
+                            .icon(IconName::ExternalLink)
+                            .small()
+                            .outline()
+                            .tooltip(guide.url)
+                            .response()
+                    },
+                );
+                ui.spacer();
+                ui.row().gap(4).items_center().children(|ui| {
+                    ui.text(guide.display_url)
+                        .text_sm()
+                        .muted()
+                        .truncate()
+                        .tooltip(guide.url);
+                    let copy = motion::animated_action(
+                        ui,
+                        ("secret-guide-copy", guide.url),
+                        false,
+                        reduced_motion,
+                        |ui| {
+                            ui.button("复制申请页链接")
+                                .icon(IconName::Copy)
+                                .small()
+                                .ghost()
+                                .icon_only()
+                                .tooltip(format!("复制链接：{}", guide.url))
+                                .response()
+                        },
+                    );
+                    copy_btn = Some(copy);
+                });
+                open_btn = Some(open);
+            });
+            if opened {
+                let reveal = motion::enter_on_change(
+                    ui,
+                    ("secret-guide-opened", guide.url),
+                    opened,
+                    0.0,
+                    motion::fast(),
+                    reduced_motion,
+                );
+                let dy = motion::settle_offset(4.0, reveal, reduced_motion);
+                ui.row()
+                    .w_fill()
+                    .gap(6)
+                    .items_center()
+                    .opacity(reveal)
+                    .offset(0.0, dy)
+                    .children(|ui| {
+                        ui.icon(IconName::Success).text_color(t.success);
+                        ui.text("已在浏览器中打开，生成后请复制并粘贴到下方输入框")
+                            .text_sm()
+                            .muted();
+                    });
+            }
+        });
+
+    let open_btn = open_btn.expect("引导卡片应渲染打开申请页按钮");
+    let copy_btn = copy_btn.expect("引导卡片应渲染复制链接按钮");
+    SecretGuideOutcome {
+        open_clicked: open_btn.clicked(),
+        copy_clicked: copy_btn.clicked(),
+        open_btn,
+        copy_btn,
     }
 }
 
@@ -1360,6 +1552,7 @@ mod tests {
         open_once: bool,
         bg_clicks: usize,
         bg_focused: bool,
+        opened_urls: Vec<String>,
     }
 
     impl WizardHarness {
@@ -1369,6 +1562,7 @@ mod tests {
                 open_once: true,
                 bg_clicks: 0,
                 bg_focused: false,
+                opened_urls: Vec::new(),
             }
         }
     }
@@ -1387,7 +1581,9 @@ mod tests {
                 self.open_once = false;
                 self.wizard.open(ui);
             }
-            let _ = self.wizard.show(ui, true);
+            if let WizardAction::OpenUrl(url) = self.wizard.show(ui, true) {
+                self.opened_urls.push(url);
+            }
         }
     }
 
@@ -1495,5 +1691,100 @@ mod tests {
         ctx.input.keys.push(Key::Enter);
         ctx.frame(&mut target, &mut harness);
         assert!(!harness.wizard.is_open(), "触发「取消」按钮应关闭弹窗");
+    }
+
+    #[test]
+    fn clicking_secret_guide_emits_provider_apply_url_without_losing_input() {
+        let mut target = Offscreen::new(1240.0, 780.0, 1.0).unwrap();
+        let mut ctx = Context::new(Theme::light());
+        let mut harness = WizardHarness::new();
+
+        ctx.frame(&mut target, &mut harness);
+        harness.wizard.apply_preset(ProviderId::Gmail);
+        harness.wizard.auth_mode = WizardAuthMode::Password;
+        harness.wizard.goto(1);
+        harness.wizard.email = "alice@gmail.com".into();
+        ctx.frame(&mut target, &mut harness);
+
+        let rect = harness
+            .wizard
+            .last_guide_open_rect
+            .expect("Gmail 应用密码模式下应渲染去浏览器申请按钮");
+        assert!(rect.w > 0.0 && rect.h > 0.0);
+
+        click(
+            &mut ctx,
+            &mut target,
+            &mut harness,
+            (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5),
+        );
+        assert_eq!(
+            harness.opened_urls,
+            vec!["https://myaccount.google.com/apppasswords".to_owned()]
+        );
+        assert!(harness.wizard.guide_opened);
+        assert!(harness.wizard.is_open(), "点击申请页按钮后向导应保持打开");
+        assert_eq!(harness.wizard.email, "alice@gmail.com");
+
+        // 切回 OAuth2 模式时不再展示密码申请引导，并重置已打开状态。
+        harness.wizard.auth_mode = WizardAuthMode::OAuth2;
+        ctx.frame(&mut target, &mut harness);
+        assert!(harness.wizard.last_guide_open_rect.is_none());
+
+        // QQ 邮箱第 2 步直接提供网页版授权码入口。
+        harness.wizard.apply_preset(ProviderId::Qq);
+        harness.wizard.goto(1);
+        ctx.frame(&mut target, &mut harness);
+        let qq_rect = harness
+            .wizard
+            .last_guide_open_rect
+            .expect("QQ 邮箱应渲染授权码申请按钮");
+        click(
+            &mut ctx,
+            &mut target,
+            &mut harness,
+            (qq_rect.x + qq_rect.w * 0.5, qq_rect.y + qq_rect.h * 0.5),
+        );
+        assert_eq!(
+            harness.opened_urls.last().map(String::as_str),
+            Some("https://mail.qq.com/")
+        );
+    }
+
+    #[test]
+    fn app_password_normalization_strips_spaces_for_presets_but_not_custom() {
+        let mut wizard = AccountWizard::default();
+        wizard.apply_preset(ProviderId::Gmail);
+        wizard.auth_mode = WizardAuthMode::Password;
+        wizard.email = "alice@gmail.com".into();
+
+        wizard.secret = "    ".into();
+        let err = wizard.validate().expect_err("纯空格不能通过校验");
+        assert!(
+            err.contains("浏览器"),
+            "缺少应用专用密码时应提示可在浏览器申请：{err}"
+        );
+
+        wizard.secret = "abcd efgh ijkl mnop".into();
+        wizard.validate().expect("带空格的 16 位应用密码应通过校验");
+        assert_eq!(
+            wizard.build_credential(),
+            Credential::Password {
+                secret: "abcdefghijklmnop".into()
+            }
+        );
+
+        wizard.apply_preset(ProviderId::Custom);
+        wizard.email = "alice@corp.example".into();
+        wizard.imap_host = "imap.corp.example".into();
+        wizard.smtp_host = "smtp.corp.example".into();
+        wizard.secret = "my pass word".into();
+        wizard.validate().expect("自定义邮箱含空格密码应通过校验");
+        assert_eq!(
+            wizard.build_credential(),
+            Credential::Password {
+                secret: "my pass word".into()
+            }
+        );
     }
 }

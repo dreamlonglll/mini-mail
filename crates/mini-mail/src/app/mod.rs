@@ -56,14 +56,14 @@ use crate::compose::{
 use crate::notify_popup::{
     IncomingNotice, NotifyPopupState, PopupAction, popup_options, popup_window,
 };
-use crate::reauth::ReauthDialog;
+use crate::reauth::{ReauthAction, ReauthDialog};
 use crate::settings::{self, SettingsAction, SettingsDialog};
 use crate::update_dialog::{self, UpdateDialogAction};
 use crate::updater::{
     InstallMode, UpdateStage, UpdaterEvent, UpdaterService, should_recheck_on_prerelease_toggle,
     spawn_windows_silent_installer,
 };
-use crate::wizard::{AccountWizard, WizardSubmission};
+use crate::wizard::{AccountWizard, WizardAction, WizardSubmission};
 use crate::{demo, format, icon, motion, platform};
 
 /// 单实例、托盘、通知共用的应用标识。
@@ -1315,18 +1315,23 @@ impl MailApp {
         });
 
         // 模态弹窗：添加账户向导 + 更新凭据 + 修改账户备注 + 设置弹窗 + 各类确认框。
-        if let Some(submission) = self.wizard.show(ui, self.reduced_motion) {
-            match self.save_wizard_account(submission) {
+        match self.wizard.show(ui, self.reduced_motion) {
+            WizardAction::None => {}
+            WizardAction::Submit(submission) => match self.save_wizard_account(*submission) {
                 Ok(saved) => {
                     ui.toast(format!("已添加账户 {}", saved.email)).success();
                 }
                 Err(error) => {
                     ui.toast(format!("保存账户失败：{error:#}")).danger();
                 }
+            },
+            WizardAction::OpenUrl(url) => {
+                self.open_app_url(ui, &url);
             }
         }
-        if let Some((acc_id, cred)) = self.reauth_dialog.show(ui, self.reduced_motion) {
-            match self.vault.set(acc_id, cred) {
+        match self.reauth_dialog.show(ui, self.reduced_motion) {
+            ReauthAction::None => {}
+            ReauthAction::Completed(acc_id, cred) => match self.vault.set(acc_id, cred) {
                 Ok(()) => {
                     self.vault_error = None;
                     self.account_states.remove(&acc_id);
@@ -1340,6 +1345,9 @@ impl MailApp {
                 Err(err) => {
                     ui.toast(format!("保存新凭据失败：{err:#}")).danger();
                 }
+            },
+            ReauthAction::OpenUrl(url) => {
+                self.open_app_url(ui, &url);
             }
         }
         let settings_action = self.settings_dialog.show(

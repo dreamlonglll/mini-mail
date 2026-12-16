@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use cpui::{App, Context, Frame, Offscreen, Rect, Theme, Ui};
-use mail_core::model::ThemeMode;
+use mail_core::model::{Account, AuthMethod, ThemeMode};
+use mail_core::preset::{ProviderId, preset_by_id};
 
 use crate::settings::SettingsTab;
 
@@ -20,6 +21,13 @@ enum Scene {
     Compose,
     Settings(SettingsTab),
     Wizard,
+    WizardStep {
+        provider: ProviderId,
+        password_mode: bool,
+        step: usize,
+        guide_opened: bool,
+    },
+    ReauthPassword(ProviderId),
     EditNote,
     NotifyPopup,
     /// 点击正文链接 `(href, 可见文字)` 后的打开确认。
@@ -53,6 +61,51 @@ impl App for Harness {
                 if !self.opened {
                     self.opened = true;
                     self.app.wizard.open(ui);
+                }
+                self.app.main_window(ui);
+            }
+            Scene::WizardStep {
+                provider,
+                password_mode,
+                step,
+                guide_opened,
+            } => {
+                if !self.opened {
+                    self.opened = true;
+                    self.app.wizard.open_step_for_test(
+                        ui,
+                        provider,
+                        password_mode,
+                        step,
+                        guide_opened,
+                    );
+                }
+                self.app.main_window(ui);
+            }
+            Scene::ReauthPassword(provider) => {
+                if !self.opened {
+                    self.opened = true;
+                    let preset = preset_by_id(provider);
+                    let email = match provider {
+                        ProviderId::Gmail => "alice@gmail.com",
+                        ProviderId::Qq => "alice@qq.com",
+                        ProviderId::Outlook => "alice@outlook.com",
+                        _ => "alice@example.com",
+                    };
+                    let account = Account {
+                        id: 99,
+                        display_name: "Alice".into(),
+                        email: email.into(),
+                        login: email.into(),
+                        imap: preset.imap_config(),
+                        smtp: preset.smtp_config(),
+                        auth: AuthMethod::Password,
+                        signature: String::new(),
+                        note: String::new(),
+                        group_id: None,
+                        sort_order: 0,
+                    };
+                    self.app.reauth_dialog.open(ui, account, None, None);
                 }
                 self.app.main_window(ui);
             }
@@ -240,6 +293,83 @@ fn ui_snapshots() {
     let mut edit_note = demo_app(ThemeMode::Light);
     select_first(&mut edit_note);
     render("16-edit-account-note", edit_note, Scene::EditNote, full);
+}
+
+#[test]
+#[ignore = "生成授权码 / 应用专用密码浏览器申请引导界面快照 PNG，用于人工肉眼检视排版"]
+fn secret_guide_snapshots() {
+    let full = (1240.0, 780.0);
+    for (name, theme, scene) in [
+        (
+            "wizard-gmail-app-password-light",
+            ThemeMode::Light,
+            Scene::WizardStep {
+                provider: ProviderId::Gmail,
+                password_mode: true,
+                step: 1,
+                guide_opened: false,
+            },
+        ),
+        (
+            "wizard-gmail-app-password-dark",
+            ThemeMode::Dark,
+            Scene::WizardStep {
+                provider: ProviderId::Gmail,
+                password_mode: true,
+                step: 1,
+                guide_opened: false,
+            },
+        ),
+        (
+            "wizard-gmail-app-password-opened",
+            ThemeMode::Light,
+            Scene::WizardStep {
+                provider: ProviderId::Gmail,
+                password_mode: true,
+                step: 1,
+                guide_opened: true,
+            },
+        ),
+        (
+            "wizard-gmail-oauth-light",
+            ThemeMode::Light,
+            Scene::WizardStep {
+                provider: ProviderId::Gmail,
+                password_mode: false,
+                step: 1,
+                guide_opened: false,
+            },
+        ),
+        (
+            "wizard-qq-light",
+            ThemeMode::Light,
+            Scene::WizardStep {
+                provider: ProviderId::Qq,
+                password_mode: true,
+                step: 1,
+                guide_opened: false,
+            },
+        ),
+        (
+            "wizard-outlook-app-password-light",
+            ThemeMode::Light,
+            Scene::WizardStep {
+                provider: ProviderId::Outlook,
+                password_mode: true,
+                step: 1,
+                guide_opened: false,
+            },
+        ),
+        (
+            "reauth-gmail-light",
+            ThemeMode::Light,
+            Scene::ReauthPassword(ProviderId::Gmail),
+        ),
+    ] {
+        let mut app = demo_app(theme);
+        select_first(&mut app);
+        render(name, app, scene, full);
+    }
 }
 
 #[test]

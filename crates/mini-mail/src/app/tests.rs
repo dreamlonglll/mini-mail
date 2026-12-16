@@ -3286,6 +3286,11 @@ fn only_project_pages_open_without_confirmation() {
     for url in [
         GITHUB_REPO_URL,
         "https://github.com/dreamlonglll/mini-mail/releases/tag/v0.2.3",
+        "https://myaccount.google.com/apppasswords",
+        "https://mail.qq.com/",
+        "https://mail.163.com/",
+        "https://mail.126.com/",
+        "https://account.microsoft.com/security",
     ] {
         assert!(is_builtin_url(url), "{url}");
     }
@@ -3294,10 +3299,35 @@ fn only_project_pages_open_without_confirmation() {
         "https://github.com/dreamlonglll/mini-mail/../../evil/repo",
         "https://github.com/",
         "https://mirror.example/dreamlonglll/mini-mail",
+        "https://myaccount.google.com/apppasswords?next=https://evil.example",
+        "https://myaccount.google.com/apppasswords/extra",
+        "https://mail.qq.com/cgi-bin/loginpage",
     ] {
         let link = inspect_link(url, None).unwrap();
         assert!(!is_builtin_url(&link.normalized_url), "{url}");
     }
+
+    // 邮件正文中的同一官方地址依然必须走二次确认，不能借内置白名单绕过。
+    let mut app = MailApp::new(None, false, true);
+    let mut target = cpui::Offscreen::new(400.0, 300.0, 1.0).unwrap();
+    struct MailBodyLinkHarness(MailApp);
+    impl App for MailBodyLinkHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let hit = mail_html::LinkHit {
+                href: "https://myaccount.google.com/apppasswords".into(),
+                text: "申请应用密码".into(),
+            };
+            self.0.follow_link(ui, &hit);
+        }
+    }
+    let mut body_h = MailBodyLinkHarness(app);
+    cpui::Context::new(cpui::Theme::light()).frame(&mut target, &mut body_h);
+    assert!(
+        body_h.0.pending_open.is_some(),
+        "邮件正文里的外链即便与内置官方申请页同址也必须二次确认"
+    );
+    app = body_h.0;
+    app.pending_open = None;
 
     // 更新弹窗里的地址来自网络，不在本项目页面下时也要确认。
     struct AppUrlHarness(MailApp);
@@ -3309,8 +3339,7 @@ fn only_project_pages_open_without_confirmation() {
             );
         }
     }
-    let mut h = AppUrlHarness(MailApp::new(None, false, true));
-    let mut target = cpui::Offscreen::new(400.0, 300.0, 1.0).unwrap();
+    let mut h = AppUrlHarness(app);
     cpui::Context::new(cpui::Theme::light()).frame(&mut target, &mut h);
     assert!(h.0.pending_open.is_some());
 }
