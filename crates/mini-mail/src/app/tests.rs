@@ -3387,3 +3387,44 @@ fn dragging_from_link_selects_text_instead_of_opening() {
     );
     assert!(app.pending_open.is_none(), "拖选链接文字不应弹出打开确认");
 }
+
+#[test]
+fn long_error_banners_across_main_window_render_cleanly_at_standard_and_narrow_widths() {
+    let mut app = MailApp::new(None, false, true);
+    app.demo_mode = false;
+    let acc_id = app.accounts[0].id;
+    assert!(app.open_account_inbox(acc_id));
+    app.vault_error = Some(
+        "无法使用 Windows DPAPI 解密本地凭据主密钥（错误码 0x8009000B：Key not valid for use in specified state），请备份并重置后重新登录".into(),
+    );
+    app.account_states.insert(
+        acc_id,
+        AccountSyncState::Error(
+            "IMAP 登录失败（请检查账号与授权码）：Login fail. Account is abnormal, please visit https://service.exmail.qq.com/cgi-bin/help?subtype=1&id=28&no=1000585".into(),
+        ),
+    );
+    if let Some(second) = app.accounts.get(1) {
+        app.account_states.insert(
+            second.id,
+            AccountSyncState::AuthFailed(
+                "OAuth2 刷新令牌已过期（invalid_grant: Token has been expired or revoked），请重新在浏览器中授权".into(),
+            ),
+        );
+    }
+    app.failed_send = Some(FailedSend {
+        subject: "季度项目复盘与下月排期同步（含最终附件版本）".into(),
+        error: "SMTP 投递被服务器拒收：550 Mail content denied. https://service.mail.qq.com/cgi-bin/help?subtype=1&id=20022&no=1000726".into(),
+        compose_snapshot: Box::new(ComposeState::default()),
+    });
+    app.query = "after:2026-99-99-invalid-date-format-example".into();
+    app.reload_list();
+
+    for (w, h) in [(1240.0, 780.0), (860.0, 580.0)] {
+        let mut target = cpui::Offscreen::new(w, h, 1.0).expect("创建离屏画布失败");
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        ctx.set_keymap(keymap());
+        for _ in 0..4 {
+            ctx.frame(&mut target, &mut app);
+        }
+    }
+}

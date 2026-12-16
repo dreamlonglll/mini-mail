@@ -383,12 +383,9 @@ impl MailApp {
                             ui.text("凭据文件无法解密，离线邮件仍可阅读")
                                 .text_sm()
                                 .font_semibold()
-                                .text_color(t.warning);
-                            ui.text(vault_err)
-                                .text_sm()
-                                .muted()
-                                .truncate()
-                                .tooltip(vault_err);
+                                .text_color(t.warning)
+                                .w_fill();
+                            ui.text(vault_err).text_sm().muted().w_fill().selectable();
                             if motion::animated_action(
                                 ui,
                                 "sidebar-reset-vault",
@@ -2232,72 +2229,64 @@ impl MailApp {
                         match &sync_state {
                             Some(AccountSyncState::AuthFailed(msg)) => {
                                 let t = ui.theme();
-                                ui.row()
+                                ui.column()
                                     .w_fill()
                                     .px(8)
-                                    .py(4)
-                                    .gap(6)
-                                    .items_center()
+                                    .py(5)
+                                    .gap(3)
+                                    .rounded(6)
                                     .bg(t.warning.alpha(0.14))
                                     .children(|ui| {
                                         ui.text(msg)
                                             .text_size(11)
                                             .text_color(t.warning)
-                                            .truncate()
-                                            .tooltip(msg);
-                                        ui.spacer();
-                                        if motion::animated_action(
-                                            ui,
-                                            ("sidebar-reauth", account.id),
-                                            false,
-                                            self.reduced_motion,
-                                            |ui| {
-                                                ui.button("重新授权")
-                                                    .small()
-                                                    .link()
-                                                    .tooltip(msg)
-                                                    .response()
-                                            },
-                                        )
-                                        .clicked()
-                                        {
-                                            actions.reauth_account = Some(account.clone());
-                                        }
+                                            .w_fill()
+                                            .selectable();
+                                        ui.row().w_fill().justify_end().children(|ui| {
+                                            if motion::animated_action(
+                                                ui,
+                                                ("sidebar-reauth", account.id),
+                                                false,
+                                                self.reduced_motion,
+                                                |ui| {
+                                                    ui.button("重新授权").small().link().response()
+                                                },
+                                            )
+                                            .clicked()
+                                            {
+                                                actions.reauth_account = Some(account.clone());
+                                            }
+                                        });
                                     });
                             }
                             Some(AccountSyncState::Error(msg)) => {
                                 let t = ui.theme();
-                                ui.row()
+                                ui.column()
                                     .w_fill()
                                     .px(8)
-                                    .py(4)
-                                    .gap(6)
-                                    .items_center()
+                                    .py(5)
+                                    .gap(3)
+                                    .rounded(6)
                                     .bg(t.danger.alpha(0.10))
                                     .children(|ui| {
                                         ui.text(msg)
                                             .text_size(11)
                                             .text_color(t.danger)
-                                            .truncate()
-                                            .tooltip(msg);
-                                        ui.spacer();
-                                        if motion::animated_action(
-                                            ui,
-                                            ("sidebar-retry", account.id),
-                                            false,
-                                            self.reduced_motion,
-                                            |ui| {
-                                                ui.button("重试")
-                                                    .small()
-                                                    .link()
-                                                    .tooltip(msg)
-                                                    .response()
-                                            },
-                                        )
-                                        .clicked()
-                                        {
-                                            actions.sync_account = Some(account.id);
-                                        }
+                                            .w_fill()
+                                            .selectable();
+                                        ui.row().w_fill().justify_end().children(|ui| {
+                                            if motion::animated_action(
+                                                ui,
+                                                ("sidebar-retry", account.id),
+                                                false,
+                                                self.reduced_motion,
+                                                |ui| ui.button("重试").small().link().response(),
+                                            )
+                                            .clicked()
+                                            {
+                                                actions.sync_account = Some(account.id);
+                                            }
+                                        });
                                     });
                             }
                             _ => {}

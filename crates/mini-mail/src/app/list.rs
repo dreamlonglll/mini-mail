@@ -756,6 +756,11 @@ impl MailApp {
                 } else {
                     (t.danger, t.danger.alpha(0.10), t.danger.alpha(0.28))
                 };
+                let title = if is_auth {
+                    "登录凭据已失效"
+                } else {
+                    "同步失败"
+                };
                 ui.row()
                     .w_fill()
                     .px(12)
@@ -763,61 +768,61 @@ impl MailApp {
                     .opacity(banner_p)
                     .offset(0.0, banner_dy)
                     .children(|ui| {
-                        ui.row()
+                        ui.column()
                             .w_fill()
                             .px(10)
-                            .py(6)
-                            .gap(6)
-                            .items_center()
+                            .py(7)
+                            .gap(4)
                             .rounded_md()
                             .bg(bg)
                             .border(1, border)
                             .children(|ui| {
-                                ui.icon(IconName::Warning).size(14).text_color(tone);
-                                ui.text(msg)
-                                    .text_size(12)
-                                    .text_color(tone)
-                                    .truncate()
-                                    .tooltip(msg);
-                                ui.spacer();
-                                if is_auth {
-                                    if let Some(acc) = &current_account
+                                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                                    ui.icon(IconName::Warning).size(14).text_color(tone);
+                                    ui.text(title).text_size(12).font_medium().text_color(tone);
+                                    ui.spacer();
+                                    if is_auth {
+                                        if let Some(acc) = &current_account
+                                            && motion::animated_action(
+                                                ui,
+                                                ("list-banner-reauth", acc.id),
+                                                false,
+                                                reduced,
+                                                |ui| {
+                                                    ui.button("重新授权")
+                                                        .small()
+                                                        .outline()
+                                                        .response()
+                                                },
+                                            )
+                                            .clicked()
+                                        {
+                                            trigger_reauth_account = Some(acc.clone());
+                                        }
+                                    } else if let Some(acc) = &current_account
                                         && motion::animated_action(
                                             ui,
-                                            ("list-banner-reauth", acc.id),
+                                            ("list-banner-retry", acc.id),
                                             false,
                                             reduced,
                                             |ui| {
-                                                ui.button("重新授权")
+                                                ui.button("重试")
+                                                    .icon(IconName::Refresh)
                                                     .small()
                                                     .outline()
-                                                    .tooltip(msg)
                                                     .response()
                                             },
                                         )
                                         .clicked()
                                     {
-                                        trigger_reauth_account = Some(acc.clone());
+                                        trigger_retry_account = Some(acc.id);
                                     }
-                                } else if let Some(acc) = &current_account
-                                    && motion::animated_action(
-                                        ui,
-                                        ("list-banner-retry", acc.id),
-                                        false,
-                                        reduced,
-                                        |ui| {
-                                            ui.button("重试")
-                                                .icon(IconName::Refresh)
-                                                .small()
-                                                .outline()
-                                                .tooltip(msg)
-                                                .response()
-                                        },
-                                    )
-                                    .clicked()
-                                {
-                                    trigger_retry_account = Some(acc.id);
-                                }
+                                });
+                                ui.text(msg)
+                                    .text_size(12)
+                                    .text_color(tone)
+                                    .w_fill()
+                                    .selectable();
                             });
                     });
             }

@@ -95,6 +95,8 @@ pub struct AccountWizard {
     guide_opened: bool,
     #[cfg(test)]
     last_guide_open_rect: Option<Rect>,
+    #[cfg(test)]
+    last_probe_detail_rects: Vec<Rect>,
     error: Option<String>,
     probe: ProbeState,
     /// 供连接测试结果面板入场过渡使用。
@@ -129,6 +131,8 @@ impl Default for AccountWizard {
             guide_opened: false,
             #[cfg(test)]
             last_guide_open_rect: None,
+            #[cfg(test)]
+            last_probe_detail_rects: Vec::new(),
             error: None,
             probe: ProbeState::Idle,
             probe_seq: 0,
@@ -344,6 +348,30 @@ impl AccountWizard {
         }
         self.step = step;
         self.guide_opened = guide_opened;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_probe_report_for_test(&mut self, report: ProbeReport) {
+        self.probe_seq = self.probe_seq.wrapping_add(1);
+        self.probe = ProbeState::Done(report);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_custom_account_for_test(
+        &mut self,
+        email: &str,
+        imap_host: &str,
+        imap_port: &str,
+        smtp_host: &str,
+        smtp_port: &str,
+    ) {
+        self.apply_preset(ProviderId::Custom);
+        self.email = email.to_owned();
+        self.login = email.to_owned();
+        self.imap_host = imap_host.to_owned();
+        self.imap_port = imap_port.to_owned();
+        self.smtp_host = smtp_host.to_owned();
+        self.smtp_port = smtp_port.to_owned();
     }
 
     fn oauth_provider(&self) -> Option<OAuthProvider> {
@@ -925,6 +953,8 @@ impl AccountWizard {
         });
 
         // 测试结果面板（平滑入场，可随时打断重试）。
+        #[cfg(test)]
+        self.last_probe_detail_rects.clear();
         if let ProbeState::Done(report) = &self.probe {
             let p = motion::enter_on_change(
                 ui,
@@ -935,14 +965,25 @@ impl AccountWizard {
                 reduced_motion,
             );
             let dy = motion::settle_offset(6.0, p, reduced_motion);
+            let mut probe_rects = Vec::new();
             ui.column()
                 .w_fill()
                 .gap(6)
                 .opacity(p)
                 .offset(0.0, dy)
                 .children(|ui| {
-                    probe_result_row(ui, "IMAP", report.imap_ok, &report.imap_detail);
-                    probe_result_row(ui, "SMTP", report.smtp_ok, &report.smtp_detail);
+                    probe_rects.push(probe_result_row(
+                        ui,
+                        "IMAP",
+                        report.imap_ok,
+                        &report.imap_detail,
+                    ));
+                    probe_rects.push(probe_result_row(
+                        ui,
+                        "SMTP",
+                        report.smtp_ok,
+                        &report.smtp_detail,
+                    ));
                     if report.all_ok() {
                         ui.alert("服务器连通性与凭据均已验证通过，点击「完成添加」保存账户。")
                             .success();
@@ -953,6 +994,12 @@ impl AccountWizard {
                         .warning();
                     }
                 });
+            #[cfg(test)]
+            {
+                self.last_probe_detail_rects = probe_rects;
+            }
+            #[cfg(not(test))]
+            let _ = probe_rects;
         }
 
         if let Some(error) = &self.error {
@@ -1491,27 +1538,52 @@ fn security_picker(ui: &mut Ui<'_>, value: &mut Security, label: &str, focus: &m
     }
 }
 
-fn probe_result_row(ui: &mut Ui<'_>, proto: &str, ok: bool, detail: &str) {
+fn probe_result_row(ui: &mut Ui<'_>, proto: &str, ok: bool, detail: &str) -> Rect {
     let theme = ui.theme();
-    let (icon, color) = if ok {
-        (IconName::Success, theme.success)
+    if ok {
+        let (_, resp) = ui
+            .row()
+            .w_fill()
+            .px(10)
+            .py(8)
+            .gap(8)
+            .items_center()
+            .bg(theme.surface)
+            .border(1, theme.border)
+            .rounded_md()
+            .children_with_response(|ui| {
+                ui.icon(IconName::Success).text_color(theme.success);
+                ui.text(proto).font_bold();
+                ui.text(detail).text_sm().muted().w_fill();
+            });
+        resp.rect()
     } else {
-        (IconName::Error, theme.danger)
-    };
-    ui.row()
-        .w_fill()
-        .px(10)
-        .py(8)
-        .gap(8)
-        .items_center()
-        .bg(theme.surface)
-        .border(1, theme.border)
-        .rounded_md()
-        .children(|ui| {
-            ui.icon(icon).text_color(color);
-            ui.text(proto).font_bold();
-            ui.text(detail).text_sm().muted().truncate();
-        });
+        // 失败详情可能包含服务器返回的完整错误说明与长链接：单独占满一行并支持选中复制，
+        // 放在列容器中配合 `.w_fill()` 可避免超长无空格串撑出弹窗边界。
+        let (_, resp) = ui
+            .column()
+            .w_fill()
+            .px(10)
+            .py(8)
+            .gap(4)
+            .bg(theme
+                .danger
+                .alpha(if theme.is_dark() { 0.12 } else { 0.05 }))
+            .border(1, theme.danger.alpha(0.38))
+            .rounded_md()
+            .children_with_response(|ui| {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.icon(IconName::Error).text_color(theme.danger);
+                    ui.text(proto).font_bold();
+                });
+                ui.text(detail)
+                    .text_sm()
+                    .text_color(theme.foreground)
+                    .w_fill()
+                    .selectable();
+            });
+        resp.rect()
+    }
 }
 
 fn parse_port(text: &str) -> Option<u16> {
@@ -1785,6 +1857,49 @@ mod tests {
             Credential::Password {
                 secret: "my pass word".into()
             }
+        );
+    }
+
+    #[test]
+    fn probe_error_detail_wraps_to_multiple_lines_within_dialog_width() {
+        let mut target = Offscreen::new(1240.0, 780.0, 1.0).unwrap();
+        let mut ctx = Context::new(Theme::light());
+        let mut harness = WizardHarness::new();
+
+        ctx.frame(&mut target, &mut harness);
+        harness.wizard.apply_preset(ProviderId::Custom);
+        harness.wizard.email = "long.tang@huoshen.info".into();
+        harness.wizard.imap_host = "imap.exmail.qq.com".into();
+        harness.wizard.imap_port = "993".into();
+        harness.wizard.smtp_host = "smtp.exmail.qq.com".into();
+        harness.wizard.smtp_port = "465".into();
+        harness.wizard.goto(2);
+        harness.wizard.set_probe_report_for_test(ProbeReport {
+            imap_ok: false,
+            imap_detail: "IMAP 登录失败（请检查账号与授权码）：Login fail. Account is abnormal, please check https://service.exmail.qq.com/cgi-bin/help?subtype=1&id=28&no=1000585&detail=verylongunbreakabletoken0123456789abcdefghijklmnopqrstuvwxyz".into(),
+            smtp_ok: true,
+            smtp_detail: "SMTP 握手验证通过".into(),
+        });
+
+        for _ in 0..3 {
+            ctx.frame(&mut target, &mut harness);
+        }
+
+        assert_eq!(harness.wizard.last_probe_detail_rects.len(), 2);
+        let imap_rect = harness.wizard.last_probe_detail_rects[0];
+        let smtp_rect = harness.wizard.last_probe_detail_rects[1];
+
+        assert!(
+            imap_rect.w > 0.0 && imap_rect.w <= DIALOG_WIDTH,
+            "长 IMAP 错误卡片宽度不应超出向导弹窗宽度：{imap_rect:?}"
+        );
+        assert!(
+            (imap_rect.w - smtp_rect.w).abs() < 1.0,
+            "失败卡片与成功卡片应保持相同容器宽度，不被长链接撑宽：imap={imap_rect:?}, smtp={smtp_rect:?}"
+        );
+        assert!(
+            smtp_rect.h > 0.0 && imap_rect.h >= smtp_rect.h * 2.0,
+            "长 IMAP 错误信息应自动折为多行完整展示，而非被单行截断：imap={imap_rect:?}, smtp={smtp_rect:?}"
         );
     }
 }

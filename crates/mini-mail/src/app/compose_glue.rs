@@ -539,18 +539,15 @@ impl MailApp {
                 .mix(t.danger, if t.is_dark() { 0.18 } else { 0.09 });
             ui.column().w_fill().bg(bg).children(|ui| {
                 ui.separator();
-                ui.row()
-                    .w_fill()
-                    .px(16)
-                    .py(8)
-                    .gap(10)
-                    .items_center()
-                    .children(|ui| {
+                ui.column().w_fill().px(16).py(8).gap(4).children(|ui| {
+                    ui.row().w_fill().gap(10).items_center().children(|ui| {
                         ui.icon(IconName::Warning).size(15).text_color(t.danger);
-                        ui.text(format!("发送「{}」失败：{}", failed.subject, failed.error))
+                        ui.text(format!("发送「{}」失败", failed.subject))
                             .text_sm()
+                            .font_medium()
                             .text_color(t.danger)
-                            .truncate();
+                            .truncate()
+                            .tooltip(&failed.subject);
                         ui.spacer();
                         if motion::animated_action(ui, "failed-send-reopen", false, reduced, |ui| {
                             ui.button("重新编辑").small().outline().response()
@@ -563,6 +560,12 @@ impl MailApp {
                             dismiss_failed = true;
                         }
                     });
+                    ui.text(&failed.error)
+                        .text_sm()
+                        .text_color(t.danger)
+                        .w_fill()
+                        .selectable();
+                });
             });
         }
 

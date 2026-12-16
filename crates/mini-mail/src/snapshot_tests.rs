@@ -933,6 +933,119 @@ fn sidebar_collapse_snapshots() {
     println!("{}", path.display());
 }
 
+#[test]
+#[ignore = "生成长错误信息换行展示快照 PNG，用于人工肉眼检视排版"]
+fn error_message_wrapping_snapshots() {
+    use mail_core::mcp::McpServerStatus;
+    use mail_core::probe::ProbeReport;
+
+    let full = (1240.0, 780.0);
+    let narrow = (860.0, 580.0);
+
+    // 1. 添加邮箱账户向导第 3 步：长 IMAP 连接测试错误（复现截图原问题）
+    struct WizardErrHarness {
+        app: MailApp,
+        opened: bool,
+    }
+    impl App for WizardErrHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            if !self.opened {
+                self.opened = true;
+                self.app
+                    .wizard
+                    .open_step_for_test(ui, ProviderId::Custom, true, 2, false);
+                self.app.wizard.set_custom_account_for_test(
+                    "long.tang@huoshen.info",
+                    "imap.exmail.qq.com",
+                    "993",
+                    "smtp.exmail.qq.com",
+                    "465",
+                );
+                self.app.wizard.set_probe_report_for_test(ProbeReport {
+                    imap_ok: false,
+                    imap_detail: "IMAP 登录失败（请检查账号与授权码）：Login fail. Account is abnormal, please go to https://exmail.qq.com/cgi-bin/help?subtype=1&id=28&no=1000585".into(),
+                    smtp_ok: true,
+                    smtp_detail: "SMTP 握手验证通过".into(),
+                });
+            }
+            self.app.main_window(ui);
+        }
+        fn paint(&mut self, tag: u32, frame: &mut Frame<'_>, rect: Rect) {
+            self.app.paint(tag, frame, rect);
+        }
+    }
+    let mut target = Offscreen::new(full.0, full.1, 1.0).expect("创建离屏目标失败");
+    let mut ctx = Context::new(Theme::light());
+    ctx.set_themes(Theme::light(), Theme::dark());
+    let mut wh = WizardErrHarness {
+        app: demo_app(ThemeMode::Light),
+        opened: false,
+    };
+    for _ in 0..40 {
+        ctx.frame(&mut target, &mut wh);
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    let snap = target.snapshot();
+    let p1 = out_dir().join("err-01-wizard-probe-fail.png");
+    write_png(&p1, snap.width, snap.height, &snap.pixels).expect("写入 PNG 失败");
+    println!("{}", p1.display());
+
+    // 2. 主窗口全套错误提示条（侧栏 vault 错误 + 同步/认证错误 + 列表顶部同步横幅 + 底部发信失败）
+    let make_main_err = |query: &str| {
+        let mut app = demo_app(ThemeMode::Light);
+        app.demo_mode = false;
+        let acc0 = app.accounts[0].id;
+        app.open_account_inbox(acc0);
+        select_first(&mut app);
+        app.vault_error = Some(
+            "无法使用 Windows DPAPI 解密本地凭据主密钥（0x8009000B：Key not valid for use in specified state）".into(),
+        );
+        app.account_states.insert(
+            acc0,
+            crate::app::AccountSyncState::Error(
+                "IMAP 登录失败（请检查账号与授权码）：Login fail. Account is abnormal, please visit https://exmail.qq.com/help".into(),
+            ),
+        );
+        if let Some(acc1) = app.accounts.get(1) {
+            app.account_states.insert(
+                acc1.id,
+                crate::app::AccountSyncState::AuthFailed(
+                    "OAuth2 刷新令牌已失效（invalid_grant: Token has been expired or revoked），请重新授权".into(),
+                ),
+            );
+        }
+        app.failed_send = Some(crate::app::FailedSend {
+            subject: "项目周报与线上问题复盘汇总".into(),
+            error: "SMTP 投递失败：550 Mail content denied. https://service.mail.qq.com/cgi-bin/help?subtype=1&id=20022&no=1000726".into(),
+            compose_snapshot: Box::new(crate::compose::ComposeState::default()),
+        });
+        if !query.is_empty() {
+            app.query = query.into();
+            app.reload_list();
+        }
+        app
+    };
+    render("err-02-main-banners", make_main_err(""), Scene::Main, full);
+    render(
+        "err-03-main-narrow-search-warn",
+        make_main_err("after:2026-13-45"),
+        Scene::Main,
+        narrow,
+    );
+
+    // 3. 设置 → MCP 启动失败长错误
+    let mut mcp_app = demo_app(ThemeMode::Light);
+    mcp_app.mcp_status = McpServerStatus::Error(
+        "绑定 127.0.0.1:49152 失败：Only one usage of each socket address (protocol/network address/port) is normally permitted. (os error 10048)".into(),
+    );
+    render(
+        "err-04-settings-mcp-error",
+        mcp_app,
+        Scene::Settings(SettingsTab::Mcp),
+        full,
+    );
+}
+
 /// 给第一个演示账户的「工作」补几个子文件夹（只加在内存里的界面列表上）。
 fn add_tree_folders(app: &mut MailApp) {
     let work = app

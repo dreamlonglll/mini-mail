@@ -112,6 +112,8 @@ pub struct SettingsDialog {
     show_mcp_token: bool,
     #[cfg(test)]
     last_layout: Option<LayoutMetrics>,
+    #[cfg(test)]
+    last_mcp_error_rect: Option<cpui::Rect>,
 }
 
 #[cfg(test)]
@@ -972,7 +974,7 @@ impl SettingsDialog {
 
         let validation = self.build_updated_account(acc);
         if let Err(err) = &validation {
-            ui.text(err).text_sm().text_color(theme.danger);
+            ui.text(err).text_sm().text_color(theme.danger).w_fill();
         }
 
         ui.row().w_fill().gap(8).items_center().children(|ui| {
@@ -1103,12 +1105,8 @@ impl SettingsDialog {
                 },
             );
             ui.separator();
-            ui.row()
-                .w_fill()
-                .py(8)
-                .gap(10)
-                .items_center()
-                .children(|ui| {
+            ui.column().w_fill().py(8).gap(6).children(|ui| {
+                ui.row().w_fill().gap(10).items_center().children(|ui| {
                     ui.text("运行状态").text_sm();
                     ui.spacer();
                     match mcp_status {
@@ -1119,12 +1117,33 @@ impl SettingsDialog {
                         McpServerStatus::Stopped => {
                             ui.badge("未启动");
                         }
-                        McpServerStatus::Error(err) => {
+                        McpServerStatus::Error(_) => {
                             ui.badge("启动失败").danger();
-                            ui.text(err).text_sm().text_color(t.danger).truncate();
                         }
                     }
                 });
+                if let McpServerStatus::Error(err) = mcp_status {
+                    let rect = ui
+                        .text(err)
+                        .text_sm()
+                        .text_color(t.danger)
+                        .w_fill()
+                        .selectable()
+                        .response()
+                        .rect();
+                    #[cfg(test)]
+                    {
+                        self.last_mcp_error_rect = Some(rect);
+                    }
+                    #[cfg(not(test))]
+                    let _ = rect;
+                } else {
+                    #[cfg(test)]
+                    {
+                        self.last_mcp_error_rect = None;
+                    }
+                }
+            });
             ui.separator();
             ui.row()
                 .w_fill()
@@ -1478,7 +1497,8 @@ impl SettingsDialog {
                     let danger = ui.theme().danger;
                     ui.text("模板格式无效：需以 http(s):// 开头、包含 {asset} 且不含空白字符")
                         .text_sm()
-                        .text_color(danger);
+                        .text_color(danger)
+                        .w_fill();
                 }
             });
         });
@@ -1523,18 +1543,27 @@ impl SettingsDialog {
 
         if let ManualCheckState::Error(err) = &manual_state {
             let t = ui.theme();
-            ui.row()
+            ui.column()
                 .w_fill()
                 .px(12)
                 .py(10)
-                .gap(8)
-                .items_center()
+                .gap(4)
                 .rounded_md()
                 .bg(t.danger.alpha(0.10))
                 .border(1, t.danger.alpha(0.45))
                 .children(|ui| {
-                    ui.icon(IconName::Error).text_color(t.danger);
-                    ui.text(err).text_sm().text_color(t.danger);
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.icon(IconName::Error).text_color(t.danger);
+                        ui.text("检查更新失败")
+                            .text_sm()
+                            .font_medium()
+                            .text_color(t.danger);
+                    });
+                    ui.text(err)
+                        .text_sm()
+                        .text_color(t.danger)
+                        .w_fill()
+                        .selectable();
                 });
         }
 
@@ -1975,6 +2004,7 @@ mod tests {
         trusted_senders: Vec<String>,
         accounts: Vec<Account>,
         updater: UpdaterService,
+        mcp_status: McpServerStatus,
         opened: bool,
     }
 
@@ -1993,7 +2023,7 @@ mod tests {
                 &self.trusted_senders,
                 &self.accounts,
                 &self.updater,
-                &McpServerStatus::Stopped,
+                &self.mcp_status,
                 true,
                 true,
             );
@@ -2117,6 +2147,7 @@ mod tests {
                 trusted_senders: vec![],
                 accounts: sample_accounts(),
                 updater: UpdaterService::new(),
+                mcp_status: McpServerStatus::Stopped,
                 opened: false,
             };
             let mut target = Offscreen::new(size.0, size.1, 1.0).expect("创建离屏目标失败");
@@ -2212,5 +2243,38 @@ mod tests {
         dialog.edit_imap_port = "993".into();
         dialog.edit_smtp_host = "   ".into();
         assert!(dialog.build_updated_account(&accounts[0]).is_err());
+    }
+
+    #[test]
+    fn mcp_start_error_wraps_without_truncation_or_overflow() {
+        let mut harness = TestHarness {
+            dialog: SettingsDialog::default(),
+            settings: AppSettings::default(),
+            trusted_senders: vec![],
+            accounts: sample_accounts(),
+            updater: UpdaterService::new(),
+            mcp_status: McpServerStatus::Error(
+                "绑定 127.0.0.1:49152 失败：Only one usage of each socket address (protocol/network address/port) is normally permitted. (os error 10048) — 请在下方更换空闲端口后重新应用".into(),
+            ),
+            opened: false,
+        };
+        harness.dialog.set_tab_for_test(SettingsTab::Mcp);
+        let mut target = Offscreen::new(1240.0, 780.0, 1.0).expect("创建离屏目标失败");
+        let mut ctx = Context::new(Theme::light());
+
+        let layout = step_frames(&mut ctx, &mut target, &mut harness);
+        let err_rect = harness
+            .dialog
+            .last_mcp_error_rect
+            .expect("MCP 启动失败时应渲染完整错误文本");
+        assert!(
+            err_rect.w > 0.0 && err_rect.right() <= layout.content.right() + 1.0,
+            "MCP 错误文本不应超出设置弹窗右边界：err={err_rect:?}, content={:?}",
+            layout.content
+        );
+        assert!(
+            err_rect.h >= 34.0,
+            "较长的 MCP 启动错误应自动折为多行展示而非单行截断：{err_rect:?}"
+        );
     }
 }

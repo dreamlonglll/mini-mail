@@ -432,15 +432,16 @@ impl MailApp {
                         reduced,
                     );
                     let dy = -motion::settle_offset(3.0, reveal, reduced);
-                    ui.row()
+                    let mut err_th = t;
+                    err_th.font_size = t.text_size(12);
+                    ui.column()
                         .w_fill()
-                        .gap(6)
-                        .items_center()
                         .opacity(reveal)
                         .offset(0.0, dy)
                         .children(|ui| {
-                            ui.icon(IconName::Warning).size(13).text_color(t.danger);
-                            ui.text(err).text_size(12).text_color(t.danger);
+                            ui.with_theme(err_th, |ui| {
+                                ui.alert(err).danger();
+                            });
                         });
                 }
 
@@ -541,16 +542,13 @@ impl MailApp {
         }
 
         if let Some(warn) = first_warn.as_deref() {
-            ui.row()
-                .w_fill()
-                .px(12)
-                .pb(6)
-                .gap(5)
-                .items_center()
-                .children(|ui| {
-                    ui.icon(IconName::Warning).size(13).text_color(t.warning);
-                    ui.text(warn).text_size(11).text_color(t.warning).truncate();
+            let mut warn_th = t;
+            warn_th.font_size = t.text_size(12);
+            ui.column().w_fill().px(12).pb(6).children(|ui| {
+                ui.with_theme(warn_th, |ui| {
+                    ui.alert(warn).warning();
                 });
+            });
         }
 
         if let Some(span) = remove_span {

@@ -1442,14 +1442,17 @@ impl MailApp {
                             ui.text(format!("数据目录：{}", info.data_dir.display()))
                                 .text_sm()
                                 .mono()
+                                .w_fill()
                                 .selectable();
                             ui.text(format!("数据库路径：{}", info.db_path.display()))
                                 .text_sm()
                                 .mono()
+                                .w_fill()
                                 .selectable();
                             ui.text(format!("错误详情：{}", info.error))
                                 .text_sm()
                                 .text_color(t.danger)
+                                .w_fill()
                                 .selectable();
                         });
                     ui.row().w_fill().gap(8).items_center().children(|ui| {

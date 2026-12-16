@@ -1564,7 +1564,7 @@ impl MailApp {
                             .px(12)
                             .py(8)
                             .gap(8)
-                            .items_center()
+                            .items_start()
                             .bg(theme.danger.alpha(0.10))
                             .border(1, theme.danger.alpha(0.38))
                             .rounded_md()
@@ -1572,7 +1572,8 @@ impl MailApp {
                                 ui.icon(IconName::Shield).text_color(theme.danger);
                                 ui.text("发件人未通过 DMARC/DKIM 安全认证，可能存在冒充风险，请谨慎核实链接与附件。")
                                     .text_sm()
-                                    .text_color(theme.danger);
+                                    .text_color(theme.danger)
+                                    .w_fill();
                             });
                     });
                 }
@@ -1675,13 +1676,7 @@ impl MailApp {
                             .unwrap_or("网络或服务器错误");
                         let all_failed = remote_status.loaded == 0;
                         ui.row().w_fill().px(24).pb(6).children(|ui| {
-                            let bar = ui
-                                .row()
-                                .w_fill()
-                                .px(12)
-                                .py(6)
-                                .gap(8)
-                                .items_center();
+                            let bar = ui.column().w_fill().px(12).py(8).gap(4);
                             let bar = if all_failed {
                                 bar.bg(theme.warning.alpha(0.10))
                                     .border(1, theme.warning.alpha(0.32))
@@ -1690,35 +1685,39 @@ impl MailApp {
                                 bar.bg(theme.muted).rounded_sm()
                             };
                             bar.children(|ui| {
-                                ui.icon(IconName::Alert).text_color(theme.warning);
-                                if all_failed {
-                                    ui.text(format_args!(
-                                        "远程图片加载失败（共 {} 项）：{reason}",
-                                        remote_status.failed
-                                    ))
-                                    .text_sm()
-                                    .truncate()
-                                    .tooltip(reason);
-                                } else {
-                                    ui.text(format_args!(
-                                        "已加载 {} 项远程图片，另有 {} 项失败：{reason}",
-                                        remote_status.loaded, remote_status.failed
-                                    ))
+                                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                    ui.icon(IconName::Alert).text_color(theme.warning);
+                                    if all_failed {
+                                        ui.text(format_args!(
+                                            "远程图片加载失败（共 {} 项）",
+                                            remote_status.failed
+                                        ))
+                                        .text_sm()
+                                        .font_medium();
+                                    } else {
+                                        ui.text(format_args!(
+                                            "已加载 {} 项远程图片，另有 {} 项失败",
+                                            remote_status.loaded, remote_status.failed
+                                        ))
+                                        .text_sm()
+                                        .muted();
+                                    }
+                                    ui.spacer();
+                                    if ui
+                                        .button("重试")
+                                        .icon(IconName::Refresh)
+                                        .small()
+                                        .outline()
+                                        .clicked()
+                                    {
+                                        retry_remote = true;
+                                    }
+                                });
+                                ui.text(reason)
                                     .text_sm()
                                     .muted()
-                                    .truncate()
-                                    .tooltip(reason);
-                                }
-                                ui.spacer();
-                                if ui
-                                    .button("重试")
-                                    .icon(IconName::Refresh)
-                                    .small()
-                                    .outline()
-                                    .clicked()
-                                {
-                                    retry_remote = true;
-                                }
+                                    .w_fill()
+                                    .selectable();
                             });
                         });
                     }
