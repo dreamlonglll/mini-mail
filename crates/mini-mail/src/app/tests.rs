@@ -3509,3 +3509,199 @@ fn sidebar_accounts_header_buttons_open_wizard_and_create_group_dialog() {
         "点击 Accounts 行的添加账户按钮应打开添加邮箱向导"
     );
 }
+
+#[test]
+fn calendar_workspace_views_render_cleanly_and_settle_to_zero_idle_repaints() {
+    use crate::calendar_ui::CalendarViewMode;
+    let mut app = MailApp::new(None, false, true);
+    let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).unwrap();
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+
+    // 切换到日历模式并依次遍历月 / 周 / 日 / 日程列表 4 大视图。
+    app.set_workspace_mode(WorkspaceMode::Calendar, true);
+    assert_eq!(app.workspace_mode, WorkspaceMode::Calendar);
+    assert!(
+        app.calendar_ui.calendars.len() >= 2,
+        "演示模式应预置多本日历"
+    );
+
+    let mut now = Instant::now();
+    for mode in CalendarViewMode::ALL {
+        app.calendar_ui.set_view(mode, true);
+        for _ in 0..30 {
+            let _ = step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+        }
+        let out = step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+        assert!(
+            !out.repaint,
+            "日历 {mode:?} 视图静止后空闲帧不应继续请求重绘"
+        );
+    }
+
+    // 演示数据应能展开出今天的日程，并可打开详情抽屉。
+    app.calendar_ui.set_view(CalendarViewMode::Agenda, true);
+    app.calendar_ui.ensure_occurrences_loaded(&app.store);
+    assert!(
+        !app.calendar_ui.occurrences.is_empty(),
+        "日历视图应加载出演示日程实例"
+    );
+    let first_eid = app.calendar_ui.occurrences[0].event_id;
+    app.open_calendar_event(first_eid, None);
+    for _ in 0..25 {
+        let _ = step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+    }
+    assert!(app.calendar_ui.selected_event_detail.is_some());
+    let detail_idle = step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+    assert!(
+        !detail_idle.repaint,
+        "日程详情抽屉展开落定后空闲帧不应继续请求重绘"
+    );
+
+    // 键盘快捷键 Ctrl+1 / Ctrl+2 应瞬切工作区且零动效延迟。
+    ctx.input.shortcuts.push(cpui::Shortcut::command('1'));
+    let _ = step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+    assert_eq!(app.workspace_mode, WorkspaceMode::Mail);
+    ctx.input.shortcuts.push(cpui::Shortcut::command('2'));
+    let _ = step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+    assert_eq!(app.workspace_mode, WorkspaceMode::Calendar);
+}
+
+#[test]
+fn demo_ics_invite_detects_conflict_and_rsvp_persists_to_calendar() {
+    use mail_core::calendar::model::ParticipationStatus;
+    let mut app = MailApp::new(None, false, true);
+    // 切换到第二个演示账户（Gmail）收件箱找到会议邀请邮件。
+    let gmail_id = app.accounts[1].id;
+    let gmail_inbox = app
+        .folders_of(gmail_id)
+        .into_iter()
+        .find(|f| f.role == FolderRole::Inbox)
+        .unwrap()
+        .id;
+    app.select_folder(gmail_inbox);
+    let invite_msg = app
+        .list
+        .iter()
+        .find(|m| m.subject.contains("Q4 客户端路线图"))
+        .expect("演示 Gmail 收件箱应包含会议邀请邮件")
+        .clone();
+    app.select_message(invite_msg.id);
+    app.ensure_opened_cache(invite_msg.id);
+
+    let snap = app
+        .opened_cache
+        .as_ref()
+        .and_then(|c| c.calendar_invite.clone())
+        .expect("打开带 .ics 附件的邮件应解析出会议邀请快照");
+    assert_eq!(snap.invite.event.title, "Q4 客户端路线图与发版评审");
+    assert!(
+        !snap.conflicts.is_empty(),
+        "15:30 邀请应自动检测出与今天 15:00 本地日程的时间冲突"
+    );
+
+    // 渲染阅读区并模拟点击接受（直接调用业务处理验证落库与刷新）。
+    struct InviteRsvpHarness {
+        app: MailApp,
+        msg: MessageSummary,
+        invite: mail_core::calendar::model::CalendarInvite,
+        done: bool,
+    }
+    impl App for InviteRsvpHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.app.main_window(ui);
+            if !self.done {
+                self.done = true;
+                self.app.respond_to_calendar_invite(
+                    ui,
+                    &self.msg,
+                    &self.invite,
+                    Some(ParticipationStatus::Accepted),
+                );
+            }
+        }
+    }
+    let mut h = InviteRsvpHarness {
+        app,
+        msg: invite_msg,
+        invite: snap.invite,
+        done: false,
+    };
+    let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).unwrap();
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+    ctx.frame(&mut target, &mut h);
+
+    let saved = h
+        .app
+        .store
+        .find_calendar_event_by_uid("demo-invite-q4-review@example.com")
+        .unwrap()
+        .expect("接受邀请后日程应已写入本地日历");
+    assert_eq!(saved.my_status, ParticipationStatus::Accepted);
+    assert_eq!(saved.source_message_id, Some(h.msg.id));
+}
+
+#[test]
+fn calendar_reminder_popup_renders_and_supports_snooze() {
+    use mail_core::calendar::model::DueReminder;
+    let mut app = MailApp::new(None, false, true);
+    let now = chrono::Utc::now().timestamp();
+    let rem = DueReminder {
+        event_id: 1,
+        calendar_id: 1,
+        occurrence_start: now + 900,
+        occurrence_end: now + 4500,
+        fire_at: now,
+        title: "产品路线图评审".into(),
+        location: "3楼会议室".into(),
+        meeting_url: Some("https://meeting.tencent.com/dm/demo".into()),
+        calendar_name: "我的日程".into(),
+        color: 0x2563EB,
+        all_day: false,
+        reminder_mins: 15,
+    };
+    app.notify_calendar_reminder(&rem);
+    assert!(!app.notify_popup.is_empty(), "日程提醒应推入自定义通知弹窗");
+
+    struct PopupRenderHarness(MailApp);
+    impl App for PopupRenderHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.render_notify_popup(ui);
+        }
+    }
+    let mut h = PopupRenderHarness(app);
+    let mut target = cpui::Offscreen::new(400.0, 220.0, 1.0).unwrap();
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut h);
+    }
+
+    // 「入会」是动作栏最右侧的按钮：从右向左、从下向上找到它，途中不会先碰到其他按钮。
+    'find: for x in (100..390).rev().step_by(12) {
+        for y in (90..150).rev().step_by(8) {
+            click_at(&mut ctx, &mut target, &mut h, (x as f32, y as f32));
+            if h.0.pending_external_link.is_some() || h.0.pending_open_main {
+                break 'find;
+            }
+        }
+    }
+    assert_eq!(
+        h.0.pending_external_link.as_deref(),
+        Some("https://meeting.tencent.com/dm/demo"),
+        "点击「入会」应交给主窗口确认，而不是直接打开浏览器"
+    );
+    assert!(h.0.pending_open_main, "应唤起主窗口展示确认弹窗");
+
+    let mut app = h.0;
+    let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).unwrap();
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+    ctx.frame(&mut target, &mut app);
+    assert!(app.pending_external_link.is_none());
+    let pending = app.pending_open.as_ref().expect("会议链接必须先弹出确认");
+    let OpenTarget::Link(link) = &pending.target else {
+        panic!("应是链接目标：{:?}", pending.target);
+    };
+    assert_eq!(link.normalized_url, "https://meeting.tencent.com/dm/demo");
+}

@@ -1,4 +1,6 @@
+pub mod calendar;
 pub mod content;
+pub(crate) mod http_client;
 pub mod imap;
 pub mod markdown;
 pub mod mcp;

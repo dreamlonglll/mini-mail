@@ -3,7 +3,13 @@
 //! 直接灌入内存 SQLite [`Store`]，使演示模式与真实模式共用同一套存储与查询路径。
 
 use anyhow::Result;
+use chrono::{Days, Local, NaiveDateTime, NaiveTime};
 use cpui::ClipboardImage;
+use mail_core::calendar::ics::serialize_event_ics;
+use mail_core::calendar::model::{
+    Attendee, Calendar, CalendarEvent, CalendarKind, EventStatus, InviteMethod, ParticipationStatus,
+};
+use mail_core::calendar::tz::local_naive_to_utc_ts;
 use mail_core::model::{
     Account, Address, Attachment, AttachmentData, AuthMethod, Flags, Folder, FolderId, FolderRole,
     MessageBody, MessageId, MessageSummary, OAuthProvider, Security, ServerConfig,
@@ -392,6 +398,224 @@ pub fn seed_store(store: &mut Store) -> Result<()> {
         ),
     )?;
 
+    // 预置演示日历本与日程，并在 Gmail 收件箱放一封真实 `.ics` 会议邀请邮件（与本地已有日程产生时间冲突供演示）。
+    seed_demo_calendar(store, gmail.id, gmail_inbox, &gmail.email, now)?;
+
+    Ok(())
+}
+
+fn seed_demo_calendar(
+    store: &mut Store,
+    invite_account_id: i64,
+    invite_folder_id: FolderId,
+    invite_recipient: &str,
+    now: i64,
+) -> Result<()> {
+    let default_cal_id = store.ensure_default_calendar()?;
+    let team_cal = store.create_calendar(&Calendar {
+        kind: CalendarKind::Local,
+        name: "团队排期".into(),
+        color: 0x059669,
+        visible: true,
+        read_only: false,
+        ..Calendar::default()
+    })?;
+
+    let today = Local::now().date_naive();
+    let tomorrow = today.checked_add_days(Days::new(1)).unwrap_or(today);
+    let after_2 = today.checked_add_days(Days::new(2)).unwrap_or(today);
+    let ts_at = |d: chrono::NaiveDate, h: u32, m: u32| -> i64 {
+        let naive = NaiveDateTime::new(
+            d,
+            NaiveTime::from_hms_opt(h, m, 0).unwrap_or(NaiveTime::MIN),
+        );
+        local_naive_to_utc_ts(naive)
+    };
+
+    let demo_events = [
+        CalendarEvent {
+            id: 0,
+            calendar_id: default_cal_id,
+            uid: "demo-standup@mini-mail.local".into(),
+            remote_href: None,
+            remote_etag: None,
+            title: "每日研发晨会".into(),
+            description: "同步当日重点与阻塞项（每工作日重复）。".into(),
+            location: "线上腾讯会议".into(),
+            meeting_url: Some("https://meeting.tencent.com/dm/demo-standup".into()),
+            start_ts: ts_at(today, 9, 30),
+            end_ts: ts_at(today, 10, 0),
+            all_day: false,
+            tzid: Some("Asia/Shanghai".into()),
+            rrule: Some("FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR".into()),
+            exdates: Vec::new(),
+            status: EventStatus::Confirmed,
+            organizer: Some(Attendee::new(Some("李雷".into()), "lilei@qq.com")),
+            attendees: vec![Attendee::new(
+                Some("韩梅梅".into()),
+                "hanmeimei@example.com",
+            )],
+            my_status: ParticipationStatus::Accepted,
+            reminder_mins: Some(10),
+            source_message_id: None,
+            sequence: 0,
+            raw_ics: None,
+            updated_at: now,
+        },
+        CalendarEvent {
+            id: 0,
+            calendar_id: default_cal_id,
+            uid: "demo-design-sync@mini-mail.local".into(),
+            remote_href: None,
+            remote_etag: None,
+            title: "客户端动效与日历交互评审".into(),
+            description: "核对月/周/日视图与会议邀请卡片交互细节。".into(),
+            location: "3楼 梧桐会议室".into(),
+            meeting_url: None,
+            start_ts: ts_at(today, 15, 0),
+            end_ts: ts_at(today, 16, 0),
+            all_day: false,
+            tzid: Some("Asia/Shanghai".into()),
+            rrule: None,
+            exdates: Vec::new(),
+            status: EventStatus::Confirmed,
+            organizer: None,
+            attendees: Vec::new(),
+            my_status: ParticipationStatus::Accepted,
+            reminder_mins: Some(15),
+            source_message_id: None,
+            sequence: 0,
+            raw_ics: None,
+            updated_at: now,
+        },
+        CalendarEvent {
+            id: 0,
+            calendar_id: team_cal.id,
+            uid: "demo-release-day@mini-mail.local".into(),
+            remote_href: None,
+            remote_etag: None,
+            title: "v0.3.0 候选版本封板日".into(),
+            description: "全平台构建与 SHA256 校验回归测试。".into(),
+            location: String::new(),
+            meeting_url: None,
+            start_ts: ts_at(tomorrow, 0, 0),
+            end_ts: ts_at(after_2, 0, 0),
+            all_day: true,
+            tzid: None,
+            rrule: None,
+            exdates: Vec::new(),
+            status: EventStatus::Confirmed,
+            organizer: None,
+            attendees: Vec::new(),
+            my_status: ParticipationStatus::Accepted,
+            reminder_mins: Some(60),
+            source_message_id: None,
+            sequence: 0,
+            raw_ics: None,
+            updated_at: now,
+        },
+        CalendarEvent {
+            id: 0,
+            calendar_id: team_cal.id,
+            uid: "demo-arch-review@mini-mail.local".into(),
+            remote_href: None,
+            remote_etag: None,
+            title: "架构周会：同步引擎性能分析".into(),
+            description: "对比 CalDAV / Google / Microsoft 增量游标开销。".into(),
+            location: "线上飞书会议".into(),
+            meeting_url: Some("https://vc.feishu.cn/j/123456789".into()),
+            start_ts: ts_at(tomorrow, 14, 0),
+            end_ts: ts_at(tomorrow, 15, 30),
+            all_day: false,
+            tzid: Some("Asia/Shanghai".into()),
+            rrule: Some("FREQ=WEEKLY".into()),
+            exdates: Vec::new(),
+            status: EventStatus::Confirmed,
+            organizer: Some(Attendee::new(Some("张伟".into()), "zhangwei@example.com")),
+            attendees: Vec::new(),
+            my_status: ParticipationStatus::Accepted,
+            reminder_mins: Some(15),
+            source_message_id: None,
+            sequence: 0,
+            raw_ics: None,
+            updated_at: now,
+        },
+    ];
+    for ev in &demo_events {
+        store.upsert_calendar_event(ev, false)?;
+    }
+
+    // 生成一封带 `.ics` 会议邀请的邮件放进 Gmail 收件箱（时间与今天 15:00 日程重叠，打开即可看到冲突预警与 RSVP 按钮）。
+    let invite_event = CalendarEvent {
+        id: 0,
+        calendar_id: default_cal_id,
+        uid: "demo-invite-q4-review@example.com".into(),
+        remote_href: None,
+        remote_etag: None,
+        title: "Q4 客户端路线图与发版评审".into(),
+        description: "讨论下一阶段 CalDAV / OAuth2 日历同步体验与发版节奏。\n腾讯会议：https://meeting.tencent.com/dm/q4-review".into(),
+        location: "线上腾讯会议 / B座 502".into(),
+        meeting_url: Some("https://meeting.tencent.com/dm/q4-review".into()),
+        start_ts: ts_at(today, 15, 30),
+        end_ts: ts_at(today, 16, 30),
+        all_day: false,
+        tzid: Some("Asia/Shanghai".into()),
+        rrule: Some("FREQ=WEEKLY;COUNT=4".into()),
+        exdates: Vec::new(),
+        status: EventStatus::Confirmed,
+        organizer: Some(Attendee::new(Some("韩梅梅".into()), "hanmeimei@example.com")),
+        attendees: vec![Attendee::new(Some("Li Lei".into()), invite_recipient)],
+        my_status: ParticipationStatus::NeedsAction,
+        reminder_mins: Some(15),
+        source_message_id: None,
+        sequence: 0,
+        raw_ics: None,
+        updated_at: now,
+    };
+    let invite_ics = serialize_event_ics(&invite_event, Some(InviteMethod::Request));
+    let invite_bytes = invite_ics.into_bytes();
+    let mut invite_body = MessageBody {
+        text: Some(format!(
+            "你好，\n\n邀请你参加今天（{}）下午 15:30 – 16:30 的「Q4 客户端路线图与发版评审」。\n\
+             请在上方卡片中点击「接受 / 暂定 / 拒绝」，回复将自动同步给组织者。\n\n韩梅梅",
+            today.format("%Y-%m-%d")
+        )),
+        html: None,
+        attachments: vec![Attachment {
+            index: 0,
+            filename: "invite.ics".into(),
+            mime_type: "text/calendar; method=REQUEST".into(),
+            size: invite_bytes.len(),
+            content_id: None,
+            inline: false,
+        }],
+    };
+    let invite_msg_id = push(
+        store,
+        invite_account_id,
+        invite_folder_id,
+        invite_recipient,
+        Address::new("韩梅梅", "hanmeimei@example.com"),
+        "邀请：Q4 客户端路线图与发版评审",
+        "邀请你参加今天下午 15:30 的「Q4 客户端路线图与发版评审」，可直接接受/暂定/拒绝。",
+        now - 10 * 3600,
+        Flags {
+            seen: true,
+            ..Flags::default()
+        },
+        std::mem::take(&mut invite_body),
+    )?;
+    store.save_attachments(
+        invite_msg_id,
+        &[AttachmentData {
+            index: 0,
+            filename: "invite.ics".into(),
+            mime_type: "text/calendar; method=REQUEST".into(),
+            content_id: None,
+            inline: false,
+            data: invite_bytes,
+        }],
+    )?;
     Ok(())
 }
 

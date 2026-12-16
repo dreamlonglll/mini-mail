@@ -28,7 +28,7 @@ use crate::search::{
 use crate::security::{SenderAuthStatus, extract_angle_ids};
 use crate::smtp::{OutgoingMessage, parse_recipient_input};
 
-const SCHEMA_VERSION: i32 = 11;
+const SCHEMA_VERSION: i32 = 12;
 /// 本地暂存记录（未同步草稿、发信乐观写入的已发送、乐观移动/删除占位行）使用的临时 UID 起点，避免与 IMAP 服务器 UID 冲突。
 const LOCAL_UID_BASE: u32 = 2_000_000_000;
 /// 写入 FTS5 索引的正文最大字节数，防止超大 HTML 撑爆全文索引与写事务。
@@ -177,9 +177,13 @@ impl Store {
     }
 
     /// 开启立即写锁事务（`BEGIN IMMEDIATE`），避免先读后写升级锁时触发 `SQLITE_BUSY_SNAPSHOT`。
-    fn write_tx(&mut self) -> rusqlite::Result<Transaction<'_>> {
+    pub(crate) fn write_tx(&mut self) -> rusqlite::Result<Transaction<'_>> {
         self.conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
+    }
+
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
     }
 
     fn migrate(&mut self) -> Result<()> {
@@ -427,6 +431,108 @@ impl Store {
                 "TEXT NOT NULL DEFAULT 'plain'",
             )
             .context("迁移数据库至 v11（添加草稿正文格式列）失败")?;
+        }
+        if version < 12 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS calendars (
+                    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                    account_id     INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+                    kind           TEXT    NOT NULL DEFAULT 'local',
+                    name           TEXT    NOT NULL,
+                    color          INTEGER NOT NULL DEFAULT 2450411,
+                    visible        INTEGER NOT NULL DEFAULT 1,
+                    read_only      INTEGER NOT NULL DEFAULT 0,
+                    remote_url     TEXT,
+                    remote_id      TEXT,
+                    sync_token     TEXT,
+                    ctag           TEXT,
+                    username       TEXT,
+                    sort_order     INTEGER NOT NULL DEFAULT 0,
+                    last_synced_at INTEGER,
+                    last_error     TEXT,
+                    created_at     INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_calendars_order
+                    ON calendars(sort_order ASC, id ASC);
+
+                CREATE TABLE IF NOT EXISTS calendar_events (
+                    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+                    calendar_id       INTEGER NOT NULL REFERENCES calendars(id) ON DELETE CASCADE,
+                    uid               TEXT    NOT NULL,
+                    remote_href       TEXT,
+                    remote_etag       TEXT,
+                    title             TEXT    NOT NULL DEFAULT '',
+                    description       TEXT    NOT NULL DEFAULT '',
+                    location          TEXT    NOT NULL DEFAULT '',
+                    meeting_url       TEXT,
+                    start_ts          INTEGER NOT NULL,
+                    end_ts            INTEGER NOT NULL,
+                    all_day           INTEGER NOT NULL DEFAULT 0,
+                    tzid              TEXT,
+                    rrule             TEXT,
+                    exdates_json      TEXT    NOT NULL DEFAULT '[]',
+                    status            TEXT    NOT NULL DEFAULT 'CONFIRMED',
+                    organizer_json    TEXT,
+                    attendees_json    TEXT    NOT NULL DEFAULT '[]',
+                    my_status         TEXT    NOT NULL DEFAULT 'NEEDS-ACTION',
+                    reminder_mins     INTEGER,
+                    source_message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+                    sequence          INTEGER NOT NULL DEFAULT 0,
+                    raw_ics           TEXT,
+                    updated_at        INTEGER NOT NULL,
+                    UNIQUE(calendar_id, uid)
+                );
+                CREATE INDEX IF NOT EXISTS idx_cal_events_cal_start
+                    ON calendar_events(calendar_id, start_ts);
+                CREATE INDEX IF NOT EXISTS idx_cal_events_uid
+                    ON calendar_events(uid);
+                CREATE INDEX IF NOT EXISTS idx_cal_events_source_msg
+                    ON calendar_events(source_message_id);
+
+                CREATE TABLE IF NOT EXISTS calendar_reminders_state (
+                    event_id         INTEGER NOT NULL REFERENCES calendar_events(id) ON DELETE CASCADE,
+                    occurrence_start INTEGER NOT NULL,
+                    fired_at         INTEGER,
+                    snooze_until     INTEGER,
+                    dismissed        INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (event_id, occurrence_start)
+                );
+
+                CREATE TABLE IF NOT EXISTS calendar_pending_ops (
+                    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                    calendar_id  INTEGER NOT NULL REFERENCES calendars(id) ON DELETE CASCADE,
+                    kind_json    TEXT    NOT NULL,
+                    created_at   INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_cal_pending_cal
+                    ON calendar_pending_ops(calendar_id, id ASC);
+
+                CREATE VIRTUAL TABLE IF NOT EXISTS calendar_events_fts USING fts5(
+                    title,
+                    location,
+                    description,
+                    attendees,
+                    tokenize='unicode61'
+                );
+
+                CREATE TRIGGER IF NOT EXISTS cal_events_fts_ad
+                AFTER DELETE ON calendar_events BEGIN
+                    DELETE FROM calendar_events_fts WHERE rowid = old.id;
+                END;",
+            )
+            .context("迁移数据库至 v12（创建日历与日程表）失败")?;
+
+            // 若库中尚无任何日历，预建一本默认本地日历，保证开箱即用。
+            let cal_count: i64 =
+                tx.query_row("SELECT COUNT(*) FROM calendars", [], |r| r.get(0))?;
+            if cal_count == 0 {
+                let now = chrono::Utc::now().timestamp();
+                tx.execute(
+                    "INSERT INTO calendars (kind, name, color, visible, read_only, sort_order, created_at)
+                     VALUES ('local', '我的日程', 2450411, 1, 0, 0, ?1)",
+                    [now],
+                )?;
+            }
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)
             .context("更新数据库版本号失败")?;
@@ -5038,6 +5144,7 @@ mod tests {
                 data: b"hello sent".to_vec(),
                 content_id: None,
             }],
+            calendar_part: None,
         };
         let sent_id = store
             .record_sent_message(acc.id, &outgoing, "sent-1@qq.com")

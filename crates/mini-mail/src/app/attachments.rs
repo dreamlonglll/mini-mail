@@ -39,12 +39,39 @@ impl MailApp {
                 thumbs.insert(att.index, bmp);
             }
         }
+        let calendar_invite = self
+            .store
+            .extract_message_invite(message_id)
+            .ok()
+            .flatten()
+            .map(|invite| {
+                let existing = self
+                    .store
+                    .find_calendar_event_by_uid(&invite.event.uid)
+                    .ok()
+                    .flatten();
+                let conflicts = self
+                    .store
+                    .find_conflicting_occurrences(
+                        invite.event.start_ts,
+                        invite.event.end_ts,
+                        Some(&invite.event.uid),
+                    )
+                    .unwrap_or_default();
+                OpenedInviteSnapshot {
+                    invite,
+                    saved_event_id: existing.as_ref().map(|e| e.id),
+                    saved_status: existing.as_ref().map(|e| e.my_status),
+                    conflicts,
+                }
+            });
         self.opened_cache = Some(OpenedMessageCache {
             message_id,
             has_body,
             attachments,
             thumbs,
             detected_otp,
+            calendar_invite,
         });
     }
 

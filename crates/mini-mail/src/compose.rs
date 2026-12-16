@@ -2530,6 +2530,7 @@ impl ComposeState {
             in_reply_to: self.in_reply_to.clone(),
             references: self.references.clone(),
             attachments,
+            calendar_part: None,
         })
     }
 }
@@ -2720,6 +2721,8 @@ fn send_with_credential(
             access_token,
             refresh_token,
             expires_at,
+            graph_access_token,
+            graph_expires_at,
         } => {
             let mut active_token = access_token.clone();
             if expires_at.is_some_and(is_token_expiring) {
@@ -2738,12 +2741,20 @@ fn send_with_credential(
                     .map_err(|e| format!("刷新 OAuth2 令牌失败：{e:#}"))?;
                 active_token = refreshed.access_token.clone();
                 if let Some(dir) = data_dir {
-                    match Vault::open(dir.join("vault.bin")).and_then(|mut vault| {
-                        vault.set(
-                            account.id,
-                            refreshed.into_credential_with_secret(effective_id, effective_secret),
-                        )
-                    }) {
+                    let mut next_cred =
+                        refreshed.into_credential_with_secret(effective_id, effective_secret);
+                    if let Credential::OAuth2 {
+                        graph_access_token: dst_gt,
+                        graph_expires_at: dst_ge,
+                        ..
+                    } = &mut next_cred
+                    {
+                        *dst_gt = graph_access_token.clone();
+                        *dst_ge = *graph_expires_at;
+                    }
+                    match Vault::open(dir.join("vault.bin"))
+                        .and_then(|mut vault| vault.set(account.id, next_cred))
+                    {
                         Ok(()) => {}
                         Err(err) => {
                             log::error!("发信刷新令牌后写回 vault 失败：{err:#}");

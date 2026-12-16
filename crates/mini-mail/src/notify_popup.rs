@@ -9,6 +9,7 @@
 use std::time::{Duration, Instant};
 
 use cpui::{Color, CursorIcon, IconName, Options, Rect, Theme, Ui, Window};
+use mail_core::calendar::model::{CalendarEventId, DueReminder};
 use mail_core::model::MessageId;
 use mail_core::otp::DetectedOtp;
 
@@ -27,6 +28,8 @@ const SCREEN_MARGIN: f32 = 4.0;
 const MAX_VISIBLE_CARDS: usize = 3;
 /// 含验证码通知的停留时长（给足切回页面粘贴的时间）。
 pub const OTP_CARD_TTL: Duration = Duration::from_secs(30);
+/// 日程提醒卡片的停留时长（留足点击入会或稍后提醒的时间）。
+pub const REMINDER_CARD_TTL: Duration = Duration::from_secs(30);
 /// 普通新邮件通知的停留时长。
 pub const NORMAL_CARD_TTL: Duration = Duration::from_secs(10);
 /// 点击「复制」后保留「已复制」反馈的收尾时长。
@@ -75,6 +78,27 @@ pub enum PopupAction {
     },
     /// 用户主动点击「标为已读」。
     MarkRead(MessageId),
+    /// 打开主窗口并跳转到日历视图中对应日程。
+    OpenCalendarEvent {
+        event_id: CalendarEventId,
+        occurrence_start: i64,
+    },
+    /// 将某次日程提醒推迟 5 分钟。
+    SnoozeReminder {
+        event_id: CalendarEventId,
+        occurrence_start: i64,
+    },
+    /// 从日程提醒卡片打开在线会议链接（经主窗口二次确认后才打开）。
+    OpenMeetingLink(String),
+}
+
+/// 日程提醒卡片附加元数据。
+#[derive(Clone, Debug)]
+pub struct ReminderCardMeta {
+    pub event_id: CalendarEventId,
+    pub occurrence_start: i64,
+    pub color: u32,
+    pub meeting_url: Option<String>,
 }
 
 /// 弹窗里展示的单张通知卡片。
@@ -82,6 +106,7 @@ pub enum PopupAction {
 pub struct PopupCard {
     pub key: u64,
     pub message_id: Option<MessageId>,
+    pub reminder: Option<ReminderCardMeta>,
     pub sender: String,
     pub sender_email: String,
     pub subject: String,
@@ -107,6 +132,7 @@ impl PopupCard {
         Self {
             key,
             message_id: Some(notice.message_id),
+            reminder: None,
             sender: notice.sender,
             sender_email: notice.sender_email,
             subject: notice.subject,
@@ -122,10 +148,41 @@ impl PopupCard {
         }
     }
 
+    fn from_reminder(key: u64, reminder: &DueReminder, time_hint: String, now: Instant) -> Self {
+        let mut preview = time_hint;
+        if !reminder.location.trim().is_empty() {
+            preview.push_str(" · ");
+            preview.push_str(reminder.location.trim());
+        }
+        Self {
+            key,
+            message_id: None,
+            reminder: Some(ReminderCardMeta {
+                event_id: reminder.event_id,
+                occurrence_start: reminder.occurrence_start,
+                color: reminder.color,
+                meeting_url: reminder.meeting_url.clone(),
+            }),
+            sender: reminder.calendar_name.clone(),
+            sender_email: String::new(),
+            subject: reminder.title.clone(),
+            preview,
+            otp: None,
+            unread: false,
+            copied: false,
+            ttl: REMINDER_CARD_TTL,
+            remaining: REMINDER_CARD_TTL,
+            last_tick: now,
+            hovered: false,
+            closing_at: None,
+        }
+    }
+
     fn batch_summary(key: u64, count: usize, now: Instant) -> Self {
         Self {
             key,
             message_id: None,
+            reminder: None,
             sender: "mini-mail".to_owned(),
             sender_email: String::new(),
             subject: format!("收到 {count} 封新邮件"),
@@ -160,6 +217,8 @@ impl PopupCard {
         let scale = text_scale.max(1.0);
         if self.otp.is_some() {
             (164.0 * scale).ceil()
+        } else if self.reminder.is_some() {
+            (146.0 * scale).ceil()
         } else if self.preview.trim().is_empty() {
             (118.0 * scale).ceil()
         } else {
@@ -284,10 +343,35 @@ impl NotifyPopupState {
             .push(PopupCard::from_incoming(self.next_key, item, now));
     }
 
-    /// 超过上限时优先淘汰最早的非验证码卡片，保住验证码卡片。
+    /// 推入一条到点的日程提醒卡片。
+    pub fn push_reminder(&mut self, reminder: &DueReminder, time_hint: String) {
+        let now = Instant::now();
+        if self.cards.iter().any(|c| {
+            c.reminder.as_ref().is_some_and(|r| {
+                r.event_id == reminder.event_id && r.occurrence_start == reminder.occurrence_start
+            })
+        }) {
+            return;
+        }
+        self.next_key = self.next_key.wrapping_add(1);
+        self.cards.push(PopupCard::from_reminder(
+            self.next_key,
+            reminder,
+            time_hint,
+            now,
+        ));
+        self.trim_overflow();
+        self.measured_height = None;
+    }
+
+    /// 超过上限时优先淘汰最早的普通邮件卡片，保住验证码与日程提醒卡片。
     fn trim_overflow(&mut self) {
         while self.cards.len() > MAX_VISIBLE_CARDS {
-            if let Some(idx) = self.cards.iter().position(|c| c.otp.is_none()) {
+            if let Some(idx) = self
+                .cards
+                .iter()
+                .position(|c| c.otp.is_none() && c.reminder.is_none())
+            {
                 self.cards.remove(idx);
             } else {
                 self.cards.remove(0);
@@ -396,6 +480,9 @@ impl NotifyPopupState {
         let mut copied_key: Option<(u64, Option<MessageId>, String)> = None;
         let mut mark_read_key: Option<(u64, MessageId)> = None;
         let mut open_key: Option<(u64, Option<MessageId>)> = None;
+        let mut open_cal_key: Option<(u64, CalendarEventId, i64)> = None;
+        let mut snooze_cal_key: Option<(u64, CalendarEventId, i64)> = None;
+        let mut open_meeting_key: Option<(u64, String)> = None;
 
         let (_, stack_res) = ui
             .column()
@@ -433,6 +520,9 @@ impl NotifyPopupState {
                             &mut copied_key,
                             &mut mark_read_key,
                             &mut open_key,
+                            &mut open_cal_key,
+                            &mut snooze_cal_key,
+                            &mut open_meeting_key,
                         )
                     });
                     let rect = card_res.rect();
@@ -476,6 +566,24 @@ impl NotifyPopupState {
         if let Some((key, msg_id)) = open_key {
             dismiss_keys.push(key);
             actions.push(PopupAction::OpenMessage(msg_id));
+        }
+        if let Some((key, event_id, occurrence_start)) = open_cal_key {
+            dismiss_keys.push(key);
+            actions.push(PopupAction::OpenCalendarEvent {
+                event_id,
+                occurrence_start,
+            });
+        }
+        if let Some((key, event_id, occurrence_start)) = snooze_cal_key {
+            dismiss_keys.push(key);
+            actions.push(PopupAction::SnoozeReminder {
+                event_id,
+                occurrence_start,
+            });
+        }
+        if let Some((key, url)) = open_meeting_key {
+            dismiss_keys.push(key);
+            actions.push(PopupAction::OpenMeetingLink(url));
         }
         if !dismiss_keys.is_empty() {
             for card in &mut self.cards {
@@ -524,10 +632,19 @@ fn render_card(
     copied_key: &mut Option<(u64, Option<MessageId>, String)>,
     mark_read_key: &mut Option<(u64, MessageId)>,
     open_key: &mut Option<(u64, Option<MessageId>)>,
+    open_cal_key: &mut Option<(u64, CalendarEventId, i64)>,
+    snooze_cal_key: &mut Option<(u64, CalendarEventId, i64)>,
+    open_meeting_key: &mut Option<(u64, String)>,
 ) -> cpui::Response {
     let t = ui.theme();
     let dark = t.is_dark();
     let has_otp = card.otp.is_some();
+    let is_reminder = card.reminder.is_some();
+    let reminder_accent = card
+        .reminder
+        .as_ref()
+        .map(|r| Color::hex(r.color))
+        .unwrap_or(t.accent);
     let card_bg = if dark {
         t.surface.mix(Color::hex(0xffffff), 0.03)
     } else {
@@ -535,6 +652,8 @@ fn render_card(
     };
     let border_color = if card.copied {
         t.success.alpha(0.50)
+    } else if is_reminder {
+        reminder_accent.alpha(if dark { 0.50 } else { 0.38 })
     } else if has_otp {
         t.accent.alpha(if dark { 0.45 } else { 0.35 })
     } else {
@@ -544,6 +663,8 @@ fn render_card(
     let progress = card.progress();
     let progress_color = if card.copied {
         t.success
+    } else if is_reminder {
+        reminder_accent
     } else if has_otp {
         t.accent
     } else {
@@ -588,6 +709,18 @@ fn render_card(
                                     .text_size(11)
                                     .font_medium()
                                     .text_color(t.accent);
+                            });
+                    } else if is_reminder {
+                        ui.row()
+                            .px(6)
+                            .py(1)
+                            .rounded(4)
+                            .bg(reminder_accent.alpha(if dark { 0.24 } else { 0.14 }))
+                            .children(|ui| {
+                                ui.text("日程提醒")
+                                    .text_size(11)
+                                    .font_medium()
+                                    .text_color(reminder_accent);
                             });
                     }
                     ui.spacer();
@@ -704,52 +837,111 @@ fn render_card(
                         ui.set_cursor(CursorIcon::Pointer);
                     }
                     if !closing && body_res.clicked() {
-                        *open_key = Some((card.key, card.message_id));
+                        if let Some(rem) = &card.reminder {
+                            *open_cal_key = Some((card.key, rem.event_id, rem.occurrence_start));
+                        } else {
+                            *open_key = Some((card.key, card.message_id));
+                        }
                     }
                 }
 
                 // 底部快捷动作栏
                 ui.row().w_fill().gap(6).items_center().children(|ui| {
-                    let open_label = if card.message_id.is_some() {
-                        "查看邮件"
-                    } else {
-                        "打开收件箱"
-                    };
-                    if motion::animated_action(
-                        ui,
-                        ("notify-open", card.key),
-                        false,
-                        reduced_motion,
-                        |ui| {
-                            ui.button(open_label)
-                                .icon(IconName::Mail)
-                                .small()
-                                .ghost()
-                                .response()
-                        },
-                    )
-                    .clicked()
-                    {
-                        *open_key = Some((card.key, card.message_id));
-                    }
-                    if card.unread
-                        && let Some(msg_id) = card.message_id
-                        && motion::animated_action(
+                    if let Some(rem) = &card.reminder {
+                        if motion::animated_action(
                             ui,
-                            ("notify-mark-read", card.key),
+                            ("notify-open-cal", card.key),
                             false,
                             reduced_motion,
                             |ui| {
-                                ui.button("标为已读")
-                                    .icon(IconName::Check)
+                                ui.button("查看日程")
+                                    .icon(IconName::Calendar)
                                     .small()
                                     .ghost()
                                     .response()
                             },
                         )
                         .clicked()
-                    {
-                        *mark_read_key = Some((card.key, msg_id));
+                        {
+                            *open_cal_key = Some((card.key, rem.event_id, rem.occurrence_start));
+                        }
+                        if motion::animated_action(
+                            ui,
+                            ("notify-snooze-cal", card.key),
+                            false,
+                            reduced_motion,
+                            |ui| {
+                                ui.button("稍后 5 分钟")
+                                    .icon(IconName::AlarmClock)
+                                    .small()
+                                    .ghost()
+                                    .response()
+                            },
+                        )
+                        .clicked()
+                        {
+                            *snooze_cal_key = Some((card.key, rem.event_id, rem.occurrence_start));
+                        }
+                        if let Some(url) = &rem.meeting_url
+                            && motion::animated_action(
+                                ui,
+                                ("notify-join-meeting", card.key),
+                                false,
+                                reduced_motion,
+                                |ui| {
+                                    ui.button("入会")
+                                        .icon(IconName::Video)
+                                        .small()
+                                        .primary()
+                                        .response()
+                                },
+                            )
+                            .clicked()
+                        {
+                            *open_meeting_key = Some((card.key, url.clone()));
+                        }
+                    } else {
+                        let open_label = if card.message_id.is_some() {
+                            "查看邮件"
+                        } else {
+                            "打开收件箱"
+                        };
+                        if motion::animated_action(
+                            ui,
+                            ("notify-open", card.key),
+                            false,
+                            reduced_motion,
+                            |ui| {
+                                ui.button(open_label)
+                                    .icon(IconName::Mail)
+                                    .small()
+                                    .ghost()
+                                    .response()
+                            },
+                        )
+                        .clicked()
+                        {
+                            *open_key = Some((card.key, card.message_id));
+                        }
+                        if card.unread
+                            && let Some(msg_id) = card.message_id
+                            && motion::animated_action(
+                                ui,
+                                ("notify-mark-read", card.key),
+                                false,
+                                reduced_motion,
+                                |ui| {
+                                    ui.button("标为已读")
+                                        .icon(IconName::Check)
+                                        .small()
+                                        .ghost()
+                                        .response()
+                                },
+                            )
+                            .clicked()
+                        {
+                            *mark_read_key = Some((card.key, msg_id));
+                        }
                     }
                 });
             });
@@ -771,6 +963,18 @@ fn render_card(
 
 fn card_avatar(ui: &mut Ui<'_>, card: &PopupCard, t: &Theme) {
     let size = 24.0;
+    if let Some(rem) = &card.reminder {
+        let color = Color::hex(rem.color);
+        ui.row()
+            .size(size, size)
+            .center()
+            .rounded(size / 2.0)
+            .bg(color.alpha(if t.is_dark() { 0.28 } else { 0.16 }))
+            .children(|ui| {
+                ui.icon(IconName::Calendar).size(13).text_color(color);
+            });
+        return;
+    }
     if card.message_id.is_none() {
         ui.row()
             .size(size, size)

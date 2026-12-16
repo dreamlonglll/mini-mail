@@ -34,6 +34,8 @@ pub struct ContentType {
     pub charset: Option<String>,
     pub boundary: Option<String>,
     pub name: Option<String>,
+    /// `text/calendar` 的 `method` 参数（如 `REQUEST` / `REPLY` / `CANCEL`）。
+    pub method: Option<String>,
 }
 
 impl Default for ContentType {
@@ -43,6 +45,7 @@ impl Default for ContentType {
             charset: None,
             boundary: None,
             name: None,
+            method: None,
         }
     }
 }
@@ -190,6 +193,47 @@ fn collect_part(
     }
 
     let decoded = decode_transfer(body_bytes, &headers.transfer_encoding);
+    let is_calendar_part = mime == "text/calendar"
+        || mime == "application/ics"
+        || headers
+            .filename
+            .as_deref()
+            .is_some_and(|f| f.to_ascii_lowercase().ends_with(".ics"));
+    if is_calendar_part {
+        // 统一按声明字符集转为 UTF-8 字节保存，确保后续 `.ics` 解析不乱码；
+        // 把 `method` 参数保留在 `mime_type`（如 `text/calendar; method=REQUEST`）便于阅读区精准识别。
+        let text = decode_charset(&decoded, headers.content_type.charset.as_deref());
+        let utf8_bytes = text.into_bytes();
+        let filename = headers
+            .filename
+            .clone()
+            .unwrap_or_else(|| "invite.ics".to_owned());
+        let stored_mime = match headers.content_type.method.as_deref() {
+            Some(m) if !m.trim().is_empty() => {
+                format!("text/calendar; method={}", m.trim().to_ascii_uppercase())
+            }
+            _ => "text/calendar".to_owned(),
+        };
+        let index = out.attachments.len();
+        out.attachments.push(Attachment {
+            index,
+            filename: filename.clone(),
+            mime_type: stored_mime.clone(),
+            size: utf8_bytes.len(),
+            content_id: headers.content_id.clone(),
+            inline: false,
+        });
+        data_out.push(AttachmentData {
+            index,
+            filename,
+            mime_type: stored_mime,
+            content_id: headers.content_id.clone(),
+            inline: false,
+            data: utf8_bytes,
+        });
+        return;
+    }
+
     let is_attachment = headers.disposition.as_deref() == Some("attachment")
         || (headers.filename.is_some() && !matches!(mime, "text/plain" | "text/html"));
     let is_inline_media =
@@ -657,6 +701,7 @@ fn parse_content_type(val: &str) -> ContentType {
         match key.as_str() {
             "charset" => ct.charset = Some(value.clone()),
             "boundary" => ct.boundary = Some(value.clone()),
+            "method" => ct.method = Some(value.clone()),
             _ => {}
         }
     }

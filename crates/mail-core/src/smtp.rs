@@ -40,6 +40,15 @@ pub struct OutgoingAttachment {
     pub content_id: Option<String>,
 }
 
+/// 可选的 RFC 6047 iMIP 日历部分（用于发送会议邀请 `REQUEST`、回复 `REPLY` 或取消 `CANCEL`）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CalendarMimePart {
+    /// 如 `REQUEST` / `REPLY` / `CANCEL`。
+    pub method: String,
+    /// 符合 RFC 5545 的完整 `VCALENDAR` 文本。
+    pub ics_content: String,
+}
+
 /// 一封待发送的邮件。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OutgoingMessage {
@@ -54,6 +63,8 @@ pub struct OutgoingMessage {
     pub in_reply_to: Option<String>,
     pub references: Option<String>,
     pub attachments: Vec<OutgoingAttachment>,
+    /// 可选 iMIP 日历部分（自动按 `multipart/alternative` 中的 `text/calendar; method=...` 封装）。
+    pub calendar_part: Option<CalendarMimePart>,
 }
 
 /// 发信成功后的回执：包含生成的 `Message-ID` 与完整 RFC 5322 原文（供保存到已发送）。
@@ -149,6 +160,7 @@ pub fn guess_mime_type(filename: &str) -> &'static str {
         "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         "ppt" => "application/vnd.ms-powerpoint",
         "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "ics" => "text/calendar",
         _ => "application/octet-stream",
     }
 }
@@ -262,27 +274,47 @@ pub fn build_mime_message(msg: &OutgoingMessage) -> Result<SentReceipt> {
         out.push_str(&format!("--{rel_boundary}--\r\n"));
     };
 
-    let write_body_part =
-        |out: &mut String, plain: &str, html: Option<&str>, inlines: &[&OutgoingAttachment]| {
+    let write_body_part = |out: &mut String,
+                           plain: &str,
+                           html: Option<&str>,
+                           inlines: &[&OutgoingAttachment],
+                           cal: Option<&CalendarMimePart>| {
+        if html.is_some() || cal.is_some() {
+            let alt_boundary = format!("----=_mini_mail_alt_{}", random_hex(12));
+            out.push_str(&format!(
+                "Content-Type: multipart/alternative; boundary=\"{alt_boundary}\"\r\n\r\n"
+            ));
+            out.push_str(&format!("--{alt_boundary}\r\n"));
+            out.push_str("Content-Type: text/plain; charset=utf-8\r\n");
+            out.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+            out.push_str(&wrap_base64(plain.as_bytes()));
+            out.push_str("\r\n");
             if let Some(html) = html {
-                let alt_boundary = format!("----=_mini_mail_alt_{}", random_hex(12));
-                out.push_str(&format!(
-                    "Content-Type: multipart/alternative; boundary=\"{alt_boundary}\"\r\n\r\n"
-                ));
-                out.push_str(&format!("--{alt_boundary}\r\n"));
-                out.push_str("Content-Type: text/plain; charset=utf-8\r\n");
-                out.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
-                out.push_str(&wrap_base64(plain.as_bytes()));
-                out.push_str("\r\n");
                 out.push_str(&format!("--{alt_boundary}\r\n"));
                 write_html_or_related(out, html, inlines);
-                out.push_str(&format!("--{alt_boundary}--\r\n"));
-            } else {
-                out.push_str("Content-Type: text/plain; charset=utf-8\r\n");
-                out.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
-                out.push_str(&wrap_base64(plain.as_bytes()));
             }
-        };
+            if let Some(cal_part) = cal {
+                let method = sanitize_header_line(&cal_part.method).to_ascii_uppercase();
+                let method = if method.is_empty() {
+                    "REQUEST".to_owned()
+                } else {
+                    method
+                };
+                out.push_str(&format!("--{alt_boundary}\r\n"));
+                out.push_str(&format!(
+                    "Content-Type: text/calendar; charset=\"utf-8\"; method={method}\r\n"
+                ));
+                out.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+                out.push_str(&wrap_base64(cal_part.ics_content.as_bytes()));
+                out.push_str("\r\n");
+            }
+            out.push_str(&format!("--{alt_boundary}--\r\n"));
+        } else {
+            out.push_str("Content-Type: text/plain; charset=utf-8\r\n");
+            out.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+            out.push_str(&wrap_base64(plain.as_bytes()));
+        }
+    };
 
     if regular_atts.is_empty() {
         write_body_part(
@@ -290,6 +322,7 @@ pub fn build_mime_message(msg: &OutgoingMessage) -> Result<SentReceipt> {
             &normalized_body,
             normalized_html.as_deref(),
             &inline_atts,
+            msg.calendar_part.as_ref(),
         );
     } else {
         let boundary = format!("----=_mini_mail_{}", random_hex(12));
@@ -302,6 +335,7 @@ pub fn build_mime_message(msg: &OutgoingMessage) -> Result<SentReceipt> {
             &normalized_body,
             normalized_html.as_deref(),
             &inline_atts,
+            msg.calendar_part.as_ref(),
         );
         raw.push_str("\r\n");
 
@@ -1159,6 +1193,7 @@ mod tests {
                 data: b"%PDF-1.4 sample".to_vec(),
                 content_id: None,
             }],
+            calendar_part: None,
         };
 
         let receipt = build_mime_message(&msg).unwrap();
@@ -1468,5 +1503,43 @@ mod tests {
                 .iter()
                 .any(|p| !p.inline && p.filename == "说明.txt" && p.data == b"hello")
         );
+    }
+
+    #[test]
+    fn builds_and_roundtrips_imip_calendar_invite_and_reply() {
+        let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REPLY\r\nBEGIN:VEVENT\r\nUID:imip-rt-1@test\r\nDTSTART:20261217T070000Z\r\nDTEND:20261217T080000Z\r\nSUMMARY:架构评审\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let msg = OutgoingMessage {
+            from: Address::new("李雷", "lilei@example.com"),
+            to: vec![Address::new("韩梅梅", "han@example.com")],
+            subject: "已接受：架构评审".into(),
+            body_text: "我已接受本次会议邀请。".into(),
+            calendar_part: Some(CalendarMimePart {
+                method: "REPLY".into(),
+                ics_content: ics.into(),
+            }),
+            ..OutgoingMessage::default()
+        };
+        let receipt = build_mime_message(&msg).unwrap();
+        let raw_str = String::from_utf8_lossy(&receipt.raw_rfc5322);
+        assert!(raw_str.contains("text/calendar; charset=\"utf-8\"; method=REPLY"));
+        let (_, body, parts, _) = parse_message_full(&receipt.raw_rfc5322);
+        assert!(body.text.as_deref().unwrap_or("").contains("已接受"));
+        let cal_part = parts
+            .iter()
+            .find(|p| {
+                p.mime_type
+                    .to_ascii_lowercase()
+                    .starts_with("text/calendar")
+            })
+            .expect("解析后应保留 text/calendar 部分");
+        assert!(cal_part.mime_type.contains("method=REPLY"));
+        let invite = crate::calendar::ics::parse_invite(
+            &String::from_utf8_lossy(&cal_part.data),
+            Some("REPLY"),
+            Some(cal_part.index),
+        )
+        .expect("应可从解析后的 MIME 还原会议邀请");
+        assert_eq!(invite.event.uid, "imip-rt-1@test");
+        assert_eq!(invite.event.title, "架构评审");
     }
 }

@@ -199,6 +199,36 @@ impl MailApp {
                 PopupAction::MarkRead(id) => {
                     self.mark_message_seen_silent(id);
                 }
+                PopupAction::OpenCalendarEvent {
+                    event_id,
+                    occurrence_start,
+                } => {
+                    self.open_calendar_event(event_id, Some(occurrence_start));
+                    self.pending_open_main = true;
+                    if let Some(waker) = &self.waker {
+                        waker.wake();
+                    }
+                }
+                PopupAction::SnoozeReminder {
+                    event_id,
+                    occurrence_start,
+                } => {
+                    let snooze_until = chrono::Utc::now().timestamp() + 5 * 60;
+                    let _ = self
+                        .store
+                        .snooze_reminder(event_id, occurrence_start, snooze_until);
+                    if let Some(engine) = &self.calendar_engine {
+                        engine.check_reminders_now();
+                    }
+                }
+                PopupAction::OpenMeetingLink(url) => {
+                    // 会议链接来自邮件邀请或订阅内容，和其他外部链接一样先在主窗口请用户确认。
+                    self.pending_external_link = Some(url);
+                    self.pending_open_main = true;
+                    if let Some(waker) = &self.waker {
+                        waker.wake();
+                    }
+                }
             }
         }
         self.sync_app_badge(ui);
@@ -368,6 +398,14 @@ impl MailApp {
                 McpEvent::FlagsUpdated { account_id } => {
                     need_refresh = true;
                     flush_accounts.insert(account_id);
+                }
+                McpEvent::CalendarUpdated { calendar_id } => {
+                    self.refresh_calendars_snapshot();
+                    if let Some(engine) = &self.calendar_engine {
+                        engine.flush_pending(calendar_id);
+                        engine.check_reminders_now();
+                    }
+                    self.push_main_toast("MCP 已新增一条日程", true);
                 }
             }
         }

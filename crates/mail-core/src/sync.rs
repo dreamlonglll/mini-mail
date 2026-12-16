@@ -2528,6 +2528,8 @@ async fn load_account_credential(
         client_secret,
         refresh_token,
         expires_at: Some(exp),
+        graph_access_token,
+        graph_expires_at,
         ..
     } = &cred
         && is_token_expiring(*exp)
@@ -2541,7 +2543,16 @@ async fn load_account_credential(
         let effective_secret = cfg.client_secret.clone();
         match refresh_access_token(&cfg, refresh_token).await {
             Ok(new_tok) => {
-                let updated = new_tok.into_credential_with_secret(cid, effective_secret);
+                let mut updated = new_tok.into_credential_with_secret(cid, effective_secret);
+                if let Credential::OAuth2 {
+                    graph_access_token: dst_gt,
+                    graph_expires_at: dst_ge,
+                    ..
+                } = &mut updated
+                {
+                    *dst_gt = graph_access_token.clone();
+                    *dst_ge = *graph_expires_at;
+                }
                 let updated_save = updated.clone();
                 let save_res = tokio::task::spawn_blocking(move || {
                     let mut vault = Vault::open(&vault_path)?;

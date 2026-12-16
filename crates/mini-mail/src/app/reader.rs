@@ -198,6 +198,14 @@ impl MailApp {
                     } else {
                         ("删除", "删除 (Delete)")
                     };
+                    if tool(
+                        ui,
+                        "转为日程",
+                        IconName::CalendarCheck,
+                        "将这封邮件一键转为日程提醒",
+                    ) {
+                        action = Some(ReaderAction::CreateEvent);
+                    }
                     if tool(ui, del_name, IconName::Trash, del_tip) {
                         action = Some(ReaderAction::Delete);
                     }
@@ -332,6 +340,7 @@ impl MailApp {
                             .children(|ui| {
                                 self.reader_thread_strip(ui, &message);
                                 self.reader_header(ui, &message);
+                                self.reader_calendar_invite_banner(ui, &message);
                                 self.reader_otp_banner(ui, &message);
                                 link = self.reader_body(ui, &message);
                             });
@@ -540,7 +549,54 @@ impl MailApp {
                 self.toggle_seen_for(ui, message.id);
             }
             Some(ReaderAction::Delete) => self.delete_with_feedback(ui, message.id),
+            Some(ReaderAction::CreateEvent) => self.create_event_from_message(ui, &message),
             None => {}
+        }
+    }
+
+    /// 当邮件包含 `.ics` / `text/calendar` 会议邀请时，在邮件头部下方渲染结构化日程卡片与 RSVP 按钮。
+    pub(super) fn reader_calendar_invite_banner(
+        &mut self,
+        ui: &mut Ui<'_>,
+        message: &MessageSummary,
+    ) {
+        self.ensure_opened_cache(message.id);
+        let Some(snap) = self
+            .opened_cache
+            .as_ref()
+            .filter(|c| c.message_id == message.id)
+            .and_then(|c| c.calendar_invite.clone())
+        else {
+            return;
+        };
+        let invite_action = crate::calendar_ui::invite_card::render_invite_card(
+            ui,
+            &snap.invite,
+            snap.saved_event_id,
+            snap.saved_status,
+            &snap.conflicts,
+            self.reduced_motion,
+        );
+        match invite_action {
+            crate::calendar_ui::invite_card::InviteCardAction::None => {}
+            crate::calendar_ui::invite_card::InviteCardAction::Respond(status) => {
+                self.respond_to_calendar_invite(ui, message, &snap.invite, Some(status));
+            }
+            crate::calendar_ui::invite_card::InviteCardAction::SaveToCalendarOnly => {
+                self.respond_to_calendar_invite(ui, message, &snap.invite, None);
+            }
+            crate::calendar_ui::invite_card::InviteCardAction::OpenInCalendar(eid) => {
+                self.open_calendar_event(eid, Some(snap.invite.event.start_ts));
+            }
+            crate::calendar_ui::invite_card::InviteCardAction::OpenMeetingUrl(url) => {
+                self.follow_link(
+                    ui,
+                    &LinkHit {
+                        href: url,
+                        text: String::new(),
+                    },
+                );
+            }
         }
     }
 

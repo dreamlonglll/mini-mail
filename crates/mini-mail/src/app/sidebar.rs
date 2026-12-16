@@ -216,13 +216,22 @@ impl MailApp {
                             .opacity(hdr_opacity)
                             .offset(hdr_dx, 0.0)
                             .children(|ui| {
-                                ui.button("写邮件")
-                                    .icon(IconName::Edit)
-                                    .primary()
-                                    .w_fill()
-                                    .action(Command::Compose)
-                                    .disabled(!has_accounts)
-                                    .tooltip("写邮件 (Ctrl+N)");
+                                if self.workspace_mode == WorkspaceMode::Calendar {
+                                    ui.button("新建日程")
+                                        .icon(IconName::Plus)
+                                        .primary()
+                                        .w_fill()
+                                        .action(Command::Compose)
+                                        .tooltip("新建日程 (Ctrl+N)");
+                                } else {
+                                    ui.button("写邮件")
+                                        .icon(IconName::Edit)
+                                        .primary()
+                                        .w_fill()
+                                        .action(Command::Compose)
+                                        .disabled(!has_accounts)
+                                        .tooltip("写邮件 (Ctrl+N)");
+                                }
                             });
                     }
                 });
@@ -366,6 +375,13 @@ impl MailApp {
             partition_accounts_by_group(&self.accounts, &self.account_groups);
         let group_ids: Vec<AccountGroupId> = self.account_groups.iter().map(|g| g.id).collect();
         let selected_account_id = self.selected_sidebar_account();
+
+        // 顶部紧凑的「邮件 / 日历」模式切换器。
+        self.render_workspace_mode_switcher_expanded(ui);
+        if self.workspace_mode == WorkspaceMode::Calendar {
+            self.sidebar_calendar_expanded_body_and_footer(ui, actions);
+            return;
+        }
 
         ui.with_theme(local, |ui| {
             ui.scroll().fill().px(8).pt(2).pb(10).gap(0).children(|ui| {
@@ -1063,23 +1079,99 @@ impl MailApp {
             .collect();
         let selected_account_id = self.selected_sidebar_account();
 
-        // 顶部写邮件主按钮（32×32 居中，与顶部 32×32 折叠开关同轴对齐）。
-        ui.row().w_fill().pt(2).pb(8).center().children(|ui| {
+        // 顶部主按钮（写邮件 / 新建日程，32×32 居中，与折叠开关同轴对齐）。
+        ui.row().w_fill().pt(2).pb(6).center().children(|ui| {
             motion::animated_action(ui, "rail-compose-btn", false, self.reduced_motion, |ui| {
-                ui.button("写邮件")
-                    .icon(IconName::Edit)
-                    .primary()
-                    .icon_only()
-                    .action(Command::Compose)
-                    .disabled(!has_accounts)
-                    .tooltip("写邮件 (Ctrl+N)")
-                    .response()
+                if self.workspace_mode == WorkspaceMode::Calendar {
+                    ui.button("新建日程")
+                        .icon(IconName::Plus)
+                        .primary()
+                        .icon_only()
+                        .action(Command::Compose)
+                        .tooltip("新建日程 (Ctrl+N)")
+                        .response()
+                } else {
+                    ui.button("写邮件")
+                        .icon(IconName::Edit)
+                        .primary()
+                        .icon_only()
+                        .action(Command::Compose)
+                        .disabled(!has_accounts)
+                        .tooltip("写邮件 (Ctrl+N)")
+                        .response()
+                }
             });
         });
+
+        self.render_workspace_mode_switcher_rail(ui);
 
         ui.row().w_fill().px(12).pb(4).children(|ui| {
             ui.separator();
         });
+
+        if self.workspace_mode == WorkspaceMode::Calendar {
+            ui.scroll().fill().px(6).pt(4).pb(6).gap(6).children(|ui| {
+                let cals = self.calendar_ui.calendars.clone();
+                for cal in &cals {
+                    let c = crate::calendar_ui::event_color(cal.color);
+                    let mut vis = cal.visible;
+                    let (_, r) = ui
+                        .row()
+                        .size(34, 34)
+                        .self_center()
+                        .center()
+                        .rounded(8)
+                        .bg(if vis {
+                            c.alpha(if t.is_dark() { 0.24 } else { 0.14 })
+                        } else {
+                            Color::hex(0x000000).alpha(0.0)
+                        })
+                        .border(1, c.alpha(if vis { 0.55 } else { 0.25 }))
+                        .children_with_response(|ui| {
+                            ui.row()
+                                .size(10, 10)
+                                .rounded(5)
+                                .bg(if vis { c } else { c.alpha(0.30) })
+                                .children(|_| {});
+                        });
+                    ui.tooltip(&r, format!("{}（点击切换显隐）", cal.name));
+                    if r.clicked() {
+                        vis = !vis;
+                        self.handle_calendar_ui_action(
+                            ui,
+                            crate::calendar_ui::CalendarUiAction::ToggleCalendarVisible(
+                                cal.id, vis,
+                            ),
+                        );
+                    }
+                }
+            });
+            ui.separator();
+            ui.column()
+                .w_fill()
+                .py(6)
+                .gap(4)
+                .items_center()
+                .children(|ui| {
+                    if ui
+                        .button("添加日历")
+                        .icon(IconName::Plus)
+                        .ghost()
+                        .icon_only()
+                        .tooltip("添加或同步日历")
+                        .clicked()
+                    {
+                        self.open_add_calendar_wizard(ui);
+                    }
+                    ui.button("设置")
+                        .icon(IconName::Settings)
+                        .ghost()
+                        .icon_only()
+                        .action(Command::Settings)
+                        .tooltip("设置 (Ctrl+,)");
+                });
+            return;
+        }
 
         // 中部可滚动区：账户头像 + 标准目录图标（沿用 Fluent 液态弹性竖条与 140ms 干脆底色淡切）。
         ui.scroll()
@@ -3424,6 +3516,7 @@ impl MailApp {
             || ui.is_dialog_open(DISCARD_DRAFT_DIALOG)
             || ui.is_dialog_open(DANGEROUS_ATTACHMENT_DIALOG)
             || ui.is_dialog_open(CONFIRM_OPEN_DIALOG)
+            || self.calendar_ui.any_dialog_open(ui)
     }
 }
 
@@ -3843,7 +3936,7 @@ pub(super) const STANDARD_ROLES: [FolderRole; 5] = [
 
 /// 单帧侧栏收集的延迟状态动作，避免在闭包借用 `&self` 期间修改状态。
 #[derive(Default)]
-struct SidebarFrameActions {
+pub(super) struct SidebarFrameActions {
     folder: FolderId,
     switch_account: Option<AccountId>,
     open_inbox_account: Option<AccountId>,
@@ -3866,7 +3959,7 @@ struct SidebarFrameActions {
     open_wizard: bool,
     toggle_sidebar: bool,
     expand_sidebar: bool,
-    open_update: Option<ReleaseInfo>,
+    pub(super) open_update: Option<ReleaseInfo>,
     #[cfg(test)]
     account_rects: HashMap<AccountId, Rect>,
     #[cfg(test)]

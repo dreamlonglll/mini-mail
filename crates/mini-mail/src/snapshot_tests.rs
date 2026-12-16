@@ -296,6 +296,54 @@ fn ui_snapshots() {
 }
 
 #[test]
+#[ignore = "生成日历工作区与会议邀请卡片离屏快照 PNG，供视觉审查"]
+fn calendar_snapshots() {
+    use crate::calendar_ui::CalendarViewMode;
+    let full = (1240.0, 780.0);
+
+    // 1. 日历月视图（浅色 + 深色）
+    for (name, theme) in [
+        ("cal-01-month-light", ThemeMode::Light),
+        ("cal-02-month-dark", ThemeMode::Dark),
+    ] {
+        let mut app = demo_app(theme);
+        app.set_workspace_mode(super::WorkspaceMode::Calendar, true);
+        app.calendar_ui.set_view(CalendarViewMode::Month, true);
+        render(name, app, Scene::Main, full);
+    }
+
+    // 2. 日历周视图 + 右侧日程详情抽屉展开
+    let mut week = demo_app(ThemeMode::Light);
+    week.set_workspace_mode(super::WorkspaceMode::Calendar, true);
+    week.calendar_ui.set_view(CalendarViewMode::Week, true);
+    week.calendar_ui.ensure_occurrences_loaded(&week.store);
+    if let Some(first) = week.calendar_ui.occurrences.first().map(|o| o.event_id) {
+        week.open_calendar_event(first, None);
+    }
+    render("cal-03-week-detail-light", week, Scene::Main, full);
+
+    // 3. 邮件阅读区嵌入式会议邀请卡片（含时间冲突提示与 RSVP 按钮）
+    let mut invite = demo_app(ThemeMode::Light);
+    let gmail_id = invite.accounts[1].id;
+    let gmail_inbox = invite
+        .folders_of(gmail_id)
+        .into_iter()
+        .find(|f| f.role == mail_core::model::FolderRole::Inbox)
+        .unwrap()
+        .id;
+    invite.select_folder(gmail_inbox);
+    if let Some(id) = invite
+        .list
+        .iter()
+        .find(|m| m.subject.contains("Q4 客户端路线图"))
+        .map(|m| m.id)
+    {
+        invite.select_message(id);
+    }
+    render("cal-04-mail-invite-card-light", invite, Scene::Main, full);
+}
+
+#[test]
 #[ignore = "生成授权码 / 应用专用密码浏览器申请引导界面快照 PNG，用于人工肉眼检视排版"]
 fn secret_guide_snapshots() {
     let full = (1240.0, 780.0);

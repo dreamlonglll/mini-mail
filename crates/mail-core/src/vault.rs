@@ -45,7 +45,7 @@ fn process_vault_lock() -> &'static Mutex<()> {
 pub enum Credential {
     /// 密码、授权码或应用专用密码。
     Password { secret: String },
-    /// OAuth2 令牌（M5 Gmail / Outlook 用）。
+    /// OAuth2 令牌（M5 Gmail / Outlook 用，兼容附加 Microsoft Graph 日历令牌）。
     OAuth2 {
         provider: OAuthProvider,
         #[serde(default)]
@@ -56,6 +56,12 @@ pub enum Credential {
         access_token: String,
         refresh_token: String,
         expires_at: Option<i64>,
+        /// Microsoft Graph 独立受众 Access Token（Outlook 同步云端日历用，与 IMAP token 分开缓存）。
+        #[serde(default)]
+        graph_access_token: Option<String>,
+        /// `graph_access_token` 的到期 Unix 秒（UTC）。
+        #[serde(default)]
+        graph_expires_at: Option<i64>,
     },
 }
 
@@ -67,6 +73,7 @@ impl Drop for Credential {
                 client_secret,
                 access_token,
                 refresh_token,
+                graph_access_token,
                 ..
             } => {
                 if let Some(s) = client_secret {
@@ -74,28 +81,39 @@ impl Drop for Credential {
                 }
                 access_token.zeroize();
                 refresh_token.zeroize();
+                if let Some(s) = graph_access_token {
+                    s.zeroize();
+                }
             }
         }
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 struct VaultPayload {
     credentials: HashMap<AccountId, Credential>,
+    /// 独立 CalDAV 日历本的密码/授权码（按 `CalendarId` 索引，未复用邮箱账户凭据时使用）。
+    #[serde(default)]
+    caldav_secrets: HashMap<i64, String>,
 }
 
 /// 加密凭据文件句柄。
 pub struct Vault {
     path: PathBuf,
     credentials: HashMap<AccountId, Credential>,
+    caldav_secrets: HashMap<i64, String>,
 }
 
 impl Vault {
     /// 打开凭据文件；文件不存在时以空仓库启动（首次写入时再创建文件）。
     pub fn open(path: impl AsRef<Path>) -> Result<Vault> {
         let path = path.as_ref().to_path_buf();
-        let credentials = with_vault_lock(&path, || read_disk_credentials(&path))?;
-        Ok(Vault { path, credentials })
+        let payload = with_vault_lock(&path, || read_disk_payload(&path))?;
+        Ok(Vault {
+            path,
+            credentials: payload.credentials,
+            caldav_secrets: payload.caldav_secrets,
+        })
     }
 
     /// 内存模式凭据仓库（仅用于演示或测试，不写盘）。
@@ -103,6 +121,7 @@ impl Vault {
         Vault {
             path: PathBuf::new(),
             credentials: HashMap::new(),
+            caldav_secrets: HashMap::new(),
         }
     }
 
@@ -112,7 +131,9 @@ impl Vault {
             return Ok(());
         }
         let path = self.path.clone();
-        self.credentials = with_vault_lock(&path, || read_disk_credentials(&path))?;
+        let payload = with_vault_lock(&path, || read_disk_payload(&path))?;
+        self.credentials = payload.credentials;
+        self.caldav_secrets = payload.caldav_secrets;
         Ok(())
     }
 
@@ -132,12 +153,13 @@ impl Vault {
         }
         let path = self.path.clone();
         let updated = with_vault_lock(&path, || {
-            let mut latest = read_disk_credentials(&path)?;
-            latest.insert(account_id, credential);
-            write_disk_credentials(&path, &latest)?;
+            let mut latest = read_disk_payload(&path)?;
+            latest.credentials.insert(account_id, credential);
+            write_disk_payload(&path, &latest)?;
             Ok(latest)
         })?;
-        self.credentials = updated;
+        self.credentials = updated.credentials;
+        self.caldav_secrets = updated.caldav_secrets;
         Ok(())
     }
 
@@ -149,13 +171,56 @@ impl Vault {
         }
         let path = self.path.clone();
         let updated = with_vault_lock(&path, || {
-            let mut latest = read_disk_credentials(&path)?;
-            if latest.remove(&account_id).is_some() {
-                write_disk_credentials(&path, &latest)?;
+            let mut latest = read_disk_payload(&path)?;
+            if latest.credentials.remove(&account_id).is_some() {
+                write_disk_payload(&path, &latest)?;
             }
             Ok(latest)
         })?;
-        self.credentials = updated;
+        self.credentials = updated.credentials;
+        self.caldav_secrets = updated.caldav_secrets;
+        Ok(())
+    }
+
+    /// 读取独立 CalDAV 日历密码/授权码。
+    pub fn get_caldav_secret(&self, calendar_id: i64) -> Option<&str> {
+        self.caldav_secrets.get(&calendar_id).map(String::as_str)
+    }
+
+    /// 加密保存独立 CalDAV 日历密码/授权码。
+    pub fn set_caldav_secret(&mut self, calendar_id: i64, secret: String) -> Result<()> {
+        if self.path.as_os_str().is_empty() {
+            self.caldav_secrets.insert(calendar_id, secret);
+            return Ok(());
+        }
+        let path = self.path.clone();
+        let updated = with_vault_lock(&path, || {
+            let mut latest = read_disk_payload(&path)?;
+            latest.caldav_secrets.insert(calendar_id, secret);
+            write_disk_payload(&path, &latest)?;
+            Ok(latest)
+        })?;
+        self.credentials = updated.credentials;
+        self.caldav_secrets = updated.caldav_secrets;
+        Ok(())
+    }
+
+    /// 删除指定 CalDAV 日历保存的独立密码。
+    pub fn remove_caldav_secret(&mut self, calendar_id: i64) -> Result<()> {
+        if self.path.as_os_str().is_empty() {
+            self.caldav_secrets.remove(&calendar_id);
+            return Ok(());
+        }
+        let path = self.path.clone();
+        let updated = with_vault_lock(&path, || {
+            let mut latest = read_disk_payload(&path)?;
+            if latest.caldav_secrets.remove(&calendar_id).is_some() {
+                write_disk_payload(&path, &latest)?;
+            }
+            Ok(latest)
+        })?;
+        self.credentials = updated.credentials;
+        self.caldav_secrets = updated.caldav_secrets;
         Ok(())
     }
 }
@@ -195,26 +260,22 @@ fn lock_file_path(vault_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn read_disk_credentials(path: &Path) -> Result<HashMap<AccountId, Credential>> {
+fn read_disk_payload(path: &Path) -> Result<VaultPayload> {
     if !path.exists() {
-        return Ok(HashMap::new());
+        return Ok(VaultPayload::default());
     }
     let raw = fs::read(path).with_context(|| format!("读取凭据文件失败：{}", path.display()))?;
-    let payload = decrypt_vault(&raw, path)?;
-    Ok(payload.credentials)
+    decrypt_vault(&raw, path)
 }
 
-fn write_disk_credentials(path: &Path, credentials: &HashMap<AccountId, Credential>) -> Result<()> {
+fn write_disk_payload(path: &Path, payload: &VaultPayload) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)
             .with_context(|| format!("创建凭据目录失败：{}", parent.display()))?;
     }
-    let payload = VaultPayload {
-        credentials: credentials.clone(),
-    };
-    let encoded = encrypt_vault(&payload, path)?;
+    let encoded = encrypt_vault(payload, path)?;
     atomic_write(path, &encoded).with_context(|| format!("写入凭据文件失败：{}", path.display()))
 }
 
@@ -493,6 +554,8 @@ mod tests {
                     access_token: "ya29.access".into(),
                     refresh_token: "1//refresh".into(),
                     expires_at: Some(1_800_000_000),
+                    graph_access_token: None,
+                    graph_expires_at: None,
                 },
             )
             .unwrap();

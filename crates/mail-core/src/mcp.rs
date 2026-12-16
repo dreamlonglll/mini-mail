@@ -20,6 +20,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
+use crate::calendar::model::{CalendarEvent, CalendarId, EventStatus, ParticipationStatus};
 use crate::content::Document;
 use crate::model::{
     AccountId, ComposeFormat, FolderRole, McpSettings, MessageId, MessageSummary, SavedDraft,
@@ -45,6 +46,9 @@ pub enum McpEvent {
     },
     FlagsUpdated {
         account_id: AccountId,
+    },
+    CalendarUpdated {
+        calendar_id: CalendarId,
     },
 }
 
@@ -539,6 +543,206 @@ impl McpService {
                 Ok(json!({
                     "message_id": message_id,
                     "flagged": flagged,
+                    "ok": true
+                }))
+            }
+            "list_calendars" => {
+                let cals: Vec<Value> = store
+                    .list_calendars_for_accounts(&allowed)?
+                    .into_iter()
+                    .map(|c| {
+                        json!({
+                            "id": c.id,
+                            "account_id": c.account_id,
+                            "name": c.name,
+                            "kind": c.kind.as_db_str(),
+                            "color": format!("#{:06x}", c.color & 0x00ff_ffff),
+                            "visible": c.visible,
+                            "read_only": c.read_only,
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "calendars": cals }))
+            }
+            "list_calendar_events" => {
+                let now = chrono::Utc::now().timestamp();
+                let start_ts = args
+                    .get("start_ts")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(now - 86_400);
+                let end_ts = args
+                    .get("end_ts")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(start_ts + 30 * 86_400);
+                let allowed_cals = store.list_calendars_for_accounts(&allowed)?;
+                let allowed_cal_ids: Vec<CalendarId> =
+                    if let Some(cid) = args.get("calendar_id").and_then(Value::as_i64) {
+                        if !allowed_cals.iter().any(|c| c.id == cid) {
+                            anyhow::bail!("日历（id={cid}）不存在或所属账户未授权给 MCP");
+                        }
+                        vec![cid]
+                    } else {
+                        allowed_cals.iter().map(|c| c.id).collect()
+                    };
+                let occs = store.query_calendar_occurrences(
+                    start_ts,
+                    end_ts.max(start_ts + 60),
+                    false,
+                    Some(&allowed_cal_ids),
+                )?;
+                let limit = parse_limit(args.get("limit"));
+                let items: Vec<Value> = occs
+                    .into_iter()
+                    .take(limit)
+                    .map(|o| {
+                        json!({
+                            "event_id": o.event_id,
+                            "calendar_id": o.calendar_id,
+                            "calendar_name": o.calendar_name,
+                            "uid": o.uid,
+                            "title": o.title,
+                            "location": o.location,
+                            "meeting_url": o.meeting_url,
+                            "start_ts": o.start_ts,
+                            "end_ts": o.end_ts,
+                            "all_day": o.all_day,
+                            "is_recurring": o.is_recurring,
+                            "status": o.status.as_str(),
+                            "my_status": o.my_status.as_ical(),
+                            "reminder_mins": o.reminder_mins,
+                            "source_message_id": o.source_message_id,
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "count": items.len(), "events": items }))
+            }
+            "search_calendar_events" => {
+                let query = args
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow!("缺少检索关键字 query"))?;
+                let limit = parse_limit(args.get("limit"));
+                let allowed_cals: Vec<CalendarId> = store
+                    .list_calendars_for_accounts(&allowed)?
+                    .into_iter()
+                    .map(|c| c.id)
+                    .collect();
+                let hits = store.search_calendar_events(query, limit, Some(&allowed_cals))?;
+                let items: Vec<Value> = hits
+                    .into_iter()
+                    .map(|e| {
+                        json!({
+                            "event_id": e.id,
+                            "calendar_id": e.calendar_id,
+                            "title": e.title,
+                            "location": e.location,
+                            "meeting_url": e.meeting_url,
+                            "start_ts": e.start_ts,
+                            "end_ts": e.end_ts,
+                            "all_day": e.all_day,
+                            "rrule": e.rrule,
+                            "reminder_mins": e.reminder_mins,
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "count": items.len(), "events": items }))
+            }
+            "create_calendar_event" => {
+                let title = args
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow!("缺少必填参数 title"))?;
+                let start_ts = args
+                    .get("start_ts")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| anyhow!("缺少必填时间戳参数 start_ts（Unix 秒）"))?;
+                let all_day = args
+                    .get("all_day")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let end_ts = args
+                    .get("end_ts")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_else(|| start_ts + if all_day { 86_400 } else { 3600 });
+                let allowed_cals = store.list_calendars_for_accounts(&allowed)?;
+                let target_cal_id =
+                    if let Some(cid) = args.get("calendar_id").and_then(Value::as_i64) {
+                        let Some(cal) = allowed_cals.iter().find(|c| c.id == cid) else {
+                            anyhow::bail!("目标日历（id={cid}）不存在或未授权给 MCP");
+                        };
+                        if cal.read_only {
+                            anyhow::bail!("目标日历为只读日历，不能写入日程");
+                        }
+                        cid
+                    } else {
+                        allowed_cals
+                            .iter()
+                            .find(|c| !c.read_only)
+                            .map(|c| c.id)
+                            .ok_or_else(|| anyhow!("未找到可写日历"))?
+                    };
+                let ev = CalendarEvent {
+                    id: 0,
+                    calendar_id: target_cal_id,
+                    uid: CalendarEvent::generate_uid(),
+                    remote_href: None,
+                    remote_etag: None,
+                    title: title.to_owned(),
+                    description: args
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    location: args
+                        .get("location")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    meeting_url: args
+                        .get("meeting_url")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    start_ts,
+                    end_ts: end_ts.max(start_ts),
+                    all_day,
+                    tzid: None,
+                    rrule: args
+                        .get("rrule")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    exdates: Vec::new(),
+                    status: EventStatus::Confirmed,
+                    organizer: None,
+                    attendees: Vec::new(),
+                    my_status: ParticipationStatus::Accepted,
+                    reminder_mins: args
+                        .get("reminder_mins")
+                        .and_then(Value::as_u64)
+                        .map(|m| m as u32),
+                    source_message_id: args.get("source_message_id").and_then(Value::as_i64),
+                    sequence: 0,
+                    raw_ics: None,
+                    updated_at: chrono::Utc::now().timestamp(),
+                };
+                let saved = store.upsert_calendar_event(&ev, true)?;
+                self.emit(McpEvent::CalendarUpdated {
+                    calendar_id: target_cal_id,
+                });
+                Ok(json!({
+                    "event_id": saved.id,
+                    "calendar_id": saved.calendar_id,
+                    "uid": saved.uid,
+                    "title": saved.title,
+                    "start_ts": saved.start_ts,
+                    "end_ts": saved.end_ts,
                     "ok": true
                 }))
             }
@@ -1092,6 +1296,57 @@ fn tool_definitions(allow_modify_flags: bool) -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "name": "list_calendars",
+            "description": "列出本地日历及已授权账户关联的同步/订阅日历本。",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "list_calendar_events",
+            "description": "按时间区间查询日历日程（自动展开重复日程实例）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "calendar_id": { "type": "integer", "description": "可选：限定某本日历" },
+                    "start_ts": { "type": "integer", "description": "区间起点（Unix 秒，默认昨天）" },
+                    "end_ts": { "type": "integer", "description": "区间终点（Unix 秒，默认起点后 30 天）" },
+                    "limit": { "type": "integer", "description": "返回条数上限（1..100，默认 20）" }
+                }
+            }
+        }),
+        json!({
+            "name": "search_calendar_events",
+            "description": "按标题、地点、备注或参会人检索日程。",
+            "inputSchema": {
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "query": { "type": "string" },
+                    "limit": { "type": "integer" }
+                }
+            }
+        }),
+        json!({
+            "name": "create_calendar_event",
+            "description": "在本地日历或已授权可写日历中创建一条日程（不会自动对外发送邀请邮件）。",
+            "inputSchema": {
+                "type": "object",
+                "required": ["title", "start_ts"],
+                "properties": {
+                    "calendar_id": { "type": "integer", "description": "可选：目标可写日历 ID" },
+                    "title": { "type": "string" },
+                    "start_ts": { "type": "integer", "description": "开始时间（Unix 秒）" },
+                    "end_ts": { "type": "integer", "description": "结束时间（Unix 秒，默认开始后 1 小时）" },
+                    "all_day": { "type": "boolean" },
+                    "location": { "type": "string" },
+                    "meeting_url": { "type": "string" },
+                    "description": { "type": "string" },
+                    "rrule": { "type": "string", "description": "可选 RFC 5545 RRULE（如 FREQ=WEEKLY;BYDAY=MO,WE）" },
+                    "reminder_mins": { "type": "integer", "description": "可选提前提醒分钟数（如 15）" },
+                    "source_message_id": { "type": "integer", "description": "可选关联邮件 ID" }
+                }
+            }
+        }),
     ];
     if allow_modify_flags {
         tools.push(json!({
@@ -1378,5 +1633,89 @@ mod tests {
         assert!(ok.contains("mini-mail"));
 
         drop(handle);
+    }
+
+    #[test]
+    fn mcp_calendar_tools_list_create_search_and_respect_account_scope() {
+        let (_dir, db_path, a1, a2, _m1, _m2) = setup_db();
+        {
+            let mut store = Store::open(&db_path).unwrap();
+            let mut settings = AppSettings::default();
+            settings.mcp.enabled = true;
+            settings.mcp.allowed_account_ids = vec![a1];
+            store.save_settings(&settings).unwrap();
+            // 挂一本属于未授权账户 a2 的日历，MCP 绝不能看到它。
+            store
+                .create_calendar(&crate::calendar::model::Calendar {
+                    account_id: Some(a2),
+                    kind: crate::calendar::model::CalendarKind::Google,
+                    name: "机密私人日历".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+
+        let svc = McpService::new(&db_path, None);
+        let cals_resp = svc
+            .handle_value(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "list_calendars", "arguments": {} }
+            }))
+            .unwrap();
+        let cals_text = cals_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(cals_text.contains("我的日程"));
+        assert!(!cals_text.contains("机密私人日历"));
+
+        let now = chrono::Utc::now().timestamp();
+        let create_resp = svc
+            .handle_value(json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_calendar_event",
+                    "arguments": {
+                        "title": "MCP 创建的产品对齐会",
+                        "start_ts": now + 3600,
+                        "end_ts": now + 7200,
+                        "location": "线上会议室",
+                        "reminder_mins": 15
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(create_resp["result"]["isError"], false);
+
+        let list_resp = svc
+            .handle_value(json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_calendar_events",
+                    "arguments": { "start_ts": now, "end_ts": now + 86_400 }
+                }
+            }))
+            .unwrap();
+        let list_text = list_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(list_text.contains("MCP 创建的产品对齐会"));
+
+        let search_resp = svc
+            .handle_value(json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_calendar_events",
+                    "arguments": { "query": "对齐会" }
+                }
+            }))
+            .unwrap();
+        let search_text = search_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(search_text.contains("MCP 创建的产品对齐会"));
     }
 }

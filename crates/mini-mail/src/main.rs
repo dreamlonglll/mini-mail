@@ -12,6 +12,7 @@
 
 mod app;
 mod body;
+mod calendar_ui;
 mod compose;
 mod demo;
 mod format;

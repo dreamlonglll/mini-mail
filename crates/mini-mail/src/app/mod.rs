@@ -25,6 +25,7 @@ use cpui::{
 };
 use cpui_desktop::{SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
 use cpui_notify::{Notification, Notifications};
+use mail_core::calendar::sync::CalendarEngine;
 use mail_core::mcp::{McpEvent, McpHttpHandle, McpServerStatus, generate_mcp_token};
 use mail_core::model::{
     Account, AccountGroup, AccountGroupId, AccountId, Address, AppSettings, Attachment, Folder,
@@ -183,6 +184,8 @@ cpui::actions! {
         ZoomIn = "zoom-in",
         ZoomOut = "zoom-out",
         ZoomReset = "zoom-reset",
+        SwitchMail = "switch-mail",
+        SwitchCalendar = "switch-calendar",
     }
 }
 
@@ -217,6 +220,8 @@ pub fn keymap() -> Keymap {
         .bind("mod-=", Command::ZoomIn)
         .bind("mod--", Command::ZoomOut)
         .bind("mod-0", Command::ZoomReset)
+        .bind("mod-1", Command::SwitchMail)
+        .bind("mod-2", Command::SwitchCalendar)
         .bind("mod-enter", ComposeCommand::Send)
         .bind("mod-s", ComposeCommand::SaveDraft)
         .bind("escape", ComposeCommand::Close)
@@ -254,6 +259,7 @@ enum ReaderAction {
     ToggleFlag,
     Delete,
     ToggleSeen,
+    CreateEvent,
 }
 
 /// 邮件列表行上的悬停快捷操作或右键菜单动作。
@@ -380,13 +386,14 @@ struct FolderTreeRow<'a> {
     rails: Vec<bool>,
 }
 
-/// 当前打开邮件的头部附件、图片缩略图与验证码识别缓存（避免每帧查 SQLite 与重复解码/扫描）。
+/// 当前打开邮件的头部附件、图片缩略图、验证码与会议邀请缓存（避免每帧查 SQLite 与重复解码/扫描）。
 struct OpenedMessageCache {
     message_id: MessageId,
     has_body: bool,
     attachments: Vec<Attachment>,
     thumbs: HashMap<usize, Bitmap>,
     detected_otp: Option<DetectedOtp>,
+    calendar_invite: Option<OpenedInviteSnapshot>,
 }
 
 /// 修改账户备注弹窗的编辑草稿。
@@ -810,6 +817,8 @@ pub struct MailApp {
     close_compose_requested: bool,
     /// 需要在主窗口展示的提示队列 `(文案, 是否成功态)`，避免连续事件相互覆盖。
     pending_main_toasts: VecDeque<(String, bool)>,
+    /// 通知弹窗里点击的外部链接，等主窗口绘制时弹出打开确认。
+    pending_external_link: Option<String>,
     incoming: u32,
     updater: UpdaterService,
     update_dialog_release: Option<ReleaseInfo>,
@@ -817,10 +826,16 @@ pub struct MailApp {
     mcp_server: Option<McpHttpHandle>,
     mcp_status: McpServerStatus,
     mcp_events_rx: Option<mpsc::Receiver<McpEvent>>,
+    /// 当前主工作区（邮件 / 日历）及日历后台同步与前端状态。
+    workspace_mode: WorkspaceMode,
+    workspace_snap_next: bool,
+    calendar_engine: Option<CalendarEngine>,
+    calendar_ui: crate::calendar_ui::CalendarUiState,
 }
 
 mod actions;
 mod attachments;
+mod calendar_glue;
 mod compose_glue;
 mod list;
 mod mailbox;
@@ -833,6 +848,8 @@ mod widgets;
 
 #[allow(unused_imports)]
 use self::attachments::*;
+#[allow(unused_imports)]
+use self::calendar_glue::*;
 #[allow(unused_imports)]
 use self::compose_glue::*;
 #[allow(unused_imports)]
@@ -1033,13 +1050,19 @@ impl MailApp {
             compose_open: false,
             close_compose_requested: false,
             pending_main_toasts: VecDeque::new(),
+            pending_external_link: None,
             incoming: 0,
             updater: UpdaterService::new(),
             update_dialog_release: None,
             mcp_server: None,
             mcp_status: McpServerStatus::Stopped,
             mcp_events_rx: None,
+            workspace_mode: WorkspaceMode::Mail,
+            workspace_snap_next: false,
+            calendar_engine: None,
+            calendar_ui: crate::calendar_ui::CalendarUiState::default(),
         };
+        app.refresh_calendars_snapshot();
         if start_hidden && !app.demo_mode {
             // `--background` 托盘启动时只读账户与未读数，列表与联系人延后到主窗口首次打开时再加载。
             app.refresh_accounts_and_folders();
@@ -1078,9 +1101,20 @@ impl MailApp {
                 ui.request_repaint_after(remaining);
             }
         }
-        ui.set_action_enabled(Command::Compose, has_accounts);
-        ui.set_action_enabled(Command::ToggleSidebar, has_accounts);
-        ui.set_action_enabled(Command::Fetch, has_accounts);
+        ui.set_action_enabled(
+            Command::Compose,
+            has_accounts || self.workspace_mode == WorkspaceMode::Calendar,
+        );
+        ui.set_action_enabled(
+            Command::ToggleSidebar,
+            has_accounts || self.workspace_mode == WorkspaceMode::Calendar,
+        );
+        ui.set_action_enabled(
+            Command::Fetch,
+            has_accounts || self.workspace_mode == WorkspaceMode::Calendar,
+        );
+        ui.set_action_enabled(Command::SwitchMail, true);
+        ui.set_action_enabled(Command::SwitchCalendar, true);
         ui.set_action_enabled(Command::Delete, has_selection);
         ui.set_action_enabled(Command::NextMessage, !self.list.is_empty());
         ui.set_action_enabled(Command::PrevMessage, !self.list.is_empty());
@@ -1114,16 +1148,28 @@ impl MailApp {
 
         // 快捷键动作即时响应，不做任何入场延迟；添加账户向导打开期间屏蔽底层主窗快捷键。
         if !self.wizard.is_open() {
-            if ui.action(Command::Compose) && has_accounts {
-                self.open_compose(ui, self.new_draft());
+            self.handle_calendar_shortcuts(ui);
+            if ui.action(Command::Compose) {
+                if self.workspace_mode == WorkspaceMode::Calendar {
+                    self.open_new_calendar_event_dialog(ui);
+                } else if has_accounts {
+                    self.open_compose(ui, self.new_draft());
+                }
             }
-            if ui.action(Command::ToggleSidebar) && has_accounts {
+            if ui.action(Command::ToggleSidebar)
+                && (has_accounts || self.workspace_mode == WorkspaceMode::Calendar)
+            {
                 self.toggle_sidebar_collapsed(true);
             }
-            if ui.action(Command::Fetch)
-                && let Some(msg) = self.fetch_now()
-            {
-                ui.toast(msg);
+            if ui.action(Command::Fetch) {
+                if self.workspace_mode == WorkspaceMode::Calendar {
+                    self.handle_calendar_ui_action(
+                        ui,
+                        crate::calendar_ui::CalendarUiAction::SyncCalendar(None),
+                    );
+                } else if let Some(msg) = self.fetch_now() {
+                    ui.toast(msg);
+                }
             }
             if ui.action(Command::Settings) {
                 self.autostart_cached = platform::autostart_enabled();
@@ -1208,11 +1254,12 @@ impl MailApp {
         // 写邮件 / 添加账户 / 设置在侧栏，收取与搜索在邮件列表，邮件操作在阅读区。
         self.poll_pending_and_inflight_sends(Some(ui));
         self.drain_mcp_events();
+        self.drain_calendar_events();
         ui.column().fill().children(|ui| {
             ui.column().fill().children(|ui| {
                 if self.storage_error.is_some() {
                     self.storage_error_screen(ui);
-                } else if self.accounts.is_empty() {
+                } else if self.accounts.is_empty() && self.workspace_mode == WorkspaceMode::Mail {
                     self.welcome_empty_state(ui);
                 } else {
                     // 窗口变窄时先收邮件列表、再收侧栏，保证阅读区至少 READER_MIN_W；
@@ -1301,15 +1348,45 @@ impl MailApp {
                             self.sidebar_width = drag_sidebar;
                         }
 
+                        let ws_snap = std::mem::take(&mut self.workspace_snap_next);
+                        let ws_fade = if ws_snap {
+                            let _ = motion::fade_on_change(
+                                ui,
+                                "ws-content-fade",
+                                self.workspace_mode,
+                                0.99,
+                                Motion::new(0.0),
+                                true,
+                            );
+                            1.0
+                        } else {
+                            motion::fade_on_change(
+                                ui,
+                                "ws-content-fade",
+                                self.workspace_mode,
+                                0.35,
+                                motion::popover_in(),
+                                self.reduced_motion,
+                            )
+                        };
                         ui.key("main-content-pane", |ui| {
-                            ui.column().fill().overflow_hidden().children(|ui| {
-                                ui.resizable(&mut list)
-                                    .min(LIST_MIN_W)
-                                    .max(560)
-                                    .min_rest(READER_MIN_W)
-                                    .first(|ui| self.message_list(ui))
-                                    .second(|ui| self.reader(ui));
-                            });
+                            ui.column()
+                                .fill()
+                                .overflow_hidden()
+                                .opacity(ws_fade)
+                                .children(|ui| match self.workspace_mode {
+                                    WorkspaceMode::Mail => {
+                                        ui.resizable(&mut list)
+                                            .min(LIST_MIN_W)
+                                            .max(560)
+                                            .min_rest(READER_MIN_W)
+                                            .first(|ui| self.message_list(ui))
+                                            .second(|ui| self.reader(ui));
+                                    }
+                                    WorkspaceMode::Calendar => {
+                                        self.render_calendar_pane(ui);
+                                    }
+                                });
                         });
                     });
                     let split_x_now = split_resp.rect().x;
@@ -1397,10 +1474,20 @@ impl MailApp {
         self.confirm_rebuild_storage_dialog(ui);
         self.confirm_discard_draft_dialog(ui);
         self.confirm_dangerous_attachment_dialog(ui);
+        if let Some(href) = self.pending_external_link.take() {
+            self.follow_link(
+                ui,
+                &LinkHit {
+                    href,
+                    text: String::new(),
+                },
+            );
+        }
         if let Some(target) = self.confirm_open_dialog(ui) {
             self.open_confirmed_target(ui, target);
         }
         self.poll_attachment_dialogs(ui);
+        self.render_all_calendar_dialogs(ui);
         while let Some((text, ok)) = self.pending_main_toasts.pop_front() {
             if ok {
                 ui.toast(text).success();
@@ -1606,6 +1693,15 @@ impl MailApp {
                             {
                                 self.enter_demo_mode();
                             }
+                            if ui
+                                .button("打开本地日历")
+                                .icon(IconName::Calendar)
+                                .ghost()
+                                .large()
+                                .clicked()
+                            {
+                                self.set_workspace_mode(WorkspaceMode::Calendar, false);
+                            }
                         });
                 });
         });
@@ -1644,6 +1740,7 @@ impl App for MailApp {
                 }
             };
             self.ensure_sync_engine();
+            self.ensure_calendar_engine();
             self.sync_mcp_server();
             self.updater.set_waker(app.waker());
             self.updater
@@ -1671,6 +1768,7 @@ impl App for MailApp {
         self.poll_pending_and_inflight_sends(None);
         self.drain_mcp_events();
         self.drain_sync_events();
+        self.drain_calendar_events();
         self.drain_local_search_results();
         if let Some(outcome) = self.compose.poll_send() {
             self.finish_sent_mail(outcome, false, true);
@@ -1729,9 +1827,16 @@ impl App for MailApp {
             .map(Notifications::clicked)
             .unwrap_or_default();
         for key in clicked {
-            if let Some(id) = key.strip_prefix("msg-").and_then(|id| id.parse().ok())
+            if let Some(rest) = key.strip_prefix("cal-") {
+                let mut parts = rest.split('-');
+                if let Some(eid) = parts.next().and_then(|s| s.parse::<i64>().ok()) {
+                    let occ = parts.next().and_then(|s| s.parse::<i64>().ok());
+                    self.open_calendar_event(eid, occ);
+                }
+            } else if let Some(id) = key.strip_prefix("msg-").and_then(|id| id.parse().ok())
                 && let Some(folder) = self.message_by_id(id).map(|m| m.folder_id)
             {
+                self.set_workspace_mode(WorkspaceMode::Mail, true);
                 if !self.list.iter().any(|m| m.id == id) && self.folder != Some(folder) {
                     self.select_folder(folder);
                 }
@@ -1769,6 +1874,7 @@ impl App for MailApp {
             self.mcp_server = None;
             self.mcp_status = McpServerStatus::Stopped;
             self.sync_engine = None;
+            self.calendar_engine = None;
             app.quit();
         }
     }

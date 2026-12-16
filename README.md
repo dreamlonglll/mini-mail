@@ -42,10 +42,17 @@
 - 支持结构化搜索语法（`"精确短语"`、`-排除词`、`from:`、`to:`、`cc:`、`subject:`、`body:`、`filename:`、`has:attachment`、`is:unread` / `is:read` / `is:flagged` / `is:draft` / `is:answered`、`after:` / `before:` 及 `7d` / `30d` / `today` 等相对日期），也可点击搜索框右侧的筛选图标在轻量表单中可视化配置，并与条件胶囊双向同步。
 - 搜索结果按字段精准高亮关键词，并在命中正文、附件名或收件人时显示对应的命中片段。
 
+**日历与会议**
+
+- 邮件内 `.ics` / `text/calendar`（RFC 5545 / RFC 6047 iMIP）自动解析：阅读区展示结构化会议邀请卡片，支持本地时区换算（含 Windows / IANA / `VTIMEZONE`）、重复规则中文解读、主流会议链接识别（腾讯会议 / 飞书 / 钉钉 / Zoom / Teams / Meet）、本地日程冲突预警，以及一键「接受 / 暂定 / 拒绝」（回发标准 iMIP `METHOD:REPLY` 邮件并同步写入本地日历）与「仅加入日历」。
+- 完整独立日历工作区（`Ctrl + 1` / `Ctrl + 2` 在邮件与日历间切换）：内置迷你月历、多日历本显隐与颜色管理、月 / 周 / 日 / 日程四视图、重叠日程自动分列、当前时间指示线、侧滑详情抽屉、新建 / 编辑日程（含发送 iMIP 会议邀请）、`.ics` 导入导出，以及阅读区一键「转为日程」。
+- 支持本地日历、只读网络订阅（`webcal://` / `https://` ICS，支持 ETag 条件刷新）、双向 CalDAV 同步（内置 QQ 邮箱、网易 163 / 126、iCloud、Fastmail 与自定义服务器预设，支持 `.well-known/caldav` 自动发现与增量同步），以及 Google Calendar API v3 与 Outlook / Microsoft Graph 日历增量双向同步。
+- 后台常驻准点日程提醒：复用右下角自定义桌面通知卡片与系统通知，支持一键「查看日程 / 稍后 5 分钟 / 加入会议」。
+
 **系统集成**
 
-- 托盘常驻、单实例运行、任务栏 / Dock 未读徽标、系统通知与右下角自定义通知卡片（中英文验证码本地识别与一键复制）。
-- 可选本地 MCP 服务（默认关闭，可在「设置 → MCP 服务」开启）：仅监听 `127.0.0.1` 回环并带 Bearer Token 鉴权（同时提供 `--mcp` stdio 入口），按账户粒度授权给 Claude Code / Cursor / Antigravity 等本地 AI 助手检索、阅读、整理与起草本地草稿，绝不暴露凭据或静默发信。
+- 托盘常驻、单实例运行、任务栏 / Dock 未读徽标、系统通知与右下角自定义通知卡片（中英文验证码本地识别与一键复制、准点日程提醒与稍后提醒）。
+- 可选本地 MCP 服务（默认关闭，可在「设置 → MCP 服务」开启）：仅监听 `127.0.0.1` 回环并带 Bearer Token 鉴权（同时提供 `--mcp` stdio 入口），按账户粒度授权给 Claude Code / Cursor / Antigravity 等本地 AI 助手检索、阅读、整理与起草本地草稿，并支持查询与创建日历日程，绝不暴露凭据或静默发信。
 - 开机自启（支持 Windows 注册表、macOS LaunchAgents、Linux XDG Autostart，开启后以 `--background` 参数只启动托盘）。
 - 应用内在线更新：从 GitHub Releases 检查新版本，可选择是否接收预览版，可配置下载镜像。下载完成后必须通过 SHA256 校验才会安装，拿不到官方校验值时拒绝安装。
 - 浅色 / 深色 / 跟随系统主题，标准 / 紧凑两种列表密度，可减弱动效，正文可缩放。
@@ -54,8 +61,11 @@
 
 | 操作 | 快捷键 |
 |---|---|
-| 写邮件 | `Ctrl + N` |
-| 收取新邮件 | `F5` |
+| 切换邮件 / 日历工作区 | `Ctrl + 1` / `Ctrl + 2` |
+| 写邮件 / 新建日程 | `Ctrl + N` |
+| 收取新邮件 / 同步日历 | `F5` |
+| 日历：回到今天 / 上一周期 / 下一周期 | `T` / `←` / `→` |
+| 日历：切换月 / 周 / 日 / 日程视图 | `1` / `2` / `3` / `4` |
 | 搜索 | `Ctrl + F` |
 | 正文内查找 | `Ctrl + Shift + H` |
 | 复制 HTML 正文选中文本 | `Ctrl + C` |
@@ -182,11 +192,11 @@ cargo run -p mail-html --example render_png -- .scratch/out 720 1.5 mail.html
 
 ```
 crates/
-  mail-core/   邮件内核（无界面）：模型、SQLite 缓存与 FTS5 搜索、加密凭据、
-               IMAP / SMTP、MIME、OAuth2、同步引擎、在线更新
+  mail-core/   邮件与日历内核（无界面）：模型、SQLite 缓存与 FTS5 搜索、加密凭据、
+               IMAP / SMTP、MIME、OAuth2、同步引擎、日历（ICS / RRULE / CalDAV / Google / Graph）、在线更新
   mail-html/   HTML 正文渲染（无界面）：用 Blitz 排版，按区间渲染像素，
                支持链接命中与深色适配
-  mini-mail/   CPUI 桌面程序：窗口、托盘、通知、写信、设置
+  mini-mail/   CPUI 桌面程序：窗口、托盘、通知、写信、日历界面、设置
 scripts/       图标生成、Windows 打包脚本与 NSIS 安装脚本
 docs/plan.md   开发计划、关键决定与已知问题
 ```

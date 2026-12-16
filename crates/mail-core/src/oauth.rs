@@ -66,7 +66,7 @@ impl OAuthConfig {
                     .unwrap_or_else(|| "https://accounts.google.com/o/oauth2/v2/auth".into()),
                 token_url: env_non_empty("MINI_MAIL_GOOGLE_TOKEN_URL")
                     .unwrap_or_else(|| "https://oauth2.googleapis.com/token".into()),
-                scope: "https://mail.google.com/ openid email".into(),
+                scope: "https://mail.google.com/ https://www.googleapis.com/auth/calendar openid email".into(),
                 extra_auth_params: vec![
                     ("access_type".into(), "offline".into()),
                     ("prompt".into(), "consent".into()),
@@ -97,6 +97,23 @@ impl OAuthConfig {
         let mut cfg = Self::for_provider(provider, client_id);
         if let Some(sec) = saved_secret.map(str::trim).filter(|s| !s.is_empty()) {
             cfg.client_secret = Some(sec.to_owned());
+        }
+        cfg
+    }
+
+    /// 构建包含云端日历读写权限的 OAuth2 配置：
+    /// - Google：包含 Gmail 与 Google Calendar scope；
+    /// - Microsoft：包含 Microsoft Graph `Calendars.ReadWrite` 与 `offline_access`（授权后同一 `refresh_token` 可分别换取 IMAP 与 Graph 令牌）。
+    pub fn for_provider_calendar(
+        provider: OAuthProvider,
+        client_id: impl Into<String>,
+        saved_secret: Option<&str>,
+    ) -> OAuthConfig {
+        let mut cfg = Self::for_provider_with_secret(provider, client_id, saved_secret);
+        if provider == OAuthProvider::Microsoft {
+            cfg.scope =
+                "https://graph.microsoft.com/Calendars.ReadWrite offline_access openid email"
+                    .into();
         }
         cfg
     }
@@ -157,6 +174,8 @@ impl OAuthToken {
             access_token: self.access_token,
             refresh_token: self.refresh_token,
             expires_at: Some(self.expires_at),
+            graph_access_token: None,
+            graph_expires_at: None,
         }
     }
 }
@@ -277,12 +296,53 @@ pub async fn refresh_access_token(config: &OAuthConfig, refresh_token: &str) -> 
         ("client_id", config.client_id.trim().to_owned()),
         ("refresh_token", refresh_token.to_owned()),
     ];
+    if config.provider == OAuthProvider::Microsoft {
+        // 微软在省略 scope 时按最初授权的范围签发令牌；日历重新授权只申请了 Graph，
+        // 必须显式指明邮件范围，否则会换回不能收发信的 Graph 令牌。
+        form.push(("scope", config.scope.clone()));
+    }
     if let Some(secret) = config.client_secret.as_deref().filter(|s| !s.is_empty()) {
         form.push(("client_secret", secret.to_owned()));
     }
     let body = encode_form(&form);
     let resp = post_form_json(&config.token_url, &body).await?;
     parse_token_response(config.provider, resp, Some(refresh_token))
+}
+
+/// 用已有的 Microsoft `refresh_token` 换取面向 Microsoft Graph 日历受众的专属 `access_token`。
+///
+/// Microsoft Identity Platform v2.0 规定单个 Access Token 只能绑定一个资源受众（Audience），
+/// 因此同步 Outlook 日历时通过 `scope=https://graph.microsoft.com/Calendars.ReadWrite offline_access`
+/// 独立刷新并缓存到 `Credential::OAuth2::graph_access_token`。
+pub async fn refresh_microsoft_graph_token(
+    config: &OAuthConfig,
+    refresh_token: &str,
+) -> Result<OAuthToken> {
+    if refresh_token.trim().is_empty() {
+        return Err(
+            OAuthReauthRequired("缺少 refresh_token，请重新授权 Microsoft 账户".into()).into(),
+        );
+    }
+    if config.client_id.trim().is_empty() {
+        return Err(
+            OAuthReauthRequired("刷新 Microsoft Graph 令牌需要配置 Client ID".into()).into(),
+        );
+    }
+    let mut form = vec![
+        ("grant_type", "refresh_token".to_owned()),
+        ("client_id", config.client_id.trim().to_owned()),
+        ("refresh_token", refresh_token.to_owned()),
+        (
+            "scope",
+            "https://graph.microsoft.com/Calendars.ReadWrite offline_access".to_owned(),
+        ),
+    ];
+    if let Some(secret) = config.client_secret.as_deref().filter(|s| !s.is_empty()) {
+        form.push(("client_secret", secret.to_owned()));
+    }
+    let body = encode_form(&form);
+    let resp = post_form_json(&config.token_url, &body).await?;
+    parse_token_response(OAuthProvider::Microsoft, resp, Some(refresh_token))
 }
 
 /// 令牌是否已过期或将在 2 分钟内过期。
@@ -1004,5 +1064,43 @@ mod tests {
         assert_eq!(tok.access_token, "tok-len");
         assert_eq!(tok.refresh_token, "ref-l");
         server.abort();
+    }
+
+    /// 在日历里重新授权 Outlook 后，refresh_token 来自只申请了 Graph 的授权；邮件侧刷新必须显式带上
+    /// IMAP / SMTP 范围，否则微软会按原授权返回 Graph 令牌，导致收发信失败。
+    #[tokio::test]
+    async fn microsoft_mail_refresh_requests_mail_scope_but_google_does_not() {
+        for (provider, expects_scope) in [
+            (OAuthProvider::Microsoft, true),
+            (OAuthProvider::Google, false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let json = r#"{"access_token":"tok-mail","expires_in":3600}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                    json.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                parse_query(req.split_once("\r\n\r\n").map_or("", |(_, b)| b))
+            });
+            let mut cfg = OAuthConfig::for_provider(provider, "demo-client-id");
+            cfg.token_url = format!("http://127.0.0.1:{port}/token");
+            refresh_access_token(&cfg, "ref-1").await.unwrap();
+            let form = server.await.unwrap();
+            if expects_scope {
+                let scope = form.get("scope").map(String::as_str).unwrap_or_default();
+                assert!(scope.contains("IMAP.AccessAsUser.All"), "scope = {scope}");
+                assert!(scope.contains("SMTP.Send"));
+                assert!(scope.contains("offline_access"));
+            } else {
+                assert!(!form.contains_key("scope"));
+            }
+        }
     }
 }
