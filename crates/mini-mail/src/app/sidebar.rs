@@ -348,7 +348,7 @@ impl MailApp {
         );
     }
 
-    /// 展开态侧栏主体（Accounts + 连续文件夹树）与底栏（演示卡 + 添加账户/新建分组/设置）。
+    /// 展开态侧栏主体（Accounts 含新建账户/分组快捷入口 + 连续文件夹树）与底栏（演示卡 + 设置/更新）。
     #[allow(clippy::too_many_arguments)]
     fn sidebar_expanded_body_and_footer(
         &mut self,
@@ -400,16 +400,56 @@ impl MailApp {
                         });
                 }
 
-                // 顶部 Accounts 块：平铺展示各邮箱（无外层卡片包裹、不展示「全部」行）。
-                // 单击切换当前邮箱：下方标准目录、自定义文件夹与邮件列表随之切换；双击或菜单可直达该邮箱收件箱。
+                // 顶部 Accounts 块：左侧分区标题，右侧放「添加账户」与「新建分组」紧凑按钮。
+                // 单击下方邮箱切换当前邮箱，下方标准目录、自定义文件夹与邮件列表随之切换；双击或菜单可直达该邮箱收件箱。
+                let mut acc_hdr_btn_th = local;
+                acc_hdr_btn_th.control_height_sm = 22.0;
+                acc_hdr_btn_th.foreground = t.muted_foreground;
                 ui.row()
                     .w_fill()
-                    .px(8)
+                    .pl(8)
+                    .pr(3)
                     .pt(2)
                     .pb(4)
+                    .gap(2)
                     .items_center()
                     .children(|ui| {
                         ui.text("Accounts").text_size(11).font_semibold().muted();
+                        ui.spacer();
+                        ui.with_theme(acc_hdr_btn_th, |ui| {
+                            let add_resp = ui
+                                .button("添加账户")
+                                .icon(IconName::Plus)
+                                .small()
+                                .ghost()
+                                .icon_only()
+                                .tooltip(
+                                    "添加邮箱账户（支持 QQ / 163 / 126 / Gmail / Outlook / 自定义）",
+                                )
+                                .response();
+                            #[cfg(test)]
+                            {
+                                actions.add_account_rect = add_resp.rect();
+                            }
+                            if add_resp.clicked() {
+                                actions.open_wizard = true;
+                            }
+                            let group_resp = ui
+                                .button("新建分组")
+                                .icon(IconName::Layers)
+                                .small()
+                                .ghost()
+                                .icon_only()
+                                .tooltip("新建账户分组")
+                                .response();
+                            #[cfg(test)]
+                            {
+                                actions.create_group_rect = group_resp.rect();
+                            }
+                            if group_resp.clicked() {
+                                actions.create_group_for = Some(None);
+                            }
+                        });
                     });
 
                 let prev_acc_origin = ui.local("sb-acc-origin", Rect::default);
@@ -989,35 +1029,15 @@ impl MailApp {
             .gap(4)
             .items_center()
             .children(|ui| {
-                if ui
-                    .button("添加账户")
-                    .icon(IconName::Plus)
+                ui.button("设置")
+                    .icon(IconName::Settings)
                     .ghost()
-                    .tooltip("添加邮箱账户（支持 QQ / 163 / 126 / Gmail / Outlook / 自定义）")
-                    .clicked()
-                {
-                    actions.open_wizard = true;
-                }
-                if ui
-                    .button("新建分组")
-                    .icon(IconName::Layers)
-                    .ghost()
-                    .icon_only()
-                    .tooltip("新建账户分组")
-                    .clicked()
-                {
-                    actions.create_group_for = Some(None);
-                }
+                    .action(Command::Settings)
+                    .tooltip("设置 (Ctrl+,)");
                 ui.spacer();
                 if let Some(rel) = self.update_badge_button(ui) {
                     actions.open_update = Some(rel);
                 }
-                ui.button("设置")
-                    .icon(IconName::Settings)
-                    .ghost()
-                    .icon_only()
-                    .action(Command::Settings)
-                    .tooltip("设置 (Ctrl+,)");
             });
     }
 
@@ -1737,6 +1757,8 @@ impl MailApp {
             self.sidebar_account_rects = actions.account_rects;
             self.sidebar_group_rects = actions.group_rects;
             self.sidebar_role_rects = actions.role_rects;
+            self.sidebar_add_account_rect = actions.add_account_rect;
+            self.sidebar_create_group_rect = actions.create_group_rect;
         }
 
         if let Some(rel) = actions.open_update {
@@ -3858,6 +3880,10 @@ struct SidebarFrameActions {
     group_rects: HashMap<AccountGroupId, Rect>,
     #[cfg(test)]
     role_rects: HashMap<FolderRole, Rect>,
+    #[cfg(test)]
+    add_account_rect: Rect,
+    #[cfg(test)]
+    create_group_rect: Rect,
 }
 
 /// 拖拽邮箱时当前悬停的投放目标提示（用于渲染跟随鼠标卡片的底部上下文徽章）。

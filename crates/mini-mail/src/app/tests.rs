@@ -3428,3 +3428,84 @@ fn long_error_banners_across_main_window_render_cleanly_at_standard_and_narrow_w
         }
     }
 }
+
+#[test]
+fn sidebar_accounts_header_buttons_open_wizard_and_create_group_dialog() {
+    let mut app = MailApp::new(None, false, true);
+    app.reduced_motion = true;
+    let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).expect("创建离屏画布失败");
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+    let mut now = Instant::now();
+
+    let step = |ctx: &mut cpui::Context,
+                target: &mut cpui::Offscreen,
+                app: &mut MailApp,
+                now: &mut Instant| {
+        *now += Duration::from_millis(16);
+        ctx.input.time = Some(*now);
+        ctx.frame(target, app);
+    };
+    let click_rect = |ctx: &mut cpui::Context,
+                      target: &mut cpui::Offscreen,
+                      app: &mut MailApp,
+                      now: &mut Instant,
+                      rect: cpui::Rect| {
+        ctx.input.pointer = Some((rect.x + rect.w * 0.5, rect.y + rect.h * 0.5));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        step(ctx, target, app, now);
+        ctx.input.pressed = false;
+        ctx.input.down = false;
+        ctx.input.released = true;
+        step(ctx, target, app, now);
+        ctx.input.released = false;
+        step(ctx, target, app, now);
+    };
+
+    for _ in 0..4 {
+        step(&mut ctx, &mut target, &mut app, &mut now);
+    }
+
+    let add_rect = app.sidebar_add_account_rect;
+    let group_rect = app.sidebar_create_group_rect;
+    let first_acc_rect = app
+        .sidebar_account_rects
+        .values()
+        .min_by(|a, b| a.y.total_cmp(&b.y))
+        .copied()
+        .expect("应渲染侧栏账户行");
+
+    assert!(
+        add_rect.w > 16.0 && add_rect.h > 16.0 && group_rect.w > 16.0 && group_rect.h > 16.0,
+        "Accounts 标题行应渲染添加账户与新建分组按钮：add={add_rect:?}, group={group_rect:?}"
+    );
+    assert!(
+        add_rect.bottom() <= first_acc_rect.y + 1.0
+            && group_rect.bottom() <= first_acc_rect.y + 1.0,
+        "两个按钮应位于 Accounts 标题行（账户列表上方）：add={add_rect:?}, group={group_rect:?}, first_acc={first_acc_rect:?}"
+    );
+    assert!(
+        add_rect.right() <= group_rect.x + 0.5
+            && group_rect.right() <= app.sidebar_pane_rect.right() + 0.5,
+        "按钮应左右排开且不超出侧栏右边界：add={add_rect:?}, group={group_rect:?}, pane={:?}",
+        app.sidebar_pane_rect
+    );
+
+    // 点击「新建分组」按钮应打开新建分组弹窗。
+    click_rect(&mut ctx, &mut target, &mut app, &mut now, group_rect);
+    assert!(
+        app.pending_create_group.is_some(),
+        "点击 Accounts 行的新建分组按钮应打开新建分组弹窗"
+    );
+    ctx.input.keys.push(cpui::Key::Escape);
+    step(&mut ctx, &mut target, &mut app, &mut now);
+    step(&mut ctx, &mut target, &mut app, &mut now);
+
+    // 点击「添加账户」按钮应打开添加账户向导。
+    click_rect(&mut ctx, &mut target, &mut app, &mut now, add_rect);
+    assert!(
+        app.wizard.is_open(),
+        "点击 Accounts 行的添加账户按钮应打开添加邮箱向导"
+    );
+}

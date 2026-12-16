@@ -707,6 +707,10 @@ pub struct MailApp {
     #[cfg(test)]
     sidebar_role_rects: HashMap<FolderRole, Rect>,
     #[cfg(test)]
+    sidebar_add_account_rect: Rect,
+    #[cfg(test)]
+    sidebar_create_group_rect: Rect,
+    #[cfg(test)]
     sidebar_toggle_rect: Rect,
     #[cfg(test)]
     sidebar_pane_rect: Rect,
@@ -955,6 +959,10 @@ impl MailApp {
             sidebar_group_rects: HashMap::new(),
             #[cfg(test)]
             sidebar_role_rects: HashMap::new(),
+            #[cfg(test)]
+            sidebar_add_account_rect: Rect::default(),
+            #[cfg(test)]
+            sidebar_create_group_rect: Rect::default(),
             #[cfg(test)]
             sidebar_toggle_rect: Rect::default(),
             #[cfg(test)]
