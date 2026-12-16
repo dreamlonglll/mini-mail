@@ -72,9 +72,9 @@ impl MailApp {
                 }
 
                 let filter_tip = if has_structured {
-                    format!("高级筛选（已启用 {structured_count} 项条件）")
+                    format!("高级筛选（已选 {structured_count} 项）")
                 } else {
-                    "高级筛选（发件人、收件人、主题、附件、时间等）".to_owned()
+                    "高级筛选".to_owned()
                 };
                 let filter_btn = if has_structured {
                     let mut active_th = t;
@@ -118,9 +118,9 @@ impl MailApp {
                 self.search_filter_popover_open = pop_open;
 
                 let scope_tip = if self.search_all_folders {
-                    "搜索范围：全部文件夹（点击切回当前文件夹）"
+                    "全库搜索：已开启"
                 } else {
-                    "搜索范围：当前文件夹（点击切换为全部文件夹全文搜索）"
+                    "全库搜索"
                 };
                 if ui
                     .toggle(&mut self.search_all_folders, "全库搜索")
@@ -432,15 +432,16 @@ impl MailApp {
                         reduced,
                     );
                     let dy = -motion::settle_offset(3.0, reveal, reduced);
-                    ui.row()
+                    let mut err_th = t;
+                    err_th.font_size = t.text_size(12);
+                    ui.column()
                         .w_fill()
-                        .gap(6)
-                        .items_center()
                         .opacity(reveal)
                         .offset(0.0, dy)
                         .children(|ui| {
-                            ui.icon(IconName::Warning).size(13).text_color(t.danger);
-                            ui.text(err).text_size(12).text_color(t.danger);
+                            ui.with_theme(err_th, |ui| {
+                                ui.alert(err).danger();
+                            });
                         });
                 }
 
@@ -521,7 +522,6 @@ impl MailApp {
                         .children(|ui| {
                             ui.text(&chip.label).text_size(11).text_color(t.accent);
                             ui.with_theme(close_th, |ui| {
-                                let tip = format!("移除条件「{}」", chip.label);
                                 let aria = format!("移除 {}", chip.label);
                                 if ui
                                     .button(&aria)
@@ -529,7 +529,7 @@ impl MailApp {
                                     .small()
                                     .ghost()
                                     .icon_only()
-                                    .tooltip(&tip)
+                                    .tooltip("移除")
                                     .clicked()
                                 {
                                     remove_span = Some(chip.span.clone());
@@ -541,16 +541,13 @@ impl MailApp {
         }
 
         if let Some(warn) = first_warn.as_deref() {
-            ui.row()
-                .w_fill()
-                .px(12)
-                .pb(6)
-                .gap(5)
-                .items_center()
-                .children(|ui| {
-                    ui.icon(IconName::Warning).size(13).text_color(t.warning);
-                    ui.text(warn).text_size(11).text_color(t.warning).truncate();
+            let mut warn_th = t;
+            warn_th.font_size = t.text_size(12);
+            ui.column().w_fill().px(12).pb(6).children(|ui| {
+                ui.with_theme(warn_th, |ui| {
+                    ui.alert(warn).warning();
                 });
+            });
         }
 
         if let Some(span) = remove_span {

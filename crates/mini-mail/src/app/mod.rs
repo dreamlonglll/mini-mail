@@ -707,6 +707,10 @@ pub struct MailApp {
     #[cfg(test)]
     sidebar_role_rects: HashMap<FolderRole, Rect>,
     #[cfg(test)]
+    sidebar_add_account_rect: Rect,
+    #[cfg(test)]
+    sidebar_create_group_rect: Rect,
+    #[cfg(test)]
     sidebar_toggle_rect: Rect,
     #[cfg(test)]
     sidebar_pane_rect: Rect,
@@ -955,6 +959,10 @@ impl MailApp {
             sidebar_group_rects: HashMap::new(),
             #[cfg(test)]
             sidebar_role_rects: HashMap::new(),
+            #[cfg(test)]
+            sidebar_add_account_rect: Rect::default(),
+            #[cfg(test)]
+            sidebar_create_group_rect: Rect::default(),
             #[cfg(test)]
             sidebar_toggle_rect: Rect::default(),
             #[cfg(test)]
@@ -1442,14 +1450,17 @@ impl MailApp {
                             ui.text(format!("数据目录：{}", info.data_dir.display()))
                                 .text_sm()
                                 .mono()
+                                .w_fill()
                                 .selectable();
                             ui.text(format!("数据库路径：{}", info.db_path.display()))
                                 .text_sm()
                                 .mono()
+                                .w_fill()
                                 .selectable();
                             ui.text(format!("错误详情：{}", info.error))
                                 .text_sm()
                                 .text_color(t.danger)
+                                .w_fill()
                                 .selectable();
                         });
                     ui.row().w_fill().gap(8).items_center().children(|ui| {

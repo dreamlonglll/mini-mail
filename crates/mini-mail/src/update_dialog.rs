@@ -496,20 +496,27 @@ pub fn render_update_status(ui: &mut Ui<'_>, stage: &UpdateStage) {
                 });
         }
         UpdateStage::Failed(error) => {
-            ui.row()
+            ui.column()
                 .w_fill()
                 .px(12)
                 .py(10)
-                .gap(8)
-                .items_center()
+                .gap(4)
                 .rounded_md()
                 .bg(t.danger.alpha(0.10))
                 .border(1, t.danger.alpha(0.45))
                 .children(|ui| {
-                    ui.icon(IconName::Error).text_color(t.danger);
-                    ui.text(format!("下载更新失败：{}", error.describe()))
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.icon(IconName::Error).text_color(t.danger);
+                        ui.text("下载更新失败")
+                            .text_sm()
+                            .font_medium()
+                            .text_color(t.danger);
+                    });
+                    ui.text(error.describe())
                         .text_sm()
-                        .text_color(t.danger);
+                        .text_color(t.danger)
+                        .w_fill()
+                        .selectable();
                 });
         }
     }

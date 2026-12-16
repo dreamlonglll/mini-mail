@@ -1103,11 +1103,7 @@ impl ComposeState {
                                                 .ghost()
                                                 .icon_only()
                                                 .disabled(sending)
-                                                .tooltip(if is_inline {
-                                                    "移除此内嵌图片"
-                                                } else {
-                                                    "移除此附件"
-                                                })
+                                                .tooltip("移除")
                                                 .clicked()
                                             {
                                                 remove_att = Some(idx);
@@ -1147,12 +1143,16 @@ impl ComposeState {
                                         false,
                                         reduced_motion,
                                         |ui| {
-                                            ui.button(label)
+                                            let btn = ui
+                                                .button(label)
                                                 .small()
                                                 .ghost()
-                                                .disabled(!md_editable)
-                                                .tooltip(tip)
-                                                .response()
+                                                .disabled(!md_editable);
+                                            if tip.is_empty() {
+                                                btn.response()
+                                            } else {
+                                                btn.tooltip(tip).response()
+                                            }
                                         },
                                     )
                                     .clicked()
@@ -1167,17 +1167,17 @@ impl ComposeState {
                                 ui,
                                 "md-heading",
                                 "H",
-                                "标题（循环 H1 / H2 / H3）",
+                                "标题",
                                 MarkdownEditAction::Heading,
                             );
                             md_btn(
                                 ui,
                                 "md-code",
                                 "</>",
-                                "行内代码或代码块",
+                                "代码",
                                 MarkdownEditAction::Code,
                             );
-                            md_btn(ui, "md-quote", "引用", "引用块", MarkdownEditAction::Quote);
+                            md_btn(ui, "md-quote", "引用", "", MarkdownEditAction::Quote);
                             md_btn(
                                 ui,
                                 "md-ul",
@@ -1196,10 +1196,10 @@ impl ComposeState {
                                 ui,
                                 "md-link",
                                 "链接",
-                                "插入超链接 (Ctrl+K)",
+                                "链接 (Ctrl+K)",
                                 MarkdownEditAction::Link,
                             );
-                            md_btn(ui, "md-table", "表格", "插入 Markdown 表格", MarkdownEditAction::Table);
+                            md_btn(ui, "md-table", "表格", "", MarkdownEditAction::Table);
                             if motion::animated_action(
                                 ui,
                                 "md-image",
@@ -1211,7 +1211,7 @@ impl ComposeState {
                                         .small()
                                         .ghost()
                                         .disabled(!md_editable)
-                                        .tooltip("插入本地内嵌图片（也可在正文区按 Ctrl+V 直接粘贴截图）")
+                                        .tooltip("插入图片 (Ctrl+V)")
                                         .response()
                                 },
                             )
@@ -1503,7 +1503,7 @@ impl ComposeState {
                             .icon(IconName::Paperclip)
                             .ghost()
                             .disabled(sending)
-                            .tooltip("添加附件，或直接拖拽文件到窗口（单个不超过 25 MB）")
+                            .tooltip("单个不超过 25 MB")
                             .clicked()
                         {
                             add_att = true;
@@ -1513,7 +1513,7 @@ impl ComposeState {
                             .icon(IconName::Save)
                             .ghost()
                             .disabled(sending)
-                            .tooltip("保存到「草稿箱」(Ctrl+S)")
+                            .tooltip("存草稿 (Ctrl+S)")
                             .clicked()
                         {
                             action = ComposeAction::SaveDraft {
@@ -1551,7 +1551,7 @@ impl ComposeState {
                             .button("取消")
                             .ghost()
                             .disabled(sending)
-                            .tooltip("关闭写信窗口 (Esc)")
+                            .tooltip("取消 (Esc)")
                             .clicked()
                         {
                             request_close = true;
@@ -1562,7 +1562,7 @@ impl ComposeState {
                             .icon(IconName::Send)
                             .primary()
                             .loading(sending)
-                            .tooltip("发送邮件 (Ctrl+Enter)")
+                            .tooltip("发送 (Ctrl+Enter)")
                             .response();
                         if send_btn.clicked() {
                             trigger_send = true;

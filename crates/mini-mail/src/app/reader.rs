@@ -132,19 +132,14 @@ impl MailApp {
                             action = Some(ReaderAction::EditDraft);
                         }
                     } else {
-                        if primary(ui, "回复", IconName::Rollback, "回复发件人 (Ctrl+R)") {
+                        if primary(ui, "回复", IconName::Rollback, "回复 (Ctrl+R)") {
                             action = Some(ReaderAction::Reply);
                         }
-                        if primary(ui, "全部回复", IconName::Users, "回复全部 (Ctrl+Shift+R)")
+                        if primary(ui, "全部回复", IconName::Users, "全部回复 (Ctrl+Shift+R)")
                         {
                             action = Some(ReaderAction::ReplyAll);
                         }
-                        if primary(
-                            ui,
-                            "转发",
-                            IconName::ArrowUpRight,
-                            "转发这封邮件 (Ctrl+Shift+F)",
-                        ) {
+                        if primary(ui, "转发", IconName::ArrowUpRight, "转发 (Ctrl+Shift+F)") {
                             action = Some(ReaderAction::Forward);
                         }
                     }
@@ -152,15 +147,15 @@ impl MailApp {
 
                     // 外层只保留高频整理动作：归档、移动、星标、删除；视图切换、已读切换、复制全文收进「⋯」。
                     if archive_target.is_some()
-                        && tool(ui, "归档", IconName::Archive, "归档到「归档」(Ctrl+E)")
+                        && tool(ui, "归档", IconName::Archive, "归档 (Ctrl+E)")
                     {
                         action = Some(ReaderAction::Archive);
                     }
                     if show_color_toggle {
                         let (label, icon, tip) = if forced_original {
-                            ("深色显示", IconName::Moon, "把正文转换为深色阅读")
+                            ("深色显示", IconName::Moon, "深色显示")
                         } else {
-                            ("原样显示", IconName::Sun, "按邮件原本的浅色样式显示正文")
+                            ("原样显示", IconName::Sun, "原样显示")
                         };
                         if tool(ui, label, icon, tip) {
                             action = Some(ReaderAction::ToggleOriginalColors);
@@ -172,7 +167,7 @@ impl MailApp {
                             .icon(IconName::FolderOpen)
                             .ghost()
                             .icon_only()
-                            .tooltip("移动到文件夹")
+                            .tooltip("移动")
                             .response();
                         ui.dropdown_menu(&trigger).children(|ui| {
                             for (fid, name, icon) in &move_targets {
@@ -201,7 +196,7 @@ impl MailApp {
                     let (del_name, del_tip) = if is_in_trash {
                         ("永久删除", "永久删除 (Delete)")
                     } else {
-                        ("删除", "移至「已删除」(Delete)")
+                        ("删除", "删除 (Delete)")
                     };
                     if tool(ui, del_name, IconName::Trash, del_tip) {
                         action = Some(ReaderAction::Delete);
@@ -216,7 +211,7 @@ impl MailApp {
                                 .icon(IconName::Search)
                                 .ghost()
                                 .icon_only()
-                                .tooltip("在正文内查找 (Ctrl+Shift+H)")
+                                .tooltip("查找 (Ctrl+Shift+H)")
                                 .response()
                         },
                     )
@@ -386,7 +381,7 @@ impl MailApp {
                                         .icon(IconName::Copy)
                                         .small()
                                         .primary()
-                                        .tooltip("复制选中文本 (Ctrl+C)")
+                                        .tooltip("复制 (Ctrl+C)")
                                         .response()
                                 },
                             )
@@ -1066,11 +1061,6 @@ impl MailApp {
                                     })
                                     .small()
                                     .ghost()
-                                    .tooltip(if expanded {
-                                        "收起邮件头详情"
-                                    } else {
-                                        "展开完整发件人、收件人与抄送列表（可复制）"
-                                    })
                                     .clicked()
                             }) {
                                 toggle_details = true;
@@ -1180,10 +1170,7 @@ impl MailApp {
                                         if open_resp.hovered() {
                                             ui.set_cursor(CursorIcon::Pointer);
                                         }
-                                        ui.tooltip(
-                                            &open_resp,
-                                            format!("点击打开「{}」（需确认）", a.filename),
-                                        );
+                                        ui.tooltip(&open_resp, &a.filename);
                                         if open_resp.clicked() {
                                             open_one = Some((a.index, a.filename.clone(), a.size));
                                         }
@@ -1206,7 +1193,6 @@ impl MailApp {
                                 .button("全部保存")
                                 .icon(IconName::Download)
                                 .ghost()
-                                .tooltip("把全部附件保存到一个文件夹")
                                 .clicked()
                         {
                             save_all = true;
@@ -1354,7 +1340,6 @@ impl MailApp {
                                 .icon(IconName::Copy)
                                 .small()
                                 .primary()
-                                .tooltip("一键复制验证码到剪贴板")
                                 .response()
                         },
                     )
@@ -1564,7 +1549,7 @@ impl MailApp {
                             .px(12)
                             .py(8)
                             .gap(8)
-                            .items_center()
+                            .items_start()
                             .bg(theme.danger.alpha(0.10))
                             .border(1, theme.danger.alpha(0.38))
                             .rounded_md()
@@ -1572,7 +1557,8 @@ impl MailApp {
                                 ui.icon(IconName::Shield).text_color(theme.danger);
                                 ui.text("发件人未通过 DMARC/DKIM 安全认证，可能存在冒充风险，请谨慎核实链接与附件。")
                                     .text_sm()
-                                    .text_color(theme.danger);
+                                    .text_color(theme.danger)
+                                    .w_fill();
                             });
                     });
                 }
@@ -1675,13 +1661,7 @@ impl MailApp {
                             .unwrap_or("网络或服务器错误");
                         let all_failed = remote_status.loaded == 0;
                         ui.row().w_fill().px(24).pb(6).children(|ui| {
-                            let bar = ui
-                                .row()
-                                .w_fill()
-                                .px(12)
-                                .py(6)
-                                .gap(8)
-                                .items_center();
+                            let bar = ui.column().w_fill().px(12).py(8).gap(4);
                             let bar = if all_failed {
                                 bar.bg(theme.warning.alpha(0.10))
                                     .border(1, theme.warning.alpha(0.32))
@@ -1690,35 +1670,39 @@ impl MailApp {
                                 bar.bg(theme.muted).rounded_sm()
                             };
                             bar.children(|ui| {
-                                ui.icon(IconName::Alert).text_color(theme.warning);
-                                if all_failed {
-                                    ui.text(format_args!(
-                                        "远程图片加载失败（共 {} 项）：{reason}",
-                                        remote_status.failed
-                                    ))
-                                    .text_sm()
-                                    .truncate()
-                                    .tooltip(reason);
-                                } else {
-                                    ui.text(format_args!(
-                                        "已加载 {} 项远程图片，另有 {} 项失败：{reason}",
-                                        remote_status.loaded, remote_status.failed
-                                    ))
+                                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                    ui.icon(IconName::Alert).text_color(theme.warning);
+                                    if all_failed {
+                                        ui.text(format_args!(
+                                            "远程图片加载失败（共 {} 项）",
+                                            remote_status.failed
+                                        ))
+                                        .text_sm()
+                                        .font_medium();
+                                    } else {
+                                        ui.text(format_args!(
+                                            "已加载 {} 项远程图片，另有 {} 项失败",
+                                            remote_status.loaded, remote_status.failed
+                                        ))
+                                        .text_sm()
+                                        .muted();
+                                    }
+                                    ui.spacer();
+                                    if ui
+                                        .button("重试")
+                                        .icon(IconName::Refresh)
+                                        .small()
+                                        .outline()
+                                        .clicked()
+                                    {
+                                        retry_remote = true;
+                                    }
+                                });
+                                ui.text(reason)
                                     .text_sm()
                                     .muted()
-                                    .truncate()
-                                    .tooltip(reason);
-                                }
-                                ui.spacer();
-                                if ui
-                                    .button("重试")
-                                    .icon(IconName::Refresh)
-                                    .small()
-                                    .outline()
-                                    .clicked()
-                                {
-                                    retry_remote = true;
-                                }
+                                    .w_fill()
+                                    .selectable();
                             });
                         });
                     }

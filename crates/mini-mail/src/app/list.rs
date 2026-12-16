@@ -297,9 +297,9 @@ impl MailApp {
                     });
                     ui.spacer();
                     let compact_tip = if self.settings.compact_list {
-                        "当前：紧凑列表（点击切换为舒适模式）"
+                        "切换舒适列表"
                     } else {
-                        "当前：舒适列表（点击切换为紧凑模式）"
+                        "切换紧凑列表"
                     };
                     let mut compact = self.settings.compact_list;
                     if ui
@@ -470,7 +470,7 @@ impl MailApp {
                                         .small()
                                         .ghost()
                                         .icon_only()
-                                        .tooltip("将当前文件夹全部标为已读")
+                                        .tooltip("全部标为已读")
                                         .response()
                                 },
                             )
@@ -491,9 +491,9 @@ impl MailApp {
                                     .ghost()
                                     .icon_only()
                                     .tooltip(if multi_active {
-                                        "退出多选模式"
+                                        "退出多选"
                                     } else {
-                                        "多选与批量操作（也可按 Ctrl / Shift 点击列表行）"
+                                        "多选"
                                     })
                                     .response()
                             },
@@ -515,9 +515,9 @@ impl MailApp {
                                     .ghost()
                                     .icon_only()
                                     .tooltip(if thread_active {
-                                        "当前：会话视图（点击切换为平铺列表）"
+                                        "切换平铺列表"
                                     } else {
-                                        "当前：平铺列表（点击切换为会话聚合视图）"
+                                        "切换会话视图"
                                     })
                                     .response()
                             },
@@ -538,7 +538,7 @@ impl MailApp {
                         .tooltip(if syncing {
                             "正在同步…"
                         } else {
-                            "收取新邮件 (F5)"
+                            "收取 (F5)"
                         });
                 });
             ui.separator();
@@ -756,6 +756,11 @@ impl MailApp {
                 } else {
                     (t.danger, t.danger.alpha(0.10), t.danger.alpha(0.28))
                 };
+                let title = if is_auth {
+                    "登录凭据已失效"
+                } else {
+                    "同步失败"
+                };
                 ui.row()
                     .w_fill()
                     .px(12)
@@ -763,61 +768,61 @@ impl MailApp {
                     .opacity(banner_p)
                     .offset(0.0, banner_dy)
                     .children(|ui| {
-                        ui.row()
+                        ui.column()
                             .w_fill()
                             .px(10)
-                            .py(6)
-                            .gap(6)
-                            .items_center()
+                            .py(7)
+                            .gap(4)
                             .rounded_md()
                             .bg(bg)
                             .border(1, border)
                             .children(|ui| {
-                                ui.icon(IconName::Warning).size(14).text_color(tone);
-                                ui.text(msg)
-                                    .text_size(12)
-                                    .text_color(tone)
-                                    .truncate()
-                                    .tooltip(msg);
-                                ui.spacer();
-                                if is_auth {
-                                    if let Some(acc) = &current_account
+                                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                                    ui.icon(IconName::Warning).size(14).text_color(tone);
+                                    ui.text(title).text_size(12).font_medium().text_color(tone);
+                                    ui.spacer();
+                                    if is_auth {
+                                        if let Some(acc) = &current_account
+                                            && motion::animated_action(
+                                                ui,
+                                                ("list-banner-reauth", acc.id),
+                                                false,
+                                                reduced,
+                                                |ui| {
+                                                    ui.button("重新授权")
+                                                        .small()
+                                                        .outline()
+                                                        .response()
+                                                },
+                                            )
+                                            .clicked()
+                                        {
+                                            trigger_reauth_account = Some(acc.clone());
+                                        }
+                                    } else if let Some(acc) = &current_account
                                         && motion::animated_action(
                                             ui,
-                                            ("list-banner-reauth", acc.id),
+                                            ("list-banner-retry", acc.id),
                                             false,
                                             reduced,
                                             |ui| {
-                                                ui.button("重新授权")
+                                                ui.button("重试")
+                                                    .icon(IconName::Refresh)
                                                     .small()
                                                     .outline()
-                                                    .tooltip(msg)
                                                     .response()
                                             },
                                         )
                                         .clicked()
                                     {
-                                        trigger_reauth_account = Some(acc.clone());
+                                        trigger_retry_account = Some(acc.id);
                                     }
-                                } else if let Some(acc) = &current_account
-                                    && motion::animated_action(
-                                        ui,
-                                        ("list-banner-retry", acc.id),
-                                        false,
-                                        reduced,
-                                        |ui| {
-                                            ui.button("重试")
-                                                .icon(IconName::Refresh)
-                                                .small()
-                                                .outline()
-                                                .tooltip(msg)
-                                                .response()
-                                        },
-                                    )
-                                    .clicked()
-                                {
-                                    trigger_retry_account = Some(acc.id);
-                                }
+                                });
+                                ui.text(msg)
+                                    .text_size(12)
+                                    .text_color(tone)
+                                    .w_fill()
+                                    .selectable();
                             });
                     });
             }

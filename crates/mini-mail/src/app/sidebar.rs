@@ -41,7 +41,7 @@ impl MailApp {
                             .small()
                             .ghost()
                             .icon_only()
-                            .tooltip("展开演示模式提示")
+                            .tooltip("展开")
                             .clicked()
                         {
                             toggle_collapse = true;
@@ -72,7 +72,7 @@ impl MailApp {
                                 .small()
                                 .ghost()
                                 .icon_only()
-                                .tooltip("收起演示模式提示")
+                                .tooltip("收起")
                                 .clicked()
                             {
                                 toggle_collapse = true;
@@ -222,7 +222,7 @@ impl MailApp {
                                     .w_fill()
                                     .action(Command::Compose)
                                     .disabled(!has_accounts)
-                                    .tooltip("写一封新邮件 (Ctrl+N)");
+                                    .tooltip("写邮件 (Ctrl+N)");
                             });
                     }
                 });
@@ -348,7 +348,7 @@ impl MailApp {
         );
     }
 
-    /// 展开态侧栏主体（Accounts + 连续文件夹树）与底栏（演示卡 + 添加账户/新建分组/设置）。
+    /// 展开态侧栏主体（Accounts 含新建账户/分组快捷入口 + 连续文件夹树）与底栏（演示卡 + 设置/更新）。
     #[allow(clippy::too_many_arguments)]
     fn sidebar_expanded_body_and_footer(
         &mut self,
@@ -383,12 +383,9 @@ impl MailApp {
                             ui.text("凭据文件无法解密，离线邮件仍可阅读")
                                 .text_sm()
                                 .font_semibold()
-                                .text_color(t.warning);
-                            ui.text(vault_err)
-                                .text_sm()
-                                .muted()
-                                .truncate()
-                                .tooltip(vault_err);
+                                .text_color(t.warning)
+                                .w_fill();
+                            ui.text(vault_err).text_sm().muted().w_fill().selectable();
                             if motion::animated_action(
                                 ui,
                                 "sidebar-reset-vault",
@@ -403,16 +400,54 @@ impl MailApp {
                         });
                 }
 
-                // 顶部 Accounts 块：平铺展示各邮箱（无外层卡片包裹、不展示「全部」行）。
-                // 单击切换当前邮箱：下方标准目录、自定义文件夹与邮件列表随之切换；双击或菜单可直达该邮箱收件箱。
+                // 顶部 Accounts 块：左侧分区标题，右侧放「添加账户」与「新建分组」紧凑按钮。
+                // 单击下方邮箱切换当前邮箱，下方标准目录、自定义文件夹与邮件列表随之切换；双击或菜单可直达该邮箱收件箱。
+                let mut acc_hdr_btn_th = local;
+                acc_hdr_btn_th.control_height_sm = 22.0;
+                acc_hdr_btn_th.foreground = t.muted_foreground;
                 ui.row()
                     .w_fill()
-                    .px(8)
+                    .pl(8)
+                    .pr(3)
                     .pt(2)
                     .pb(4)
+                    .gap(2)
                     .items_center()
                     .children(|ui| {
                         ui.text("Accounts").text_size(11).font_semibold().muted();
+                        ui.spacer();
+                        ui.with_theme(acc_hdr_btn_th, |ui| {
+                            let add_resp = ui
+                                .button("添加账户")
+                                .icon(IconName::Plus)
+                                .small()
+                                .ghost()
+                                .icon_only()
+                                .tooltip("添加账户")
+                                .response();
+                            #[cfg(test)]
+                            {
+                                actions.add_account_rect = add_resp.rect();
+                            }
+                            if add_resp.clicked() {
+                                actions.open_wizard = true;
+                            }
+                            let group_resp = ui
+                                .button("新建分组")
+                                .icon(IconName::Layers)
+                                .small()
+                                .ghost()
+                                .icon_only()
+                                .tooltip("新建分组")
+                                .response();
+                            #[cfg(test)]
+                            {
+                                actions.create_group_rect = group_resp.rect();
+                            }
+                            if group_resp.clicked() {
+                                actions.create_group_for = Some(None);
+                            }
+                        });
                     });
 
                 let prev_acc_origin = ui.local("sb-acc-origin", Rect::default);
@@ -992,35 +1027,15 @@ impl MailApp {
             .gap(4)
             .items_center()
             .children(|ui| {
-                if ui
-                    .button("添加账户")
-                    .icon(IconName::Plus)
+                ui.button("设置")
+                    .icon(IconName::Settings)
                     .ghost()
-                    .tooltip("添加邮箱账户（支持 QQ / 163 / 126 / Gmail / Outlook / 自定义）")
-                    .clicked()
-                {
-                    actions.open_wizard = true;
-                }
-                if ui
-                    .button("新建分组")
-                    .icon(IconName::Layers)
-                    .ghost()
-                    .icon_only()
-                    .tooltip("新建账户分组")
-                    .clicked()
-                {
-                    actions.create_group_for = Some(None);
-                }
+                    .action(Command::Settings)
+                    .tooltip("设置 (Ctrl+,)");
                 ui.spacer();
                 if let Some(rel) = self.update_badge_button(ui) {
                     actions.open_update = Some(rel);
                 }
-                ui.button("设置")
-                    .icon(IconName::Settings)
-                    .ghost()
-                    .icon_only()
-                    .action(Command::Settings)
-                    .tooltip("设置 (Ctrl+,)");
             });
     }
 
@@ -1057,7 +1072,7 @@ impl MailApp {
                     .icon_only()
                     .action(Command::Compose)
                     .disabled(!has_accounts)
-                    .tooltip("写一封新邮件 (Ctrl+N)")
+                    .tooltip("写邮件 (Ctrl+N)")
                     .response()
             });
         });
@@ -1168,12 +1183,9 @@ impl MailApp {
                                     });
                                 let mut acc_action = None;
                                 let tip = if unread > 0 {
-                                    format!(
-                                        "{}（{unread} 封未读 · 点击打开收件箱）",
-                                        acc.title_label()
-                                    )
+                                    format!("{} · {unread} 未读", acc.title_label())
                                 } else {
-                                    format!("{}（点击打开收件箱）", acc.title_label())
+                                    acc.title_label()
                                 };
                                 ui.key(("rail-acc", acc.id), |ui| {
                                     let resp = ui
@@ -1472,11 +1484,9 @@ impl MailApp {
                                     RailBadge::None
                                 };
                                 let tip = if extra_unread > 0 {
-                                    format!(
-                                        "自定义文件夹（{extra_unread} 封未读 · 点击展开侧栏查看）"
-                                    )
+                                    format!("自定义文件夹（{extra_unread} 未读）")
                                 } else {
-                                    "自定义文件夹（点击展开侧栏查看）".to_owned()
+                                    "自定义文件夹".to_owned()
                                 };
                                 ui.key("rail-folder-custom", |ui| {
                                     let resp = ui
@@ -1558,7 +1568,7 @@ impl MailApp {
                             .icon(IconName::Shield)
                             .ghost()
                             .icon_only()
-                            .tooltip("凭据文件无法解密（点击展开侧栏处理）")
+                            .tooltip("凭据文件无法解密")
                             .clicked()
                     }) {
                         actions.expand_sidebar = true;
@@ -1572,7 +1582,7 @@ impl MailApp {
                             .icon(IconName::Info)
                             .ghost()
                             .icon_only()
-                            .tooltip("当前为演示模式（点击展开侧栏添加真实账户或退出）")
+                            .tooltip("演示模式")
                             .clicked()
                     }) {
                         actions.expand_sidebar = true;
@@ -1586,7 +1596,7 @@ impl MailApp {
                     .icon(IconName::Plus)
                     .ghost()
                     .icon_only()
-                    .tooltip("添加邮箱账户（支持 QQ / 163 / 126 / Gmail / Outlook / 自定义）")
+                    .tooltip("添加账户")
                     .clicked()
                 {
                     actions.open_wizard = true;
@@ -1740,6 +1750,8 @@ impl MailApp {
             self.sidebar_account_rects = actions.account_rects;
             self.sidebar_group_rects = actions.group_rects;
             self.sidebar_role_rects = actions.role_rects;
+            self.sidebar_add_account_rect = actions.add_account_rect;
+            self.sidebar_create_group_rect = actions.create_group_rect;
         }
 
         if let Some(rel) = actions.open_update {
@@ -2232,72 +2244,64 @@ impl MailApp {
                         match &sync_state {
                             Some(AccountSyncState::AuthFailed(msg)) => {
                                 let t = ui.theme();
-                                ui.row()
+                                ui.column()
                                     .w_fill()
                                     .px(8)
-                                    .py(4)
-                                    .gap(6)
-                                    .items_center()
+                                    .py(5)
+                                    .gap(3)
+                                    .rounded(6)
                                     .bg(t.warning.alpha(0.14))
                                     .children(|ui| {
                                         ui.text(msg)
                                             .text_size(11)
                                             .text_color(t.warning)
-                                            .truncate()
-                                            .tooltip(msg);
-                                        ui.spacer();
-                                        if motion::animated_action(
-                                            ui,
-                                            ("sidebar-reauth", account.id),
-                                            false,
-                                            self.reduced_motion,
-                                            |ui| {
-                                                ui.button("重新授权")
-                                                    .small()
-                                                    .link()
-                                                    .tooltip(msg)
-                                                    .response()
-                                            },
-                                        )
-                                        .clicked()
-                                        {
-                                            actions.reauth_account = Some(account.clone());
-                                        }
+                                            .w_fill()
+                                            .selectable();
+                                        ui.row().w_fill().justify_end().children(|ui| {
+                                            if motion::animated_action(
+                                                ui,
+                                                ("sidebar-reauth", account.id),
+                                                false,
+                                                self.reduced_motion,
+                                                |ui| {
+                                                    ui.button("重新授权").small().link().response()
+                                                },
+                                            )
+                                            .clicked()
+                                            {
+                                                actions.reauth_account = Some(account.clone());
+                                            }
+                                        });
                                     });
                             }
                             Some(AccountSyncState::Error(msg)) => {
                                 let t = ui.theme();
-                                ui.row()
+                                ui.column()
                                     .w_fill()
                                     .px(8)
-                                    .py(4)
-                                    .gap(6)
-                                    .items_center()
+                                    .py(5)
+                                    .gap(3)
+                                    .rounded(6)
                                     .bg(t.danger.alpha(0.10))
                                     .children(|ui| {
                                         ui.text(msg)
                                             .text_size(11)
                                             .text_color(t.danger)
-                                            .truncate()
-                                            .tooltip(msg);
-                                        ui.spacer();
-                                        if motion::animated_action(
-                                            ui,
-                                            ("sidebar-retry", account.id),
-                                            false,
-                                            self.reduced_motion,
-                                            |ui| {
-                                                ui.button("重试")
-                                                    .small()
-                                                    .link()
-                                                    .tooltip(msg)
-                                                    .response()
-                                            },
-                                        )
-                                        .clicked()
-                                        {
-                                            actions.sync_account = Some(account.id);
-                                        }
+                                            .w_fill()
+                                            .selectable();
+                                        ui.row().w_fill().justify_end().children(|ui| {
+                                            if motion::animated_action(
+                                                ui,
+                                                ("sidebar-retry", account.id),
+                                                false,
+                                                self.reduced_motion,
+                                                |ui| ui.button("重试").small().link().response(),
+                                            )
+                                            .clicked()
+                                            {
+                                                actions.sync_account = Some(account.id);
+                                            }
+                                        });
                                     });
                             }
                             _ => {}
@@ -3798,7 +3802,7 @@ pub(super) fn unread_pill(ui: &mut Ui<'_>, unread: u32) {
 pub(super) fn account_status_dot(ui: &mut Ui<'_>, account_id: AccountId, state: &AccountSyncState) {
     let (target_ok, target_sync, target_err, tip) = match state {
         AccountSyncState::Idle => (0.0, 0.0, 0.0, String::new()),
-        AccountSyncState::Listening => (1.0, 0.0, 0.0, "实时推送已连接（IMAP IDLE）".to_owned()),
+        AccountSyncState::Listening => (1.0, 0.0, 0.0, "实时推送已连接".to_owned()),
         AccountSyncState::Syncing(msg) => (0.0, 1.0, 0.0, msg.clone()),
         AccountSyncState::AuthFailed(msg) => (0.0, 0.0, 1.0, format!("需要重新授权：{msg}")),
         AccountSyncState::Error(msg) => (0.0, 0.0, 1.0, format!("同步异常：{msg}")),
@@ -3869,6 +3873,10 @@ struct SidebarFrameActions {
     group_rects: HashMap<AccountGroupId, Rect>,
     #[cfg(test)]
     role_rects: HashMap<FolderRole, Rect>,
+    #[cfg(test)]
+    add_account_rect: Rect,
+    #[cfg(test)]
+    create_group_rect: Rect,
 }
 
 /// 拖拽邮箱时当前悬停的投放目标提示（用于渲染跟随鼠标卡片的底部上下文徽章）。
@@ -4187,17 +4195,6 @@ fn group_header(
     let mut action = None;
     let mut header_rect = Rect::default();
     let toggle_verb = if group.collapsed { "展开" } else { "收起" };
-    let tip = if unread > 0 {
-        format!(
-            "{}（{account_count} 个邮箱，{unread} 封未读 · 点击{toggle_verb}，拖拽可排序）",
-            group.name
-        )
-    } else {
-        format!(
-            "{}（{account_count} 个邮箱 · 点击{toggle_verb}，拖拽可排序）",
-            group.name
-        )
-    };
 
     ui.row()
         .w_fill()
@@ -4220,9 +4217,6 @@ fn group_header(
                 .aria_label(format!("{toggle_verb}分组 {}", group.name))
                 .response();
             header_rect = header_resp.rect();
-            if !ui.is_dragging() {
-                ui.tooltip(&header_resp, tip);
-            }
             if header_resp.clicked() {
                 action = Some(GroupAction::ToggleCollapse(group.id));
             }
@@ -4521,22 +4515,9 @@ pub(super) fn account_header(
                 })
                 .response();
             target_rect = target_resp.rect();
-            let title_tip = if multi_account {
-                match note {
-                    Some(note) => format!(
-                        "{note} · {}（单击切换到该邮箱，双击打开收件箱，拖拽可排序或归组）",
-                        account.email
-                    ),
-                    None => format!(
-                        "{}（单击切换到该邮箱，双击打开收件箱，拖拽可排序或归组）",
-                        account.email
-                    ),
-                }
-            } else {
-                match note {
-                    Some(note) => format!("{note} · {}（点击打开收件箱）", account.email),
-                    None => format!("{}（点击打开收件箱）", account.email),
-                }
+            let title_tip = match note {
+                Some(note) => format!("{note} · {}", account.email),
+                None => account.email.clone(),
             };
             if !ui.is_dragging() {
                 ui.tooltip(&target_resp, title_tip);
