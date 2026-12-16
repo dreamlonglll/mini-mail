@@ -41,7 +41,7 @@ impl MailApp {
                             .small()
                             .ghost()
                             .icon_only()
-                            .tooltip("展开演示模式提示")
+                            .tooltip("展开")
                             .clicked()
                         {
                             toggle_collapse = true;
@@ -72,7 +72,7 @@ impl MailApp {
                                 .small()
                                 .ghost()
                                 .icon_only()
-                                .tooltip("收起演示模式提示")
+                                .tooltip("收起")
                                 .clicked()
                             {
                                 toggle_collapse = true;
@@ -222,7 +222,7 @@ impl MailApp {
                                     .w_fill()
                                     .action(Command::Compose)
                                     .disabled(!has_accounts)
-                                    .tooltip("写一封新邮件 (Ctrl+N)");
+                                    .tooltip("写邮件 (Ctrl+N)");
                             });
                     }
                 });
@@ -423,9 +423,7 @@ impl MailApp {
                                 .small()
                                 .ghost()
                                 .icon_only()
-                                .tooltip(
-                                    "添加邮箱账户（支持 QQ / 163 / 126 / Gmail / Outlook / 自定义）",
-                                )
+                                .tooltip("添加账户")
                                 .response();
                             #[cfg(test)]
                             {
@@ -440,7 +438,7 @@ impl MailApp {
                                 .small()
                                 .ghost()
                                 .icon_only()
-                                .tooltip("新建账户分组")
+                                .tooltip("新建分组")
                                 .response();
                             #[cfg(test)]
                             {
@@ -1074,7 +1072,7 @@ impl MailApp {
                     .icon_only()
                     .action(Command::Compose)
                     .disabled(!has_accounts)
-                    .tooltip("写一封新邮件 (Ctrl+N)")
+                    .tooltip("写邮件 (Ctrl+N)")
                     .response()
             });
         });
@@ -1185,12 +1183,9 @@ impl MailApp {
                                     });
                                 let mut acc_action = None;
                                 let tip = if unread > 0 {
-                                    format!(
-                                        "{}（{unread} 封未读 · 点击打开收件箱）",
-                                        acc.title_label()
-                                    )
+                                    format!("{} · {unread} 未读", acc.title_label())
                                 } else {
-                                    format!("{}（点击打开收件箱）", acc.title_label())
+                                    acc.title_label()
                                 };
                                 ui.key(("rail-acc", acc.id), |ui| {
                                     let resp = ui
@@ -1489,11 +1484,9 @@ impl MailApp {
                                     RailBadge::None
                                 };
                                 let tip = if extra_unread > 0 {
-                                    format!(
-                                        "自定义文件夹（{extra_unread} 封未读 · 点击展开侧栏查看）"
-                                    )
+                                    format!("自定义文件夹（{extra_unread} 未读）")
                                 } else {
-                                    "自定义文件夹（点击展开侧栏查看）".to_owned()
+                                    "自定义文件夹".to_owned()
                                 };
                                 ui.key("rail-folder-custom", |ui| {
                                     let resp = ui
@@ -1575,7 +1568,7 @@ impl MailApp {
                             .icon(IconName::Shield)
                             .ghost()
                             .icon_only()
-                            .tooltip("凭据文件无法解密（点击展开侧栏处理）")
+                            .tooltip("凭据文件无法解密")
                             .clicked()
                     }) {
                         actions.expand_sidebar = true;
@@ -1589,7 +1582,7 @@ impl MailApp {
                             .icon(IconName::Info)
                             .ghost()
                             .icon_only()
-                            .tooltip("当前为演示模式（点击展开侧栏添加真实账户或退出）")
+                            .tooltip("演示模式")
                             .clicked()
                     }) {
                         actions.expand_sidebar = true;
@@ -1603,7 +1596,7 @@ impl MailApp {
                     .icon(IconName::Plus)
                     .ghost()
                     .icon_only()
-                    .tooltip("添加邮箱账户（支持 QQ / 163 / 126 / Gmail / Outlook / 自定义）")
+                    .tooltip("添加账户")
                     .clicked()
                 {
                     actions.open_wizard = true;
@@ -3809,7 +3802,7 @@ pub(super) fn unread_pill(ui: &mut Ui<'_>, unread: u32) {
 pub(super) fn account_status_dot(ui: &mut Ui<'_>, account_id: AccountId, state: &AccountSyncState) {
     let (target_ok, target_sync, target_err, tip) = match state {
         AccountSyncState::Idle => (0.0, 0.0, 0.0, String::new()),
-        AccountSyncState::Listening => (1.0, 0.0, 0.0, "实时推送已连接（IMAP IDLE）".to_owned()),
+        AccountSyncState::Listening => (1.0, 0.0, 0.0, "实时推送已连接".to_owned()),
         AccountSyncState::Syncing(msg) => (0.0, 1.0, 0.0, msg.clone()),
         AccountSyncState::AuthFailed(msg) => (0.0, 0.0, 1.0, format!("需要重新授权：{msg}")),
         AccountSyncState::Error(msg) => (0.0, 0.0, 1.0, format!("同步异常：{msg}")),
@@ -4202,17 +4195,6 @@ fn group_header(
     let mut action = None;
     let mut header_rect = Rect::default();
     let toggle_verb = if group.collapsed { "展开" } else { "收起" };
-    let tip = if unread > 0 {
-        format!(
-            "{}（{account_count} 个邮箱，{unread} 封未读 · 点击{toggle_verb}，拖拽可排序）",
-            group.name
-        )
-    } else {
-        format!(
-            "{}（{account_count} 个邮箱 · 点击{toggle_verb}，拖拽可排序）",
-            group.name
-        )
-    };
 
     ui.row()
         .w_fill()
@@ -4235,9 +4217,6 @@ fn group_header(
                 .aria_label(format!("{toggle_verb}分组 {}", group.name))
                 .response();
             header_rect = header_resp.rect();
-            if !ui.is_dragging() {
-                ui.tooltip(&header_resp, tip);
-            }
             if header_resp.clicked() {
                 action = Some(GroupAction::ToggleCollapse(group.id));
             }
@@ -4536,22 +4515,9 @@ pub(super) fn account_header(
                 })
                 .response();
             target_rect = target_resp.rect();
-            let title_tip = if multi_account {
-                match note {
-                    Some(note) => format!(
-                        "{note} · {}（单击切换到该邮箱，双击打开收件箱，拖拽可排序或归组）",
-                        account.email
-                    ),
-                    None => format!(
-                        "{}（单击切换到该邮箱，双击打开收件箱，拖拽可排序或归组）",
-                        account.email
-                    ),
-                }
-            } else {
-                match note {
-                    Some(note) => format!("{note} · {}（点击打开收件箱）", account.email),
-                    None => format!("{}（点击打开收件箱）", account.email),
-                }
+            let title_tip = match note {
+                Some(note) => format!("{note} · {}", account.email),
+                None => account.email.clone(),
             };
             if !ui.is_dragging() {
                 ui.tooltip(&target_resp, title_tip);

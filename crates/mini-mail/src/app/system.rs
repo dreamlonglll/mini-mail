@@ -662,17 +662,13 @@ impl MailApp {
         let stage = self.updater.stage_for(&release.version);
         let ready = matches!(stage, UpdateStage::Ready { .. });
         let tip = match &stage {
-            UpdateStage::FetchingChecksum => {
-                format!("发现新版本 {}（正在获取校验值…）", release.version)
-            }
+            UpdateStage::FetchingChecksum => format!("正在更新 {}", release.version),
             UpdateStage::Downloading { .. } => {
-                format!("正在下载更新 {}（{}%）", release.version, stage.percent())
+                format!("下载更新 {} · {}%", release.version, stage.percent())
             }
-            UpdateStage::Verifying => format!("正在校验更新 {}…", release.version),
-            UpdateStage::Ready { .. } => format!("新版本 {} 已就绪，点击安装", release.version),
-            UpdateStage::Idle | UpdateStage::Failed(_) => {
-                format!("发现新版本 {}，点击查看更新说明", release.version)
-            }
+            UpdateStage::Verifying => format!("校验更新 {}…", release.version),
+            UpdateStage::Ready { .. } => format!("新版本 {} 已就绪", release.version),
+            UpdateStage::Idle | UpdateStage::Failed(_) => format!("发现新版本 {}", release.version),
         };
         let mut btn_theme = ui.theme();
         btn_theme.foreground = if ready {

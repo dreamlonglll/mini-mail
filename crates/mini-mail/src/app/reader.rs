@@ -132,19 +132,14 @@ impl MailApp {
                             action = Some(ReaderAction::EditDraft);
                         }
                     } else {
-                        if primary(ui, "回复", IconName::Rollback, "回复发件人 (Ctrl+R)") {
+                        if primary(ui, "回复", IconName::Rollback, "回复 (Ctrl+R)") {
                             action = Some(ReaderAction::Reply);
                         }
-                        if primary(ui, "全部回复", IconName::Users, "回复全部 (Ctrl+Shift+R)")
+                        if primary(ui, "全部回复", IconName::Users, "全部回复 (Ctrl+Shift+R)")
                         {
                             action = Some(ReaderAction::ReplyAll);
                         }
-                        if primary(
-                            ui,
-                            "转发",
-                            IconName::ArrowUpRight,
-                            "转发这封邮件 (Ctrl+Shift+F)",
-                        ) {
+                        if primary(ui, "转发", IconName::ArrowUpRight, "转发 (Ctrl+Shift+F)") {
                             action = Some(ReaderAction::Forward);
                         }
                     }
@@ -152,15 +147,15 @@ impl MailApp {
 
                     // 外层只保留高频整理动作：归档、移动、星标、删除；视图切换、已读切换、复制全文收进「⋯」。
                     if archive_target.is_some()
-                        && tool(ui, "归档", IconName::Archive, "归档到「归档」(Ctrl+E)")
+                        && tool(ui, "归档", IconName::Archive, "归档 (Ctrl+E)")
                     {
                         action = Some(ReaderAction::Archive);
                     }
                     if show_color_toggle {
                         let (label, icon, tip) = if forced_original {
-                            ("深色显示", IconName::Moon, "把正文转换为深色阅读")
+                            ("深色显示", IconName::Moon, "深色显示")
                         } else {
-                            ("原样显示", IconName::Sun, "按邮件原本的浅色样式显示正文")
+                            ("原样显示", IconName::Sun, "原样显示")
                         };
                         if tool(ui, label, icon, tip) {
                             action = Some(ReaderAction::ToggleOriginalColors);
@@ -172,7 +167,7 @@ impl MailApp {
                             .icon(IconName::FolderOpen)
                             .ghost()
                             .icon_only()
-                            .tooltip("移动到文件夹")
+                            .tooltip("移动")
                             .response();
                         ui.dropdown_menu(&trigger).children(|ui| {
                             for (fid, name, icon) in &move_targets {
@@ -201,7 +196,7 @@ impl MailApp {
                     let (del_name, del_tip) = if is_in_trash {
                         ("永久删除", "永久删除 (Delete)")
                     } else {
-                        ("删除", "移至「已删除」(Delete)")
+                        ("删除", "删除 (Delete)")
                     };
                     if tool(ui, del_name, IconName::Trash, del_tip) {
                         action = Some(ReaderAction::Delete);
@@ -216,7 +211,7 @@ impl MailApp {
                                 .icon(IconName::Search)
                                 .ghost()
                                 .icon_only()
-                                .tooltip("在正文内查找 (Ctrl+Shift+H)")
+                                .tooltip("查找 (Ctrl+Shift+H)")
                                 .response()
                         },
                     )
@@ -386,7 +381,7 @@ impl MailApp {
                                         .icon(IconName::Copy)
                                         .small()
                                         .primary()
-                                        .tooltip("复制选中文本 (Ctrl+C)")
+                                        .tooltip("复制 (Ctrl+C)")
                                         .response()
                                 },
                             )
@@ -1066,11 +1061,6 @@ impl MailApp {
                                     })
                                     .small()
                                     .ghost()
-                                    .tooltip(if expanded {
-                                        "收起邮件头详情"
-                                    } else {
-                                        "展开完整发件人、收件人与抄送列表（可复制）"
-                                    })
                                     .clicked()
                             }) {
                                 toggle_details = true;
@@ -1180,10 +1170,7 @@ impl MailApp {
                                         if open_resp.hovered() {
                                             ui.set_cursor(CursorIcon::Pointer);
                                         }
-                                        ui.tooltip(
-                                            &open_resp,
-                                            format!("点击打开「{}」（需确认）", a.filename),
-                                        );
+                                        ui.tooltip(&open_resp, &a.filename);
                                         if open_resp.clicked() {
                                             open_one = Some((a.index, a.filename.clone(), a.size));
                                         }
@@ -1206,7 +1193,6 @@ impl MailApp {
                                 .button("全部保存")
                                 .icon(IconName::Download)
                                 .ghost()
-                                .tooltip("把全部附件保存到一个文件夹")
                                 .clicked()
                         {
                             save_all = true;
@@ -1354,7 +1340,6 @@ impl MailApp {
                                 .icon(IconName::Copy)
                                 .small()
                                 .primary()
-                                .tooltip("一键复制验证码到剪贴板")
                                 .response()
                         },
                     )

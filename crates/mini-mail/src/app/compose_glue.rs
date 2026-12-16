@@ -521,7 +521,7 @@ impl MailApp {
                                         .icon(IconName::Undo)
                                         .small()
                                         .primary()
-                                        .tooltip("撤回并回到写信窗口继续修改 (Ctrl+Z)")
+                                        .tooltip("撤销发送 (Ctrl+Z)")
                                         .response()
                                 },
                             )

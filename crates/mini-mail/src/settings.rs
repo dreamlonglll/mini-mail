@@ -765,7 +765,7 @@ impl SettingsDialog {
                                     .small()
                                     .ghost()
                                     .icon_only()
-                                    .tooltip("取消信任此发件人")
+                                    .tooltip("取消信任")
                                     .clicked()
                                 {
                                     remove_email = Some(sender.clone());

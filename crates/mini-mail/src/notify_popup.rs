@@ -667,7 +667,6 @@ fn render_card(
                                         .icon(IconName::Copy)
                                         .small()
                                         .primary()
-                                        .tooltip("复制验证码到剪贴板")
                                         .response()
                                 },
                             )

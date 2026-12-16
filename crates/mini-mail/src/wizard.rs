@@ -1355,7 +1355,7 @@ pub(crate) fn render_secret_apply_guide(
                                 .small()
                                 .ghost()
                                 .icon_only()
-                                .tooltip(format!("复制链接：{}", guide.url))
+                                .tooltip("复制链接")
                                 .response()
                         },
                     );

@@ -297,9 +297,9 @@ impl MailApp {
                     });
                     ui.spacer();
                     let compact_tip = if self.settings.compact_list {
-                        "当前：紧凑列表（点击切换为舒适模式）"
+                        "切换舒适列表"
                     } else {
-                        "当前：舒适列表（点击切换为紧凑模式）"
+                        "切换紧凑列表"
                     };
                     let mut compact = self.settings.compact_list;
                     if ui
@@ -470,7 +470,7 @@ impl MailApp {
                                         .small()
                                         .ghost()
                                         .icon_only()
-                                        .tooltip("将当前文件夹全部标为已读")
+                                        .tooltip("全部标为已读")
                                         .response()
                                 },
                             )
@@ -491,9 +491,9 @@ impl MailApp {
                                     .ghost()
                                     .icon_only()
                                     .tooltip(if multi_active {
-                                        "退出多选模式"
+                                        "退出多选"
                                     } else {
-                                        "多选与批量操作（也可按 Ctrl / Shift 点击列表行）"
+                                        "多选"
                                     })
                                     .response()
                             },
@@ -515,9 +515,9 @@ impl MailApp {
                                     .ghost()
                                     .icon_only()
                                     .tooltip(if thread_active {
-                                        "当前：会话视图（点击切换为平铺列表）"
+                                        "切换平铺列表"
                                     } else {
-                                        "当前：平铺列表（点击切换为会话聚合视图）"
+                                        "切换会话视图"
                                     })
                                     .response()
                             },
@@ -538,7 +538,7 @@ impl MailApp {
                         .tooltip(if syncing {
                             "正在同步…"
                         } else {
-                            "收取新邮件 (F5)"
+                            "收取 (F5)"
                         });
                 });
             ui.separator();
