@@ -3705,3 +3705,171 @@ fn calendar_reminder_popup_renders_and_supports_snooze() {
     };
     assert_eq!(link.normalized_url, "https://meeting.tencent.com/dm/demo");
 }
+
+/// 当前帧无障碍树里是否有这个名字的按钮。
+fn has_button(ctx: &cpui::Context, label: &str) -> bool {
+    ctx.accessibility()
+        .nodes
+        .iter()
+        .any(|(_, n)| n.role() == Role::Button && n.label() == Some(label))
+}
+
+/// 打开演示 Gmail 收件箱里的会议邀请邮件，返回渲染到静止的应用。
+fn open_demo_invite(
+    ctx: &mut cpui::Context,
+    target: &mut cpui::Offscreen,
+    now: &mut Instant,
+) -> MailApp {
+    let mut app = MailApp::new(None, false, true);
+    let gmail_id = app.accounts[1].id;
+    let gmail_inbox = app
+        .folders_of(gmail_id)
+        .into_iter()
+        .find(|f| f.role == FolderRole::Inbox)
+        .unwrap()
+        .id;
+    app.select_folder(gmail_inbox);
+    let msg_id = app
+        .list
+        .iter()
+        .find(|m| m.subject.contains("Q4 客户端路线图"))
+        .expect("演示 Gmail 收件箱应包含会议邀请邮件")
+        .id;
+    app.select_message(msg_id);
+    for _ in 0..40 {
+        let _ = step_frame(ctx, target, &mut app, now, 16);
+    }
+    app
+}
+
+fn click_button_at(
+    ctx: &mut cpui::Context,
+    target: &mut cpui::Offscreen,
+    app: &mut MailApp,
+    now: &mut Instant,
+    pos: (f32, f32),
+) {
+    click_at(ctx, target, app, pos);
+    for _ in 0..40 {
+        let _ = step_frame(ctx, target, app, now, 16);
+    }
+}
+
+fn click_button(
+    ctx: &mut cpui::Context,
+    target: &mut cpui::Offscreen,
+    app: &mut MailApp,
+    now: &mut Instant,
+    label: &str,
+) {
+    let pos = find_button_center(ctx, label);
+    click_button_at(ctx, target, app, now, pos);
+}
+
+#[test]
+fn invite_card_collapses_rsvp_buttons_after_responding() {
+    use mail_core::calendar::model::ParticipationStatus;
+    let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).unwrap();
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+    let mut now = Instant::now();
+    let mut app = open_demo_invite(&mut ctx, &mut target, &mut now);
+    let status = |app: &MailApp| {
+        app.opened_cache
+            .as_ref()
+            .and_then(|c| c.calendar_invite.as_ref())
+            .and_then(|s| s.saved_status)
+    };
+
+    for label in ["接受", "暂定", "拒绝"] {
+        assert!(has_button(&ctx, label), "未应答时应展示「{label}」按钮");
+    }
+    assert!(!has_button(&ctx, "更改回复"));
+
+    // 双击「接受」：第二下不能落到任何会再次发信或重新展开的按钮上。
+    let accept = find_button_center(&ctx, "接受");
+    click_at(&mut ctx, &mut target, &mut app, accept);
+    click_button_at(&mut ctx, &mut target, &mut app, &mut now, accept);
+    assert_eq!(status(&app), Some(ParticipationStatus::Accepted));
+    for label in ["接受", "暂定", "拒绝"] {
+        assert!(!has_button(&ctx, label), "应答后不应再展示「{label}」按钮");
+    }
+
+    // 主动点「更改回复」才重新展开，选完再次收起。
+    click_button(&mut ctx, &mut target, &mut app, &mut now, "更改回复");
+    assert!(has_button(&ctx, "接受") && has_button(&ctx, "拒绝"));
+    click_button(&mut ctx, &mut target, &mut app, &mut now, "拒绝");
+    assert_eq!(status(&app), Some(ParticipationStatus::Declined));
+    assert!(!has_button(&ctx, "接受") && has_button(&ctx, "更改回复"));
+}
+
+#[test]
+fn saving_invite_without_reply_keeps_rsvp_buttons() {
+    use mail_core::calendar::model::ParticipationStatus;
+    let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).unwrap();
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+    let mut now = Instant::now();
+    let mut app = open_demo_invite(&mut ctx, &mut target, &mut now);
+
+    click_button(&mut ctx, &mut target, &mut app, &mut now, "仅加入日历");
+    let saved = app
+        .store
+        .find_calendar_event_by_uid("demo-invite-q4-review@example.com")
+        .unwrap()
+        .expect("仅加入日历也应写入本地日历");
+    assert_eq!(
+        saved.my_status,
+        ParticipationStatus::NeedsAction,
+        "没有回复组织者，不能记成已接受"
+    );
+    assert!(
+        has_button(&ctx, "接受") && has_button(&ctx, "拒绝"),
+        "没有回复组织者时仍应能应答"
+    );
+}
+
+#[test]
+fn event_detail_drawer_wraps_long_unbroken_text() {
+    let mut app = MailApp::new(None, false, true);
+    app.set_workspace_mode(WorkspaceMode::Calendar, true);
+    app.calendar_ui.ensure_occurrences_loaded(&app.store);
+    let eid = app.calendar_ui.occurrences[0].event_id;
+
+    // Teams / Zoom 邀请正文的典型形态：整行下划线分隔符和超长链接，中间没有可断行的位置。
+    let long_url = format!("https://example.com/{}", "a1B2c3".repeat(40));
+    let description = format!(
+        "Hi All，本周升级例会照常进行，请各位提前准备好各自模块的进度与风险说明。\n{}\n{long_url}",
+        "_".repeat(80)
+    );
+    let mut event = app.store.calendar_event(eid).unwrap().unwrap();
+    event.title = "T".repeat(80);
+    event.location = long_url.clone();
+    event.description = description.clone();
+    app.store.upsert_calendar_event(&event, false).unwrap();
+    app.open_calendar_event(eid, None);
+
+    let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).unwrap();
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+    let mut now = Instant::now();
+    for _ in 0..40 {
+        let _ = step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+    }
+
+    let tree = ctx.accessibility();
+    for text in [&"T".repeat(80), &long_url, &description] {
+        let head: String = text.chars().take(24).collect();
+        let b = tree
+            .nodes
+            .iter()
+            .map(|(_, n)| n)
+            .find(|n| n.role() == Role::Label && n.value() == Some(text.as_str()))
+            .and_then(|n| n.bounds())
+            .unwrap_or_else(|| panic!("详情抽屉里应渲染「{head}…」"));
+        assert!(
+            b.x1 <= 1240.0 - 14.0 + 0.5,
+            "「{head}…」应在抽屉内折行，而不是伸出右边界：{b:?}"
+        );
+    }
+}
