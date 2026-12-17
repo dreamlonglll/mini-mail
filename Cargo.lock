@@ -2206,7 +2206,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "mail-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -2234,7 +2234,7 @@ dependencies = [
 
 [[package]]
 name = "mail-html"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "anyrender",
@@ -2303,7 +2303,7 @@ checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
 
 [[package]]
 name = "mini-mail"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "chrono",
