@@ -574,6 +574,7 @@ impl MailApp {
             &snap.invite,
             snap.saved_event_id,
             snap.saved_status,
+            snap.rsvp_reopened,
             &snap.conflicts,
             self.reduced_motion,
         );
@@ -581,6 +582,9 @@ impl MailApp {
             crate::calendar_ui::invite_card::InviteCardAction::None => {}
             crate::calendar_ui::invite_card::InviteCardAction::Respond(status) => {
                 self.respond_to_calendar_invite(ui, message, &snap.invite, Some(status));
+            }
+            crate::calendar_ui::invite_card::InviteCardAction::ChangeResponse => {
+                self.set_invite_rsvp_reopened(true);
             }
             crate::calendar_ui::invite_card::InviteCardAction::SaveToCalendarOnly => {
                 self.respond_to_calendar_invite(ui, message, &snap.invite, None);

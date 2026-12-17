@@ -341,6 +341,52 @@ fn calendar_snapshots() {
         invite.select_message(id);
     }
     render("cal-04-mail-invite-card-light", invite, Scene::Main, full);
+
+    // 4. 已应答的会议邀请卡片：三个应答按钮收起为结果 + 「更改回复」
+    for (name, theme) in [
+        ("cal-05-invite-accepted-light", ThemeMode::Light),
+        ("cal-06-invite-accepted-dark", ThemeMode::Dark),
+    ] {
+        let mut app = demo_app(theme);
+        app.select_folder(gmail_inbox);
+        let id = app
+            .list
+            .iter()
+            .find(|m| m.subject.contains("Q4 客户端路线图"))
+            .map(|m| m.id)
+            .expect("演示 Gmail 收件箱应包含会议邀请邮件");
+        let mut event = app
+            .store
+            .extract_message_invite(id)
+            .unwrap()
+            .expect("应能解析出会议邀请")
+            .event;
+        event.calendar_id = app.store.ensure_default_calendar().unwrap();
+        event.my_status = mail_core::calendar::model::ParticipationStatus::Accepted;
+        app.store.upsert_calendar_event(&event, false).unwrap();
+        app.select_message(id);
+        render(name, app, Scene::Main, full);
+    }
+
+    // 5. 详情抽屉：备注与地点含整行下划线、超长链接时应在抽屉内折行
+    let mut long = demo_app(ThemeMode::Light);
+    long.set_workspace_mode(super::WorkspaceMode::Calendar, true);
+    long.calendar_ui.ensure_occurrences_loaded(&long.store);
+    let eid = long.calendar_ui.occurrences[0].event_id;
+    let mut event = long.store.calendar_event(eid).unwrap().unwrap();
+    let url = format!(
+        "https://teams.example.com/l/meetup-join/{}",
+        "19%3ameeting_".repeat(12)
+    );
+    event.location = url.clone();
+    event.description = format!(
+        "Hi All，本周升级例会照常进行，请各位提前准备好各自模块的进度与风险说明，会后由项目组统一整理纪要。\n\n{}\nMicrosoft Teams meeting\nJoin: {url}\nMeeting ID: 123 456 789 012\n{}",
+        "_".repeat(80),
+        "_".repeat(80)
+    );
+    long.store.upsert_calendar_event(&event, false).unwrap();
+    long.open_calendar_event(eid, None);
+    render("cal-07-detail-long-text-light", long, Scene::Main, full);
 }
 
 #[test]

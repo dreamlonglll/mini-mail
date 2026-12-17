@@ -3,7 +3,7 @@
 //! 展示会议主题、时间（含本地换算与原始时区）、重复规则、地点、会议链接、组织者、
 //! 与本地已有日程的时间冲突提醒，以及一键「接受 / 暂定 / 拒绝 / 加入我的日历」操作。
 
-use cpui::{Color, IconName, Ui};
+use cpui::{IconName, Ui};
 use mail_core::calendar::model::{
     CalendarEventId, CalendarInvite, EventOccurrence, InviteMethod, ParticipationStatus,
 };
@@ -19,6 +19,8 @@ pub enum InviteCardAction {
     None,
     /// 回复并写入本地日历（接受 / 暂定 / 拒绝）。
     Respond(ParticipationStatus),
+    /// 已应答后重新展开「接受 / 暂定 / 拒绝」。
+    ChangeResponse,
     /// 不发回复邮件，仅静默导入到本地日历。
     SaveToCalendarOnly,
     /// 直接在日历视图中打开已保存的该场日程。
@@ -27,13 +29,24 @@ pub enum InviteCardAction {
     OpenMeetingUrl(String),
 }
 
+fn rsvp_icon(status: ParticipationStatus) -> IconName {
+    match status {
+        ParticipationStatus::Accepted => IconName::Check,
+        ParticipationStatus::Tentative | ParticipationStatus::NeedsAction => IconName::Help,
+        ParticipationStatus::Declined => IconName::Close,
+    }
+}
+
 /// 渲染阅读区会议邀请卡片。
+///
+/// 已应答时动作栏只显示结果与「更改回复」；`rsvp_reopened` 为真时重新展开三个应答按钮。
 #[allow(clippy::too_many_arguments)]
 pub fn render_invite_card(
     ui: &mut Ui<'_>,
     invite: &CalendarInvite,
     saved_event_id: Option<CalendarEventId>,
     saved_status: Option<ParticipationStatus>,
+    rsvp_reopened: bool,
     conflicts: &[EventOccurrence],
     reduced_motion: bool,
 ) -> InviteCardAction {
@@ -46,6 +59,15 @@ pub fn render_invite_card(
     let accent = if is_cancel { t.danger } else { t.accent };
     let card_bg = t.background.mix(accent, if dark { 0.14 } else { 0.055 });
     let border_col = accent.alpha(if dark { 0.36 } else { 0.24 });
+    let responded = saved_status.and_then(|st| {
+        let col = match st {
+            ParticipationStatus::Accepted => t.success,
+            ParticipationStatus::Tentative => t.warning,
+            ParticipationStatus::Declined => t.danger,
+            ParticipationStatus::NeedsAction => return None,
+        };
+        Some((st, col))
+    });
 
     ui.row().w_fill().px(24).pt(12).children(|ui| {
         ui.column()
@@ -79,15 +101,7 @@ pub fn render_invite_card(
                                         .font_semibold()
                                         .text_color(accent);
                                 });
-                            if let Some(st) = saved_status
-                                && st != ParticipationStatus::NeedsAction
-                            {
-                                let badge_col = match st {
-                                    ParticipationStatus::Accepted => t.success,
-                                    ParticipationStatus::Tentative => t.warning,
-                                    ParticipationStatus::Declined => t.danger,
-                                    ParticipationStatus::NeedsAction => t.muted_foreground,
-                                };
+                            if let Some((st, badge_col)) = responded {
                                 ui.row()
                                     .px(6)
                                     .py(1)
@@ -205,53 +219,54 @@ pub fn render_invite_card(
                     if !is_cancel
                         && matches!(invite.method, InviteMethod::Request | InviteMethod::Counter)
                     {
-                        let cur = saved_status.unwrap_or(ParticipationStatus::NeedsAction);
-                        let buttons = [
-                            (
-                                ParticipationStatus::Accepted,
-                                "接受",
-                                IconName::Check,
-                                Some(t.success),
-                            ),
-                            (
-                                ParticipationStatus::Tentative,
-                                "暂定",
-                                IconName::Help,
-                                Some(t.warning),
-                            ),
-                            (
-                                ParticipationStatus::Declined,
-                                "拒绝",
-                                IconName::Close,
-                                Some(t.danger),
-                            ),
-                        ];
-                        for (st, label, icon, tint) in buttons {
-                            let active = cur == st;
-                            let mut th = t;
-                            if active && let Some(col) = tint {
-                                th.accent = col;
-                                th.accent_foreground = Color::hex(0xffffff);
+                        if let Some((st, col)) = responded.filter(|_| !rsvp_reopened) {
+                            // 已应答：收起三个按钮，只留结果与「更改回复」。结果放在最左，
+                            // 双击「接受」时第二下落在静态文字上，不会误触其他按钮。
+                            ui.row().h(28).px(4).gap(5).items_center().children(|ui| {
+                                ui.icon(rsvp_icon(st)).size(14).text_color(col);
+                                ui.text(st.label()).text_sm().font_medium().text_color(col);
+                            });
+                            if motion::animated_action(
+                                ui,
+                                "invite-rsvp-change",
+                                false,
+                                reduced_motion,
+                                |ui| {
+                                    ui.button("更改回复")
+                                        .icon(IconName::Edit)
+                                        .small()
+                                        .ghost()
+                                        .tooltip("重新选择并再次回复组织者")
+                                        .response()
+                                },
+                            )
+                            .clicked()
+                            {
+                                action = InviteCardAction::ChangeResponse;
                             }
-                            let clicked = ui.with_theme(th, |ui| {
-                                motion::animated_action(
+                        } else {
+                            for (st, label) in [
+                                (ParticipationStatus::Accepted, "接受"),
+                                (ParticipationStatus::Tentative, "暂定"),
+                                (ParticipationStatus::Declined, "拒绝"),
+                            ] {
+                                if motion::animated_action(
                                     ui,
                                     ("invite-rsvp", st as u8),
-                                    active,
+                                    false,
                                     reduced_motion,
                                     |ui| {
-                                        let b = ui.button(label).icon(icon).small();
-                                        if active {
-                                            b.primary().response()
-                                        } else {
-                                            b.outline().response()
-                                        }
+                                        ui.button(label)
+                                            .icon(rsvp_icon(st))
+                                            .small()
+                                            .outline()
+                                            .response()
                                     },
                                 )
                                 .clicked()
-                            });
-                            if clicked {
-                                action = InviteCardAction::Respond(st);
+                                {
+                                    action = InviteCardAction::Respond(st);
+                                }
                             }
                         }
                     }

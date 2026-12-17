@@ -62,6 +62,7 @@ impl MailApp {
                     invite,
                     saved_event_id: existing.as_ref().map(|e| e.id),
                     saved_status: existing.as_ref().map(|e| e.my_status),
+                    rsvp_reopened: false,
                     conflicts,
                 }
             });

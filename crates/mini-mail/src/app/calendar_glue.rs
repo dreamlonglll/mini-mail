@@ -53,6 +53,8 @@ pub(super) struct OpenedInviteSnapshot {
     pub invite: CalendarInvite,
     pub saved_event_id: Option<CalendarEventId>,
     pub saved_status: Option<ParticipationStatus>,
+    /// 已应答后用户点了「更改回复」，重新展开三个应答按钮。
+    pub rsvp_reopened: bool,
     pub conflicts: Vec<EventOccurrence>,
 }
 
@@ -101,6 +103,17 @@ impl MailApp {
                 Some(&snap.invite.event.uid),
             )
             .unwrap_or_default();
+    }
+
+    /// 展开或收起当前打开邮件会议邀请卡片的应答按钮。
+    pub(super) fn set_invite_rsvp_reopened(&mut self, reopened: bool) {
+        if let Some(snap) = self
+            .opened_cache
+            .as_mut()
+            .and_then(|c| c.calendar_invite.as_mut())
+        {
+            snap.rsvp_reopened = reopened;
+        }
     }
 
     /// 启动后台日历同步与提醒引擎（真实模式下开启，演示模式不连网）。
@@ -776,7 +789,11 @@ impl MailApp {
         } else {
             EventStatus::Confirmed
         };
-        ev.my_status = response.unwrap_or(ParticipationStatus::Accepted);
+        // 「仅加入日历」不会回复组织者：需要应答的邀请保持「待回复」，卡片仍可继续应答。
+        ev.my_status = response.unwrap_or(match invite.method {
+            InviteMethod::Request | InviteMethod::Counter => ParticipationStatus::NeedsAction,
+            _ => ParticipationStatus::Accepted,
+        });
         if let Some(acc) = self.accounts.iter().find(|a| a.id == message.account_id) {
             for att in &mut ev.attendees {
                 if att.email.eq_ignore_ascii_case(&acc.email) {
@@ -793,6 +810,7 @@ impl MailApp {
             }
         };
         self.refresh_calendars_snapshot();
+        self.set_invite_rsvp_reopened(false);
         if let Some(engine) = &self.calendar_engine {
             engine.flush_pending(cal_id);
             engine.check_reminders_now();

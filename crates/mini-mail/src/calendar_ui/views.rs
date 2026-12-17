@@ -28,6 +28,10 @@ const PANE_HEADER_H: f32 = 52.0;
 const HOUR_ROW_H: f32 = 56.0;
 const TIME_GUTTER_W: f32 = 54.0;
 const DETAIL_DRAWER_W: f32 = 304.0;
+/// 详情抽屉正文的内边距，以及「图标 + 文字」行的图标边长与间距。
+const DETAIL_PAD: f32 = 14.0;
+const DETAIL_ICON: f32 = 14.0;
+const DETAIL_ICON_GAP: f32 = 8.0;
 
 fn v_divider(ui: &mut Ui<'_>) {
     let border = ui.theme().border;
@@ -1227,9 +1231,10 @@ fn render_event_detail_drawer(
             });
         ui.separator();
 
-        // 详情正文
-        ui.scroll().fill().p(14).gap(12).children(|ui| {
-            ui.text(&ev.title).text_size(16).font_semibold();
+        // 详情正文。来自邮件的文字常带整行下划线或超长链接，而文本默认不会窄于其中最长的
+        // 不可断片段，会把整段撑出抽屉；`w_fill` 让它按抽屉宽度折行。
+        ui.scroll().fill().p(DETAIL_PAD).gap(12).children(|ui| {
+            ui.text(&ev.title).text_size(16).font_semibold().w_fill();
 
             // 时间与重复规则
             ui.row().w_fill().gap(8).items_start().children(|ui| {
@@ -1264,12 +1269,21 @@ fn render_event_detail_drawer(
 
             // 地点
             if !ev.location.trim().is_empty() {
-                ui.row().w_fill().gap(8).items_start().children(|ui| {
-                    ui.icon(IconName::MapPin)
-                        .size(14)
-                        .text_color(t.muted_foreground);
-                    ui.text(ev.location.trim()).text_sm().selectable();
-                });
+                ui.row()
+                    .w_fill()
+                    .gap(DETAIL_ICON_GAP)
+                    .items_start()
+                    .children(|ui| {
+                        ui.icon(IconName::MapPin)
+                            .size(DETAIL_ICON)
+                            .text_color(t.muted_foreground);
+                        // 横向排列时 `w_fill` 仍受最长片段限制，需由外层列封顶宽度。
+                        let text_w =
+                            DETAIL_DRAWER_W - DETAIL_PAD * 2.0 - DETAIL_ICON - DETAIL_ICON_GAP;
+                        ui.column().fill().max_w(text_w).children(|ui| {
+                            ui.text(ev.location.trim()).text_sm().selectable().w_fill();
+                        });
+                    });
             }
 
             // 在线会议链接
@@ -1316,7 +1330,8 @@ fn render_event_detail_drawer(
                     if let Some(org) = &ev.organizer {
                         ui.text(format!("组织者：{}", org.display_label()))
                             .text_size(12)
-                            .muted();
+                            .muted()
+                            .w_fill();
                     }
                     if !ev.attendees.is_empty() {
                         ui.text(format!("参会人（{}）", ev.attendees.len()))
@@ -1338,7 +1353,10 @@ fn render_event_detail_drawer(
                 ui.separator();
                 ui.column().w_fill().gap(4).children(|ui| {
                     ui.text("备注").text_size(12).font_semibold().muted();
-                    ui.text(ev.description.trim()).text_sm().selectable();
+                    ui.text(ev.description.trim())
+                        .text_sm()
+                        .selectable()
+                        .w_fill();
                 });
             }
         });
