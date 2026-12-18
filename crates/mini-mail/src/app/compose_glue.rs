@@ -29,6 +29,78 @@ impl MailApp {
         self.open_compose(ui, draft);
     }
 
+    /// 「复制到写信」：用已发送邮件的收件人、抄送、密送、主题、正文和附件新建一封邮件。
+    ///
+    /// 正文还没下载时先去服务器取，取到后由 [`Self::poll_pending_copy_to_compose`] 再打开写信窗口。
+    pub(super) fn copy_to_compose(&mut self, ui: &mut Ui<'_>, message: &MessageSummary) {
+        let body = match self.store.body(message.id) {
+            Ok(body) => body,
+            Err(err) => {
+                ui.toast(format!("读取邮件内容失败：{err:#}")).danger();
+                return;
+            }
+        };
+        let Some(body) = body else {
+            self.request_body_for_copy(ui, message);
+            return;
+        };
+        let bcc = self.store.message_bcc(message.id).unwrap_or_else(|err| {
+            log::warn!("读取密送失败，复制时不带密送：{err:#}");
+            Vec::new()
+        });
+        let (attachments, missing) = self.message_attachments_for_compose(message.id);
+        let draft = copy_draft(message, &body, &bcc, attachments);
+        self.open_compose(ui, draft);
+        if missing > 0 {
+            ui.toast(format!("有 {missing} 个附件没能读取，没有带上"))
+                .warning();
+        }
+    }
+
+    fn request_body_for_copy(&mut self, ui: &mut Ui<'_>, message: &MessageSummary) {
+        let Some(engine) = self.sync_engine.as_ref().filter(|_| !self.demo_mode) else {
+            ui.toast("这封邮件的正文还没有下载，暂时无法复制到写信")
+                .warning();
+            return;
+        };
+        if !self.loading_bodies.contains(&message.id) {
+            self.body_errors.remove(&message.id);
+            self.loading_bodies.insert(message.id);
+            engine.fetch_body(
+                message.account_id,
+                message.folder_id,
+                message.id,
+                message.uid,
+            );
+        }
+        self.pending_copy_to_compose = Some(message.id);
+        ui.toast("正在下载邮件内容，下载完成后打开写信窗口");
+    }
+
+    /// 等待中的「复制到写信」：正文下载好就打开写信窗口，下载失败就提示。
+    pub(super) fn poll_pending_copy_to_compose(&mut self, ui: &mut Ui<'_>) {
+        let Some(id) = self.pending_copy_to_compose else {
+            return;
+        };
+        if let Some(err) = self.body_errors.get(&id) {
+            let text = format!("下载邮件内容失败，无法复制到写信：{err}");
+            self.pending_copy_to_compose = None;
+            ui.toast(text).danger();
+            return;
+        }
+        if self.loading_bodies.contains(&id) {
+            return;
+        }
+        self.pending_copy_to_compose = None;
+        let has_body = self.store.body(id).ok().flatten().is_some();
+        match self.message_by_id(id) {
+            Some(message) if has_body => self.copy_to_compose(ui, &message),
+            _ => {
+                ui.toast("没有取到这封邮件的内容，无法复制到写信").warning();
+            }
+        }
+    }
+
     pub(super) fn plain_text_for(&self, message: &MessageSummary) -> String {
         if self.selected == Some(message.id) {
             return self.current_plain_text(message);
@@ -64,6 +136,14 @@ impl MailApp {
     }
 
     pub(super) fn forwardable_attachments(&self, message_id: MessageId) -> Vec<OutgoingAttachment> {
+        self.message_attachments_for_compose(message_id).0
+    }
+
+    /// 取出邮件里的普通附件（不含正文内嵌图片），返回 `(附件, 本地没有数据的个数)`。
+    pub(super) fn message_attachments_for_compose(
+        &self,
+        message_id: MessageId,
+    ) -> (Vec<OutgoingAttachment>, usize) {
         let metas = self
             .store
             .body(message_id)
@@ -72,20 +152,22 @@ impl MailApp {
             .map(|b| b.attachments)
             .unwrap_or_default();
         let mut out = Vec::new();
+        let mut missing = 0;
         for meta in metas
             .into_iter()
             .filter(|a| !a.inline || a.content_id.is_none())
         {
-            if let Ok(Some(data)) = self.store.attachment_data(message_id, meta.index) {
-                out.push(OutgoingAttachment {
+            match self.store.attachment_data(message_id, meta.index) {
+                Ok(Some(data)) => out.push(OutgoingAttachment {
                     filename: data.filename,
                     mime_type: data.mime_type,
                     data: data.data,
                     content_id: None,
-                });
+                }),
+                _ => missing += 1,
             }
         }
-        out
+        (out, missing)
     }
 
     pub(super) fn new_draft(&self) -> ComposeState {
@@ -862,4 +944,71 @@ pub(super) fn forward_draft(
     state.attachments = attachments;
     state.mark_clean();
     state
+}
+
+/// 「复制到写信」的新邮件：收件人、抄送、密送、主题原样照搬，正文取原邮件文字，附件照带。
+///
+/// 写信编辑器只有 Markdown 和纯文本，排不出原邮件的 HTML。为了正文能直接改、发出去的和看到的一致，
+/// 正文优先用原邮件的 `text/plain` 部分（没有时从 HTML 提取文字），写信格式设为纯文本。
+/// 这是一封新邮件，不带 `In-Reply-To` / `References`，也不会把哪封邮件标成已回复。
+pub(super) fn copy_draft(
+    message: &MessageSummary,
+    body: &mail_core::model::MessageBody,
+    bcc: &[Address],
+    attachments: Vec<OutgoingAttachment>,
+) -> ComposeState {
+    let mut state = ComposeState::default();
+    state.account_id = Some(message.account_id);
+    state.format = mail_core::model::ComposeFormat::Plain;
+    state.to = recipient_field(&message.to);
+    state.cc = recipient_field(&message.cc);
+    state.bcc = recipient_field(bcc);
+    state.show_cc_bcc = !state.cc.is_empty() || !state.bcc.is_empty();
+    state.subject = message.subject.clone();
+    state.body = copied_body_text(body);
+    state.attachments = attachments;
+    state.initial_focus = if state.to.is_empty() {
+        ComposeFocus::To
+    } else {
+        ComposeFocus::Body
+    };
+    state.mark_clean();
+    state
+}
+
+/// 原邮件正文的文字：优先 `text/plain` 部分，没有时从 HTML 提取，统一成 `\n` 换行。
+fn copied_body_text(body: &mail_core::model::MessageBody) -> String {
+    let text = match body.text.as_deref().filter(|t| !t.trim().is_empty()) {
+        Some(text) => text.to_owned(),
+        None if body.html.as_deref().is_some_and(|h| !h.trim().is_empty()) => {
+            mail_core::content::Document::from_body(body).plain_text()
+        }
+        None => String::new(),
+    };
+    text.replace("\r\n", "\n").trim_end().to_owned()
+}
+
+/// 每个地址一个胶囊；名字里有分隔符时加引号，免得发信解析时被拆成两个地址。
+fn recipient_field(addrs: &[Address]) -> crate::compose::RecipientField {
+    let mut field = crate::compose::RecipientField::default();
+    for addr in addrs {
+        let email = addr.email.trim();
+        if email.is_empty() {
+            continue;
+        }
+        let name = addr
+            .name
+            .as_deref()
+            .map(|n| n.replace('"', ""))
+            .filter(|n| !n.trim().is_empty());
+        let token = match name {
+            Some(name) if name.contains([',', ';', '，', '；']) => {
+                format!("\"{}\" <{email}>", name.trim())
+            }
+            Some(name) => format!("{} <{email}>", name.trim()),
+            None => email.to_owned(),
+        };
+        field.push_chip(&token);
+    }
+    field
 }

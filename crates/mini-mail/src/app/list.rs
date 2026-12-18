@@ -1149,6 +1149,15 @@ impl MailApp {
                                                 pending_row_action =
                                                     Some((m.id, RowAction::Forward));
                                             }
+                                            if role == Some(FolderRole::Sent)
+                                                && ui
+                                                    .menu_item("复制到写信")
+                                                    .icon(IconName::Copy)
+                                                    .clicked()
+                                            {
+                                                pending_row_action =
+                                                    Some((m.id, RowAction::CopyToCompose));
+                                            }
                                         }
                                         ui.menu_separator();
                                         let seen_label = if m.flags.seen {

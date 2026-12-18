@@ -30,6 +30,7 @@ impl MailApp {
             RowAction::Forward => {
                 self.open_forward(ui, &message);
             }
+            RowAction::CopyToCompose => self.copy_to_compose(ui, &message),
             RowAction::ToggleSeen => self.toggle_seen_for(ui, id),
             RowAction::ToggleFlag => self.toggle_flag_for(ui, id),
             RowAction::Archive => {

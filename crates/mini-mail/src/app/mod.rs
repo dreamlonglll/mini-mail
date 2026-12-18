@@ -246,6 +246,7 @@ enum ReaderAction {
     Reply,
     ReplyAll,
     Forward,
+    CopyToCompose,
     TogglePlainText,
     /// 深色主题下在“深色呈现”与“邮件原样”之间切换。
     ToggleOriginalColors,
@@ -270,6 +271,8 @@ enum RowAction {
     Reply,
     ReplyAll,
     Forward,
+    /// 把已发送邮件的收件人、抄送、密送、主题、正文和附件复制进一封新邮件。
+    CopyToCompose,
     ToggleSeen,
     ToggleFlag,
     Archive,
@@ -815,6 +818,8 @@ pub struct MailApp {
     compose: ComposeState,
     compose_open: bool,
     close_compose_requested: bool,
+    /// 「复制到写信」时正文还没下载，等这封邮件的正文到了再打开写信窗口。
+    pending_copy_to_compose: Option<MessageId>,
     /// 需要在主窗口展示的提示队列 `(文案, 是否成功态)`，避免连续事件相互覆盖。
     pending_main_toasts: VecDeque<(String, bool)>,
     /// 通知弹窗里点击的外部链接，等主窗口绘制时弹出打开确认。
@@ -1049,6 +1054,7 @@ impl MailApp {
             compose: ComposeState::default(),
             compose_open: false,
             close_compose_requested: false,
+            pending_copy_to_compose: None,
             pending_main_toasts: VecDeque::new(),
             pending_external_link: None,
             incoming: 0,
@@ -1487,6 +1493,7 @@ impl MailApp {
             self.open_confirmed_target(ui, target);
         }
         self.poll_attachment_dialogs(ui);
+        self.poll_pending_copy_to_compose(ui);
         self.render_all_calendar_dialogs(ui);
         while let Some((text, ok)) = self.pending_main_toasts.pop_front() {
             if ok {

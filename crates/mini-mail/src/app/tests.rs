@@ -3873,3 +3873,330 @@ fn event_detail_drawer_wraps_long_unbroken_text() {
         );
     }
 }
+
+fn sent_message(subject: &str, to: Vec<Address>, cc: Vec<Address>) -> MessageSummary {
+    MessageSummary {
+        id: 7,
+        account_id: 3,
+        folder_id: 9,
+        uid: 1,
+        message_id: Some("sent-7@ex.com".into()),
+        subject: subject.into(),
+        from: Some(Address::new("李雷", "lilei@qq.com")),
+        reply_to: vec![],
+        to,
+        cc,
+        date: 1_765_700_000,
+        preview: String::new(),
+        flags: mail_core::model::Flags::default(),
+        has_attachments: true,
+        size: 1024,
+        in_reply_to: Some("parent@ex.com".into()),
+        references: Some("<root@ex.com> <parent@ex.com>".into()),
+        sender_auth_aligned: true,
+        sender_auth_failed: false,
+    }
+}
+
+#[test]
+fn copy_draft_copies_recipients_subject_body_and_attachments_as_new_mail() {
+    let msg = sent_message(
+        "Re: 第 50 周项目周报",
+        vec![
+            Address::new("韩梅梅", "hanmeimei@example.com"),
+            Address::new("Li, Lei", "li@example.com"),
+        ],
+        vec![Address::new("", "cc@example.com")],
+    );
+    let body = mail_core::model::MessageBody {
+        text: Some("各位好，\r\n\r\n- 第一项\r\n- 第二项\r\n\r\n".into()),
+        html: Some("<p>各位好</p><ul><li>第一项</li></ul>".into()),
+        attachments: vec![],
+    };
+    let bcc = vec![Address::new("项目归档", "archive@example.com")];
+    let att = OutgoingAttachment {
+        filename: "周报.pdf".into(),
+        mime_type: "application/pdf".into(),
+        data: b"%PDF-1.4".to_vec(),
+        content_id: None,
+    };
+    let draft = copy_draft(&msg, &body, &bcc, vec![att.clone()]);
+
+    assert_eq!(draft.account_id, Some(3));
+    let to = mail_core::smtp::parse_recipient_input(&draft.to.to_raw()).unwrap();
+    assert_eq!(
+        to,
+        vec![
+            Address::new("韩梅梅", "hanmeimei@example.com"),
+            Address::new("Li, Lei", "li@example.com"),
+        ],
+        "名字带逗号的地址不能被拆成两个"
+    );
+    let cc = mail_core::smtp::parse_recipient_input(&draft.cc.to_raw()).unwrap();
+    assert_eq!(cc, vec![Address::new("", "cc@example.com")]);
+    let bcc_back = mail_core::smtp::parse_recipient_input(&draft.bcc.to_raw()).unwrap();
+    assert_eq!(bcc_back, bcc);
+    assert!(draft.show_cc_bcc, "有抄送或密送时要展开抄送/密送行");
+    assert_eq!(
+        draft.subject, "Re: 第 50 周项目周报",
+        "主题原样照搬，不加前缀"
+    );
+    assert_eq!(
+        draft.body, "各位好，\n\n- 第一项\n- 第二项",
+        "优先用 text/plain 部分，统一换行并去掉末尾空白"
+    );
+    assert_eq!(draft.format, mail_core::model::ComposeFormat::Plain);
+    assert_eq!(draft.attachments, vec![att]);
+    assert!(draft.quoted_html.is_none() && !draft.preserve_html_quote);
+    assert!(
+        draft.in_reply_to.is_none() && draft.references.is_none(),
+        "复制出来的是新邮件，不能挂到原会话上"
+    );
+    assert!(draft.reply_to_message.is_none());
+    assert!(draft.draft_id.is_none());
+    assert!(!draft.is_dirty(), "刚复制出来的内容不算未保存改动");
+
+    // 没有 text/plain 时从 HTML 提取文字。
+    let html_only = mail_core::model::MessageBody {
+        text: None,
+        html: Some("<p>只有 HTML 的正文</p>".into()),
+        attachments: vec![],
+    };
+    let draft = copy_draft(&msg, &html_only, &[], vec![]);
+    assert_eq!(draft.body, "只有 HTML 的正文");
+    assert!(draft.bcc.is_empty());
+    assert!(draft.show_cc_bcc, "仍有抄送");
+
+    // 只有收件人时不展开抄送/密送行，焦点落在正文。
+    let only_to = sent_message("周报", vec![Address::new("", "a@example.com")], vec![]);
+    let draft = copy_draft(&only_to, &html_only, &[], vec![]);
+    assert!(!draft.show_cc_bcc);
+    assert_eq!(draft.initial_focus, ComposeFocus::Body);
+}
+
+fn menu_item_center(ctx: &cpui::Context, label: &str) -> Option<(f32, f32)> {
+    let tree = ctx.accessibility();
+    let node = tree
+        .nodes
+        .iter()
+        .map(|(_, n)| n)
+        .find(|n| n.role() == Role::MenuItem && n.label() == Some(label))?;
+    let b = node.bounds()?;
+    Some((((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32))
+}
+
+fn has_menu_item(ctx: &cpui::Context, label: &str) -> bool {
+    let tree = ctx.accessibility();
+    tree.nodes
+        .iter()
+        .any(|(_, n)| n.role() == Role::MenuItem && n.label() == Some(label))
+}
+
+/// 在邮件行上右键：移入、按下右键、松开，再等菜单淡入。
+fn right_click_row(
+    ctx: &mut cpui::Context,
+    target: &mut cpui::Offscreen,
+    app: &mut MailApp,
+    now: &mut Instant,
+    id: MessageId,
+) {
+    let rect = *app
+        .list_row_rects
+        .get(&id)
+        .unwrap_or_else(|| panic!("邮件 {id} 应可见"));
+    ctx.input.pointer = Some((rect.x + rect.w * 0.35, rect.y + rect.h * 0.5));
+    step_frame(ctx, target, app, now, 16);
+    ctx.input.secondary = true;
+    step_frame(ctx, target, app, now, 16);
+    for _ in 0..15 {
+        step_frame(ctx, target, app, now, 16);
+    }
+}
+
+fn qq_folder(app: &MailApp, role: FolderRole) -> FolderId {
+    let qq = app
+        .accounts
+        .iter()
+        .find(|a| a.email == "lilei@qq.com")
+        .expect("演示应有 QQ 账户")
+        .id;
+    app.folders_of(qq)
+        .into_iter()
+        .find(|f| f.role == role)
+        .unwrap_or_else(|| panic!("QQ 账户应有 {role:?}"))
+        .id
+}
+
+#[test]
+fn sent_row_context_menu_copies_message_into_compose() {
+    let mut app = MailApp::new(None, false, true);
+    app.reduced_motion = true;
+    app.select_folder(qq_folder(&app, FolderRole::Sent));
+    let weekly = app
+        .list
+        .iter()
+        .find(|m| m.subject == "第 50 周项目周报")
+        .expect("演示已发送里应有周报")
+        .clone();
+
+    let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).unwrap();
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+    let mut now = Instant::now();
+    for _ in 0..20 {
+        step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+    }
+
+    right_click_row(&mut ctx, &mut target, &mut app, &mut now, weekly.id);
+    let pos = menu_item_center(&ctx, "复制到写信").expect("已发送邮件的右键菜单应有「复制到写信」");
+    ctx.input.pointer = Some(pos);
+    step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+    ctx.input.down = false;
+    ctx.input.released = true;
+    step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+    for _ in 0..5 {
+        step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+    }
+
+    assert!(app.compose_open, "点「复制到写信」后应打开写信窗口");
+    let c = &app.compose;
+    assert_eq!(c.account_id, Some(weekly.account_id));
+    assert_eq!(
+        mail_core::smtp::parse_recipient_input(&c.to.to_raw()).unwrap(),
+        vec![
+            Address::new("韩梅梅", "hanmeimei@example.com"),
+            Address::new("张伟", "zhangwei@example.com"),
+        ]
+    );
+    assert_eq!(
+        mail_core::smtp::parse_recipient_input(&c.cc.to_raw()).unwrap(),
+        vec![Address::new("王芳", "wangfang@example.com")]
+    );
+    assert_eq!(
+        mail_core::smtp::parse_recipient_input(&c.bcc.to_raw()).unwrap(),
+        vec![Address::new("项目归档", "archive@example.com")],
+        "本机发出时记下的密送应带上"
+    );
+    assert_eq!(c.subject, "第 50 周项目周报");
+    assert!(c.body.starts_with("各位好，\n\n本周进展："));
+    assert!(c.body.ends_with("-- \n李雷"));
+    assert_eq!(c.format, mail_core::model::ComposeFormat::Plain);
+    assert_eq!(c.attachments.len(), 1);
+    assert_eq!(c.attachments[0].filename, "第50周项目周报.pdf");
+    assert!(c.attachments[0].data.starts_with(b"%PDF"));
+    assert!(c.in_reply_to.is_none() && c.reply_to_message.is_none());
+}
+
+#[test]
+fn copy_to_compose_only_offered_for_sent_messages() {
+    let mut app = MailApp::new(None, false, true);
+    app.reduced_motion = true;
+    app.select_folder(qq_folder(&app, FolderRole::Inbox));
+    let inbox_msg = app
+        .list
+        .iter()
+        .find(|m| !m.flags.draft)
+        .expect("收件箱应有邮件")
+        .id;
+
+    let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).unwrap();
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+    let mut now = Instant::now();
+    for _ in 0..20 {
+        step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+    }
+    right_click_row(&mut ctx, &mut target, &mut app, &mut now, inbox_msg);
+    assert!(has_menu_item(&ctx, "转发"), "右键菜单应已打开");
+    assert!(
+        !has_menu_item(&ctx, "复制到写信"),
+        "收件箱邮件不应出现「复制到写信」"
+    );
+}
+
+#[test]
+fn pending_copy_to_compose_opens_after_body_arrives_or_reports_failure() {
+    let mut app = MailApp::new(None, false, true);
+    app.select_folder(qq_folder(&app, FolderRole::Sent));
+    let weekly = app
+        .list
+        .iter()
+        .find(|m| m.subject == "第 50 周项目周报")
+        .unwrap()
+        .id;
+    let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).unwrap();
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+
+    // 正文还在下载：继续等，不打开写信窗口。
+    app.pending_copy_to_compose = Some(weekly);
+    app.loading_bodies.insert(weekly);
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(app.pending_copy_to_compose, Some(weekly));
+    assert!(!app.compose_open);
+
+    // 下载失败：放弃并提示。
+    app.loading_bodies.remove(&weekly);
+    app.body_errors.insert(weekly, "连接超时".into());
+    ctx.frame(&mut target, &mut app);
+    assert!(app.pending_copy_to_compose.is_none());
+    assert!(!app.compose_open);
+
+    // 正文到了：打开写信窗口并带上全部内容。
+    app.body_errors.clear();
+    app.pending_copy_to_compose = Some(weekly);
+    ctx.frame(&mut target, &mut app);
+    assert!(app.pending_copy_to_compose.is_none());
+    assert!(app.compose_open);
+    assert_eq!(app.compose.subject, "第 50 周项目周报");
+    assert!(!app.compose.bcc.is_empty());
+    assert_eq!(app.compose.attachments.len(), 1);
+}
+
+#[test]
+fn reader_more_menu_offers_copy_to_compose_for_sent_only() {
+    for (role, expected) in [(FolderRole::Sent, true), (FolderRole::Inbox, false)] {
+        let mut app = MailApp::new(None, false, true);
+        app.reduced_motion = true;
+        app.select_folder(qq_folder(&app, role));
+        let id = app.list.iter().find(|m| !m.flags.draft).unwrap().id;
+        app.select_message(id);
+
+        let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).unwrap();
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        ctx.set_keymap(keymap());
+        let mut now = Instant::now();
+        for _ in 0..10 {
+            step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+        }
+        click_filter_button(&mut ctx, &mut target, &mut app, &mut now, "更多操作");
+        for _ in 0..10 {
+            step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+        }
+        assert!(
+            has_menu_item(&ctx, "复制正文纯文本"),
+            "{role:?}: 更多菜单应已打开"
+        );
+        assert_eq!(
+            has_menu_item(&ctx, "复制到写信"),
+            expected,
+            "{role:?}: 只有已发送邮件提供「复制到写信」"
+        );
+        if expected {
+            let pos = menu_item_center(&ctx, "复制到写信").unwrap();
+            ctx.input.pointer = Some(pos);
+            step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+            ctx.input.down = false;
+            ctx.input.released = true;
+            step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+            assert!(app.compose_open);
+            assert_eq!(app.compose.subject, app.message_by_id(id).unwrap().subject);
+        }
+    }
+}
