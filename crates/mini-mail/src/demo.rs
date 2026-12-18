@@ -14,6 +14,7 @@ use mail_core::model::{
     Account, Address, Attachment, AttachmentData, AuthMethod, Flags, Folder, FolderId, FolderRole,
     MessageBody, MessageId, MessageSummary, OAuthProvider, Security, ServerConfig,
 };
+use mail_core::smtp::{OutgoingAttachment, OutgoingMessage};
 use mail_core::store::Store;
 
 use crate::icon;
@@ -338,6 +339,36 @@ pub fn seed_store(store: &mut Store) -> Result<()> {
         now - 30 * hour,
         read,
         text("梅梅，\n\n下周能约个时间过一下进度吗？\n\n李雷"),
+    )?;
+
+    // 和真实发信走同一条落库路径：多个收件人、抄送、密送和附件，供「复制到写信」演示。
+    store.record_sent_message(
+        qq.id,
+        &OutgoingMessage {
+            from: Address::new("李雷", "lilei@qq.com"),
+            to: vec![
+                Address::new("韩梅梅", "hanmeimei@example.com"),
+                Address::new("张伟", "zhangwei@example.com"),
+            ],
+            cc: vec![Address::new("王芳", "wangfang@example.com")],
+            bcc: vec![Address::new("项目归档", "archive@example.com")],
+            subject: "第 50 周项目周报".into(),
+            body_text:
+                "各位好，\n\n本周进展：\n- 完成写信窗口的附件拖放\n- 修复日历提醒重复弹出\n\n\
+                        下周计划：\n- 发布 v0.3.2\n\n详细数据见附件。\n\n-- \n李雷"
+                    .into(),
+            body_html: None,
+            in_reply_to: None,
+            references: None,
+            attachments: vec![OutgoingAttachment {
+                filename: "第50周项目周报.pdf".into(),
+                mime_type: "application/pdf".into(),
+                data: demo_invoice_pdf(),
+                content_id: None,
+            }],
+            calendar_part: None,
+        },
+        "weekly-50@demo.mini-mail",
     )?;
 
     push(

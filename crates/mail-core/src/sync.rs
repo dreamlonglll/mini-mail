@@ -1807,6 +1807,7 @@ async fn handle_account_cmd(
                             Some(&account.imap.host),
                         )
                     });
+                    let bcc = headers.bcc;
                     store
                         .run(move |s| {
                             s.save_message_content(
@@ -1815,7 +1816,8 @@ async fn handle_account_cmd(
                                 &attachments,
                                 &preview,
                                 auth_status,
-                            )
+                            )?;
+                            s.save_message_bcc(message_id, &bcc)
                         })
                         .await?;
                     emitter.send(SyncEvent::BodyReady { message_id });
@@ -2270,6 +2272,7 @@ async fn prefetch_new_mail_bodies(
                 let auth_status = headers.from.as_ref().map(|a| {
                     evaluate_sender_auth(&headers.auth_results, &a.email, Some(&account.imap.host))
                 });
+                let bcc = headers.bcc;
                 if let Err(err) = store
                     .run(move |s| {
                         s.save_message_content(
@@ -2278,7 +2281,8 @@ async fn prefetch_new_mail_bodies(
                             &attachments,
                             &preview,
                             auth_status,
-                        )
+                        )?;
+                        s.save_message_bcc(message_id, &bcc)
                     })
                     .await
                 {

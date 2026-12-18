@@ -712,6 +712,7 @@ impl MailApp {
                 self.mcp_events_rx = None;
                 self.mcp_status = McpServerStatus::Stopped;
                 self.account_states.clear();
+                self.pending_copy_to_compose = None;
                 self.loading_bodies.clear();
                 self.body_errors.clear();
                 self.allowed_remote_messages.clear();
@@ -744,6 +745,7 @@ impl MailApp {
         self.storage_error = backend.storage_error;
         self.vault_error = backend.vault_error;
         self.account_states.clear();
+        self.pending_copy_to_compose = None;
         self.loading_bodies.clear();
         self.body_errors.clear();
         self.allowed_remote_messages.clear();

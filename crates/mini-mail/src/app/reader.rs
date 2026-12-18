@@ -78,6 +78,10 @@ impl MailApp {
             || self
                 .folder_by_id(message.folder_id)
                 .is_some_and(|f| f.role == FolderRole::Drafts);
+        let is_sent = !is_draft
+            && self
+                .folder_by_id(message.folder_id)
+                .is_some_and(|f| f.role == FolderRole::Sent);
 
         // 阅读区窄时回复 / 转发也收成图标（用上一帧量到的视口宽度判断，首帧按宽版排）。
         let compact = self
@@ -236,6 +240,13 @@ impl MailApp {
                         .tooltip("更多操作")
                         .response();
                     ui.dropdown_menu(&more_trigger).children(|ui| {
+                        // 右键菜单只能用指针打开，这里给键盘和读屏用户留同一个入口。
+                        if is_sent {
+                            if ui.menu_item("复制到写信").icon(IconName::Copy).clicked() {
+                                action = Some(ReaderAction::CopyToCompose);
+                            }
+                            ui.menu_separator();
+                        }
                         let seen_label = if message.flags.seen {
                             "标为未读"
                         } else {
@@ -495,6 +506,7 @@ impl MailApp {
             Some(ReaderAction::ReplyAll) => {
                 self.open_reply(ui, &message, true);
             }
+            Some(ReaderAction::CopyToCompose) => self.copy_to_compose(ui, &message),
             Some(ReaderAction::Forward) => {
                 self.open_forward(ui, &message);
             }

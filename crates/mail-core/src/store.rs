@@ -28,7 +28,7 @@ use crate::search::{
 use crate::security::{SenderAuthStatus, extract_angle_ids};
 use crate::smtp::{OutgoingMessage, parse_recipient_input};
 
-const SCHEMA_VERSION: i32 = 12;
+const SCHEMA_VERSION: i32 = 13;
 /// 本地暂存记录（未同步草稿、发信乐观写入的已发送、乐观移动/删除占位行）使用的临时 UID 起点，避免与 IMAP 服务器 UID 冲突。
 const LOCAL_UID_BASE: u32 = 2_000_000_000;
 /// 写入 FTS5 索引的正文最大字节数，防止超大 HTML 撑爆全文索引与写事务。
@@ -533,6 +533,11 @@ impl Store {
                     [now],
                 )?;
             }
+        }
+        if version < 13 {
+            // 密送只在发件人自己的「已发送」副本里有意义：本机发出时记下，或服务器副本保留了 Bcc 头。
+            ensure_column_tx(&tx, "messages", "bcc_json", "TEXT NOT NULL DEFAULT '[]'")
+                .context("迁移数据库至 v13（添加密送列）失败")?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)
             .context("更新数据库版本号失败")?;
@@ -1839,6 +1844,36 @@ impl Store {
             html,
             attachments,
         }))
+    }
+
+    /// 读取单封邮件记下的密送地址；没有记录（大多数邮件）时为空。
+    pub fn message_bcc(&self, id: MessageId) -> Result<Vec<Address>> {
+        let json: Option<String> = self
+            .conn
+            .query_row("SELECT bcc_json FROM messages WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()
+            .context("读取邮件密送失败")?;
+        Ok(json
+            .and_then(|j| serde_json::from_str(&j).ok())
+            .unwrap_or_default())
+    }
+
+    /// 记下从服务器副本 `Bcc` 头解析出的密送。`bcc` 为空时不动已有记录：
+    /// 本机发出的邮件按 RFC 5322 不带 `Bcc` 头，同步回来的副本不能把本地记下的密送冲掉。
+    pub fn save_message_bcc(&mut self, id: MessageId, bcc: &[Address]) -> Result<()> {
+        if bcc.is_empty() {
+            return Ok(());
+        }
+        let json = serde_json::to_string(bcc)?;
+        self.conn
+            .execute(
+                "UPDATE messages SET bcc_json = ?1 WHERE id = ?2",
+                params![json, id],
+            )
+            .context("保存邮件密送失败")?;
+        Ok(())
     }
 
     /// 按 `(folder_id, uid)` 插入或更新一封邮件摘要，并刷新文件夹计数。
@@ -3674,6 +3709,13 @@ impl Store {
             sender_auth_failed: false,
         };
         let (id, _) = upsert_message_tx(&tx, &summary, None)?;
+        if !outgoing.bcc.is_empty() {
+            // 密送不写进邮件头，只能在本地记下，「复制到写信」时才能带上。
+            tx.execute(
+                "UPDATE messages SET bcc_json = ?1 WHERE id = ?2",
+                params![serde_json::to_string(&outgoing.bcc)?, id],
+            )?;
+        }
         save_body_inner_tx(&tx, id, &body, &attachments_json)?;
         if !att_data.is_empty() {
             save_attachments_inner_tx(&tx, id, &att_data)?;
@@ -4251,6 +4293,13 @@ fn upsert_message_tx(
                             AND uidvalidity IS NULL
                             AND op_kind IN ('set_seen', 'set_flagged', 'set_answered')",
                         params![real_id, msg.folder_id, msg.uid, uv, pid],
+                    )?;
+                    // 占位行（本机刚发出的邮件）记下的密送挪给真实行，服务器副本里没有 Bcc 头。
+                    tx.execute(
+                        "UPDATE messages
+                            SET bcc_json = (SELECT bcc_json FROM messages WHERE id = ?1)
+                          WHERE id = ?2 AND bcc_json = '[]'",
+                        params![pid, real_id],
                     )?;
                 }
                 tx.execute("DELETE FROM messages WHERE id = ?1", [pid])?;
@@ -5172,6 +5221,86 @@ mod tests {
         let list = store.list_messages(sent_fid, "").unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].uid, 10);
+    }
+
+    fn outgoing_with_bcc(acc: &Account, subject: &str) -> OutgoingMessage {
+        OutgoingMessage {
+            from: Address::new(&acc.display_name, &acc.email),
+            to: vec![Address::new("", "alice@example.com")],
+            cc: vec![],
+            bcc: vec![
+                Address::new("归档", "archive@example.com"),
+                Address::new("", "boss@example.com"),
+            ],
+            subject: subject.into(),
+            body_text: "正文".into(),
+            ..OutgoingMessage::default()
+        }
+    }
+
+    #[test]
+    fn sent_message_bcc_is_recorded_and_survives_server_copy_sync() {
+        let mut store = Store::open_in_memory().unwrap();
+        let acc = store.add_account(&sample_account("bcc@qq.com")).unwrap();
+        let outgoing = outgoing_with_bcc(&acc, "带密送");
+        let sent_id = store
+            .record_sent_message(acc.id, &outgoing, "bcc-1@qq.com")
+            .unwrap();
+        assert_eq!(store.message_bcc(sent_id).unwrap(), outgoing.bcc);
+
+        // 服务器上的副本没有 Bcc 头：占位行原地升级成真实 UID，密送仍在。
+        let mut synced = store.message(sent_id).unwrap().unwrap();
+        synced.uid = 10;
+        let synced_id = store.upsert_message(&synced, Some(77)).unwrap();
+        assert_eq!(synced_id, sent_id);
+        assert_eq!(store.message_bcc(sent_id).unwrap(), outgoing.bcc);
+        // 正文下载回来时 Bcc 头为空，不能把本地记下的密送冲掉。
+        store.save_message_bcc(sent_id, &[]).unwrap();
+        assert_eq!(store.message_bcc(sent_id).unwrap(), outgoing.bcc);
+
+        // 真实行先到、占位行后被清掉时，密送挪给真实行。
+        let second = outgoing_with_bcc(&acc, "带密送 2");
+        let placeholder = store
+            .record_sent_message(acc.id, &second, "bcc-2@qq.com")
+            .unwrap();
+        let mut real = store.message(placeholder).unwrap().unwrap();
+        real.uid = 20;
+        real.message_id = Some("other@qq.com".into());
+        let real_id = store.upsert_message(&real, Some(77)).unwrap();
+        assert_ne!(real_id, placeholder);
+        assert!(store.message_bcc(real_id).unwrap().is_empty());
+        real.message_id = Some("bcc-2@qq.com".into());
+        let merged_id = store.upsert_message(&real, Some(77)).unwrap();
+        assert_eq!(merged_id, real_id);
+        assert!(store.message(placeholder).unwrap().is_none());
+        assert_eq!(store.message_bcc(real_id).unwrap(), second.bcc);
+    }
+
+    #[test]
+    fn message_bcc_from_server_header_and_defaults_to_empty() {
+        let mut store = Store::open_in_memory().unwrap();
+        let acc = store.add_account(&sample_account("hdr@qq.com")).unwrap();
+        let sent = store
+            .folders_of(acc.id)
+            .unwrap()
+            .into_iter()
+            .find(|f| f.role == FolderRole::Sent)
+            .unwrap()
+            .id;
+        let id = store
+            .upsert_message(&sample_message(acc.id, sent, 3), Some(1))
+            .unwrap();
+        assert!(store.message_bcc(id).unwrap().is_empty());
+        assert!(store.message_bcc(9_999).unwrap().is_empty());
+
+        let bcc = vec![Address::new("", "hidden@example.com")];
+        store.save_message_bcc(id, &bcc).unwrap();
+        assert_eq!(store.message_bcc(id).unwrap(), bcc);
+        // 之后重新同步信头（摘要里没有密送）不影响已记下的密送。
+        store
+            .upsert_message(&sample_message(acc.id, sent, 3), Some(1))
+            .unwrap();
+        assert_eq!(store.message_bcc(id).unwrap(), bcc);
     }
 
     #[test]

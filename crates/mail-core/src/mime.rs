@@ -15,6 +15,8 @@ pub struct ParsedHeaders {
     pub reply_to: Vec<Address>,
     pub to: Vec<Address>,
     pub cc: Vec<Address>,
+    /// 密送。投递给收件人的邮件不带这个头，只有发件人「已发送」里的副本可能保留。
+    pub bcc: Vec<Address>,
     /// Unix 秒（UTC），无法解析时为 0。
     pub date: i64,
     pub content_type: ContentType,
@@ -84,6 +86,9 @@ pub fn parse_headers(raw: &[u8]) -> ParsedHeaders {
             }
             "cc" => {
                 out.cc.extend(parse_address_list(&raw_val));
+            }
+            "bcc" => {
+                out.bcc.extend(parse_address_list(&raw_val));
             }
             "in-reply-to" => {
                 let s = decode_bytes_utf8_fallback(&raw_val);
@@ -996,6 +1001,26 @@ fn strip_html_tags(html: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_bcc_kept_in_sent_copy() {
+        let name = STANDARD.encode("项目归档");
+        let raw = format!(
+            "From: lilei@qq.com\r\nTo: a@example.com\r\nCc: b@example.com\r\n\
+             Bcc: =?UTF-8?B?{name}?= <archive@example.com>,\r\n boss@example.com\r\n\
+             Subject: x\r\n\r\nbody"
+        );
+        let (headers, ..) = parse_message_full(raw.as_bytes());
+        assert_eq!(
+            headers.bcc,
+            vec![
+                Address::new("项目归档", "archive@example.com"),
+                Address::new("", "boss@example.com"),
+            ]
+        );
+        assert_eq!(headers.cc, vec![Address::new("", "b@example.com")]);
+        assert!(parse_headers(b"From: a@example.com\r\n\r\n").bcc.is_empty());
+    }
 
     #[test]
     fn decodes_rfc2047_utf8_and_gbk_headers() {
