@@ -375,7 +375,15 @@ impl MailApp {
         let has_accounts = !self.accounts.is_empty();
         let syncing = self.any_syncing();
         let visible_count = self.list_entries_cache.visible_count;
-        let unread = self.list_entries_cache.unread_count;
+        let list_unread = self.list_entries_cache.unread_count;
+        let folder_unread = if is_searching {
+            0
+        } else {
+            current_folder_meta
+                .as_ref()
+                .map_or(0, |f| f.unread as usize)
+        };
+        let unread = list_unread.max(folder_unread);
         let count_subtitle = if is_searching {
             if self.searching_local {
                 "正在搜索…".to_owned()
@@ -393,7 +401,8 @@ impl MailApp {
             )
         } else {
             match (self.list.len(), unread) {
-                (0, _) => "没有邮件".to_owned(),
+                (0, 0) => "没有邮件".to_owned(),
+                (0, u) => format!("{u} 封未读"),
                 (n, 0) => format!("{n} 封"),
                 (n, u) => format!("{n} 封 · {u} 封未读"),
             }

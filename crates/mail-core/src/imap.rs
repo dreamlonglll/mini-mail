@@ -428,6 +428,15 @@ impl ImapClient {
         Ok(parse_search_uids(&responses))
     }
 
+    /// 返回当前文件夹中所有未读邮件的升序 UID 列表。
+    pub async fn uid_search_unseen(&mut self) -> Result<Vec<u32>> {
+        let responses = self
+            .command("UID SEARCH UNSEEN")
+            .await
+            .context("查询未读邮件 UID 列表失败")?;
+        Ok(parse_search_uids(&responses))
+    }
+
     /// 查询当前文件夹中小于 `before_uid` 的历史邮件 UID 列表（用于加载更早邮件）。
     pub async fn uid_search_older(&mut self, before_uid: u32) -> Result<Vec<u32>> {
         if before_uid <= 1 {
@@ -600,16 +609,33 @@ impl ImapClient {
 
     /// 添加或移除某个系统标记（如 `\Seen`、`\Flagged`）。
     pub async fn store_flag(&mut self, uid: u32, flag: &str, add: bool) -> Result<()> {
+        self.store_flag_set(&uid.to_string(), flag, add).await
+    }
+
+    /// 批量对给定 UID 集合（如 `1:5,8,10:12`）添加或移除系统标记。
+    pub async fn store_flag_set(&mut self, uid_set: &str, flag: &str, add: bool) -> Result<()> {
         let op = if add {
             "+FLAGS.SILENT"
         } else {
             "-FLAGS.SILENT"
         };
-        let cmd = format!("UID STORE {uid} {op} ({flag})");
+        let cmd = format!("UID STORE {uid_set} {op} ({flag})");
         self.command(&cmd)
             .await
             .with_context(|| format!("更新邮件标记 {flag} 失败"))?;
         Ok(())
+    }
+
+    /// 将当前选中文件夹内的全部未读邮件标为已读，返回本次标记的邮件数。
+    pub async fn mark_all_seen(&mut self) -> Result<usize> {
+        let uids = self.uid_search_unseen().await?;
+        if uids.is_empty() {
+            return Ok(0);
+        }
+        for set in format_uid_sets(&uids, 100) {
+            self.store_flag_set(&set, r"\Seen", true).await?;
+        }
+        Ok(uids.len())
     }
 
     /// 将当前文件夹的邮件移动到目标文件夹；不支持 `MOVE` 扩展时回落 `COPY + \Deleted + EXPUNGE`。
@@ -1085,6 +1111,47 @@ fn parse_search_uids(responses: &[ImapResponse]) -> Vec<u32> {
     uids
 }
 
+/// 将 UID 列表压缩为 RFC 3501 连续区间段（如 `1:5,8,10:12`），每批最多 `max_ranges_per_batch` 段。
+fn format_uid_sets(uids: &[u32], max_ranges_per_batch: usize) -> Vec<String> {
+    if uids.is_empty() {
+        return Vec::new();
+    }
+    let mut sorted = uids.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let max_ranges = max_ranges_per_batch.max(1);
+    let mut batches = Vec::new();
+    let mut current = Vec::new();
+    let mut start = sorted[0];
+    let mut end = sorted[0];
+    for &uid in &sorted[1..] {
+        if uid == end.saturating_add(1) {
+            end = uid;
+        } else {
+            current.push(if start == end {
+                start.to_string()
+            } else {
+                format!("{start}:{end}")
+            });
+            if current.len() >= max_ranges {
+                batches.push(current.join(","));
+                current.clear();
+            }
+            start = uid;
+            end = uid;
+        }
+    }
+    current.push(if start == end {
+        start.to_string()
+    } else {
+        format!("{start}:{end}")
+    });
+    if !current.is_empty() {
+        batches.push(current.join(","));
+    }
+    batches
+}
+
 /// 分段发送的 IMAP `UID SEARCH` 命令计划。
 ///
 /// - 当 `literals` 为空时，`chunks.len() == 1`，可直接作为普通单行命令发送；
@@ -1391,10 +1458,19 @@ fn detect_folder_role(flags: &[String], path: &str, delimiter: Option<char>) -> 
             r"\junk" | r"\spam" => return FolderRole::Junk,
             r"\archive" => return FolderRole::Archive,
             r"\flagged" | r"\starred" => return FolderRole::Flagged,
+            r"\all" => return FolderRole::All,
+            r"\important" => return FolderRole::Important,
             _ => {}
         }
     }
     // RFC 6154 SPECIAL-USE 缺失时，按常见中英文名称猜测。
+    let full_lower = path.trim().to_ascii_lowercase();
+    if matches!(
+        full_lower.as_str(),
+        "[gmail]/important" | "[google mail]/important"
+    ) {
+        return FolderRole::Important;
+    }
     let leaf = match delimiter {
         Some(d) => path.rsplit(d).next().unwrap_or(path),
         None => path,
@@ -1410,6 +1486,7 @@ fn detect_folder_role(flags: &[String], path: &str, delimiter: Option<char>) -> 
         "junk" | "junk e-mail" | "spam" | "垃圾邮件" => FolderRole::Junk,
         "archive" | "archives" | "归档" => FolderRole::Archive,
         "starred" | "flagged" | "星标邮件" => FolderRole::Flagged,
+        "all mail" | "所有邮件" | "全部邮件" => FolderRole::All,
         _ => FolderRole::Other,
     }
 }
@@ -1818,5 +1895,54 @@ mod tests {
         let uids = client.uid_search_query(&q).await.unwrap();
         assert_eq!(uids, vec![12, 45]);
         server.await.unwrap();
+    }
+
+    #[test]
+    fn detect_folder_role_recognizes_all_and_important_virtual_views() {
+        assert_eq!(
+            detect_folder_role(&[r"\all".into()], "[Gmail]/All Mail", Some('/')),
+            FolderRole::All
+        );
+        assert_eq!(
+            detect_folder_role(&[r"\important".into()], "[Gmail]/Important", Some('/')),
+            FolderRole::Important
+        );
+        assert_eq!(
+            detect_folder_role(&[], "[Gmail]/All Mail", Some('/')),
+            FolderRole::All
+        );
+        assert_eq!(
+            detect_folder_role(&[], "所有邮件", Some('/')),
+            FolderRole::All
+        );
+        assert_eq!(
+            detect_folder_role(&[], "[Gmail]/Important", Some('/')),
+            FolderRole::Important
+        );
+        // 普通用户自建名为 Important 的自定义文件夹（无 \Important SPECIAL-USE）不应被误判为虚拟视图。
+        assert_eq!(
+            detect_folder_role(&[], "Important", Some('/')),
+            FolderRole::Other
+        );
+        assert!(!FolderRole::All.counts_toward_account_unread());
+        assert!(!FolderRole::Important.counts_toward_account_unread());
+        assert!(!FolderRole::Archive.counts_toward_account_unread());
+        assert!(!FolderRole::Flagged.counts_toward_account_unread());
+        assert!(FolderRole::Inbox.counts_toward_account_unread());
+        assert!(FolderRole::Other.counts_toward_account_unread());
+    }
+
+    #[test]
+    fn format_uid_sets_compresses_ranges_and_splits_batches() {
+        assert!(format_uid_sets(&[], 10).is_empty());
+        assert_eq!(format_uid_sets(&[7], 10), vec!["7"]);
+        assert_eq!(
+            format_uid_sets(&[5, 1, 2, 3, 2, 8, 10, 11, 12], 10),
+            vec!["1:3,5,8,10:12"]
+        );
+        assert_eq!(
+            format_uid_sets(&[1, 3, 5, 7, 9], 2),
+            vec!["1,3", "5,7", "9"]
+        );
     }
 }

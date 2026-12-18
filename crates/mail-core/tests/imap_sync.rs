@@ -330,6 +330,18 @@ async fn handle_client(
                     .get(&selected)
                     .map(|mb| mb.mails.iter().map(|m| m.uid.to_string()).collect())
                     .unwrap_or_default()
+            } else if crit_upper == "UNSEEN" {
+                let g = state.lock().unwrap();
+                g.mailboxes
+                    .get(&selected)
+                    .map(|mb| {
+                        mb.mails
+                            .iter()
+                            .filter(|m| !m.flags.iter().any(|f| f.eq_ignore_ascii_case(r"\Seen")))
+                            .map(|m| m.uid.to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default()
             } else if let Some(range) = crit_upper.strip_prefix("UID ") {
                 let g = state.lock().unwrap();
                 g.mailboxes
@@ -471,19 +483,22 @@ async fn handle_client(
             }
             let parts: Vec<&str> = rest.split_whitespace().collect();
             if parts.len() >= 5 {
-                let uid: u32 = parts[2].parse().unwrap_or(0);
+                let uid_spec = parts[2];
                 let add = parts[3].starts_with('+');
                 let flag = parts[4].trim_matches(&['(', ')'][..]).to_owned();
                 let mut g = state.lock().unwrap();
-                if let Some(mb) = g.mailboxes.get_mut(&selected)
-                    && let Some(m) = mb.mails.iter_mut().find(|m| m.uid == uid)
-                {
-                    if add {
-                        if !m.flags.contains(&flag) {
-                            m.flags.push(flag);
+                if let Some(mb) = g.mailboxes.get_mut(&selected) {
+                    let snapshot: Vec<MockMail> = mb.mails.clone();
+                    for m in &mut mb.mails {
+                        if uid_matches(m.uid, uid_spec, &snapshot) {
+                            if add {
+                                if !m.flags.contains(&flag) {
+                                    m.flags.push(flag.clone());
+                                }
+                            } else {
+                                m.flags.retain(|f| f != &flag);
+                            }
                         }
-                    } else {
-                        m.flags.retain(|f| f != &flag);
                     }
                 }
             }
@@ -1400,4 +1415,162 @@ fn idle_new_mail_prefetches_body_without_marking_seen_for_otp_detection() {
         Some("K7M9P2"),
         "应直接从静默预取的正文中识别出英文混合验证码"
     );
+}
+
+#[test]
+fn other_folder_unread_clearing_and_remote_mark_all_seen() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = MockState::new();
+    {
+        let mut g = state.lock().unwrap();
+        let work = g.mailboxes.get_mut("工作/项目A").unwrap();
+        for uid in 1u32..=3 {
+            work.mails.push(MockMail {
+                uid,
+                flags: vec![],
+                raw: make_plain_mail(
+                    &format!("work-{uid}@mock.local"),
+                    "boss@example.com",
+                    &format!("项目未读 #{uid}"),
+                    "请查收",
+                ),
+            });
+        }
+        work.next_uid = 4;
+
+        // 再添加一个自定义文件夹用于验证空文件夹同步不卡死。
+        g.mailboxes.insert(
+            "临时提醒".into(),
+            MockMailbox {
+                flags: vec![],
+                uidvalidity: 77,
+                next_uid: 2,
+                mails: vec![MockMail {
+                    uid: 1,
+                    flags: vec![],
+                    raw: make_plain_mail("tmp-1@mock.local", "bot@example.com", "提醒", "正文"),
+                }],
+            },
+        );
+    }
+
+    let port = spawn_mock_server(Arc::clone(&state));
+    let acc = setup_account(dir.path(), port);
+    let mut cfg = test_config(dir.path());
+    cfg.idle_renew = Duration::from_millis(200);
+    let engine = SyncEngine::start_with_config(cfg, Arc::new(|| {})).unwrap();
+    assert!(wait_for_listening(&engine, Duration::from_secs(6)).0);
+
+    let mut store = Store::open(dir.path().join("mail.db")).unwrap();
+    let folders = store.folders_of(acc.id).unwrap();
+    let inbox_id = folders
+        .iter()
+        .find(|f| f.role == FolderRole::Inbox)
+        .unwrap()
+        .id;
+    let work_id = folders.iter().find(|f| f.path == "工作/项目A").unwrap().id;
+    let tmp_id = folders.iter().find(|f| f.path == "临时提醒").unwrap().id;
+
+    // 1. 从未点开过的文件夹通过 STATUS 拿到 unread = 3，对其执行「全部标为已读」应清零本地与远端。
+    assert_eq!(store.folder(work_id).unwrap().unwrap().unread, 3);
+    assert_eq!(store.folder(tmp_id).unwrap().unwrap().unread, 1);
+
+    let (marked, queued) = store.queue_mark_folder_all_seen(work_id).unwrap();
+    assert_eq!(marked, 3);
+    assert!(queued);
+    assert_eq!(store.folder(work_id).unwrap().unwrap().unread, 0);
+    engine.flush_pending_ops(acc.id);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let all_seen = state.lock().unwrap().mailboxes["工作/项目A"]
+            .mails
+            .iter()
+            .all(|m| m.flags.iter().any(|f| f.eq_ignore_ascii_case(r"\Seen")));
+        if all_seen && store.list_pending_ops(acc.id).unwrap().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        state.lock().unwrap().mailboxes["工作/项目A"]
+            .mails
+            .iter()
+            .all(|m| m.flags.iter().any(|f| f.eq_ignore_ascii_case(r"\Seen"))),
+        "未同步文件夹全部标为已读后，远端所有未读邮件都应打上 \\Seen"
+    );
+    // 等待一轮 IDLE timeout，确认不会反弹回旧未读数。
+    std::thread::sleep(Duration::from_millis(350));
+    assert_eq!(store.folder(work_id).unwrap().unwrap().unread, 0);
+
+    // 2. 已同步的非收件箱文件夹收到新未读并点开同步后，在远端被标已读（UIDNEXT 不变）应自动清理角标。
+    {
+        let mut g = state.lock().unwrap();
+        let work = g.mailboxes.get_mut("工作/项目A").unwrap();
+        work.mails.push(MockMail {
+            uid: 4,
+            flags: vec![],
+            raw: make_plain_mail("work-4@mock.local", "boss@example.com", "新任务", "正文"),
+        });
+        work.next_uid = 5;
+    }
+    engine.sync_folder(acc.id, work_id);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if store.folder(work_id).unwrap().unwrap().unread == 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(store.folder(work_id).unwrap().unwrap().unread, 1);
+
+    // 切回 Inbox 使工作/项目A 退居后台，然后在远端将 UID 4 标为已读（不改变 next_uid）。
+    engine.sync_folder(acc.id, inbox_id);
+    std::thread::sleep(Duration::from_millis(120));
+    {
+        let mut g = state.lock().unwrap();
+        let work = g.mailboxes.get_mut("工作/项目A").unwrap();
+        let m4 = work.mails.iter_mut().find(|m| m.uid == 4).unwrap();
+        m4.flags.push(r"\Seen".into());
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if store.folder(work_id).unwrap().unwrap().unread == 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert_eq!(
+        store.folder(work_id).unwrap().unwrap().unread,
+        0,
+        "已同步的后台文件夹在远端读完后（即便 UIDNEXT 未变）应自动清零未读数"
+    );
+    let local_m4 = store
+        .list_messages(work_id, "")
+        .unwrap()
+        .into_iter()
+        .find(|m| m.uid == 4)
+        .unwrap();
+    assert!(local_m4.flags.seen, "后台同步后本地邮件标志也应同步为已读");
+
+    // 3. 先通过 STATUS 写了 unread = 1 的未同步文件夹在远端清空后，点开同步应清零而不卡死。
+    {
+        let mut g = state.lock().unwrap();
+        g.mailboxes.get_mut("临时提醒").unwrap().mails.clear();
+    }
+    engine.sync_folder(acc.id, tmp_id);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let f = store.folder(tmp_id).unwrap().unwrap();
+        if f.unread == 0 && f.total == 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let tmp_after = store.folder(tmp_id).unwrap().unwrap();
+    assert_eq!(
+        tmp_after.unread, 0,
+        "远端已清空的文件夹同步后未读数必须归零"
+    );
+    assert_eq!(tmp_after.total, 0);
 }

@@ -95,6 +95,11 @@ pub enum PendingOpKind {
         raw_rfc5322: Vec<u8>,
         message_id_hdr: Option<String>,
     },
+    /// 对整个文件夹在远端批量标记所有未读邮件为 `\Seen`（覆盖未同步到本地的远端未读）。
+    MarkFolderAllSeen {
+        folder_id: FolderId,
+        prev_unread: u32,
+    },
 }
 
 /// 一条持久化的待回写操作记录。
@@ -1191,6 +1196,54 @@ impl Store {
         Ok(true)
     }
 
+    /// 按本地 `messages` 表重新核对文件夹的 `total` 与 `unread`，仅在计数与本地实际不一致时写回并返回 `true`。
+    ///
+    /// 用于同步完成后清理先前由轻量 `STATUS` 写入的远端计数残留（如空文件夹或增量同步无变更路径）。
+    pub fn reconcile_folder_counts(&mut self, folder_id: FolderId) -> Result<bool> {
+        let tx = self.write_tx()?;
+        let current: Option<(u32, u32)> = tx
+            .query_row(
+                "SELECT total, unread FROM folders WHERE id = ?1",
+                [folder_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((old_total, old_unread)) = current else {
+            return Ok(false);
+        };
+        let (actual_total, actual_unread): (u32, u32) = tx.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN seen = 0 THEN 1 ELSE 0 END), 0)
+               FROM messages
+              WHERE folder_id = ?1",
+            [folder_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if old_total == actual_total && old_unread == actual_unread {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE folders SET total = ?1, unread = ?2 WHERE id = ?3",
+            params![actual_total, actual_unread, folder_id],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// 检查指定文件夹当前是否还有尚未回写完成的持久化 `pending_ops`。
+    pub fn folder_has_pending_ops(&self, folder_id: FolderId) -> Result<bool> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM pending_ops
+                  WHERE folder_id = ?1 OR dest_folder_id = ?1
+                  LIMIT 1",
+                [folder_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
     /// 更新指定文件夹的 `UIDVALIDITY` / `UIDNEXT`；若 `UIDVALIDITY` 发生变化则清空旧缓存邮件并返回 `true`。
     pub fn update_folder_sync_state(
         &mut self,
@@ -2009,6 +2062,9 @@ impl Store {
             return Ok(false);
         }
         let tx = self.write_tx()?;
+        if folder_has_mark_all_seen_pending_tx(&tx, folder_id)? {
+            return Ok(false);
+        }
         let (pending_uids, pending_msg_ids) = pending_targets_in_folder_tx(&tx, folder_id)?;
         let mut changed = false;
         for &(uid, flags) in updates {
@@ -2210,6 +2266,16 @@ impl Store {
         enqueue_remote: bool,
     ) -> Result<(usize, bool)> {
         let tx = self.write_tx()?;
+        let folder_meta: Option<(AccountId, u32, Option<u32>)> = tx
+            .query_row(
+                "SELECT account_id, unread, uidvalidity FROM folders WHERE id = ?1",
+                [folder_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((folder_account_id, prev_unread, folder_uidvalidity)) = folder_meta else {
+            return Ok((0, false));
+        };
         struct UnseenRow {
             id: MessageId,
             account_id: AccountId,
@@ -2232,13 +2298,15 @@ impl Store {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?
         };
-        if rows.is_empty() {
+        if rows.is_empty() && prev_unread == 0 {
             return Ok((0, false));
         }
-        tx.execute(
-            "UPDATE messages SET seen = 1 WHERE folder_id = ?1 AND seen = 0",
-            [folder_id],
-        )?;
+        if !rows.is_empty() {
+            tx.execute(
+                "UPDATE messages SET seen = 1 WHERE folder_id = ?1 AND seen = 0",
+                [folder_id],
+            )?;
+        }
         let mut queued_any = false;
         if enqueue_remote {
             for row in &rows {
@@ -2270,10 +2338,21 @@ impl Store {
                     queued_any = true;
                 }
             }
+            // 存在尚未同步到本地的远端未读（典型场景：从未点开过、通过 STATUS 展示未读数的文件夹）时，
+            // 入队文件夹级批量已读任务，确保远端服务器上的未读也一并清理。
+            if (prev_unread as usize) > rows.len() {
+                enqueue_mark_folder_all_seen_tx(&tx, folder_account_id, folder_id, prev_unread)?;
+                queued_any = true;
+            }
         }
-        recount_folder_tx(&tx, folder_id)?;
+        if folder_uidvalidity.is_some() || !rows.is_empty() {
+            recount_folder_tx(&tx, folder_id)?;
+        } else {
+            // 未同步文件夹的 total 来自远端 STATUS，只清零 unread 保留远端总数显示。
+            tx.execute("UPDATE folders SET unread = 0 WHERE id = ?1", [folder_id])?;
+        }
         tx.commit()?;
-        Ok((rows.len(), queued_any))
+        Ok((rows.len().max(prev_unread as usize), queued_any))
     }
 
     /// 修改已读状态并在同一事务内持久化回写任务（返回是否入队远端操作）。
@@ -2720,6 +2799,15 @@ impl Store {
                     params![account_id, message_id, raw_rfc5322, message_id_hdr, now],
                 )?;
             }
+            PendingOpKind::MarkFolderAllSeen {
+                folder_id,
+                prev_unread,
+            } => {
+                let op_id =
+                    enqueue_mark_folder_all_seen_tx(&tx, account_id, *folder_id, *prev_unread)?;
+                tx.commit()?;
+                return Ok(op_id);
+            }
         }
         let op_id = tx.last_insert_rowid();
         tx.commit()?;
@@ -2828,6 +2916,13 @@ impl Store {
                 "append_sent" => PendingOpKind::AppendSent {
                     raw_rfc5322: payload.unwrap_or_default(),
                     message_id_hdr: snapshot_json.clone(),
+                },
+                "mark_folder_all_seen" => PendingOpKind::MarkFolderAllSeen {
+                    folder_id: folder_id.unwrap_or(0),
+                    prev_unread: snapshot_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<u32>(s).ok())
+                        .unwrap_or(0),
                 },
                 _ => continue,
             };
@@ -3118,6 +3213,31 @@ impl Store {
                     }
                     recount_folder_tx(&tx, snap.summary.folder_id)?;
                     affected_folder = Some(snap.summary.folder_id);
+                }
+            }
+            "mark_folder_all_seen" => {
+                if let Some(fid) = folder_id {
+                    let prev_unread = snapshot_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<u32>(s).ok())
+                        .unwrap_or(0);
+                    let uv: Option<u32> = tx
+                        .query_row(
+                            "SELECT uidvalidity FROM folders WHERE id = ?1",
+                            [fid],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                        .flatten();
+                    if uv.is_none() {
+                        tx.execute(
+                            "UPDATE folders SET unread = ?1 WHERE id = ?2",
+                            params![prev_unread, fid],
+                        )?;
+                    } else {
+                        recount_folder_tx(&tx, fid)?;
+                    }
+                    affected_folder = Some(fid);
                 }
             }
             _ => {}
@@ -3783,14 +3903,7 @@ impl Store {
             return Err(anyhow!("文件夹不存在"));
         };
         let role = str_to_role(&role_str);
-        if matches!(
-            role,
-            FolderRole::Inbox
-                | FolderRole::Sent
-                | FolderRole::Drafts
-                | FolderRole::Trash
-                | FolderRole::Junk
-        ) {
+        if role.is_protected_system() {
             return Err(anyhow!("系统文件夹不可重命名"));
         }
         if old_path == trimmed {
@@ -3851,14 +3964,7 @@ impl Store {
             return Err(anyhow!("文件夹不存在"));
         };
         let role = str_to_role(&role_str);
-        if matches!(
-            role,
-            FolderRole::Inbox
-                | FolderRole::Sent
-                | FolderRole::Drafts
-                | FolderRole::Trash
-                | FolderRole::Junk
-        ) {
+        if role.is_protected_system() {
             return Err(anyhow!("系统文件夹不可删除"));
         }
         tx.execute("DELETE FROM folders WHERE id = ?1", [folder_id])?;
@@ -4006,6 +4112,58 @@ fn enqueue_flag_op_tx(
         )?;
     }
     Ok(())
+}
+
+fn folder_has_mark_all_seen_pending_tx(
+    tx: &Transaction<'_>,
+    folder_id: FolderId,
+) -> rusqlite::Result<bool> {
+    let found: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM pending_ops
+              WHERE folder_id = ?1 AND op_kind = 'mark_folder_all_seen'
+              LIMIT 1",
+            [folder_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
+fn enqueue_mark_folder_all_seen_tx(
+    tx: &Transaction<'_>,
+    account_id: AccountId,
+    folder_id: FolderId,
+    prev_unread: u32,
+) -> Result<i64> {
+    let existing: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM pending_ops
+              WHERE account_id = ?1 AND folder_id = ?2 AND op_kind = 'mark_folder_all_seen'
+              ORDER BY id DESC LIMIT 1",
+            params![account_id, folder_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let now = chrono::Utc::now().timestamp();
+    if let Some(op_id) = existing {
+        tx.execute(
+            "UPDATE pending_ops
+                SET created_at = ?1, version = version + 1
+              WHERE id = ?2",
+            params![now, op_id],
+        )?;
+        Ok(op_id)
+    } else {
+        let snap = serde_json::to_string(&prev_unread).ok();
+        tx.execute(
+            "INSERT INTO pending_ops
+                (account_id, message_id, op_kind, folder_id, uid, uidvalidity, flag_value, snapshot_json, created_at)
+             VALUES (?1, NULL, 'mark_folder_all_seen', ?2, 0, NULL, 1, ?3, ?4)",
+            params![account_id, folder_id, snap, now],
+        )?;
+        Ok(tx.last_insert_rowid())
+    }
 }
 
 fn pending_targets_in_folder_tx(
@@ -4861,6 +5019,8 @@ fn role_to_str(r: FolderRole) -> &'static str {
         FolderRole::Junk => "junk",
         FolderRole::Archive => "archive",
         FolderRole::Flagged => "flagged",
+        FolderRole::All => "all",
+        FolderRole::Important => "important",
         FolderRole::Other => "other",
     }
 }
@@ -4874,6 +5034,8 @@ fn str_to_role(s: &str) -> FolderRole {
         "junk" => FolderRole::Junk,
         "archive" => FolderRole::Archive,
         "flagged" => FolderRole::Flagged,
+        "all" => FolderRole::All,
+        "important" => FolderRole::Important,
         _ => FolderRole::Other,
     }
 }
@@ -6326,5 +6488,84 @@ mod tests {
             .unwrap();
         assert_eq!(sent_hits.len(), 1);
         assert_eq!(sent_hits[0].message.folder_id, a1_sent);
+    }
+
+    #[test]
+    fn unsynced_folder_mark_all_seen_queues_remote_and_supports_rollback_and_reconcile() {
+        let mut store = Store::open_in_memory().unwrap();
+        let acc = store.add_account(&sample_account("badge@ex.com")).unwrap();
+        let work = store
+            .create_folder(acc.id, "工作/项目A", Some('/'), FolderRole::Other)
+            .unwrap();
+
+        // 模拟从未同步过（uidvalidity = None）的文件夹收到 STATUS 远端未读数。
+        assert!(store.update_folder_remote_counts(work.id, 12, 5).unwrap());
+        assert_eq!(store.folder(work.id).unwrap().unwrap().unread, 5);
+        assert_eq!(store.folder(work.id).unwrap().unwrap().total, 12);
+
+        // 对未同步文件夹执行「全部标为已读」：立即清零本地 unread、保留 total，并入队 MarkFolderAllSeen。
+        let (marked, queued) = store.queue_mark_folder_all_seen(work.id).unwrap();
+        assert_eq!(marked, 5);
+        assert!(queued);
+        let after = store.folder(work.id).unwrap().unwrap();
+        assert_eq!(after.unread, 0);
+        assert_eq!(after.total, 12);
+        assert!(store.folder_has_pending_ops(work.id).unwrap());
+
+        let ops = store.list_pending_ops(acc.id).unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(
+            ops[0].kind,
+            PendingOpKind::MarkFolderAllSeen {
+                folder_id: work.id,
+                prev_unread: 5,
+            }
+        );
+
+        // 再次调用应无事发生。
+        assert_eq!(
+            store.queue_mark_folder_all_seen(work.id).unwrap(),
+            (0, false)
+        );
+
+        // 服务端拒绝回滚：未同步文件夹应恢复原 unread 计数。
+        let rolled = store
+            .rollback_pending_op(ops[0].id, ops[0].version)
+            .unwrap();
+        assert_eq!(rolled, Some(work.id));
+        assert_eq!(store.folder(work.id).unwrap().unwrap().unread, 5);
+        assert!(!store.folder_has_pending_ops(work.id).unwrap());
+
+        // 若文件夹实际同步为空或本地无未读，reconcile_folder_counts 应清理残留的 STATUS 计数。
+        assert!(store.reconcile_folder_counts(work.id).unwrap());
+        let reconciled = store.folder(work.id).unwrap().unwrap();
+        assert_eq!(reconciled.unread, 0);
+        assert_eq!(reconciled.total, 0);
+        assert!(!store.reconcile_folder_counts(work.id).unwrap());
+
+        // All / Important 角色序列化往返与系统保护。
+        let all_f = store
+            .create_folder(acc.id, "[Gmail]/All Mail", Some('/'), FolderRole::All)
+            .unwrap();
+        let imp_f = store
+            .create_folder(
+                acc.id,
+                "[Gmail]/Important",
+                Some('/'),
+                FolderRole::Important,
+            )
+            .unwrap();
+        assert_eq!(
+            store.folder(all_f.id).unwrap().unwrap().role,
+            FolderRole::All
+        );
+        assert_eq!(
+            store.folder(imp_f.id).unwrap().unwrap().role,
+            FolderRole::Important
+        );
+        assert!(store.rename_folder(all_f.id, "X").is_err());
+        assert!(store.delete_folder(all_f.id).is_err());
+        assert!(store.rename_folder(imp_f.id, "Y").is_err());
+        assert!(store.delete_folder(imp_f.id).is_err());
     }
 }

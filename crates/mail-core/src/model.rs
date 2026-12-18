@@ -156,7 +156,7 @@ impl Account {
     }
 }
 
-/// 文件夹的用途，来自 IMAP SPECIAL-USE（RFC 6154）或按名字猜测。
+/// 文件夹的用途，来自 IMAP SPECIAL-USE（RFC 6154 / RFC 8457）或按名字猜测。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum FolderRole {
     Inbox,
@@ -166,6 +166,10 @@ pub enum FolderRole {
     Junk,
     Archive,
     Flagged,
+    /// 所有邮件虚拟视图（如 Gmail `[Gmail]/All Mail` / RFC 6154 `\All`）。
+    All,
+    /// 重要邮件虚拟视图（如 Gmail `[Gmail]/Important` / RFC 8457 `\Important`）。
+    Important,
     #[default]
     Other,
 }
@@ -176,12 +180,14 @@ impl FolderRole {
         match self {
             FolderRole::Inbox => 0,
             FolderRole::Flagged => 1,
-            FolderRole::Drafts => 2,
-            FolderRole::Sent => 3,
-            FolderRole::Archive => 4,
-            FolderRole::Junk => 5,
-            FolderRole::Trash => 6,
-            FolderRole::Other => 7,
+            FolderRole::Important => 2,
+            FolderRole::Drafts => 3,
+            FolderRole::Sent => 4,
+            FolderRole::Archive => 5,
+            FolderRole::All => 6,
+            FolderRole::Junk => 7,
+            FolderRole::Trash => 8,
+            FolderRole::Other => 9,
         }
     }
 
@@ -196,8 +202,32 @@ impl FolderRole {
             FolderRole::Junk => "垃圾邮件",
             FolderRole::Archive => "归档",
             FolderRole::Flagged => "星标邮件",
+            FolderRole::All => "所有邮件",
+            FolderRole::Important => "重要邮件",
             FolderRole::Other => return None,
         })
+    }
+
+    /// 该文件夹的未读数是否应计入左侧账户列表未读角标。
+    ///
+    /// 仅统计「收件箱」与「自定义文件夹」，排除垃圾/已删除/草稿/已发送/归档以及
+    /// 星标/重要/所有邮件等虚拟视图，避免噪音干扰与跨目录重复计数。
+    pub fn counts_toward_account_unread(self) -> bool {
+        matches!(self, FolderRole::Inbox | FolderRole::Other)
+    }
+
+    /// 是否为受保护的系统文件夹（禁止用户重命名或删除）。
+    pub fn is_protected_system(self) -> bool {
+        matches!(
+            self,
+            FolderRole::Inbox
+                | FolderRole::Sent
+                | FolderRole::Drafts
+                | FolderRole::Trash
+                | FolderRole::Junk
+                | FolderRole::All
+                | FolderRole::Important
+        )
     }
 }
 

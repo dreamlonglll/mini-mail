@@ -1252,13 +1252,7 @@ impl MailApp {
                                 let is_cur = selected_account_id == Some(acc.id);
                                 let sync_state = self.account_states.get(&acc.id);
                                 let acc_folders = self.folders_of(acc.id);
-                                let unread: u32 = acc_folders
-                                    .iter()
-                                    .filter(|f| {
-                                        !matches!(f.role, FolderRole::Junk | FolderRole::Trash)
-                                    })
-                                    .map(|f| f.unread)
-                                    .sum();
+                                let unread = self.account_unread_count(acc.id);
                                 let has_archive = acc_folders
                                     .iter()
                                     .any(|f| f.role == FolderRole::Archive && f.selectable);
@@ -1392,7 +1386,11 @@ impl MailApp {
                     .map(|aid| self.split_account_folders(aid))
                     .unwrap_or_default();
                 let has_extra_folders = !extra_folders.is_empty();
-                let extra_unread: u32 = extra_folders.iter().map(|f| f.unread).sum();
+                let extra_unread: u32 = extra_folders
+                    .iter()
+                    .filter(|f| f.role.counts_toward_account_unread())
+                    .map(|f| f.unread)
+                    .sum();
                 let active_folder_key = self.folder.and_then(|fid| {
                     if extra_folders.iter().any(|f| f.id == fid) {
                         Some(RailFolderKey::Custom)
@@ -1984,14 +1982,11 @@ impl MailApp {
         }
     }
 
-    /// 计算单个账户的非噪音未读数（排除垃圾邮件与已删除）。
-    fn account_unread_count(&self, account_id: AccountId) -> u32 {
+    /// 计算单个账户的未读角标总数（仅统计收件箱与自定义文件夹，排除噪音、归档、草稿/已发送及虚拟视图）。
+    pub(super) fn account_unread_count(&self, account_id: AccountId) -> u32 {
         self.folders
             .iter()
-            .filter(|f| {
-                f.account_id == account_id
-                    && !matches!(f.role, FolderRole::Junk | FolderRole::Trash)
-            })
+            .filter(|f| f.account_id == account_id && f.role.counts_toward_account_unread())
             .map(|f| f.unread)
             .sum()
     }
@@ -2255,11 +2250,7 @@ impl MailApp {
         let mut measured_row_rect = Rect::default();
         let sync_state = self.account_states.get(&account.id).cloned();
         let acc_folders = self.folders_of(account.id);
-        let account_unread: u32 = acc_folders
-            .iter()
-            .filter(|f| !matches!(f.role, FolderRole::Junk | FolderRole::Trash))
-            .map(|f| f.unread)
-            .sum();
+        let account_unread = self.account_unread_count(account.id);
         let account_has_archive = acc_folders
             .iter()
             .any(|f| f.role == FolderRole::Archive && f.selectable);
@@ -3702,7 +3693,11 @@ pub(super) fn folder_item(
     };
     let dim = matches!(
         f.role,
-        FolderRole::Junk | FolderRole::Trash | FolderRole::Drafts
+        FolderRole::Junk
+            | FolderRole::Trash
+            | FolderRole::Drafts
+            | FolderRole::All
+            | FolderRole::Important
     ) && count_badge.is_some();
     let base_t = ui.theme();
     let is_selected = *current == f.id;
@@ -3728,14 +3723,7 @@ pub(super) fn folder_item(
         .foreground
         .alpha(if base_t.is_dark() { 0.06 } else { 0.045 });
     let mut events = FolderRowEvents::default();
-    let is_system = matches!(
-        f.role,
-        FolderRole::Inbox
-            | FolderRole::Sent
-            | FolderRole::Drafts
-            | FolderRole::Trash
-            | FolderRole::Junk
-    );
+    let is_system = f.role.is_protected_system();
     let can_accept_msg_drop = f.selectable
         && ui
             .drag_payload::<DraggedMessages>()
@@ -4930,6 +4918,8 @@ pub(super) fn role_icon(role: FolderRole) -> IconName {
         FolderRole::Junk => IconName::Ban,
         FolderRole::Archive => IconName::Archive,
         FolderRole::Flagged => IconName::Star,
+        FolderRole::All => IconName::Mail,
+        FolderRole::Important => IconName::Alert,
         FolderRole::Other => IconName::Folder,
     }
 }

@@ -1032,8 +1032,15 @@ async fn run_connected_session(
                     *became_stable = true;
                     sync_single_folder(account, config, store, client, inbox_folder, emitter, true)
                         .await?;
-                    check_other_folders_status(account, store, client, emitter, *active_folder)
-                        .await;
+                    check_other_folders_status(
+                        account,
+                        config,
+                        store,
+                        client,
+                        emitter,
+                        *active_folder,
+                    )
+                    .await;
                 }
                 IdleOutcome::Disconnected => {
                     let reason = client
@@ -1361,6 +1368,35 @@ async fn execute_single_pending_op(
                 .run(move |s| s.complete_pending_op(op_id, op_version))
                 .await
                 .map_err(OpOutcome::TransportError)?
+        }
+        PendingOpKind::MarkFolderAllSeen { folder_id, .. } => {
+            let fid = *folder_id;
+            let Some(folder) = load_folder(store, fid)
+                .await
+                .map_err(OpOutcome::TransportError)?
+            else {
+                return Ok(store
+                    .run(move |s| s.complete_pending_op(op_id, op_version))
+                    .await
+                    .unwrap_or(true));
+            };
+            if folder.selectable {
+                client
+                    .select_folder(&folder.path)
+                    .await
+                    .map_err(classify_imap_err)?;
+                client.mark_all_seen().await.map_err(classify_imap_err)?;
+            }
+            let done = store
+                .run(move |s| s.complete_pending_op(op_id, op_version))
+                .await
+                .map_err(OpOutcome::TransportError)?;
+            if done {
+                emitter.send(SyncEvent::FoldersUpdated {
+                    account_id: account.id,
+                });
+            }
+            done
         }
         PendingOpKind::SetFlagged {
             folder_id,
@@ -1989,13 +2025,15 @@ async fn sync_folders_and_inbox(
         sync_single_folder(account, config, store, client, folder, emitter, false).await?;
     }
 
-    check_other_folders_status(account, store, client, emitter, active_folder).await;
+    check_other_folders_status(account, config, store, client, emitter, active_folder).await;
     Ok(())
 }
 
-/// 用轻量 IMAP `STATUS` 检查收件箱以外其他文件夹的未读数与总数变化（如自定义过滤文件夹新信）。
+/// 用轻量 IMAP `STATUS` 检查收件箱以外其他文件夹的未读数与总数变化（如自定义过滤文件夹新信，
+/// 或其他端对已同步文件夹执行已读/删除操作后的角标同步）。
 async fn check_other_folders_status(
     account: &Account,
+    config: &SyncConfig,
     store: &AsyncStore,
     client: &mut ImapClient,
     emitter: &EventEmitter,
@@ -2005,36 +2043,74 @@ async fn check_other_folders_status(
     let Ok(folders) = store.run(move |s| s.folders_of(account_id)).await else {
         return;
     };
-    let mut any_changed = false;
-    for folder in folders
+    // 优先检查计入账户未读角标的自定义文件夹，避免被系统/虚拟目录挤出 20 个配额。
+    let mut candidates: Vec<Folder> = folders
         .into_iter()
         .filter(|f| {
             f.selectable
-                && f.role != FolderRole::Inbox
-                && f.role != FolderRole::Trash
-                && f.role != FolderRole::Drafts
+                && !matches!(
+                    f.role,
+                    FolderRole::Inbox
+                        | FolderRole::Trash
+                        | FolderRole::Drafts
+                        | FolderRole::All
+                        | FolderRole::Important
+                )
                 && Some(f.id) != active_folder
         })
-        .take(20)
-    {
+        .collect();
+    candidates.sort_by_key(|f| !f.role.counts_toward_account_unread());
+
+    let mut any_changed = false;
+    for folder in candidates.into_iter().take(20) {
+        let fid = folder.id;
+        if store
+            .run(move |s| s.folder_has_pending_ops(fid))
+            .await
+            .unwrap_or(false)
+        {
+            continue;
+        }
         match client.folder_status(&folder.path).await {
             Ok(status) => {
-                let fid = folder.id;
                 let state = store
                     .run(move |s| s.folder_sync_state(fid))
                     .await
                     .ok()
                     .flatten()
                     .unwrap_or_default();
-                // 仅在文件夹尚未同步过或远端 UIDNEXT 发生变化时刷新远端未读计数。
-                if (state.uidvalidity.is_none() || state.uidnext != status.uidnext)
-                    && let Ok(true) = store
+                if state.uidvalidity.is_none() {
+                    // 从未同步过的文件夹：直接用远端 STATUS 更新摘要计数。
+                    if let Ok(true) = store
                         .run(move |s| {
                             s.update_folder_remote_counts(fid, status.messages, status.unseen)
                         })
                         .await
-                {
-                    any_changed = true;
+                    {
+                        any_changed = true;
+                    }
+                } else {
+                    // 已同步过的文件夹：不再用远端全量 unseen 覆写本地计数（避免 100 封窗口外的旧未读
+                    // 污染或造成计数卡死）；只要检测到新信、远端已读/删信、或全量缓存与远端不一致，
+                    // 就增量同步该文件夹，使本地消息标志与未读角标保持单一事实来源。
+                    let need_sync = (status.uidvalidity.is_some()
+                        && state.uidvalidity != status.uidvalidity)
+                        || (status.uidnext.is_some() && state.uidnext != status.uidnext)
+                        || (status.uidnext.is_none() && status.messages != folder.total)
+                        || status.unseen < folder.unread
+                        || status.messages < folder.total
+                        || (folder.total >= status.messages && status.unseen != folder.unread);
+                    if need_sync
+                        && let Err(err) = sync_single_folder(
+                            account, config, store, client, &folder, emitter, false,
+                        )
+                        .await
+                    {
+                        log::debug!("后台增量同步文件夹 {} 失败（忽略）：{err:#}", folder.path);
+                        if !imap::is_command_rejected(&err) {
+                            break;
+                        }
+                    }
                 }
             }
             Err(err) => {
@@ -2077,10 +2153,14 @@ async fn sync_single_folder(
     let mut new_unseen_prefetch: Vec<(MessageId, u32, u32, bool)> = Vec::new();
 
     if selected.exists == 0 {
-        let removed = store
-            .run(move |s| s.prune_missing_uids(fid, 1, None, &[]))
+        let changed = store
+            .run(move |s| {
+                let removed = s.prune_missing_uids(fid, 1, None, &[])?;
+                let recounted = s.reconcile_folder_counts(fid)?;
+                Ok(removed > 0 || recounted)
+            })
             .await?;
-        if removed > 0 || updated_any {
+        if changed || updated_any {
             emitter.send(SyncEvent::MessagesUpdated {
                 account_id: account.id,
                 folder_id: folder.id,
@@ -2193,6 +2273,10 @@ async fn sync_single_folder(
         if !new_unseen_prefetch.is_empty() {
             prefetch_new_mail_bodies(account, store, client, &new_unseen_prefetch).await;
         }
+    }
+
+    if store.run(move |s| s.reconcile_folder_counts(fid)).await? {
+        updated_any = true;
     }
 
     if updated_any {

@@ -4200,3 +4200,146 @@ fn reader_more_menu_offers_copy_to_compose_for_sent_only() {
         }
     }
 }
+
+#[test]
+fn account_unread_badge_only_counts_inbox_and_custom_folders() {
+    let mut app = MailApp::new(None, false, true);
+    let acc_id = app.accounts[0].id;
+    let folders = app
+        .folders_of(acc_id)
+        .into_iter()
+        .cloned()
+        .collect::<Vec<_>>();
+    let inbox_id = folders
+        .iter()
+        .find(|f| f.role == FolderRole::Inbox)
+        .unwrap()
+        .id;
+    let custom_id = folders
+        .iter()
+        .find(|f| f.role == FolderRole::Other)
+        .unwrap()
+        .id;
+    let archive_id = folders
+        .iter()
+        .find(|f| f.role == FolderRole::Archive)
+        .unwrap()
+        .id;
+    let sent_id = folders
+        .iter()
+        .find(|f| f.role == FolderRole::Sent)
+        .unwrap()
+        .id;
+    let all_id = app
+        .store
+        .create_folder(acc_id, "[Gmail]/All Mail", Some('/'), FolderRole::All)
+        .unwrap()
+        .id;
+    let imp_id = app
+        .store
+        .create_folder(
+            acc_id,
+            "[Gmail]/Important",
+            Some('/'),
+            FolderRole::Important,
+        )
+        .unwrap()
+        .id;
+    let flagged_id = app
+        .store
+        .create_folder(acc_id, "[Gmail]/Starred", Some('/'), FolderRole::Flagged)
+        .unwrap()
+        .id;
+
+    // 给非待办/虚拟视图目录注入未读数，验证它们不会计入左侧账户角标。
+    app.store
+        .update_folder_remote_counts(archive_id, 10, 4)
+        .unwrap();
+    app.store
+        .update_folder_remote_counts(sent_id, 10, 3)
+        .unwrap();
+    app.store
+        .update_folder_remote_counts(all_id, 100, 99)
+        .unwrap();
+    app.store
+        .update_folder_remote_counts(imp_id, 20, 12)
+        .unwrap();
+    app.store
+        .update_folder_remote_counts(flagged_id, 5, 5)
+        .unwrap();
+    app.store
+        .update_folder_remote_counts(custom_id, 8, 2)
+        .unwrap();
+    app.refresh_folders_and_unread();
+
+    let inbox_unread = app.folder_by_id(inbox_id).unwrap().unread;
+    let custom_unread = app.folder_by_id(custom_id).unwrap().unread;
+    assert_eq!(custom_unread, 2);
+    assert_eq!(
+        app.account_unread_count(acc_id),
+        inbox_unread + custom_unread,
+        "账户角标应仅统计收件箱与自定义文件夹，排除归档/已发送/所有邮件/重要/星标等目录"
+    );
+
+    // 将一封收件箱未读邮件移入归档后，账户角标应同步扣减 1。
+    let unseen_id = app
+        .store
+        .list_messages(inbox_id, "")
+        .unwrap()
+        .into_iter()
+        .find(|m| !m.flags.seen)
+        .unwrap()
+        .id;
+    let before = app.account_unread_count(acc_id);
+    app.store.move_message(unseen_id, archive_id).unwrap();
+    app.refresh_folders_and_unread();
+    assert_eq!(
+        app.account_unread_count(acc_id),
+        before - 1,
+        "未读邮件移入归档后，左侧账户角标应立即减少"
+    );
+}
+
+#[test]
+fn list_header_mark_all_seen_visible_for_paginated_and_unsynced_unread() {
+    let mut app = MailApp::new(None, false, true);
+    app.reduced_motion = true;
+    let acc_id = app.accounts[0].id;
+    let custom_id = app
+        .store
+        .create_folder(acc_id, "远端未同步目录", Some('/'), FolderRole::Other)
+        .unwrap()
+        .id;
+    // 本地 0 封邮件，但通过 STATUS 获知远端有 4 封未读。
+    app.store
+        .update_folder_remote_counts(custom_id, 4, 4)
+        .unwrap();
+    app.refresh_folders_and_unread();
+    app.select_folder(custom_id);
+    assert!(app.list.is_empty());
+
+    let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).unwrap();
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+    let mut now = Instant::now();
+    for _ in 0..5 {
+        step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+    }
+    assert!(
+        has_button(&ctx, "全部标为已读"),
+        "即使本地列表为空，只要文件夹存在远端未读数，列表头也应显示「全部标为已读」"
+    );
+    click_button(&mut ctx, &mut target, &mut app, &mut now, "全部标为已读");
+    for _ in 0..5 {
+        step_frame(&mut ctx, &mut target, &mut app, &mut now, 16);
+    }
+    assert_eq!(
+        app.folder_by_id(custom_id).unwrap().unread,
+        0,
+        "点击「全部标为已读」应清零未同步文件夹的未读数"
+    );
+    assert!(
+        !has_button(&ctx, "全部标为已读"),
+        "未读清零后列表头「全部标为已读」按钮应隐藏"
+    );
+}
