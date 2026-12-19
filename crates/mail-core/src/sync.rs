@@ -1047,6 +1047,16 @@ async fn run_connected_session(
 ) -> Result<SessionExit> {
     // 1. 先排空离线或之前尚未回写的持久化 pending_ops，确保用户操作优先于远端同步，避免旧标记覆盖本地操作。
     absorb_channel_cmds(account.id, store, cmd_rx, queued_cmds).await?;
+    run_queued_folder_creates(
+        account,
+        config,
+        store,
+        client,
+        queued_cmds,
+        emitter,
+        active_folder,
+    )
+    .await?;
     drain_pending_ops(account, config, store, client, emitter).await?;
 
     // 2. 同步文件夹与收件箱。
@@ -1055,6 +1065,16 @@ async fn run_connected_session(
     loop {
         // 3. 把通道里新到达的指令吸收进来（写操作统一先落盘 pending_ops），再依次重放与执行。
         absorb_channel_cmds(account.id, store, cmd_rx, queued_cmds).await?;
+        run_queued_folder_creates(
+            account,
+            config,
+            store,
+            client,
+            queued_cmds,
+            emitter,
+            active_folder,
+        )
+        .await?;
         drain_pending_ops(account, config, store, client, emitter).await?;
 
         while let Some(cmd) = queued_cmds.pop_front() {
@@ -1064,6 +1084,16 @@ async fn run_connected_session(
             handle_account_cmd(account, config, store, client, cmd, emitter, active_folder).await?;
             // 每条即时命令完成后再顺手吸收并刷一遍可能新产生的待办写操作。
             absorb_channel_cmds(account.id, store, cmd_rx, queued_cmds).await?;
+            run_queued_folder_creates(
+                account,
+                config,
+                store,
+                client,
+                queued_cmds,
+                emitter,
+                active_folder,
+            )
+            .await?;
             drain_pending_ops(account, config, store, client, emitter).await?;
         }
 
@@ -1138,6 +1168,44 @@ async fn run_connected_session(
             }
         }
     }
+}
+
+/// 在重放 pending_ops 之前，先执行内存队列里可以提前的「新建文件夹」指令。
+///
+/// 写操作一到就落盘为 pending_ops，新建文件夹却排在内存队列里；同一窗口里先建文件夹、再把邮件移进去
+/// （经服务器的一批操作就是这样提交的）时，若先重放 pending_ops，MOVE 会因目标文件夹还不存在被拒并回滚。
+/// 只提前排在第一条改名、删除文件夹或重连指令之前的新建：新建先执行不会丢数据，改名、删除仍按原顺序，
+/// 避免在待移出的邮件回写之前就删掉它所在的文件夹。
+#[allow(clippy::too_many_arguments)]
+async fn run_queued_folder_creates(
+    account: &Account,
+    config: &SyncConfig,
+    store: &AsyncStore,
+    client: &mut ImapClient,
+    queued_cmds: &mut VecDeque<AccountCmd>,
+    emitter: &EventEmitter,
+    active_folder: &mut Option<FolderId>,
+) -> Result<()> {
+    while let Some(cmd) = take_hoistable_folder_create(queued_cmds) {
+        handle_account_cmd(account, config, store, client, cmd, emitter, active_folder).await?;
+    }
+    Ok(())
+}
+
+/// 取出队列里排在第一条改名、删除文件夹或重连指令之前的第一条「新建文件夹」指令。
+fn take_hoistable_folder_create(queued_cmds: &mut VecDeque<AccountCmd>) -> Option<AccountCmd> {
+    let index = queued_cmds
+        .iter()
+        .take_while(|cmd| {
+            !matches!(
+                cmd,
+                AccountCmd::RenameFolder { .. }
+                    | AccountCmd::DeleteFolder { .. }
+                    | AccountCmd::Reconnect
+            )
+        })
+        .position(|cmd| matches!(cmd, AccountCmd::CreateFolder { .. }))?;
+    queued_cmds.remove(index)
 }
 
 /// 将通道里到达的指令归类吸收：
@@ -2641,6 +2709,48 @@ mod tests {
             let j = jittered_duration(base);
             assert!(j >= Duration::from_millis(7500));
             assert!(j <= Duration::from_millis(12500));
+        }
+    }
+
+    #[test]
+    fn folder_creates_run_before_pending_ops_but_never_jump_rename_or_delete() {
+        let create = |path: &str| AccountCmd::CreateFolder { path: path.into() };
+        let created = |cmd: Option<AccountCmd>| match cmd {
+            Some(AccountCmd::CreateFolder { path }) => Some(path),
+            Some(_) => panic!("只应取出新建文件夹指令"),
+            None => None,
+        };
+
+        // 排在同步类指令后面的新建可以提前，且按原顺序逐条取出。
+        let mut queue = VecDeque::from([AccountCmd::SyncAll, create("收纳"), create("归档/2026")]);
+        assert_eq!(
+            created(take_hoistable_folder_create(&mut queue)).as_deref(),
+            Some("收纳")
+        );
+        assert_eq!(
+            created(take_hoistable_folder_create(&mut queue)).as_deref(),
+            Some("归档/2026")
+        );
+        assert_eq!(created(take_hoistable_folder_create(&mut queue)), None);
+        assert!(matches!(queue.pop_front(), Some(AccountCmd::SyncAll)));
+        assert!(queue.is_empty());
+
+        // 改名、删除文件夹与重连之后的新建保持原位，不越过它们。
+        for barrier in [
+            AccountCmd::RenameFolder {
+                old_path: "旧".into(),
+                new_path: "新".into(),
+            },
+            AccountCmd::DeleteFolder { path: "旧".into() },
+            AccountCmd::Reconnect,
+        ] {
+            let mut queue = VecDeque::from([create("前"), barrier, create("后")]);
+            assert_eq!(
+                created(take_hoistable_folder_create(&mut queue)).as_deref(),
+                Some("前")
+            );
+            assert_eq!(created(take_hoistable_folder_create(&mut queue)), None);
+            assert_eq!(queue.len(), 2);
         }
     }
 

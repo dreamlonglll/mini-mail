@@ -345,6 +345,9 @@ async fn raw_download_caches_and_reuses_one_imap_connection() {
     let account = relay.import_account(&admin, "alice@mock.local").await;
     let reader = relay.client(&[Scope::Read], None).await;
     wait_listening(&reader, account).await;
+    // 后台每 200ms 核对一次账户与凭据文件，发现这次导入改了凭据文件后会丢掉下载原文的连接。
+    // 先手动核对一次，把导入算进基线，免得负载高时那次核对落在下面两次下载之间、让连接数对不上。
+    mail_server::engine::scan_accounts(&relay.state).await;
     let page = older(&reader, account, "INBOX", None, 50).await.unwrap();
     assert_eq!(uids(&page), vec![3, 2, 1]);
 
