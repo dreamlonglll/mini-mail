@@ -1,0 +1,35 @@
+[package]
+name = "mail-testkit"
+description = "e2e 测试用的假邮件服务商：内存 IMAP4rev1 + SMTP 服务器（库 + fake-mail-provider 程序）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+# 只给测试与 e2e 脚本用，绝不连接任何真实邮箱；运行时不依赖 mail-core，避免反向依赖。
+[lib]
+name = "mail_testkit"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fake-mail-provider"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+log.workspace = true
+env_logger.workspace = true
+base64.workspace = true
+encoding_rs.workspace = true
+clap.workspace = true
+# 程序要监听 Ctrl+C 与 SIGTERM 退出。
+tokio = { workspace = true, features = ["signal"] }
+
+[dev-dependencies]
+# 兼容性测试：用真实的 mail-core 同步引擎与 SMTP 客户端连假服务商。
+mail-core.workspace = true
+tempfile.workspace = true
