@@ -42,6 +42,8 @@ base64 = "0.23"
 url = "2.5"
 socket2 = "0.6"
 pulldown-cmark = { version = "0.13", default-features = false }
+# 测试里现场生成自签名证书（只作 dev-dependency；用 ring 后端，避免 aws-lc-rs 的 C 构建依赖）
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 
 mail-core = { path = "crates/mail-core" }
 mail-html = { path = "crates/mail-html" }

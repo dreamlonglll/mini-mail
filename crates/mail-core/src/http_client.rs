@@ -4,14 +4,19 @@
 //! Google Calendar API v3 与 Microsoft Graph API 共用：
 //! - 自动复用 `proxy.rs`（环境变量与 Windows 系统代理）与 `tls.rs`（rustls + webpki-roots）；
 //! - 精确按 `Content-Length` / `Transfer-Encoding: chunked` 读取响应体，避免 TLS 1.3 代理下的 `UnexpectedEof`；
-//! - 支持最大字节上限与超时控制，防止大响应或慢连接挂死后台同步线程。
+//! - 支持最大字节上限与超时控制，防止大响应或慢连接挂死后台同步线程；
+//! - 可按请求指定 TLS 配置（邮件中转服务器的证书指纹固定）与「不走代理」。
 
+use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
 use url::Url;
 
 use crate::proxy::{detect_http_proxy, establish_connect_tunnel};
@@ -30,9 +35,15 @@ pub struct HttpRequest {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// 整个请求（连接、TLS 握手、收发）的总时限；长轮询可设到 70 秒以上。
     pub timeout: Duration,
     pub max_body_bytes: usize,
     pub follow_redirects: bool,
+    /// 本次请求使用的 TLS 配置；`None` 时沿用 [`crate::tls::shared_tls_config`]（按根证书校验）。
+    /// 跨主机重定向时自动丢弃，避免把某台服务器的指纹固定用到别的主机上。
+    pub tls_config: Option<Arc<ClientConfig>>,
+    /// 为 `true` 时不走任何代理（忽略环境变量与系统代理），直接连目标主机。
+    pub bypass_proxy: bool,
 }
 
 impl HttpRequest {
@@ -45,6 +56,8 @@ impl HttpRequest {
             timeout: DEFAULT_TIMEOUT,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             follow_redirects: true,
+            tls_config: None,
+            bypass_proxy: false,
         }
     }
 
@@ -56,6 +69,35 @@ impl HttpRequest {
     pub fn body(mut self, body: impl Into<Vec<u8>>) -> Self {
         self.body = body.into();
         self
+    }
+}
+
+/// 调用方需要按类型识别的传输错误；以 [`anyhow::Error`] 返回，可用 `downcast_ref` 取出，
+/// 文字与原先的 `bail!` 一致，现有调用方看到的错误信息不变。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HttpError {
+    /// 超过 [`HttpRequest::timeout`]。
+    Timeout,
+    /// 响应体超过 [`HttpRequest::max_body_bytes`]；响应头声明了长度时带上该长度。
+    BodyTooLarge(Option<usize>),
+}
+
+impl fmt::Display for HttpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Timeout => f.write_str("HTTP 请求超时"),
+            Self::BodyTooLarge(Some(len)) => write!(f, "HTTP 响应体超出大小限制（{len} 字节）"),
+            Self::BodyTooLarge(None) => f.write_str("HTTP 响应体超出大小限制"),
+        }
+    }
+}
+
+impl std::error::Error for HttpError {}
+
+impl HttpError {
+    /// 在错误链里查找本类型错误。
+    pub(crate) fn find(err: &anyhow::Error) -> Option<&Self> {
+        err.chain().find_map(|e| e.downcast_ref::<Self>())
     }
 }
 
@@ -88,7 +130,7 @@ pub async fn send(req: HttpRequest) -> Result<HttpResponse> {
     let timeout = req.timeout;
     tokio::time::timeout(timeout, send_with_redirects(req))
         .await
-        .map_err(|_| anyhow!("HTTP 请求超时"))?
+        .map_err(|_| anyhow::Error::new(HttpError::Timeout))?
 }
 
 async fn send_with_redirects(mut req: HttpRequest) -> Result<HttpResponse> {
@@ -118,9 +160,11 @@ async fn send_with_redirects(mut req: HttpRequest) -> Result<HttpResponse> {
         }
         let next_host = next.host_str().map(str::to_ascii_lowercase);
         if next_host != initial_host {
-            // 跨主机重定向时剥离敏感 Authorization 头，防凭据泄露。
+            // 跨主机重定向时剥离敏感 Authorization 头，防凭据泄露；
+            // 调用方指定的 TLS 配置（如证书指纹固定）只针对原主机，新主机改按根证书校验。
             req.headers
                 .retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
+            req.tls_config = None;
         }
         if resp.status == 303 && !matches!(req.method.as_str(), "GET" | "HEAD") {
             req.method = "GET".into();
@@ -165,7 +209,11 @@ async fn send_once(req: &HttpRequest, raw_url: &str) -> Result<HttpResponse> {
     }
 
     let connect_host = host.trim_start_matches('[').trim_end_matches(']');
-    let proxy = detect_http_proxy(connect_host, https);
+    let proxy = if req.bypass_proxy {
+        None
+    } else {
+        detect_http_proxy(connect_host, https)
+    };
     let mut resp = match (&proxy, https) {
         (Some(p), true) => {
             let mut tcp = TcpStream::connect((p.host.as_str(), p.port))
@@ -174,9 +222,8 @@ async fn send_once(req: &HttpRequest, raw_url: &str) -> Result<HttpResponse> {
             establish_connect_tunnel(&mut tcp, connect_host, port, p, USER_AGENT)
                 .await
                 .context("通过 HTTP 代理建立隧道失败")?;
-            let sni = ServerName::try_from(connect_host.to_owned())
-                .map_err(|_| anyhow!("无效的 TLS 主机名：{connect_host}"))?;
-            let connector = tls_connector()?;
+            let sni = server_name(connect_host)?;
+            let connector = connector_for(req)?;
             let mut tls = connector.connect(sni, tcp).await.context("TLS 握手失败")?;
             exchange(&mut tls, req, &host_header, &path_and_query, None).await?
         }
@@ -197,9 +244,8 @@ async fn send_once(req: &HttpRequest, raw_url: &str) -> Result<HttpResponse> {
             let tcp = TcpStream::connect((connect_host, port))
                 .await
                 .with_context(|| format!("无法连接服务器 {connect_host}:{port}"))?;
-            let sni = ServerName::try_from(connect_host.to_owned())
-                .map_err(|_| anyhow!("无效的 TLS 主机名：{connect_host}"))?;
-            let connector = tls_connector()?;
+            let sni = server_name(connect_host)?;
+            let connector = connector_for(req)?;
             let mut tls = connector.connect(sni, tcp).await.context("TLS 握手失败")?;
             exchange(&mut tls, req, &host_header, &path_and_query, None).await?
         }
@@ -212,6 +258,20 @@ async fn send_once(req: &HttpRequest, raw_url: &str) -> Result<HttpResponse> {
     };
     resp.final_url = raw_url.to_owned();
     Ok(resp)
+}
+
+/// TLS 的 ServerName：域名照常发 SNI；IP 地址（如 `1.2.3.4`、`::1`）得到 `ServerName::IpAddress`，
+/// rustls 按 RFC 6066 不发送 SNI，证书校验按 IP 匹配（指纹固定时不看主机名）。
+fn server_name(host: &str) -> Result<ServerName<'static>> {
+    ServerName::try_from(host.to_owned()).map_err(|_| anyhow!("无效的 TLS 主机名：{host}"))
+}
+
+/// 本次请求的 TLS 连接器：调用方指定了配置就用它，否则沿用全局共享配置。
+fn connector_for(req: &HttpRequest) -> Result<TlsConnector> {
+    match &req.tls_config {
+        Some(cfg) => Ok(TlsConnector::from(Arc::clone(cfg))),
+        None => tls_connector(),
+    }
 }
 
 async fn exchange<S>(
@@ -340,7 +400,7 @@ where
         read_chunked(&mut reader, req.max_body_bytes).await?
     } else if let Some(len) = content_length {
         if len > req.max_body_bytes {
-            bail!("HTTP 响应体超出大小限制（{len} 字节）");
+            return Err(HttpError::BodyTooLarge(Some(len)).into());
         }
         let mut out = vec![0u8; len];
         reader
@@ -391,7 +451,7 @@ async fn read_chunked<R: AsyncRead + Unpin>(
             break;
         }
         if out.len().saturating_add(size) > max_bytes {
-            bail!("HTTP 响应体超出大小限制");
+            return Err(HttpError::BodyTooLarge(None).into());
         }
         let start = out.len();
         out.resize(start + size, 0);
@@ -419,7 +479,7 @@ async fn read_to_eof<R: AsyncRead + Unpin>(
             Ok(0) => break,
             Ok(n) => {
                 if out.len().saturating_add(n) > max_bytes {
-                    bail!("HTTP 响应体超出大小限制");
+                    return Err(HttpError::BodyTooLarge(None).into());
                 }
                 out.extend_from_slice(&buf[..n]);
             }
@@ -465,5 +525,69 @@ mod tests {
         assert_eq!(resp.status, 207);
         assert_eq!(resp.text(), "hello world");
         server.await.unwrap();
+    }
+
+    #[test]
+    fn server_name_accepts_ip_addresses() {
+        assert!(matches!(
+            server_name("1.2.3.4").unwrap(),
+            ServerName::IpAddress(_)
+        ));
+        assert!(matches!(
+            server_name("::1").unwrap(),
+            ServerName::IpAddress(_)
+        ));
+        assert!(matches!(
+            server_name("mail.example.com").unwrap(),
+            ServerName::DnsName(_)
+        ));
+        assert!(server_name("bad host").is_err());
+    }
+
+    /// 起一个只应答一次的明文 HTTP 服务器：先等 `delay`，再原样写出 `response`。
+    async fn one_shot_server(delay: Duration, response: &'static str) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            tokio::time::sleep(delay).await;
+            let _ = sock.write_all(response.as_bytes()).await;
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn timeout_is_typed_and_keeps_message() {
+        let addr = one_shot_server(
+            Duration::from_secs(2),
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+        )
+        .await;
+        let mut req = HttpRequest::new("GET", format!("http://{addr}/"));
+        req.timeout = Duration::from_millis(200);
+        req.bypass_proxy = true;
+        let err = send(req).await.unwrap_err();
+        assert_eq!(err.to_string(), "HTTP 请求超时");
+        assert_eq!(HttpError::find(&err), Some(&HttpError::Timeout));
+    }
+
+    #[tokio::test]
+    async fn body_limit_is_typed_and_keeps_message() {
+        let addr = one_shot_server(
+            Duration::ZERO,
+            "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n",
+        )
+        .await;
+        let mut req = HttpRequest::new("GET", format!("http://{addr}/"));
+        req.max_body_bytes = 10;
+        req.bypass_proxy = true;
+        let err = send(req).await.unwrap_err();
+        assert_eq!(err.to_string(), "HTTP 响应体超出大小限制（100 字节）");
+        assert_eq!(
+            HttpError::find(&err),
+            Some(&HttpError::BodyTooLarge(Some(100)))
+        );
     }
 }
