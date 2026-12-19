@@ -35,6 +35,25 @@ const MESSAGE_COLUMNS: &str = "m.id, m.account_id, m.folder_id, m.uid, m.message
 /// SQLite 单条语句的参数个数上限留足余量后的分批大小。
 const ID_CHUNK: usize = 500;
 
+/// 一条待回写操作的轻量信息（不含 APPEND 的整封原文），mail-server 跟踪写操作的回写结果用。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingOpBrief {
+    /// `pending_ops` 的行 id。
+    pub id: i64,
+    /// 乐观版本号：同一封邮件的同类标记操作合并到已有行时递增。
+    pub version: i64,
+    pub message_id: Option<MessageId>,
+    /// `op_kind` 原文：`set_seen`、`set_flagged`、`set_answered`、`move`、`delete`、
+    /// `append_sent`、`mark_folder_all_seen`。
+    pub kind: String,
+    /// 操作所在（移动、删除时是来源）文件夹。
+    pub folder_id: Option<FolderId>,
+    /// 移动的目标文件夹、删除时移入的「已删除」。
+    pub dest_folder_id: Option<FolderId>,
+    /// 标记类操作的目标值。
+    pub flag_value: bool,
+}
+
 /// 一条服务器事件。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServerEventRecord {
@@ -183,6 +202,29 @@ impl Store {
         let rows = stmt.query_map(params![folder_id, before_uid, limit], map_message)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .context("读取更早的邮件失败")
+    }
+
+    /// 账户当前全部待回写操作的轻量信息，按行 id 升序。
+    pub fn pending_op_briefs(&self, account_id: AccountId) -> Result<Vec<PendingOpBrief>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, version, message_id, op_kind, folder_id, dest_folder_id, flag_value
+               FROM pending_ops
+              WHERE account_id = ?1
+              ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([account_id], |r| {
+            Ok(PendingOpBrief {
+                id: r.get(0)?,
+                version: r.get(1)?,
+                message_id: r.get(2)?,
+                kind: r.get(3)?,
+                folder_id: r.get(4)?,
+                dest_folder_id: r.get(5)?,
+                flag_value: r.get::<_, Option<i64>>(6)?.unwrap_or(0) != 0,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .context("读取待回写操作失败")
     }
 
     /// 给出的邮件里已与服务器对齐的那些（`uidvalidity` 非空）：邮件 id → UIDVALIDITY。
@@ -399,5 +441,34 @@ mod tests {
         assert_eq!(real.len(), 5);
         assert!(real.values().all(|uv| *uv == 7));
         assert!(!real.contains_key(&draft));
+    }
+
+    #[test]
+    fn pending_op_briefs_track_versions_and_targets() {
+        let (mut store, account_id, inbox) = server_store();
+        store
+            .update_folder_sync_state(inbox, Some(7), None)
+            .unwrap();
+        let saved = store
+            .upsert_messages_batch(&[message(account_id, inbox, 1)], Some(7))
+            .unwrap();
+        let id = saved[0].0;
+        assert!(store.pending_op_briefs(account_id).unwrap().is_empty());
+
+        assert!(store.queue_set_seen(id, true).unwrap());
+        let first = store.pending_op_briefs(account_id).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].kind, "set_seen");
+        assert_eq!(first[0].message_id, Some(id));
+        assert_eq!(first[0].folder_id, Some(inbox));
+        assert!(first[0].flag_value);
+
+        // 同一封邮件再改一次已读：合并进同一行，版本号递增。
+        assert!(store.queue_set_seen(id, false).unwrap());
+        let second = store.pending_op_briefs(account_id).unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].id, first[0].id);
+        assert!(second[0].version > first[0].version);
+        assert!(!second[0].flag_value);
     }
 }

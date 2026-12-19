@@ -1401,7 +1401,13 @@ mod tests {
         let (rcpts, data) = rx.await.unwrap();
         assert_eq!(rcpts.len(), 3);
         assert!(rcpts.iter().any(|r| r.contains("bcc@mock.local")));
-        assert!(!data.contains("bcc@mock.local"));
+        // Message-ID 形如 `<时间戳.随机十六进制@mock.local>`，随机部分恰好以 `bcc` 结尾时也会
+        // 「包含」密送地址，所以先去掉这一行再检查（否则约 1/4096 的概率误报）。
+        let without_message_id: Vec<&str> = data
+            .lines()
+            .filter(|line| !line.to_ascii_lowercase().starts_with("message-id:"))
+            .collect();
+        assert!(!without_message_id.join("\n").contains("bcc@mock.local"));
     }
 
     #[tokio::test]

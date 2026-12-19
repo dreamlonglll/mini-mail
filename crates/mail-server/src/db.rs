@@ -211,6 +211,14 @@ impl ServerDb {
             .context("server.db 缺少 server_epoch")
     }
 
+    /// 换一个新的 `server_epoch` 并返回它。邮件数据 `mail.db` 重建时调用：变更序号从头开始，
+    /// 客户端手里的旧游标全部作废，看到新 epoch 后全量重同步。
+    pub fn rotate_server_epoch(&self) -> Result<String> {
+        let epoch = secret::random_hex(16)?;
+        self.set_meta(meta_key::SERVER_EPOCH, Some(&epoch))?;
+        Ok(epoch)
+    }
+
     // -----------------------------------------------------------------------
     // 配对码
     // -----------------------------------------------------------------------
@@ -454,6 +462,22 @@ impl ServerDb {
             params![device_id, key],
         )?;
         Ok(())
+    }
+
+    /// 撤掉一条残留的处理中占位（处理途中进程退出留下的）。只撤占位时间正好是 `since` 的那条，
+    /// 避免误撤别的请求刚登记的新占位；返回是否撤掉了。
+    pub fn idempotency_reclaim_stale(
+        &self,
+        device_id: &str,
+        key: &str,
+        since: i64,
+    ) -> Result<bool> {
+        let removed = self.conn.execute(
+            "DELETE FROM idempotency
+              WHERE device_id = ?1 AND key = ?2 AND response_json IS NULL AND created_at = ?3",
+            params![device_id, key, since],
+        )?;
+        Ok(removed > 0)
     }
 
     /// 清掉 `before` 之前创建的幂等记录，返回清掉的条数。
@@ -748,5 +772,34 @@ mod tests {
 
         assert_eq!(db.purge_idempotency(104).unwrap(), 1);
         assert_eq!(db.purge_idempotency(105).unwrap(), 1);
+    }
+
+    #[test]
+    fn stale_in_progress_records_can_be_reclaimed() {
+        let mut db = ServerDb::open_in_memory().unwrap();
+        assert_eq!(
+            db.idempotency_begin("dev1", "op:1", b"req", 100).unwrap(),
+            IdempotencyState::New
+        );
+        // 占位时间对不上（别的请求刚登记的新占位）时不撤。
+        assert!(!db.idempotency_reclaim_stale("dev1", "op:1", 99).unwrap());
+        assert!(db.idempotency_reclaim_stale("dev1", "op:1", 100).unwrap());
+        assert_eq!(
+            db.idempotency_begin("dev1", "op:1", b"req", 500).unwrap(),
+            IdempotencyState::New
+        );
+        // 已完成的记录不会被撤。
+        db.idempotency_finish("dev1", "op:1", "{}").unwrap();
+        assert!(!db.idempotency_reclaim_stale("dev1", "op:1", 500).unwrap());
+    }
+
+    #[test]
+    fn server_epoch_can_be_rotated() {
+        let db = ServerDb::open_in_memory().unwrap();
+        let before = db.server_epoch().unwrap();
+        let rotated = db.rotate_server_epoch().unwrap();
+        assert_ne!(before, rotated);
+        assert_eq!(db.server_epoch().unwrap(), rotated);
+        assert_eq!(rotated.len(), 32);
     }
 }

@@ -56,6 +56,8 @@ clap = { version = "4.6", features = ["derive", "env"] }
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
 subtle = "2.6"
 tempfile = "3"
+# 原始邮件按客户端的 Accept-Encoding 做 gzip 压缩；纯 Rust 后端，不需要 C 编译器。
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 mail-core = { path = "crates/mail-core" }
 mail-html = { path = "crates/mail-html" }

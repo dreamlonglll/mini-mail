@@ -1,15 +1,22 @@
-//! `serve`：准备数据目录、`server.db`、TLS，然后监听并处理请求，收到 Ctrl+C / SIGTERM 时优雅退出。
+//! `serve`：准备数据目录、`server.db`、TLS，启动同步引擎，然后监听并处理请求，
+//! 收到 Ctrl+C / SIGTERM 时优雅退出。
 //!
 //! 三种 TLS 方式：
 //! - 默认：自签名证书（数据目录 `tls/` 下，首次启动生成），配对链接带证书指纹；
 //! - `--tls-cert` / `--tls-key`：自带公共 CA 证书，配对链接不带指纹；
 //! - `--plain-http`：明文 HTTP，只能监听回环地址，放在 Caddy / Nginx 后面由它们提供 HTTPS。
+//!
+//! 后台任务：
+//! - 每小时：裁剪变更日志（保留 30 天、最多 20 万条）与服务器事件、清理过期配对码、
+//!   7 天前的幂等记录、限流计数、过期的写操作跟踪记录；
+//! - 每 30 秒：核对账户列表与凭据文件（发现命令行导入 / 移除的账户）、关闭空闲的 IMAP 连接；
+//!   按 `--folder-sync-minutes` 定期同步收件箱以外的文件夹。
 
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use mail_core::relay::pair_link::normalize_base_url;
@@ -17,14 +24,21 @@ use mail_core::tls::CertPin;
 use rustls::ServerConfig;
 use tokio::net::TcpListener;
 
-use crate::api::{self, AppConfig, AppState, PeerAddr};
+use crate::api::{self, AppConfig, AppState, PeerAddr, ServiceOptions};
 use crate::db::{ServerDb, meta_key};
+use crate::engine;
 use crate::paths::ServerPaths;
 use crate::tls::{self, TlsListener};
 
 /// 幂等记录保留 7 天。
 pub const IDEMPOTENCY_RETENTION_SECS: i64 = 7 * 24 * 60 * 60;
-/// 后台清理（过期配对码、幂等记录、限流计数）的间隔。
+/// 变更日志（以及与它共用序号的服务器事件）保留 30 天。
+pub const CHANGE_LOG_RETENTION_SECS: i64 = 30 * 24 * 60 * 60;
+/// 变更日志最多保留的条数。
+pub const CHANGE_LOG_MAX_ROWS: usize = 200_000;
+/// 服务器事件最多保留的条数。
+pub const SERVER_EVENTS_MAX_ROWS: usize = 10_000;
+/// 后台清理（变更日志、过期配对码、幂等记录、限流计数）的间隔。
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 /// TLS 方式。
@@ -47,6 +61,8 @@ pub struct ServeOptions {
     pub tls: TlsMode,
     /// 服务器名称；不给时沿用上次的，再没有就用主机名。
     pub server_name: Option<String>,
+    /// 同步深度、原始邮件缓存等运行参数。
+    pub service: ServiceOptions,
 }
 
 /// 运行服务直到收到退出信号。
@@ -59,6 +75,11 @@ pub fn serve(paths: &ServerPaths, options: ServeOptions) -> Result<()> {
     }
     paths.ensure_data_dir()?;
     let db = ServerDb::open(&paths.server_db())?;
+    // 邮件数据是新建的（首次启动，或 mail.db 被删掉重建）：变更序号从头开始，换一个 epoch，
+    // 让手里还有旧游标的客户端全量重同步，而不是把新库里同号的变更当成自己已经见过的。
+    if !paths.mail_db().exists() {
+        db.rotate_server_epoch()?;
+    }
 
     let public_url = match &options.public_url {
         Some(url) => Some(normalize_public_url(url)?),
@@ -83,13 +104,14 @@ pub fn serve(paths: &ServerPaths, options: ServeOptions) -> Result<()> {
     let stored_url = db.meta(meta_key::PUBLIC_URL)?;
     let epoch = db.server_epoch()?;
 
-    let state = AppState::new(
+    let state = AppState::with_options(
         AppConfig {
             paths: paths.clone(),
             server_name: server_name.clone(),
             trust_forwarded: options.tls == TlsMode::PlainHttp,
         },
         db,
+        options.service.clone(),
     )?;
 
     log::info!("mail-server {} 启动", env!("CARGO_PKG_VERSION"));
@@ -120,11 +142,14 @@ pub fn serve(paths: &ServerPaths, options: ServeOptions) -> Result<()> {
         let tcp = TcpListener::bind(options.listen)
             .await
             .with_context(|| format!("监听 {} 失败", options.listen))?;
+        state.start_engine()?;
         run_on(tcp, state, tls_config, shutdown_signal()).await
     })
 }
 
 /// 在已绑定的端口上提供服务，`shutdown` 完成后不再接新连接，等进行中的请求处理完再返回。
+///
+/// 收到 `shutdown` 时先让挂着的长轮询立即返回；服务结束后停止同步引擎（如果启动过）。
 pub async fn run_on(
     tcp: TcpListener,
     state: AppState,
@@ -132,7 +157,13 @@ pub async fn run_on(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
     let maintenance = tokio::spawn(maintenance(state.clone()));
-    let app = api::router(state).into_make_service_with_connect_info::<PeerAddr>();
+    let housekeeping = tokio::spawn(housekeeping(state.clone()));
+    let notify = state.clone();
+    let shutdown = async move {
+        shutdown.await;
+        notify.begin_shutdown();
+    };
+    let app = api::router(state.clone()).into_make_service_with_connect_info::<PeerAddr>();
     let result = match tls {
         Some(config) => {
             axum::serve(TlsListener::new(tcp, config)?, app)
@@ -142,6 +173,8 @@ pub async fn run_on(
         None => axum::serve(tcp, app).with_graceful_shutdown(shutdown).await,
     };
     maintenance.abort();
+    housekeeping.abort();
+    state.stop_engine().await;
     result.context("HTTP 服务异常退出")
 }
 
@@ -261,7 +294,7 @@ async fn shutdown_signal() {
     log::info!("收到退出信号，等进行中的请求处理完后退出");
 }
 
-/// 定期清理过期配对码、旧幂等记录和限流计数。
+/// 定期清理：变更日志与服务器事件、过期配对码、旧幂等记录、限流计数、写操作跟踪记录。
 async fn maintenance(state: AppState) {
     let mut ticker = tokio::time::interval(MAINTENANCE_INTERVAL);
     loop {
@@ -280,8 +313,46 @@ async fn maintenance(state: AppState) {
         {
             log::debug!("已清理 {codes} 个过期配对码、{records} 条旧幂等记录");
         }
+        let pruned = state
+            .with_mail_blocking_existing(move |store| {
+                let changes =
+                    store.prune_change_log(now - CHANGE_LOG_RETENTION_SECS, CHANGE_LOG_MAX_ROWS)?;
+                let events = store.prune_server_events(SERVER_EVENTS_MAX_ROWS)?;
+                Ok((changes, events))
+            })
+            .await;
+        match pruned {
+            Ok(Some((changes, events))) if changes + events > 0 => {
+                log::debug!("已裁剪 {changes} 条变更日志、{events} 条服务器事件");
+            }
+            Ok(_) => {}
+            Err(err) => log::warn!("裁剪变更日志失败：{err:#}"),
+        }
         state.pair_limiter.prune();
         state.auth_limiter.prune();
+        state.ops.prune();
+    }
+}
+
+/// 高频后台任务：核对账户与凭据文件、关闭空闲 IMAP 连接、定期同步非收件箱文件夹。
+async fn housekeeping(state: AppState) {
+    let period = state
+        .options
+        .account_scan_interval
+        .max(Duration::from_millis(100));
+    let mut ticker = tokio::time::interval(period);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_sweep = Instant::now();
+    loop {
+        ticker.tick().await;
+        engine::scan_accounts(&state).await;
+        state.imap.close_idle().await;
+        if let Some(every) = state.options.folder_sweep_interval
+            && last_sweep.elapsed() >= every
+        {
+            last_sweep = Instant::now();
+            engine::sweep_folders(&state).await;
+        }
     }
 }
 
@@ -329,6 +400,7 @@ mod tests {
             public_url: None,
             tls: TlsMode::SelfSigned,
             server_name: None,
+            service: ServiceOptions::default(),
         };
         assert_eq!(derive_public_url(&options), None);
         options.listen = "198.51.100.3:8443".parse().unwrap();
@@ -371,6 +443,7 @@ mod tests {
                 public_url: None,
                 tls: TlsMode::PlainHttp,
                 server_name: None,
+                service: ServiceOptions::default(),
             },
         )
         .unwrap_err();
