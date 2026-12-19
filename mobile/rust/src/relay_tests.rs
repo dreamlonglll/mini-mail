@@ -219,6 +219,7 @@ fn route(
         if !st.codes.remove(pair.code.expose()) {
             return error(401, "invalid_pairing_code", "配对码无效");
         }
+        let device_name = pair.device_name.clone();
         st.pairings.push((pair.device_name, pair.platform));
         st.issued += 1;
         let token = format!("token-{}", st.issued);
@@ -228,6 +229,7 @@ fn route(
             200,
             serde_json::to_vec(&PairResponse {
                 device_id: "dev1".into(),
+                device_name,
                 token: Secret::new(token),
                 server_epoch: "epoch-1".into(),
                 server_name: st.name.clone(),

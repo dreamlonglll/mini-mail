@@ -278,6 +278,10 @@ pub struct PairRequest {
 pub struct PairResponse {
     /// 服务器分配的设备 id（小写字母和数字）。
     pub device_id: String,
+    /// 服务器实际登记的设备名：生成配对码时 `--name` 指定的名字，没指定时用客户端自报的
+    /// `device_name`。旧版服务器不返回，读到的是空字符串。
+    #[serde(default)]
+    pub device_name: String,
     /// 设备令牌：之后每个请求都带 `Authorization: Bearer <token>`。服务器只保存它的哈希。
     pub token: Secret,
     /// 服务器安装时生成的随机 id，变化即全量重同步。
@@ -1449,6 +1453,7 @@ mod tests {
 
         let resp = PairResponse {
             device_id: "k3m9x2p4qa7d".into(),
+            device_name: "办公室笔记本".into(),
             token: Secret::new("tok-secret-value"),
             server_epoch: "8f3c".into(),
             server_name: "vps".into(),
@@ -1456,16 +1461,19 @@ mod tests {
             allowed_accounts: Some(vec![1, 2]),
             api_version: API_VERSION,
         };
-        assert_eq!(roundtrip(&resp)["token"], "tok-secret-value");
+        let json = roundtrip(&resp);
+        assert_eq!(json["token"], "tok-secret-value");
+        assert_eq!(json["device_name"], "办公室笔记本");
         assert!(!format!("{resp:?}").contains("tok-secret-value"));
 
-        // 文档里的最小形状也能读入。
+        // 文档里的最小形状（旧版服务器不带 device_name）也能读入。
         let minimal: PairResponse = serde_json::from_value(json!({
             "device_id": "d1", "token": "t", "server_epoch": "e", "server_name": "n"
         }))
         .unwrap();
         assert_eq!(minimal.api_version, API_VERSION);
         assert_eq!(minimal.allowed_accounts, None);
+        assert_eq!(minimal.device_name, "");
     }
 
     #[test]

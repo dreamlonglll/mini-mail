@@ -525,6 +525,7 @@ fn route(shared: &Shared, req: &Request) -> Reply {
             200,
             &PairResponse {
                 device_id: st.device_id.clone(),
+                device_name: pair.device_name.clone(),
                 token: Secret::new(token),
                 server_epoch: st.epoch.clone(),
                 server_name: st.name.clone(),

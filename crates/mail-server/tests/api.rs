@@ -223,6 +223,8 @@ async fn pairing_returns_token_that_unlocks_info() {
     assert_eq!(paired.allowed_accounts, Some(vec![1]));
     assert_eq!(paired.api_version, API_VERSION);
     assert_eq!(paired.token.expose().len(), 43);
+    // 带回服务器实际登记的设备名：生成配对码时指定的名字优先于客户端自报的「Pixel 9」。
+    assert_eq!(paired.device_name, "测试手机");
 
     let reply = h.get("/v1/info", paired.token.expose()).await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);

@@ -100,6 +100,7 @@ pub(super) async fn pair(
     );
     Ok(Json(PairResponse {
         device_id: device.id,
+        device_name: device.name,
         token: issued.token,
         server_epoch: state.server_epoch.clone(),
         server_name: state.server_name.clone(),
