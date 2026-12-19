@@ -8,8 +8,9 @@
 //! - 执行方式与桌面端完全一致：改服务器本地库并排进服务器的 `pending_ops`，处理完一批后
 //!   让同步引擎回写 IMAP（`flush_pending_ops`），返回 `accepted`；文件夹的新建、改名、删除先改本地库，
 //!   再交给同步引擎执行；
-//! - 定位不到邮件或文件夹：`rejected`（`not_found`）；文件夹的 UIDVALIDITY 与操作里的不一致：
-//!   `rejected`（`uidvalidity_changed`）；系统文件夹不能改名 / 删除、目标不能存放邮件等：`bad_request`；
+//! - 定位不到邮件或文件夹：`rejected`（`not_found`）；文件夹的 UIDVALIDITY 与操作里的不一致
+//!   （服务器还没同步过的文件夹按邮件行自己的 UIDVALIDITY 核对）：`rejected`（`uidvalidity_changed`）；
+//!   系统文件夹不能改名 / 删除、目标不能存放邮件等：`bad_request`；
 //!   重名：`conflict`。被拒绝的操作不记幂等记录，重试时重新判断。
 //!
 //! 受理之后 IMAP 回写失败时，同步引擎回滚本地库，正确状态随变更流下发，并附一条
@@ -28,6 +29,7 @@ use mail_core::relay::proto::{
 };
 use mail_core::store::Store;
 
+use super::locate::{Located, locate};
 use super::{ApiError, ApiJson, ApiResult, AppState, Authed, WriteScope};
 use crate::db::IdempotencyState;
 use crate::ops_tracker::FolderOp;
@@ -370,35 +372,28 @@ fn apply_message_op(store: &mut Store, op: &Op) -> anyhow::Result<Result<bool, R
 }
 
 /// 按定位找到邮件：文件夹不存在、UIDVALIDITY 变了、邮件不存在时拒绝。返回 (邮件 id, 文件夹 id)。
+///
+/// 服务器还没完整同步过的文件夹（刚移进「归档」「已删除」的邮件所在）按邮件行自己的 UIDVALIDITY 核对，
+/// 见 [`locate`](super::locate)。
 fn resolve(
     store: &Store,
     locator: &MessageLocator,
 ) -> anyhow::Result<Result<(MessageId, FolderId), Rejection>> {
-    let Some(folder) = store.folder_by_path(locator.account, &locator.folder)? else {
-        return Ok(Err(Rejection::not_found(format!(
+    Ok(match locate(store, locator)? {
+        Located::Found { message, folder } => Ok((message.id, folder)),
+        Located::NoFolder => Err(Rejection::not_found(format!(
             "文件夹「{}」不存在",
             locator.folder
-        ))));
-    };
-    let current = store
-        .folder_sync_state(folder.id)?
-        .and_then(|s| s.uidvalidity);
-    if current != Some(locator.uidvalidity) {
-        return Ok(Err(Rejection::new(
+        ))),
+        Located::UidValidityChanged(_) => Err(Rejection::new(
             error_code::UIDVALIDITY_CHANGED,
             format!(
                 "文件夹「{}」的 UIDVALIDITY 已变化，请重新同步该文件夹",
                 locator.folder
             ),
-        )));
-    }
-    let Some(message) = store.message_by_location(locator.account, &locator.folder, locator.uid)?
-    else {
-        return Ok(Err(Rejection::not_found(
-            "邮件不存在（可能已被移动或删除）",
-        )));
-    };
-    Ok(Ok((message.id, folder.id)))
+        )),
+        Located::NoMessage => Err(Rejection::not_found("邮件不存在（可能已被移动或删除）")),
+    })
 }
 
 async fn create_folder(

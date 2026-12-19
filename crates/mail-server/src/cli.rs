@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
 use mail_core::model::{AccountId, AuthMethod};
-use mail_core::relay::proto::{AccountBundle, DeviceInfo, Scope};
+use mail_core::relay::proto::{AccountBundle, DeviceInfo, Scope, Secret};
 use mail_core::store::Store;
 use mail_core::tls::CertPin;
 use zeroize::Zeroizing;
@@ -201,31 +201,53 @@ fn serve_options(args: ServeArgs) -> ServeOptions {
     }
 }
 
-/// 打开已有的 server.db；不存在时提示先运行 serve（管理命令不负责初始化数据目录）。
-fn open_server_db(paths: &ServerPaths) -> Result<ServerDb> {
-    let path = paths.server_db();
-    if !path.exists() {
-        bail!(
-            "数据目录里还没有 server.db：{}。请确认 --data-dir，或先运行一次 serve",
-            path.display()
-        );
+/// 打开数据目录和 `server.db`，与 `serve` 同一套初始化（见 [`server::open_data_dir`]）：
+/// 首次 `serve` 之前也能用，目录不存在就创建。这次新建的就提示一下，`--data-dir` 写错时一眼能看出来。
+fn open_data_dir(paths: &ServerPaths) -> Result<ServerDb> {
+    let existed = paths.server_db().exists();
+    let db = server::open_data_dir(paths)?;
+    if !existed {
+        eprintln!("提示：已初始化数据目录 {}", paths.data_dir().display());
     }
-    ServerDb::open(&path)
+    Ok(db)
 }
 
-fn pair(paths: &ServerPaths, args: PairArgs) -> Result<()> {
-    let db = open_server_db(paths)?;
+/// `pair` 签发的配对码与配对链接。
+#[derive(Debug)]
+pub struct IssuedPairing {
+    pub grant: PairingGrant,
+    pub code: Secret,
+    /// Unix 秒（UTC）。
+    pub expires_at: i64,
+    pub public_url: String,
+    /// 自签名证书的指纹；自带证书或明文 HTTP 时没有。
+    pub pin: Option<CertPin>,
+    /// 这次是否新生成了自签名证书（首次 `serve` 之前配对）。
+    pub cert_created: bool,
+    pub link: String,
+}
+
+/// `pair` 的主体：签发配对码、拼好配对链接（不打印）。
+///
+/// 首次 `serve` 之前也能用：数据目录和 `server.db` 按 `serve` 的同一套逻辑初始化；还不知道客户端
+/// 访问地址时必须给 `--public-url`，第一次给的会记下来，之后的 `serve`、`pair` 沿用；
+/// 证书指纹见 [`server::pairing_pin`]（还没有自签名证书时按 `serve` 的同一套逻辑先生成）。
+pub fn issue_pairing(paths: &ServerPaths, args: PairArgs) -> Result<IssuedPairing> {
+    let db = open_data_dir(paths)?;
+    let stored_url = db.meta(meta_key::PUBLIC_URL)?;
     let public_url = match &args.public_url {
-        Some(url) => server::normalize_public_url(url)?,
-        None => db.meta(meta_key::PUBLIC_URL)?.context(
-            "还不知道客户端访问地址：请加 --public-url，或用 serve --public-url 启动一次",
+        Some(url) => {
+            let url = server::normalize_public_url(url)?;
+            if stored_url.is_none() {
+                db.set_meta(meta_key::PUBLIC_URL, Some(&url))?;
+            }
+            url
+        }
+        None => stored_url.context(
+            "还不知道客户端访问地址：请加 --public-url，写客户端连服务器用的地址，\
+             例如 --public-url https://1.2.3.4:8443（或先用 serve --public-url 启动一次）",
         )?,
     };
-    let pin = db
-        .meta(meta_key::TLS_PIN)?
-        .map(|text| CertPin::parse(&text))
-        .transpose()
-        .context("server.db 里记的证书指纹无效，请重启一次 serve")?;
 
     let mut scopes = args.scopes;
     scopes.sort();
@@ -243,32 +265,53 @@ fn pair(paths: &ServerPaths, args: PairArgs) -> Result<()> {
         scopes,
         allowed_accounts,
     };
+    let (pin, cert_created) = server::pairing_pin(paths, &db, &public_url)?;
     let issued = pairing::issue_code(&db, &grant, args.ttl, crate::now_unix())?;
     let link = pairing::pairing_link(&public_url, &issued.code, pin)?;
+    Ok(IssuedPairing {
+        grant,
+        code: issued.code,
+        expires_at: issued.expires_at,
+        public_url,
+        pin,
+        cert_created,
+        link,
+    })
+}
 
+fn pair(paths: &ServerPaths, args: PairArgs) -> Result<()> {
+    let issued = issue_pairing(paths, args)?;
+    if issued.cert_created {
+        println!(
+            "已生成自签名证书：{}。serve 默认沿用这张证书；如果改用 --tls-cert 或 --plain-http 启动，\
+             这个配对码里的证书指纹对不上，需要在 serve 启动后重新生成配对码。",
+            paths.self_signed_cert().display()
+        );
+        println!();
+    }
     println!(
         "已为「{}」生成配对码（{} 前有效，只能使用一次）：",
-        grant.device_name,
+        issued.grant.device_name,
         format_time(issued.expires_at)
     );
     println!();
     println!("    {}", issued.code.expose());
     println!();
-    println!("权限：{}", Scope::join_list(&grant.scopes));
+    println!("权限：{}", Scope::join_list(&issued.grant.scopes));
     println!(
         "账户：{}",
-        describe_accounts(grant.allowed_accounts.as_deref())
+        describe_accounts(issued.grant.allowed_accounts.as_deref())
     );
-    println!("服务器：{public_url}");
-    match &pin {
+    println!("服务器：{}", issued.public_url);
+    match &issued.pin {
         Some(pin) => println!("证书指纹：{pin}"),
         None => println!("证书：按公共 CA 校验"),
     }
     println!();
     println!("配对链接（桌面端粘贴，或手机扫下方二维码）：");
-    println!("{link}");
+    println!("{}", issued.link);
     println!();
-    println!("{}", pairing::render_qr(&link)?);
+    println!("{}", pairing::render_qr(&issued.link)?);
     Ok(())
 }
 
@@ -300,7 +343,7 @@ fn warn_unknown_accounts(paths: &ServerPaths, ids: &[AccountId]) {
 }
 
 fn list_devices(paths: &ServerPaths) -> Result<()> {
-    let db = open_server_db(paths)?;
+    let db = open_data_dir(paths)?;
     let devices = db.list_devices()?;
     if devices.is_empty() {
         println!("还没有已配对的设备。用 mail-server pair 生成配对码。");
@@ -339,7 +382,7 @@ fn print_device(device: &DeviceInfo) {
 }
 
 fn revoke_device(paths: &ServerPaths, id: &str) -> Result<()> {
-    let db = open_server_db(paths)?;
+    let db = open_data_dir(paths)?;
     let device = db
         .revoke_device(id.trim(), crate::now_unix())?
         .with_context(|| format!("设备 {id} 不存在（用 devices list 查看）"))?;
@@ -350,7 +393,9 @@ fn revoke_device(paths: &ServerPaths, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// `accounts list`：只读，`mail.db` 还不存在（还没导入过账户）时不创建。
 fn list_accounts(paths: &ServerPaths) -> Result<()> {
+    open_data_dir(paths)?;
     let mail_db = paths.mail_db();
     if !mail_db.exists() {
         println!("服务器上还没有账户。");
@@ -385,17 +430,23 @@ const RELOAD_HINT: &str = "提示：正在运行的服务会在 30 秒内自动�
 
 /// `accounts import`：直接写 `mail.db` 和 vault。
 ///
+/// 首次 `serve` 之前也能用：数据目录、`server.db`、`mail.db` 按 `serve` 的同一套逻辑初始化
+/// （[`server::open_data_dir`]、[`server::ensure_mail_db`]：新建 `mail.db` 时轮换 epoch、启用变更日志），
+/// 之后 `serve` 原样接着用。
+///
 /// 服务可能正在运行，直接写是安全的：`mail.db` 是 WAL 模式加忙等待，与服务的连接互不破坏；
 /// vault 写入时加文件锁并在锁内重读合并，不会覆盖服务同时刷新的 OAuth2 令牌。
 /// 运行中的服务每 30 秒核对一次账户列表和凭据文件，发现变化后让同步引擎重新加载。
 fn import_accounts(paths: &ServerPaths, file: &Path) -> Result<()> {
-    open_server_db(paths)?;
+    // 先读、校验导入包：导入包有问题时不动数据目录。
     let json = Zeroizing::new(
         std::fs::read_to_string(file)
             .with_context(|| format!("读取账户导入包失败：{}", file.display()))?,
     );
     let bundle = AccountBundle::from_json(&json).map_err(|err| anyhow!("{err}"))?;
     account_admin::check_bundle(&bundle).map_err(|message| anyhow!(message))?;
+    let db = open_data_dir(paths)?;
+    server::ensure_mail_db(paths, &db)?;
     let mut store = Store::open(paths.mail_db())?;
     let imported = account_admin::import_bundle(&mut store, &paths.vault(), &bundle)?;
     for result in &imported {
@@ -417,10 +468,10 @@ fn import_accounts(paths: &ServerPaths, file: &Path) -> Result<()> {
 /// `accounts remove`：直接删 `mail.db` 里的账户和 vault 里的凭据，原因同 [`import_accounts`]。
 /// 原始邮件缓存由运行中的服务在发现账户被移除后清理（服务没在运行时，下次启动后清理）。
 fn remove_account(paths: &ServerPaths, id: AccountId) -> Result<()> {
-    open_server_db(paths)?;
+    open_data_dir(paths)?;
     let mail_db = paths.mail_db();
     if !mail_db.exists() {
-        bail!("服务器上还没有账户");
+        bail!("账户 {id} 不存在：服务器上还没有账户");
     }
     let mut store = Store::open(&mail_db)?;
     let account = account_admin::remove_account(&mut store, &paths.vault(), id)?
@@ -469,6 +520,7 @@ fn format_time(unix: i64) -> String {
 #[cfg(test)]
 mod tests {
     use clap::CommandFactory;
+    use mail_core::relay::pair_link::PairLink;
 
     use super::*;
 
@@ -536,18 +588,109 @@ mod tests {
         assert!(parse(&["--plain-http", "--tls-cert", "c.pem", "--tls-key", "k.pem"]).is_err());
     }
 
-    #[test]
-    fn management_commands_need_existing_server_db() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = ServerPaths::new(dir.path());
-        assert!(list_devices(&paths).is_err());
-        assert!(!paths.server_db().exists(), "管理命令不应新建 server.db");
+    fn pair_args(extra: &[&str]) -> PairArgs {
+        let mut argv = vec![
+            "mail-server",
+            "pair",
+            "--name",
+            "我的手机",
+            "--scopes",
+            "read,write",
+        ];
+        argv.extend_from_slice(extra);
+        match Cli::try_parse_from(argv).unwrap().command {
+            Command::Pair(args) => args,
+            _ => panic!("应解析为 pair"),
+        }
+    }
 
-        ServerDb::open(&paths.server_db()).unwrap();
+    fn serve_options_for_test(tls: TlsMode) -> ServeOptions {
+        ServeOptions {
+            listen: "0.0.0.0:8443".parse().unwrap(),
+            public_url: None,
+            tls,
+            server_name: None,
+            service: ServiceOptions::default(),
+        }
+    }
+
+    /// 首次 serve 之前（数据目录还不存在）管理命令也能用：按 serve 的规则初始化数据目录和 server.db。
+    #[test]
+    fn management_commands_work_before_first_serve() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ServerPaths::new(dir.path().join("data"));
         list_devices(&paths).unwrap();
+        assert!(
+            paths.server_db().exists(),
+            "应按 serve 的规则建好 server.db"
+        );
+        ServerDb::open(&paths.server_db())
+            .unwrap()
+            .server_epoch()
+            .unwrap();
         assert!(revoke_device(&paths, "missing").is_err());
         list_accounts(&paths).unwrap();
         assert!(!paths.mail_db().exists(), "accounts list 不应新建 mail.db");
+        let err = remove_account(&paths, 1).unwrap_err();
+        assert!(err.to_string().contains("不存在"), "{err:#}");
+        assert!(
+            !paths.mail_db().exists(),
+            "accounts remove 不应新建 mail.db"
+        );
+    }
+
+    /// 首次 serve 之前配对：没有访问地址时报错；有了就按 serve 的规则生成自签名证书、记下地址，
+    /// 之后 serve 原样沿用这张证书（指纹不变）和地址；改用自带证书后配对链接不再带指纹。
+    #[test]
+    fn pair_before_first_serve_creates_cert_that_serve_keeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ServerPaths::new(dir.path().join("data"));
+
+        let err = issue_pairing(&paths, pair_args(&[])).unwrap_err();
+        assert!(err.to_string().contains("--public-url"), "{err:#}");
+        assert!(!paths.self_signed_cert().exists());
+
+        let first = issue_pairing(
+            &paths,
+            pair_args(&["--public-url", "https://127.0.0.1:8443/"]),
+        )
+        .unwrap();
+        assert!(first.cert_created);
+        assert_eq!(first.public_url, "https://127.0.0.1:8443");
+        let pin = first.pin.expect("自签名证书的配对链接应带指纹");
+        let link = PairLink::parse(&first.link).unwrap();
+        assert_eq!(link.base_url, "https://127.0.0.1:8443");
+        assert_eq!(link.pin, Some(pin));
+
+        // 再生成一个：沿用记下的地址和同一张证书。
+        let second = issue_pairing(&paths, pair_args(&[])).unwrap();
+        assert!(!second.cert_created);
+        assert_eq!(second.public_url, first.public_url);
+        assert_eq!(second.pin, Some(pin));
+
+        // serve（监听 0.0.0.0 推断不出地址）：沿用证书和记下的地址。
+        let prepared =
+            server::prepare(&paths, &serve_options_for_test(TlsMode::SelfSigned)).unwrap();
+        assert_eq!(prepared.pin, Some(pin), "serve 应沿用 pair 生成的证书");
+        assert_eq!(
+            prepared.public_url.as_deref(),
+            Some("https://127.0.0.1:8443")
+        );
+        drop(prepared);
+        assert_eq!(
+            issue_pairing(&paths, pair_args(&[])).unwrap().pin,
+            Some(pin)
+        );
+
+        // 改用自带证书启动过：配对链接不带指纹，客户端按公共 CA 校验。
+        let provided = TlsMode::Provided {
+            cert: paths.self_signed_cert(),
+            key: paths.self_signed_key(),
+        };
+        drop(server::prepare(&paths, &serve_options_for_test(provided)).unwrap());
+        let issued = issue_pairing(&paths, pair_args(&[])).unwrap();
+        assert_eq!(issued.pin, None);
+        assert_eq!(PairLink::parse(&issued.link).unwrap().pin, None);
     }
 
     #[test]
@@ -593,7 +736,8 @@ mod tests {
         use mail_core::vault::{Credential, Vault};
 
         let dir = tempfile::tempdir().unwrap();
-        let paths = ServerPaths::new(dir.path());
+        // 数据目录还不存在：首次 serve 之前先导入账户。
+        let paths = ServerPaths::new(dir.path().join("data"));
         let bundle_path = dir.path().join("bundle.json");
         let server = ServerConfig {
             host: "imap.example.com".into(),
@@ -613,22 +757,39 @@ mod tests {
                 secret: "授权码".into(),
             }),
         }]);
+        // 导入包有问题时不动数据目录。
+        let bad_path = dir.path().join("bad.json");
+        std::fs::write(&bad_path, "{\"hello\": 1}").unwrap();
+        let err = import_accounts(&paths, &bad_path).unwrap_err();
+        assert!(err.to_string().contains("不是 mini-mail 账户导入包"));
+        assert!(!paths.data_dir().exists());
+
         std::fs::write(&bundle_path, bundle.to_json().unwrap().as_bytes()).unwrap();
+        // 先有 server.db（例如先配对过设备），再导入账户。
+        list_devices(&paths).unwrap();
+        let epoch = || {
+            ServerDb::open(&paths.server_db())
+                .unwrap()
+                .server_epoch()
+                .unwrap()
+        };
+        let epoch_before = epoch();
 
-        // 数据目录还没初始化（没有 server.db）时拒绝。
-        assert!(import_accounts(&paths, &bundle_path).is_err());
-        ServerDb::open(&paths.server_db()).unwrap();
-
+        // 首次 serve 之前导入：mail.db 按 serve 的规则新建（变更日志已启用、序号从 1 起，epoch 换新）。
         import_accounts(&paths, &bundle_path).unwrap();
-        let accounts = Store::open(paths.mail_db())
-            .unwrap()
-            .list_accounts()
-            .unwrap();
+        let store = Store::open(paths.mail_db()).unwrap();
+        let (first_seq, head) = store.change_log_bounds().unwrap();
+        assert_eq!(first_seq, 1, "变更序号应从 1 起");
+        assert!(head > 1, "导入时建的文件夹应记进变更日志");
+        let accounts = store.list_accounts().unwrap();
+        drop(store);
         assert_eq!(accounts.len(), 1);
         let id = accounts[0].id;
         assert!(Vault::open(paths.vault()).unwrap().has(id));
+        let epoch_imported = epoch();
+        assert_ne!(epoch_imported, epoch_before, "新建 mail.db 时应换 epoch");
 
-        // 再导入一次：更新而不是重复添加。
+        // 再导入一次：更新而不是重复添加，epoch 不变。
         import_accounts(&paths, &bundle_path).unwrap();
         assert_eq!(
             Store::open(paths.mail_db())
@@ -638,11 +799,13 @@ mod tests {
                 .len(),
             1
         );
+        assert_eq!(epoch(), epoch_imported);
 
-        // 不是导入包的文件给出清楚的错误。
-        std::fs::write(&bundle_path, "{\"hello\": 1}").unwrap();
-        let err = import_accounts(&paths, &bundle_path).unwrap_err();
-        assert!(err.to_string().contains("不是 mini-mail 账户导入包"));
+        // 之后 serve 接着用导入时建好的 mail.db，不再换 epoch。
+        let prepared =
+            server::prepare(&paths, &serve_options_for_test(TlsMode::SelfSigned)).unwrap();
+        assert_eq!(prepared.epoch, epoch_imported);
+        drop(prepared);
 
         remove_account(&paths, id).unwrap();
         assert!(

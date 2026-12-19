@@ -254,12 +254,20 @@ fn build_batch(
                     uid,
                 },
             ) => {
+                let Some((_, folder_uv)) = lookup.get(account, folder_path)? else {
+                    continue;
+                };
                 // 文件夹的 UIDVALIDITY 已经换了：这条记录指向旧编号，不能拿新编号下同 UID 的邮件顶替。
-                let current = lookup.get(account, folder_path)?;
-                if current.and_then(|(_, uv)| uv) != Some(*uidvalidity) {
+                if folder_uv.is_some_and(|uv| uv != *uidvalidity) {
                     continue;
                 }
-                if let Some(summary) = store.message_by_location(account, folder_path, *uid)? {
+                // 以邮件行自己记下的 UIDVALIDITY 为准：邮件移进、追加进服务器还没完整同步过的文件夹
+                // （文件夹的 UIDVALIDITY 还不知道）后，COPYUID / APPENDUID 已经给了它真实位置，
+                // 照样下发，客户端据此把乐观操作留下的占位行升级成真实行。
+                if let Some((summary, row_uv)) =
+                    store.real_message_at(account, folder_path, *uid)?
+                    && row_uv == *uidvalidity
+                {
                     messages.push(MessageChange::Upsert(MessageSnapshot::from_summary(
                         &summary,
                         folder_path,

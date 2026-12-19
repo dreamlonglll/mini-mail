@@ -2502,6 +2502,7 @@ dependencies = [
  "flate2",
  "log",
  "mail-core",
+ "mail-testkit",
  "qrcode",
  "rcgen",
  "ring",

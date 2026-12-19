@@ -54,6 +54,7 @@ mod changes;
 pub mod error;
 mod folders;
 mod info;
+mod locate;
 mod messages;
 mod ops;
 mod pair;

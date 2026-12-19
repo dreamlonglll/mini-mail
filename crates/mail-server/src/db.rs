@@ -67,10 +67,14 @@ pub mod meta_key {
     pub const SERVER_EPOCH: &str = "server_epoch";
     /// 显示给客户端的服务器名称（`serve --name`）。
     pub const SERVER_NAME: &str = "server_name";
-    /// 客户端访问的地址（`serve --public-url`），`pair` 拼链接用。
+    /// 客户端访问的地址（`serve --public-url`，或首次 `serve` 之前 `pair --public-url` 记下的），
+    /// `pair` 拼链接用。
     pub const PUBLIC_URL: &str = "public_url";
     /// 自签名证书的指纹（`sha256:<hex>`）；用公共证书或明文 HTTP 时没有。
     pub const TLS_PIN: &str = "tls_pin";
+    /// 上次 `serve` 用的 TLS 方式：`self_signed`、`provided` 或 `plain_http`；还没 `serve` 过时没有。
+    /// `pair` 据此决定配对链接带不带证书指纹。
+    pub const TLS_MODE: &str = "tls_mode";
 }
 
 /// `last_seen_at` 只在与上次相隔超过这么多秒时才更新，避免每个请求都写库。

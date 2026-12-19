@@ -1,8 +1,12 @@
-//! `serve`：准备数据目录、`server.db`、TLS，启动同步引擎，然后监听并处理请求，
+//! `serve`：准备数据目录、`server.db`、`mail.db`、TLS，启动同步引擎，然后监听并处理请求，
 //! 收到 Ctrl+C / SIGTERM 时优雅退出。
 //!
+//! 数据目录与两个库的初始化（[`open_data_dir`]、[`ensure_mail_db`]）、自签名证书
+//! （[`ensure_self_signed_cert`]）与命令行的管理命令共用：首次 `serve` 之前也能先导入账户、
+//! 生成配对码，之后 `serve` 原样接着用。
+//!
 //! 三种 TLS 方式：
-//! - 默认：自签名证书（数据目录 `tls/` 下，首次启动生成），配对链接带证书指纹；
+//! - 默认：自签名证书（数据目录 `tls/` 下，首次启动或首次 `pair` 时生成），配对链接带证书指纹；
 //! - `--tls-cert` / `--tls-key`：自带公共 CA 证书，配对链接不带指纹；
 //! - `--plain-http`：明文 HTTP，只能监听回环地址，放在 Caddy / Nginx 后面由它们提供 HTTPS。
 //!
@@ -27,6 +31,7 @@ use tokio::net::TcpListener;
 use crate::api::{self, AppConfig, AppState, PeerAddr, ServiceOptions};
 use crate::db::{ServerDb, meta_key};
 use crate::engine;
+use crate::maildb::MailDb;
 use crate::paths::ServerPaths;
 use crate::tls::{self, TlsListener};
 
@@ -52,6 +57,21 @@ pub enum TlsMode {
     PlainHttp,
 }
 
+/// 记在 `server.db` 里（[`meta_key::TLS_MODE`]）的 TLS 方式。
+const TLS_MODE_SELF_SIGNED: &str = "self_signed";
+const TLS_MODE_PROVIDED: &str = "provided";
+const TLS_MODE_PLAIN_HTTP: &str = "plain_http";
+
+impl TlsMode {
+    fn meta_value(&self) -> &'static str {
+        match self {
+            TlsMode::SelfSigned => TLS_MODE_SELF_SIGNED,
+            TlsMode::Provided { .. } => TLS_MODE_PROVIDED,
+            TlsMode::PlainHttp => TLS_MODE_PLAIN_HTTP,
+        }
+    }
+}
+
 /// `serve` 的参数。
 #[derive(Clone, Debug)]
 pub struct ServeOptions {
@@ -65,32 +85,47 @@ pub struct ServeOptions {
     pub service: ServiceOptions,
 }
 
-/// 运行服务直到收到退出信号。
-pub fn serve(paths: &ServerPaths, options: ServeOptions) -> Result<()> {
+/// 启动前准备好的服务：共享状态、TLS 配置与客户端访问信息。还没有监听端口，也没有启动同步引擎。
+pub struct PreparedService {
+    pub state: AppState,
+    /// HTTPS 的服务端配置；`--plain-http` 时为 `None`。
+    pub tls: Option<Arc<ServerConfig>>,
+    /// 自签名证书的指纹（写进配对链接）；自带证书或明文 HTTP 时为 `None`。
+    pub pin: Option<CertPin>,
+    /// 记在 `server.db` 里的客户端访问地址（这次给的，或以前记下的）。
+    pub public_url: Option<String>,
+    pub server_name: String,
+    pub epoch: String,
+}
+
+/// `serve` 的准备阶段：数据目录、`server.db`、`mail.db`、TLS 证书、对外地址与服务器名称，
+/// 最后构造共享状态。
+///
+/// - `mail.db` 还不存在（首次启动，或邮件数据被删掉重建）时轮换 `server_epoch`（见 [`ensure_mail_db`]）；
+/// - 自签名证书已存在时原样沿用（包括首次 `serve` 之前 `pair` 生成的），指纹不变，已配对的客户端不受影响。
+///
+/// 与 [`serve`] 分开，集成测试可以在进程内按同样的规则启动、重启服务。
+pub fn prepare(paths: &ServerPaths, options: &ServeOptions) -> Result<PreparedService> {
     if options.tls == TlsMode::PlainHttp && !is_loopback(options.listen.ip()) {
         bail!(
             "--plain-http 只能监听回环地址（如 127.0.0.1:8080），用于放在 Caddy / Nginx 后面；\
              直接对外请去掉 --plain-http 使用 HTTPS"
         );
     }
-    paths.ensure_data_dir()?;
-    let db = ServerDb::open(&paths.server_db())?;
-    // 邮件数据是新建的（首次启动，或 mail.db 被删掉重建）：变更序号从头开始，换一个 epoch，
-    // 让手里还有旧游标的客户端全量重同步，而不是把新库里同号的变更当成自己已经见过的。
-    if !paths.mail_db().exists() {
-        db.rotate_server_epoch()?;
-    }
+    let db = open_data_dir(paths)?;
 
     let public_url = match &options.public_url {
         Some(url) => Some(normalize_public_url(url)?),
-        None => derive_public_url(&options),
+        None => derive_public_url(options),
     };
-    let (tls_config, pin) = prepare_tls(paths, &options, public_url.as_deref())?;
+    let (tls_config, pin) = prepare_tls(paths, options, public_url.as_deref())?;
+    ensure_mail_db(paths, &db)?;
 
     // 记下来给 `pair` 命令拼链接。
     if let Some(url) = &public_url {
         db.set_meta(meta_key::PUBLIC_URL, Some(url))?;
     }
+    db.set_meta(meta_key::TLS_MODE, Some(options.tls.meta_value()))?;
     db.set_meta(meta_key::TLS_PIN, pin.map(|pin| pin.to_string()).as_deref())?;
     let server_name = match options.server_name.as_deref().map(str::trim) {
         Some(name) if !name.is_empty() => {
@@ -113,17 +148,33 @@ pub fn serve(paths: &ServerPaths, options: ServeOptions) -> Result<()> {
         db,
         options.service.clone(),
     )?;
+    Ok(PreparedService {
+        state,
+        tls: tls_config,
+        pin,
+        public_url: stored_url,
+        server_name,
+        epoch,
+    })
+}
+
+/// 运行服务直到收到退出信号。
+pub fn serve(paths: &ServerPaths, options: ServeOptions) -> Result<()> {
+    let PreparedService {
+        state,
+        tls,
+        pin,
+        public_url,
+        server_name,
+        epoch,
+    } = prepare(paths, &options)?;
 
     log::info!("mail-server {} 启动", env!("CARGO_PKG_VERSION"));
     log::info!("数据目录：{}", paths.data_dir().display());
     log::info!("服务器名称：{server_name}；epoch：{epoch}");
-    let scheme = if tls_config.is_some() {
-        "https"
-    } else {
-        "http"
-    };
+    let scheme = if tls.is_some() { "https" } else { "http" };
     log::info!("监听：{scheme}://{}", options.listen);
-    match &stored_url {
+    match &public_url {
         Some(url) => log::info!("客户端访问地址：{url}"),
         None => log::warn!(
             "还不知道客户端访问地址：配对前请加 --public-url 重启，或在 pair 时加 --public-url"
@@ -143,7 +194,7 @@ pub fn serve(paths: &ServerPaths, options: ServeOptions) -> Result<()> {
             .await
             .with_context(|| format!("监听 {} 失败", options.listen))?;
         state.start_engine()?;
-        run_on(tcp, state, tls_config, shutdown_signal()).await
+        run_on(tcp, state, tls, shutdown_signal()).await
     })
 }
 
@@ -178,6 +229,81 @@ pub async fn run_on(
     result.context("HTTP 服务异常退出")
 }
 
+/// 打开数据目录：目录不存在就创建（Unix 下只有属主可访问），打开 `server.db`（不存在时创建、
+/// 迁移并生成 `server_epoch`）。`serve` 与各管理命令共用，首次 `serve` 之前也能先管理账户和设备。
+pub fn open_data_dir(paths: &ServerPaths) -> Result<ServerDb> {
+    paths.ensure_data_dir()?;
+    ServerDb::open(&paths.server_db())
+}
+
+/// 确保邮件数据 `mail.db` 存在，并按同步引擎启动时的同一套逻辑初始化（[`MailDb::init`]：
+/// 变更日志、服务器事件表、变更序号从 1 起）。返回这次是否新建了 `mail.db`。
+///
+/// 新建（首次启动，或邮件数据被删掉重建）时先轮换 `server_epoch`：变更序号从头开始，让手里还有
+/// 旧游标的客户端全量重同步，而不是把新库里同号的变更当成自己已经见过的。`serve` 与
+/// `accounts import` 都经过这里，谁先建库结果都一样。
+pub fn ensure_mail_db(paths: &ServerPaths, db: &ServerDb) -> Result<bool> {
+    let mail_db = paths.mail_db();
+    if mail_db.exists() {
+        return Ok(false);
+    }
+    db.rotate_server_epoch()?;
+    MailDb::new(mail_db).init()?;
+    Ok(true)
+}
+
+/// 确保自签名证书存在：已有则原样沿用（指纹不变），没有则生成。返回指纹，以及这次是否新生成。
+///
+/// `listen`、`public_url` 只决定新证书里写的名称（见 [`certificate_names`]）；`serve` 与首次
+/// `serve` 之前的 `pair` 共用，`pair` 先生成的证书之后由 `serve` 原样沿用。
+pub fn ensure_self_signed_cert(
+    paths: &ServerPaths,
+    listen: Option<SocketAddr>,
+    public_url: Option<&str>,
+) -> Result<(CertPin, bool)> {
+    let cert_path = paths.self_signed_cert();
+    let key_path = paths.self_signed_key();
+    let names = certificate_names(listen, public_url);
+    let (pin, created) = tls::ensure_self_signed(&cert_path, &key_path, &names)?;
+    if created {
+        log::info!(
+            "已生成自签名证书：{}（名称：{}）",
+            cert_path.display(),
+            names.join("、")
+        );
+    }
+    Ok((pin, created))
+}
+
+/// 配对链接里的证书指纹，按 `serve` 记下的 TLS 方式（[`meta_key::TLS_MODE`]）决定：
+///
+/// - 自带证书或明文 HTTP（由反向代理提供 HTTPS）：不带指纹，客户端按公共 CA 校验；
+/// - 自签名证书：用 `serve` 记下的指纹（与运行中的服务加载的证书一致）；
+/// - 还没 `serve` 过：按 `serve` 默认的自签名方式，用数据目录里的自签名证书的指纹，证书还没有时
+///   按 `serve` 的同一套逻辑先生成，之后 `serve` 原样沿用，指纹不变。
+///
+/// 返回指纹，以及这次是否新生成了证书。
+pub fn pairing_pin(
+    paths: &ServerPaths,
+    db: &ServerDb,
+    public_url: &str,
+) -> Result<(Option<CertPin>, bool)> {
+    match db.meta(meta_key::TLS_MODE)?.as_deref() {
+        Some(TLS_MODE_PROVIDED | TLS_MODE_PLAIN_HTTP) => return Ok((None, false)),
+        Some(_) => {
+            if let Some(text) = db.meta(meta_key::TLS_PIN)? {
+                let pin = CertPin::parse(&text)
+                    .context("server.db 里记的证书指纹无效，请重启一次 serve")?;
+                return Ok((Some(pin), false));
+            }
+        }
+        None => {}
+    }
+    let (pin, created) = ensure_self_signed_cert(paths, None, Some(public_url))?;
+    db.set_meta(meta_key::TLS_PIN, Some(&pin.to_string()))?;
+    Ok((Some(pin), created))
+}
+
 fn prepare_tls(
     paths: &ServerPaths,
     options: &ServeOptions,
@@ -190,32 +316,25 @@ fn prepare_tls(
             Ok((Some(tls::server_config(chain, key)?), None))
         }
         TlsMode::SelfSigned => {
-            let cert_path = paths.self_signed_cert();
-            let key_path = paths.self_signed_key();
-            let names = certificate_names(options.listen, public_url);
-            let (pin, created) = tls::ensure_self_signed(&cert_path, &key_path, &names)?;
-            if created {
-                log::info!(
-                    "已生成自签名证书：{}（名称：{}）",
-                    cert_path.display(),
-                    names.join("、")
-                );
-            }
-            let (chain, key) = tls::load_pem_files(&cert_path, &key_path)?;
+            let (pin, _) = ensure_self_signed_cert(paths, Some(options.listen), public_url)?;
+            let (chain, key) =
+                tls::load_pem_files(&paths.self_signed_cert(), &paths.self_signed_key())?;
             Ok((Some(tls::server_config(chain, key)?), Some(pin)))
         }
     }
 }
 
-/// 自签名证书里写的名称：本机名称、监听地址、对外地址的主机名。
+/// 自签名证书里写的名称：本机名称、监听地址（知道时）、对外地址的主机名。
 /// 客户端靠指纹校验，不靠名称；写上只是方便浏览器等工具排查。
-fn certificate_names(listen: SocketAddr, public_url: Option<&str>) -> Vec<String> {
+fn certificate_names(listen: Option<SocketAddr>, public_url: Option<&str>) -> Vec<String> {
     let mut names = vec![
         "localhost".to_owned(),
         "127.0.0.1".to_owned(),
         "::1".to_owned(),
     ];
-    if !listen.ip().is_unspecified() {
+    if let Some(listen) = listen
+        && !listen.ip().is_unspecified()
+    {
         names.push(listen.ip().to_string());
     }
     if let Some(host) = public_url
@@ -415,7 +534,7 @@ mod tests {
     #[test]
     fn certificate_names_cover_listen_and_public_host() {
         let names = certificate_names(
-            "198.51.100.3:8443".parse().unwrap(),
+            Some("198.51.100.3:8443".parse().unwrap()),
             Some("https://[2001:db8::1]:8443"),
         );
         assert_eq!(
@@ -428,8 +547,11 @@ mod tests {
                 "2001:db8::1"
             ]
         );
-        let names = certificate_names("127.0.0.1:8443".parse().unwrap(), None);
+        let names = certificate_names(Some("127.0.0.1:8443".parse().unwrap()), None);
         assert_eq!(names, ["localhost", "127.0.0.1", "::1"]);
+        // 首次 serve 之前由 pair 生成：还不知道监听地址。
+        let names = certificate_names(None, Some("https://mail.example.com:8443"));
+        assert_eq!(names, ["localhost", "127.0.0.1", "::1", "mail.example.com"]);
     }
 
     #[test]

@@ -77,6 +77,8 @@ struct Fake {
     drop_first_send_response: bool,
     /// 收到的全部请求：`方法 路径`。
     requests: Vec<String>,
+    /// 这些文件夹的 `/v1/folders/older` 回 UIDVALIDITY 0（服务器还没能同步它们）。
+    older_unknown: HashSet<(AccountId, String)>,
 }
 
 impl Fake {
@@ -628,6 +630,20 @@ fn route(shared: &Shared, req: &Request) -> Reply {
             else {
                 return error(404, "not_found", "文件夹不存在");
             };
+            if st
+                .older_unknown
+                .contains(&(older.account, older.folder.clone()))
+            {
+                // 与 mail-server 一致：等同步超时时 UIDVALIDITY 未知回 0，列表为空，has_more 为真。
+                return json(
+                    200,
+                    &OlderResponse {
+                        uidvalidity: 0,
+                        messages: Vec::new(),
+                        has_more: true,
+                    },
+                );
+            }
             if older.uidvalidity.is_some_and(|uv| uv != uidvalidity) {
                 return error(409, "uidvalidity_changed", "UIDVALIDITY 已变");
             }
@@ -1190,6 +1206,131 @@ fn reset_batch_triggers_full_resync_with_new_epoch() {
     assert!(
         !new_mail_ids(&events).contains(&mail4.unwrap()),
         "全量重同步不提醒新邮件"
+    );
+}
+
+/// 服务器重建（epoch 变了）时账户还没重新导入：显示「服务器上已没有这个账户」，本地数据不动；
+/// 运维重新导入、服务器同步好之后，同一个会话里就恢复监听并补上期间的新邮件，不用重启同步引擎。
+#[test]
+fn account_missing_after_rebuild_recovers_once_reimported() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeServer::start("srv", "deva");
+    seed_account(&fake, 1, "alice@relay.test");
+    let (server_id, accounts) = pair_and_add(dir.path(), &fake, "CODE-1", &[1]);
+    let alice = accounts[0].id;
+
+    let engine = SyncEngine::start_with_config(test_config(dir.path()), Arc::new(|| {})).unwrap();
+    let mut events = Vec::new();
+    assert!(wait_events(
+        &engine,
+        &mut events,
+        Duration::from_secs(10),
+        |ev| is_listening(ev, alice)
+    ));
+    let store = Store::open(dir.path().join("mail.db")).unwrap();
+    let inbox = folder_id(&store, alice, "INBOX");
+    let local_before = store.list_messages(inbox, "").unwrap().len();
+
+    // 服务器重建：epoch 变了，旧游标作废（新的变更日志从新的序号开始），账户还没重新导入。
+    let (folders, messages) = fake.with(|f| {
+        f.epoch = "srv-epoch-2".into();
+        f.floor = f.seq + 1;
+        f.seq = f.floor;
+        f.accounts.clear();
+        (
+            std::mem::take(&mut f.folders),
+            std::mem::take(&mut f.messages),
+        )
+    });
+    assert!(
+        wait_events(&engine, &mut events, Duration::from_secs(10), |ev| {
+            matches!(
+                last_state(ev, alice),
+                Some(AccountSyncState::Error(message)) if message.contains("服务器上已没有这个账户")
+            )
+        }),
+        "重建后的服务器上没有这个账户，应如实显示：{events:?}"
+    );
+    assert!(wait_until(Duration::from_secs(10), || {
+        store.mail_server(server_id).unwrap().unwrap().server_epoch == "srv-epoch-2"
+    }));
+    assert_eq!(
+        folder_paths(&store, alice),
+        vec!["INBOX", "Sent", "Trash", "项目"],
+        "服务器上暂时没有这个账户时本地数据不动"
+    );
+    assert_eq!(store.list_messages(inbox, "").unwrap().len(), local_before);
+
+    // 运维重新导入账户，服务器同步好：文件夹和邮件随变更流下发，期间还到了一封新邮件。
+    fake.with(|f| {
+        f.accounts.push(account_info(1, "alice@relay.test"));
+        for folder in folders {
+            f.folders.push(folder.clone());
+            f.push(LogEntry::Folder(FolderChange::Upsert(folder)));
+        }
+        for message in messages {
+            f.messages.push(message.clone());
+            f.push(LogEntry::Message(MessageChange::Upsert(message)));
+        }
+        f.add_message(1, "INBOX", "Mail 4", false, None);
+    });
+    assert!(
+        wait_events(&engine, &mut events, Duration::from_secs(10), |ev| {
+            is_listening(ev, alice)
+        }),
+        "重新导入后应恢复监听：{events:?}"
+    );
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            message_by_subject(&store, inbox, "Mail 4").is_some()
+        }),
+        "应补上找不到账户期间到的新邮件"
+    );
+}
+
+/// 服务器还没能同步收件箱时 `/v1/folders/older` 回 UIDVALIDITY 0：客户端不能把 0 记成 UIDVALIDITY
+/// （否则之后真正的信头到来时整个收件箱被当成「UIDVALIDITY 变了」清空重插、逐封提醒）；
+/// 服务器同步好、下发文件夹的变化后再刷新，原有的邮件不算新邮件。
+#[test]
+fn unknown_uidvalidity_from_server_is_not_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeServer::start("srv", "deva");
+    seed_account(&fake, 1, "alice@relay.test");
+    fake.with(|f| f.older_unknown.insert((1, "INBOX".into())));
+    let (_, accounts) = pair_and_add(dir.path(), &fake, "CODE-1", &[1]);
+    let alice = accounts[0].id;
+
+    let engine = SyncEngine::start_with_config(test_config(dir.path()), Arc::new(|| {})).unwrap();
+    let mut events = Vec::new();
+    assert!(wait_events(
+        &engine,
+        &mut events,
+        Duration::from_secs(10),
+        |ev| is_listening(ev, alice)
+    ));
+    let store = Store::open(dir.path().join("mail.db")).unwrap();
+    let inbox = folder_id(&store, alice, "INBOX");
+    let synced_uv = |store: &Store| store.folder_sync_state(inbox).unwrap().unwrap().uidvalidity;
+    assert_eq!(
+        synced_uv(&store),
+        None,
+        "UIDVALIDITY 未知时收件箱仍是未同步"
+    );
+    assert!(store.list_messages(inbox, "").unwrap().is_empty());
+
+    // 服务器同步好了收件箱：文件夹的变化随变更流下发，客户端随即刷新。
+    fake.with(|f| {
+        f.older_unknown.clear();
+        let snap = f.folder(1, "INBOX").unwrap().clone();
+        f.push(LogEntry::Folder(FolderChange::Upsert(snap)));
+    });
+    assert!(wait_until(Duration::from_secs(10), || {
+        synced_uv(&store) == Some(7) && store.list_messages(inbox, "").unwrap().len() == 2
+    }));
+    events.extend(engine.drain_events());
+    assert!(
+        new_mail_ids(&events).is_empty(),
+        "收件箱里原有的邮件不是新邮件"
     );
 }
 

@@ -1,7 +1,7 @@
 //! `POST /v1/messages/raw`：下载原始邮件（RFC822）。
 //!
 //! - 先核对定位：文件夹不存在、服务器上已没有这封邮件返回 404；UIDVALIDITY 与服务器当前值
-//!   不一致返回 409 `uidvalidity_changed`；
+//!   不一致返回 409 `uidvalidity_changed`（服务器还没同步过的文件夹按邮件行自己的 UIDVALIDITY 核对）；
 //! - `Store` 不存原文，所以服务器有自己的磁盘缓存（见 `raw_cache`）：命中直接返回，
 //!   未命中经每账户一条的 IMAP 连接（见 `imap_pool`）`BODY.PEEK[]` 拉取后写入缓存；
 //! - 响应体是原始邮件，`Content-Type: message/rfc822`；客户端声明 `Accept-Encoding: gzip`
@@ -15,6 +15,7 @@ use axum::response::Response;
 use mail_core::model::Account;
 use mail_core::relay::proto::{RFC822_CONTENT_TYPE, RawMessageRequest};
 
+use super::locate::{Located, locate};
 use super::{ApiError, ApiJson, ApiResult, AppState, Authed, ReadScope};
 use crate::imap_pool::FetchError;
 use crate::raw_cache::RawKey;
@@ -25,9 +26,7 @@ const GZIP_MIN_BYTES: usize = 1024;
 enum Lookup {
     Found(Box<Account>),
     NoAccount,
-    NoFolder,
-    UidValidity(Option<u32>),
-    NoMessage,
+    Missing(Located),
 }
 
 pub(super) async fn raw(
@@ -45,22 +44,11 @@ pub(super) async fn raw(
             let Some(account) = store.account(wanted.account)? else {
                 return Ok(Lookup::NoAccount);
             };
-            let Some(folder) = store.folder_by_path(wanted.account, &wanted.folder)? else {
-                return Ok(Lookup::NoFolder);
-            };
-            let current = store
-                .folder_sync_state(folder.id)?
-                .and_then(|s| s.uidvalidity);
-            if current != Some(wanted.uidvalidity) {
-                return Ok(Lookup::UidValidity(current));
-            }
-            if store
-                .message_by_location(wanted.account, &wanted.folder, wanted.uid)?
-                .is_none()
-            {
-                return Ok(Lookup::NoMessage);
-            }
-            Ok(Lookup::Found(Box::new(account)))
+            // 服务器还没同步过的文件夹（刚移进来的邮件）按邮件行自己的 UIDVALIDITY 核对，见 `locate`。
+            Ok(match locate(store, &wanted)? {
+                Located::Found { .. } => Lookup::Found(Box::new(account)),
+                other => Lookup::Missing(other),
+            })
         })
         .await?;
     let account = match lookup {
@@ -71,16 +59,16 @@ pub(super) async fn raw(
                 locator.account
             )));
         }
-        Lookup::NoFolder => {
+        Lookup::Missing(Located::NoFolder) => {
             return Err(ApiError::not_found(format!(
                 "文件夹「{}」不存在",
                 locator.folder
             )));
         }
-        Lookup::UidValidity(current) => {
+        Lookup::Missing(Located::UidValidityChanged(current)) => {
             return Err(uidvalidity_changed(&locator.folder, current));
         }
-        Lookup::NoMessage => {
+        Lookup::Missing(Located::NoMessage | Located::Found { .. }) => {
             return Err(ApiError::not_found(
                 "服务器上已找不到这封邮件（可能已被删除或移走）",
             ));

@@ -1,10 +1,8 @@
 //! 账户凭据与服务商规则：从 vault 读出账户凭据，OAuth2 令牌快过期时先刷新并写回 vault；
 //! 判断服务商会不会自动把发出的邮件存进「已发送」。
 //!
-//! 给同步引擎之外、需要自己连 IMAP / SMTP 的代码用，例如 mail-server 按需下载原文、经服务器发信。
-//!
-//! 注意：`sync.rs` 里有一份逻辑相同的私有实现（`load_account_credential`、`provider_auto_saves_sent`）。
-//! 以后 `sync.rs` 会改为复用这里的实现，合并时去重；在那之前两边的规则请保持一致。
+//! 同步引擎（`sync.rs` 的账户 worker 连 IMAP、发信后决定要不要 `APPEND`）与同步引擎之外需要
+//! 自己连 IMAP / SMTP 的代码（例如 mail-server 按需下载原文、经服务器发信）共用这一套规则。
 
 use std::path::Path;
 
@@ -44,7 +42,6 @@ impl CredentialError {
 /// 读出账户凭据；OAuth2 访问令牌已过期或两分钟内过期时先用 refresh_token 刷新，
 /// 刷新结果写回 `vault_path` 指向的 vault（保留 Microsoft Graph 日历令牌）。
 ///
-/// 规则与同步引擎一致：
 /// - vault 里没有该账户的凭据、或凭据文件读不出来：[`CredentialError::AuthFailed`]；
 /// - 刷新被服务商拒绝（refresh_token 失效、缺 Client ID 等）：[`CredentialError::AuthFailed`]；
 /// - 刷新时网络等暂时性错误：[`CredentialError::Transient`]；
@@ -221,7 +218,7 @@ mod tests {
     }
 
     #[test]
-    fn provider_auto_save_detection_matches_sync_engine() {
+    fn provider_auto_save_detection_covers_gmail_outlook_and_qq() {
         assert!(provider_auto_saves_sent("imap.gmail.com"));
         assert!(provider_auto_saves_sent(" IMAP.GoogleMail.com "));
         assert!(provider_auto_saves_sent("outlook.office365.com"));

@@ -4,7 +4,8 @@
 //! - 先查服务器本地库（只取已与服务器对齐的真实邮件，按 UID 从大到小）；
 //! - 本地不够一页、且服务器上可能还有更早的邮件时，让同步引擎从 IMAP 回填（`load_older`），
 //!   最多等 20 秒（`ServiceOptions::older_wait`）收到 `OlderLoaded` 后重新查库；
-//!   从没同步过的文件夹先同步一次（拉最新的一批信头）；
+//!   从没同步过的文件夹、以及取最新一页时本地一封都没有的文件夹（首次同步可能刚记下 UIDVALIDITY、
+//!   还没写完信头）先同步一次（拉最新的一批信头）再回答；
 //! - `has_more`：本地还有更早的，或服务器上可能还有（回填到头后服务器会记住，不再反复回源）。
 //!   等 IMAP 超时时返回已有的部分，`has_more` 仍为真，客户端稍后再翻即可；
 //! - 文件夹从没同步过、也没法同步（不可选中或引擎没运行）时 `uidvalidity` 为 0、列表为空。
@@ -61,7 +62,9 @@ pub(super) async fn older(
 
     let engine_ready = page.folder.selectable && state.hub.is_running();
     let mut timed_out = false;
-    if engine_ready && (page.uidvalidity.is_none() || remote_may_have_more(&state, &page, limit)) {
+    if engine_ready
+        && (needs_first_sync(&page, before_uid) || remote_may_have_more(&state, &page, limit))
+    {
         timed_out = fill_from_server(
             &state,
             account,
@@ -92,6 +95,14 @@ pub(super) async fn older(
     }))
 }
 
+/// 要先让同步引擎同步一次这个文件夹，才能回答：从没同步过（没有 UIDVALIDITY）；或者取最新一页时
+/// 本地一封都没有——首次同步可能正进行到一半（引擎先记下 UIDVALIDITY、再写信头），不能把这个
+/// 中间状态当成「文件夹是空的、没有更多」答给客户端，否则客户端把文件夹记成已同步的空文件夹，
+/// 之后变更流里的信头全被当成新邮件。真正的空文件夹多同步一次就确认了。
+fn needs_first_sync(page: &LocalPage, before_uid: Option<u32>) -> bool {
+    page.uidvalidity.is_none() || (before_uid.is_none() && page.messages.is_empty())
+}
+
 /// 本地不够一页、服务器上可能还有更早的邮件。
 fn remote_may_have_more(state: &AppState, page: &LocalPage, limit: usize) -> bool {
     page.messages.len() <= limit
@@ -114,9 +125,9 @@ async fn fill_from_server(
     let mut signals = state.hub.subscribe_signals();
     let folder = page.folder.id;
 
-    if page.uidvalidity.is_none() {
-        // 从没同步过：先同步一次（拉最新的一批信头），再用一次回填当作「同步完成」的信号——
-        // 同一账户的指令按顺序执行，回填完成时同步一定已经结束。
+    if needs_first_sync(page, before_uid) {
+        // 从没同步过（或首次同步可能还没写完信头）：先同步一次（拉最新的一批信头），再用一次回填
+        // 当作「同步完成」的信号——同一账户的指令按顺序执行，回填完成时同步一定已经结束。
         state.hub.with_engine(|engine| {
             engine.sync_folder(account, folder);
             engine.load_older(account, folder, 1);
