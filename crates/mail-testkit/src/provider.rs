@@ -10,11 +10,11 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::config::FakeProviderConfig;
+use crate::config::{FakeProviderConfig, UserSpec};
 use crate::state::{
-    INBOX, MailboxSnapshot, ProviderState, Shared, SmtpRecord, flag_set, normalize_crlf,
+    INBOX, MailboxSnapshot, ProviderState, Shared, SmtpRecord, StateError, flag_set, normalize_crlf,
 };
-use crate::{imap, smtp};
+use crate::{imap, seed, smtp};
 
 /// 假邮件服务商：内存 IMAP + SMTP。
 pub struct FakeProvider;
@@ -28,8 +28,27 @@ impl FakeProvider {
         let mut state = ProviderState::new(base);
         for user in &config.users {
             state
-                .add_user(&user.email, &user.password, &user.display_name())
+                .add_user(&user.email, &user.password)
                 .map_err(|e| anyhow!(e))?;
+        }
+        if config.seed || config.seed_count > 0 {
+            let now = seed::seed_now();
+            for user in &config.users {
+                let others: Vec<&UserSpec> = config
+                    .users
+                    .iter()
+                    .filter(|u| !u.email.eq_ignore_ascii_case(&user.email))
+                    .collect();
+                seed::seed_user(
+                    &mut state,
+                    user,
+                    &others,
+                    config.seed,
+                    config.seed_count,
+                    now,
+                )
+                .map_err(|e| anyhow!("生成示例邮件失败：{e}"))?;
+            }
         }
         let shared = Arc::new(Shared::new(state, config.hostname.clone()));
 
@@ -49,14 +68,14 @@ impl FakeProvider {
                 Arc::clone(&shared),
                 shutdown_rx.clone(),
                 "IMAP",
-                |stream, peer, shared| imap::serve(stream, peer, shared),
+                imap::serve,
             )),
             tokio::spawn(accept_loop(
                 smtp_listener,
                 Arc::clone(&shared),
                 shutdown_rx,
                 "SMTP",
-                |stream, peer, shared| smtp::serve(stream, peer, shared),
+                smtp::serve,
             )),
         ];
         log::info!("IMAP 监听 {imap_addr}，SMTP 监听 {smtp_addr}");
@@ -64,7 +83,6 @@ impl FakeProvider {
         Ok(FakeProviderHandle {
             imap_addr,
             smtp_addr,
-            users: config.users.iter().map(|u| u.email.clone()).collect(),
             shared,
             shutdown,
             tasks,
@@ -130,7 +148,6 @@ pub struct StartupInfo {
 pub struct FakeProviderHandle {
     imap_addr: SocketAddr,
     smtp_addr: SocketAddr,
-    users: Vec<String>,
     shared: Arc<Shared>,
     shutdown: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
@@ -147,9 +164,10 @@ impl FakeProviderHandle {
         self.smtp_addr
     }
 
-    /// 配置里的全部用户邮箱。
+    /// 全部用户邮箱（按邮箱排序）。
     pub fn users(&self) -> Vec<String> {
-        self.users.clone()
+        self.shared
+            .read(|s| s.users.values().map(|u| u.email.clone()).collect())
     }
 
     pub fn startup_info(&self) -> StartupInfo {
@@ -180,6 +198,34 @@ impl FakeProviderHandle {
             .shared
             .write(|s| s.append(user, mailbox, raw, flags, date))?;
         Ok(uid)
+    }
+
+    /// 在服务商一侧直接改一封邮件的标记（模拟别的客户端操作），正在 IDLE 的连接会收到 FETCH。
+    pub fn set_flags(&self, user: &str, mailbox: &str, uid: u32, flags: &[&str]) -> Result<()> {
+        let flags = flag_set(flags);
+        self.shared.write(|s| -> Result<(), StateError> {
+            let msg = s
+                .mailbox_mut(user, mailbox)?
+                .find_mut(uid)
+                .ok_or(StateError::NoMessage(uid))?;
+            msg.flags = flags;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// 在服务商一侧直接删掉一封邮件（模拟别的客户端删除并 EXPUNGE），正在 IDLE 的连接会收到 EXPUNGE。
+    pub fn expunge(&self, user: &str, mailbox: &str, uid: u32) -> Result<()> {
+        self.shared.write(|s| -> Result<(), StateError> {
+            let mb = s.mailbox_mut(user, mailbox)?;
+            let before = mb.messages.len();
+            mb.messages.retain(|m| m.uid != uid);
+            if mb.messages.len() == before {
+                return Err(StateError::NoMessage(uid));
+            }
+            Ok(())
+        })?;
+        Ok(())
     }
 
     /// 新建文件夹。

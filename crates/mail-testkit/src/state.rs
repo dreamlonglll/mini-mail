@@ -221,9 +221,9 @@ fn message_snapshot(msg: &StoredMessage) -> MessageSnapshot {
 /// 一个用户（邮箱账户）。
 #[derive(Clone, Debug)]
 pub(crate) struct UserAccount {
+    /// 配置里写的邮箱（保留原样大小写）。
     pub email: String,
     pub password: String,
-    pub display_name: String,
     pub mailboxes: BTreeMap<String, Mailbox>,
 }
 
@@ -234,6 +234,7 @@ pub(crate) enum StateError {
     NoMailbox(String),
     Exists(String),
     HasChildren(String),
+    NoMessage(u32),
     Forbidden(String),
 }
 
@@ -257,6 +258,7 @@ impl StateError {
                 "[INUSE] Mailbox has children, delete them first: {}",
                 mutf7::encode(name)
             ),
+            StateError::NoMessage(uid) => format!("[NONEXISTENT] No such message: UID {uid}"),
             StateError::Forbidden(reason) => format!("[CANNOT] {reason}"),
         }
     }
@@ -269,6 +271,7 @@ impl fmt::Display for StateError {
             StateError::NoMailbox(name) => write!(f, "文件夹不存在：{name}"),
             StateError::Exists(name) => write!(f, "文件夹已存在：{name}"),
             StateError::HasChildren(name) => write!(f, "文件夹「{name}」下还有子文件夹"),
+            StateError::NoMessage(uid) => write!(f, "邮件不存在：UID {uid}"),
             StateError::Forbidden(reason) => write!(f, "{reason}"),
         }
     }
@@ -318,12 +321,7 @@ impl ProviderState {
     }
 
     /// 新增用户，并建好收件箱与常用的特殊文件夹。
-    pub fn add_user(
-        &mut self,
-        email: &str,
-        password: &str,
-        display_name: &str,
-    ) -> Result<(), String> {
+    pub fn add_user(&mut self, email: &str, password: &str) -> Result<(), String> {
         let key = email.trim().to_ascii_lowercase();
         if key.is_empty() || !key.contains('@') {
             return Err(format!("用户邮箱格式不对：{email}"));
@@ -334,7 +332,6 @@ impl ProviderState {
         let mut account = UserAccount {
             email: email.trim().to_owned(),
             password: password.to_owned(),
-            display_name: display_name.to_owned(),
             mailboxes: BTreeMap::new(),
         };
         let defaults = [
@@ -623,7 +620,7 @@ mod tests {
     #[test]
     fn uids_are_monotonic_and_rename_keeps_children() {
         let mut st = ProviderState::new(100);
-        st.add_user("alice@example.test", "pw", "Alice").unwrap();
+        st.add_user("alice@example.test", "pw").unwrap();
         assert!(st.authenticate("ALICE@example.test", "pw").is_some());
         assert!(st.authenticate("alice@example.test", "bad").is_none());
 

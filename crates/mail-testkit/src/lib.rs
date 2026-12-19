@@ -12,6 +12,7 @@ mod imap;
 mod mime;
 mod mutf7;
 mod provider;
+mod seed;
 mod smtp;
 mod state;
 
