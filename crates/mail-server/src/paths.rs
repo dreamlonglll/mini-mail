@@ -1,4 +1,4 @@
-//! 数据目录布局：`{data_dir}/{mail.db, vault.bin, vault.key, server.db, tls/}`。
+//! 数据目录布局：`{data_dir}/{mail.db, vault.bin, vault.key, server.db, tls/, raw-cache/}`。
 //!
 //! `mail.db` 与 `vault.bin` 的文件名与 mail-core 的同步引擎一致（`SyncEngine` 按数据目录自己拼路径）。
 
@@ -41,6 +41,11 @@ impl ServerPaths {
     /// 服务器自己的数据：设备、配对码、幂等记录。
     pub fn server_db(&self) -> PathBuf {
         self.data_dir.join("server.db")
+    }
+
+    /// 原始邮件（RFC822）磁盘缓存目录，按账户分子目录。
+    pub fn raw_cache_dir(&self) -> PathBuf {
+        self.data_dir.join("raw-cache")
     }
 
     /// 自签名证书目录。

@@ -1,29 +1,31 @@
 //! HTTP 接口（`/v1`）：路由表、共享状态、鉴权与统一错误。
 //!
-//! 每个接口一个 handler，按主题放在子模块里；路由、鉴权、权限检查已经接好，
-//! 后续任务直接往对应 handler 里填实现：
+//! 每个接口一个 handler，按主题放在子模块里：
 //!
-//! | 方法与路径 | 权限 | handler | 状态 |
-//! |---|---|---|---|
-//! | `POST /v1/pair` | 配对码 | `pair::pair` | 已实现 |
-//! | `GET /v1/info` | read | `info::info` | 已实现 |
-//! | `GET /v1/accounts` | read | `accounts::list` | 已实现（同步状态暂恒为 idle） |
-//! | `GET /v1/changes` | read | `changes::changes` | 501 |
-//! | `POST /v1/messages/raw` | read | `messages::raw` | 501 |
-//! | `POST /v1/folders/older` | read | `folders::older` | 501 |
-//! | `POST /v1/search` | read | `search::search` | 501 |
-//! | `GET /v1/proxy/image` | read | `proxy::image` | 501 |
-//! | `POST /v1/ops` | write | `ops::ops` | 501 |
-//! | `POST /v1/send` | send | `send::send` | 501 |
-//! | `POST /v1/admin/accounts` | admin | `admin::import_accounts` | 501 |
-//! | `DELETE /v1/admin/accounts/{id}` | admin | `admin::remove_account` | 501 |
-//! | `GET /v1/admin/devices` | admin | `admin::list_devices` | 已实现 |
-//! | `DELETE /v1/admin/devices/{id}` | admin | `admin::revoke_device` | 已实现 |
+//! | 方法与路径 | 权限 | handler |
+//! |---|---|---|
+//! | `POST /v1/pair` | 配对码 | `pair::pair` |
+//! | `GET /v1/info` | read | `info::info` |
+//! | `GET /v1/accounts` | read | `accounts::list` |
+//! | `GET /v1/changes` | read | `changes::changes` |
+//! | `POST /v1/messages/raw` | read | `messages::raw` |
+//! | `POST /v1/folders/older` | read | `folders::older` |
+//! | `POST /v1/search` | read | `search::search` |
+//! | `GET /v1/proxy/image` | read | `proxy::image` |
+//! | `POST /v1/ops` | write | `ops::ops` |
+//! | `POST /v1/send` | send | `send::send` |
+//! | `POST /v1/admin/accounts` | admin | `admin::import_accounts` |
+//! | `DELETE /v1/admin/accounts/{id}` | admin | `admin::remove_account` |
+//! | `GET /v1/admin/devices` | admin | `admin::list_devices` |
+//! | `DELETE /v1/admin/devices/{id}` | admin | `admin::revoke_device` |
 
 use std::ops::Deref;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
+use anyhow::Context;
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, Request};
 use axum::http::header::CACHE_CONTROL;
@@ -32,11 +34,18 @@ use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{delete, get, post};
 use mail_core::relay::proto::{endpoint, error_code};
-use mail_core::sync::SyncEngine;
+use mail_core::store::Store;
+use mail_core::sync::{SyncConfig, SyncEngine};
+use tokio::sync::Semaphore;
 
 use crate::db::ServerDb;
+use crate::engine::{self, EngineHub};
+use crate::imap_pool::ImapPool;
+use crate::maildb::MailDb;
+use crate::ops_tracker::OpsTracker;
 use crate::paths::ServerPaths;
 use crate::rate_limit::FailureLimiter;
+use crate::raw_cache::{RawCache, RawKey};
 
 mod accounts;
 mod admin;
@@ -58,6 +67,13 @@ pub use error::{ApiError, ApiJson, ApiPath, ApiQuery, ApiResult};
 /// `POST /v1/send` 的请求体上限：原始邮件 Base64 后放在 JSON 里，按 25 MB 附件留足余量。
 pub const MAX_SEND_BODY_BYTES: usize = 64 * 1024 * 1024;
 
+/// 首次同步一个文件夹默认拉取的信头数。
+///
+/// 桌面端默认 100 封，照顾的是开机后尽快可用；服务器常驻、只在第一次同步时多花一点流量，
+/// 多拉一些可以让手机首屏和往前翻的前几页（每页 50 封）直接从服务器本地库返回，
+/// 不必每翻一页都现场回源 IMAP。
+pub const DEFAULT_INITIAL_FETCH: usize = 500;
+
 /// 构造 [`AppState`] 所需的配置。
 #[derive(Clone, Debug)]
 pub struct AppConfig {
@@ -67,6 +83,59 @@ pub struct AppConfig {
     /// 是否信任 `X-Forwarded-For` / `X-Real-IP`：只在 `--plain-http` 放在反向代理后面时为真。
     pub trust_forwarded: bool,
 }
+
+/// 服务运行参数（`serve` 的命令行可调；测试里可以缩短各种等待）。
+#[derive(Clone, Debug)]
+pub struct ServiceOptions {
+    /// 同步引擎参数。`data_dir` 在启动引擎时按数据目录填写，这里的值不用。
+    pub sync: SyncConfig,
+    /// 原始邮件磁盘缓存上限（字节），0 表示不缓存。
+    pub raw_cache_bytes: u64,
+    /// 新邮件到达后预取原文的大小上限（字节），0 表示不预取。
+    pub prefetch_max_bytes: u32,
+    /// 下载原文用的 IMAP 连接空闲多久后关闭。
+    pub imap_idle_timeout: Duration,
+    /// SMTP 单次操作无进展超时。
+    pub smtp_timeout: Duration,
+    /// 回填时等同步引擎从 IMAP 拉取的上限。
+    pub older_wait: Duration,
+    /// 搜索时等服务器端搜索的上限。
+    pub search_wait: Duration,
+    /// 多久核对一次账户列表与凭据文件（发现命令行导入、移除的账户）。
+    pub account_scan_interval: Duration,
+    /// 多久同步一次收件箱以外的文件夹；`None` 表示不定期同步（只在客户端回填时按需同步）。
+    pub folder_sweep_interval: Option<Duration>,
+    /// 图片代理的超时与大小上限。
+    pub image_proxy_timeout: Duration,
+    pub image_proxy_max_bytes: usize,
+    /// 图片代理允许访问本机和内网地址。**只给集成测试用**，正式运行必须为 `false`。
+    #[doc(hidden)]
+    pub image_proxy_allow_private_net: bool,
+}
+
+impl Default for ServiceOptions {
+    fn default() -> ServiceOptions {
+        let mut sync = SyncConfig::new(PathBuf::new());
+        sync.initial_fetch_limit = DEFAULT_INITIAL_FETCH;
+        ServiceOptions {
+            sync,
+            raw_cache_bytes: 512 * 1024 * 1024,
+            prefetch_max_bytes: 2 * 1024 * 1024,
+            imap_idle_timeout: Duration::from_secs(5 * 60),
+            smtp_timeout: Duration::from_secs(60),
+            older_wait: Duration::from_secs(20),
+            search_wait: Duration::from_secs(30),
+            account_scan_interval: Duration::from_secs(30),
+            folder_sweep_interval: Some(Duration::from_secs(30 * 60)),
+            image_proxy_timeout: Duration::from_secs(15),
+            image_proxy_max_bytes: 10 * 1024 * 1024,
+            image_proxy_allow_private_net: false,
+        }
+    }
+}
+
+/// 图片代理同时下载的上限。
+const MAX_CONCURRENT_PROXY_FETCHES: usize = 8;
 
 /// 各 handler 共享的状态。
 #[derive(Clone)]
@@ -83,10 +152,20 @@ pub struct AppInner {
     pub pair_limiter: FailureLimiter,
     /// 设备令牌错误的限流。
     pub auth_limiter: FailureLimiter,
-    /// mail-core 同步引擎：服务器自己跑直连同步。由后续任务接入，当前不启动（`None`）。
-    ///
-    /// 注意 `SyncEngine` 自带 tokio 运行时，不能在异步上下文里析构；停止时先在阻塞线程里 `take()` 掉。
-    pub sync: Mutex<Option<SyncEngine>>,
+    pub options: ServiceOptions,
+    /// 邮件数据 `mail.db` 的连接池。
+    pub mail: MailDb,
+    /// mail-core 同步引擎及其事件、账户状态、变更通知。
+    pub hub: EngineHub,
+    /// 原始邮件磁盘缓存。
+    pub raw: RawCache,
+    /// 下载原文用的 IMAP 连接（每账户一条）。
+    pub imap: ImapPool,
+    /// 写操作 → 回写失败事件的对应关系。
+    pub ops: OpsTracker,
+    /// 图片代理的并发上限。
+    pub proxy_permits: Semaphore,
+    event_loop_started: AtomicBool,
     db: Mutex<ServerDb>,
 }
 
@@ -98,19 +177,97 @@ impl Deref for AppState {
     }
 }
 
+impl Drop for AppInner {
+    fn drop(&mut self) {
+        if let Some(engine) = self.hub.take() {
+            engine::drop_engine(engine);
+        }
+    }
+}
+
 impl AppState {
+    /// 用默认运行参数构造。不启动同步引擎（见 [`AppState::start_engine`]）。
     pub fn new(config: AppConfig, db: ServerDb) -> anyhow::Result<AppState> {
+        AppState::with_options(config, db, ServiceOptions::default())
+    }
+
+    /// 用指定运行参数构造。不启动同步引擎，也不创建 `mail.db`（第一次用到时才创建）。
+    pub fn with_options(
+        config: AppConfig,
+        db: ServerDb,
+        options: ServiceOptions,
+    ) -> anyhow::Result<AppState> {
         let server_epoch = db.server_epoch()?;
+        let paths = config.paths;
         Ok(AppState(Arc::new(AppInner {
-            paths: config.paths,
+            mail: MailDb::new(paths.mail_db()),
+            raw: RawCache::new(paths.raw_cache_dir(), options.raw_cache_bytes),
+            imap: ImapPool::new(
+                paths.vault(),
+                options.sync.io_timeout,
+                options.imap_idle_timeout,
+            ),
+            hub: EngineHub::new(),
+            ops: OpsTracker::new(),
+            proxy_permits: Semaphore::new(MAX_CONCURRENT_PROXY_FETCHES),
+            event_loop_started: AtomicBool::new(false),
+            paths,
             server_name: config.server_name,
             server_epoch,
             trust_forwarded: config.trust_forwarded,
             pair_limiter: FailureLimiter::default(),
             auth_limiter: FailureLimiter::default(),
-            sync: Mutex::new(None),
+            options,
             db: Mutex::new(db),
         })))
+    }
+
+    /// 启动同步引擎：先打开 `mail.db` 并启用变更日志，再启动引擎和事件循环。
+    /// 必须在 tokio 运行时里调用；已在运行时什么都不做。
+    pub fn start_engine(&self) -> anyhow::Result<()> {
+        if self.hub.is_running() {
+            return Ok(());
+        }
+        self.mail.init()?;
+        let mut config = self.options.sync.clone();
+        config.data_dir = self.paths.data_dir().to_path_buf();
+        let wake = self.hub.wake_handle();
+        let engine = SyncEngine::start_with_config(config, Arc::new(move || wake.notify_one()))
+            .context("启动同步引擎失败")?;
+        if let Some(previous) = self.hub.install(engine) {
+            engine::drop_engine(previous);
+        }
+        if !self.event_loop_started.swap(true, Ordering::AcqRel) {
+            engine::spawn_event_loop(self);
+        }
+        log::info!(
+            "同步引擎已启动（首次同步每个文件夹最多 {} 封信头）",
+            self.options.sync.initial_fetch_limit
+        );
+        Ok(())
+    }
+
+    /// 停止同步引擎（在阻塞线程里等它关闭）。
+    pub async fn stop_engine(&self) {
+        if let Some(engine) = self.hub.take() {
+            let stopped = tokio::task::spawn_blocking(move || engine::drop_engine(engine)).await;
+            if let Err(err) = stopped {
+                log::error!("停止同步引擎失败：{err}");
+            }
+        }
+    }
+
+    /// 服务准备退出：让挂着的长轮询立即返回，优雅退出不必等满 60 秒。
+    pub fn begin_shutdown(&self) {
+        self.hub.begin_shutdown();
+    }
+
+    pub(crate) fn downgrade(&self) -> Weak<AppInner> {
+        Arc::downgrade(&self.0)
+    }
+
+    pub(crate) fn upgrade(weak: &Weak<AppInner>) -> Option<AppState> {
+        weak.upgrade().map(AppState)
     }
 
     /// 在阻塞线程池里访问 `server.db`，不占用异步工作线程。
@@ -129,6 +286,55 @@ impl AppState {
     /// 直接锁住 `server.db`。会阻塞，只在同步代码或测试里用；handler 里用 [`AppState::with_db`]。
     pub fn lock_db(&self) -> MutexGuard<'_, ServerDb> {
         self.db.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// 在阻塞线程池里访问 `mail.db`（不存在时创建），错误转成 500。
+    pub async fn with_mail<T, F>(&self, f: F) -> ApiResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Store) -> anyhow::Result<T> + Send + 'static,
+    {
+        self.with_mail_blocking(f).await.map_err(ApiError::from)
+    }
+
+    /// 在阻塞线程池里访问 `mail.db`（不存在时创建）。
+    pub async fn with_mail_blocking<T, F>(&self, f: F) -> anyhow::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Store) -> anyhow::Result<T> + Send + 'static,
+    {
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || state.mail.with(f))
+            .await
+            .context("邮件数据库任务异常")?
+    }
+
+    /// 与 [`AppState::with_mail_blocking`] 相同，但 `mail.db` 还不存在时不创建，返回 `None`。
+    pub async fn with_mail_blocking_existing<T, F>(&self, f: F) -> anyhow::Result<Option<T>>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Store) -> anyhow::Result<T> + Send + 'static,
+    {
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || state.mail.with_existing(f))
+            .await
+            .context("邮件数据库任务异常")?
+    }
+
+    /// 读原始邮件缓存。
+    pub async fn raw_cache_get(&self, key: &RawKey) -> Option<Vec<u8>> {
+        let state = self.clone();
+        let key = key.clone();
+        tokio::task::spawn_blocking(move || state.raw.get(&key))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// 写原始邮件缓存。
+    pub async fn raw_cache_put(&self, key: RawKey, raw: Vec<u8>) {
+        let state = self.clone();
+        let _ = tokio::task::spawn_blocking(move || state.raw.put(&key, &raw)).await;
     }
 }
 
@@ -170,15 +376,18 @@ async fn method_not_allowed() -> ApiError {
     )
 }
 
-/// 所有响应都不许缓存（内容是私人邮件），并记一行访问日志（只记路径，不记查询参数）。
+/// 响应默认不许缓存（内容是私人邮件）；handler 自己声明了缓存策略的（图片代理的 `private`）保留。
+/// 另记一行访问日志（只记路径，不记查询参数）。
 async fn common_headers(req: Request, next: Next) -> Response {
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
     let started = Instant::now();
     let mut response = next.run(req).await;
-    response
-        .headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if !response.headers().contains_key(CACHE_CONTROL) {
+        response
+            .headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     log::debug!(
         "{method} {path} → {}（{} ms）",
         response.status().as_u16(),

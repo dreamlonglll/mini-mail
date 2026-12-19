@@ -1,3 +1,4 @@
+pub mod account_auth;
 pub mod calendar;
 pub mod content;
 pub(crate) mod http_client;

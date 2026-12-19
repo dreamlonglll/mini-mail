@@ -29,8 +29,10 @@ use crate::security::{SenderAuthStatus, extract_angle_ids};
 use crate::smtp::{OutgoingMessage, parse_recipient_input};
 
 mod change_log;
+mod server_query;
 
 pub use change_log::{ChangeEntry, ChangeOp, ChangePage, ChangeTarget};
+pub use server_query::{PendingOpBrief, ServerEventRecord};
 
 // 经服务器（mail-server）收发的账户：变更流与信头页写库（同步引擎的 server_worker 用）。
 mod relay_apply;

@@ -1,16 +1,19 @@
 //! 命令行：`serve`、`pair`、`devices list|revoke`、`accounts list|import|remove`。
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
 use mail_core::model::{AccountId, AuthMethod};
-use mail_core::relay::proto::{DeviceInfo, Scope};
+use mail_core::relay::proto::{AccountBundle, DeviceInfo, Scope};
 use mail_core::store::Store;
 use mail_core::tls::CertPin;
+use zeroize::Zeroizing;
 
+use crate::account_admin;
+use crate::api::{DEFAULT_INITIAL_FETCH, ServiceOptions};
 use crate::db::{PairingGrant, ServerDb, meta_key};
 use crate::pairing;
 use crate::paths::{DEFAULT_DATA_DIR, ServerPaths};
@@ -83,6 +86,34 @@ pub struct ServeArgs {
     /// 服务器名称，客户端显示用（默认沿用上次的，没有则取主机名）
     #[arg(long, value_name = "名称")]
     pub name: Option<String>,
+
+    /// 首次同步每个文件夹最多拉取多少封信头。桌面端默认 100；服务器常驻，多拉一些，
+    /// 手机首屏和往前翻的前几页可以直接从服务器本地返回，不必每页现场回源邮箱
+    #[arg(
+        long,
+        default_value_t = DEFAULT_INITIAL_FETCH as u32,
+        value_parser = clap::value_parser!(u32).range(1..=10_000),
+        value_name = "封数"
+    )]
+    pub initial_fetch: u32,
+
+    /// 原始邮件磁盘缓存上限（MB），0 表示不缓存
+    #[arg(
+        long,
+        default_value_t = 512,
+        value_parser = clap::value_parser!(u64).range(0..=1_048_576),
+        value_name = "MB"
+    )]
+    pub raw_cache_mb: u64,
+
+    /// 每隔多少分钟同步一次收件箱以外、已经同步过的文件夹（收件箱实时推送）；0 表示不定期同步
+    #[arg(
+        long,
+        default_value_t = 30,
+        value_parser = clap::value_parser!(u64).range(0..=10_080),
+        value_name = "分钟"
+    )]
+    pub folder_sync_minutes: u64,
 }
 
 #[derive(Debug, Args)]
@@ -123,12 +154,13 @@ pub enum DevicesCommand {
 pub enum AccountsCommand {
     /// 列出服务器上的账户
     List,
-    /// 从账户导入包导入账户（尚未实现）
+    /// 从账户导入包（桌面端「账号导入导出」导出的 JSON，须带凭据）导入账户；
+    /// 已有同一邮箱时更新它的配置和凭据
     Import {
         /// 账户导入包（JSON）
         file: PathBuf,
     },
-    /// 移除账户（尚未实现）
+    /// 移除账户及其本地邮件数据和凭据
     Remove {
         /// 账户 id（见 accounts list）
         id: AccountId,
@@ -144,12 +176,8 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Devices(DevicesCommand::List) => list_devices(&paths),
         Command::Devices(DevicesCommand::Revoke { id }) => revoke_device(&paths, &id),
         Command::Accounts(AccountsCommand::List) => list_accounts(&paths),
-        Command::Accounts(AccountsCommand::Import { .. }) => {
-            bail!("accounts import 尚未实现")
-        }
-        Command::Accounts(AccountsCommand::Remove { .. }) => {
-            bail!("accounts remove 尚未实现")
-        }
+        Command::Accounts(AccountsCommand::Import { file }) => import_accounts(&paths, &file),
+        Command::Accounts(AccountsCommand::Remove { id }) => remove_account(&paths, id),
     }
 }
 
@@ -159,11 +187,17 @@ fn serve_options(args: ServeArgs) -> ServeOptions {
         (false, Some(cert), Some(key)) => TlsMode::Provided { cert, key },
         _ => TlsMode::SelfSigned,
     };
+    let mut service = ServiceOptions::default();
+    service.sync.initial_fetch_limit = args.initial_fetch as usize;
+    service.raw_cache_bytes = args.raw_cache_mb.saturating_mul(1024 * 1024);
+    service.folder_sweep_interval =
+        (args.folder_sync_minutes > 0).then(|| Duration::from_secs(args.folder_sync_minutes * 60));
     ServeOptions {
         listen: args.listen,
         public_url: args.public_url,
         tls,
         server_name: args.name,
+        service,
     }
 }
 
@@ -346,6 +380,69 @@ fn list_accounts(paths: &ServerPaths) -> Result<()> {
     Ok(())
 }
 
+/// 运行中的服务发现账户变化后自动重新加载，这里提示一下需要等多久。
+const RELOAD_HINT: &str = "提示：正在运行的服务会在 30 秒内自动发现这一变化并重新加载账户；服务没在运行时，下次启动生效。";
+
+/// `accounts import`：直接写 `mail.db` 和 vault。
+///
+/// 服务可能正在运行，直接写是安全的：`mail.db` 是 WAL 模式加忙等待，与服务的连接互不破坏；
+/// vault 写入时加文件锁并在锁内重读合并，不会覆盖服务同时刷新的 OAuth2 令牌。
+/// 运行中的服务每 30 秒核对一次账户列表和凭据文件，发现变化后让同步引擎重新加载。
+fn import_accounts(paths: &ServerPaths, file: &Path) -> Result<()> {
+    open_server_db(paths)?;
+    let json = Zeroizing::new(
+        std::fs::read_to_string(file)
+            .with_context(|| format!("读取账户导入包失败：{}", file.display()))?,
+    );
+    let bundle = AccountBundle::from_json(&json).map_err(|err| anyhow!("{err}"))?;
+    account_admin::check_bundle(&bundle).map_err(|message| anyhow!(message))?;
+    let mut store = Store::open(paths.mail_db())?;
+    let imported = account_admin::import_bundle(&mut store, &paths.vault(), &bundle)?;
+    for result in &imported {
+        println!(
+            "{}账户 {}（id {}）",
+            if result.replaced {
+                "已更新"
+            } else {
+                "已导入"
+            },
+            result.account.email,
+            result.account.id
+        );
+    }
+    println!("{RELOAD_HINT}");
+    Ok(())
+}
+
+/// `accounts remove`：直接删 `mail.db` 里的账户和 vault 里的凭据，原因同 [`import_accounts`]。
+/// 原始邮件缓存由运行中的服务在发现账户被移除后清理（服务没在运行时，下次启动后清理）。
+fn remove_account(paths: &ServerPaths, id: AccountId) -> Result<()> {
+    open_server_db(paths)?;
+    let mail_db = paths.mail_db();
+    if !mail_db.exists() {
+        bail!("服务器上还没有账户");
+    }
+    let mut store = Store::open(&mail_db)?;
+    let account = account_admin::remove_account(&mut store, &paths.vault(), id)?
+        .with_context(|| format!("账户 {id} 不存在（用 accounts list 查看）"))?;
+    // 服务没在运行时也把原始邮件缓存清掉。
+    let cache = paths.raw_cache_dir().join(id.to_string());
+    if cache.exists()
+        && let Err(err) = std::fs::remove_dir_all(&cache)
+    {
+        eprintln!(
+            "提示：删除原始邮件缓存失败（{err}），可手动删除 {}",
+            cache.display()
+        );
+    }
+    println!(
+        "已移除账户 {}（id {}）及其邮件数据和凭据。",
+        account.email, account.id
+    );
+    println!("{RELOAD_HINT}");
+    Ok(())
+}
+
 fn describe_accounts(accounts: Option<&[AccountId]>) -> String {
     match accounts {
         None => "全部".to_owned(),
@@ -451,5 +548,111 @@ mod tests {
         assert!(revoke_device(&paths, "missing").is_err());
         list_accounts(&paths).unwrap();
         assert!(!paths.mail_db().exists(), "accounts list 不应新建 mail.db");
+    }
+
+    #[test]
+    fn serve_arguments_carry_sync_depth_and_cache_size() {
+        let cli = Cli::try_parse_from([
+            "mail-server",
+            "serve",
+            "--initial-fetch",
+            "800",
+            "--raw-cache-mb",
+            "64",
+            "--folder-sync-minutes",
+            "0",
+        ])
+        .unwrap();
+        let Command::Serve(args) = cli.command else {
+            panic!("应解析为 serve");
+        };
+        let options = serve_options(args);
+        assert_eq!(options.service.sync.initial_fetch_limit, 800);
+        assert_eq!(options.service.raw_cache_bytes, 64 * 1024 * 1024);
+        assert_eq!(options.service.folder_sweep_interval, None);
+
+        let Command::Serve(defaults) = Cli::try_parse_from(["mail-server", "serve"])
+            .unwrap()
+            .command
+        else {
+            panic!("应解析为 serve");
+        };
+        let defaults = serve_options(defaults);
+        assert_eq!(
+            defaults.service.sync.initial_fetch_limit,
+            DEFAULT_INITIAL_FETCH
+        );
+        assert!(defaults.service.folder_sweep_interval.is_some());
+        assert!(Cli::try_parse_from(["mail-server", "serve", "--initial-fetch", "0"]).is_err());
+    }
+
+    #[test]
+    fn accounts_import_and_remove_write_mail_db_and_vault() {
+        use mail_core::model::{Security, ServerConfig};
+        use mail_core::relay::proto::BundledAccount;
+        use mail_core::vault::{Credential, Vault};
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ServerPaths::new(dir.path());
+        let bundle_path = dir.path().join("bundle.json");
+        let server = ServerConfig {
+            host: "imap.example.com".into(),
+            port: 993,
+            security: Security::Tls,
+        };
+        let bundle = AccountBundle::new(vec![BundledAccount {
+            display_name: "我".into(),
+            email: "me@example.com".into(),
+            login: "me@example.com".into(),
+            imap: server.clone(),
+            smtp: server,
+            auth: AuthMethod::Password,
+            signature: String::new(),
+            note: String::new(),
+            credential: Some(Credential::Password {
+                secret: "授权码".into(),
+            }),
+        }]);
+        std::fs::write(&bundle_path, bundle.to_json().unwrap().as_bytes()).unwrap();
+
+        // 数据目录还没初始化（没有 server.db）时拒绝。
+        assert!(import_accounts(&paths, &bundle_path).is_err());
+        ServerDb::open(&paths.server_db()).unwrap();
+
+        import_accounts(&paths, &bundle_path).unwrap();
+        let accounts = Store::open(paths.mail_db())
+            .unwrap()
+            .list_accounts()
+            .unwrap();
+        assert_eq!(accounts.len(), 1);
+        let id = accounts[0].id;
+        assert!(Vault::open(paths.vault()).unwrap().has(id));
+
+        // 再导入一次：更新而不是重复添加。
+        import_accounts(&paths, &bundle_path).unwrap();
+        assert_eq!(
+            Store::open(paths.mail_db())
+                .unwrap()
+                .list_accounts()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 不是导入包的文件给出清楚的错误。
+        std::fs::write(&bundle_path, "{\"hello\": 1}").unwrap();
+        let err = import_accounts(&paths, &bundle_path).unwrap_err();
+        assert!(err.to_string().contains("不是 mini-mail 账户导入包"));
+
+        remove_account(&paths, id).unwrap();
+        assert!(
+            Store::open(paths.mail_db())
+                .unwrap()
+                .list_accounts()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!Vault::open(paths.vault()).unwrap().has(id));
+        assert!(remove_account(&paths, id).is_err());
     }
 }

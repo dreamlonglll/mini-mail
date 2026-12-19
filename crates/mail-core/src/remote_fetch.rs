@@ -86,15 +86,78 @@ pub async fn fetch_url(url: &str, timeout: Duration, max_bytes: usize) -> Result
     fetch_url_with_policy(url, timeout, max_bytes, false).await
 }
 
+/// 安全策略拒绝访问的目标：本机、内网、链路本地/云元数据地址，或 HTTPS 降级到 HTTP 的重定向。
+///
+/// 每一跳重定向都会重新检查，调用方可用 [`is_blocked_target`] 把它和普通的下载失败区分开
+/// （例如 mail-server 的图片代理把它映射成 403）。
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct BlockedTarget(pub String);
+
+/// 错误链里是否有 [`BlockedTarget`]。
+pub fn is_blocked_target(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.downcast_ref::<BlockedTarget>().is_some())
+}
+
+/// 下载结果：响应体和服务器声明的 `Content-Type`（原样保留，可能带参数）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchedResource {
+    pub content_type: Option<String>,
+    pub body: Vec<u8>,
+}
+
+/// 只做静态检查、不发起连接：URL 是否为 `http://`/`https://`，主机名或字面量 IP 是否被安全策略拒绝。
+///
+/// URL 本身无效时返回普通错误；主机被拒绝时返回 [`BlockedTarget`]。域名解析后的地址检查
+/// 在真正下载时进行（[`fetch_image`] / [`fetch_url`]）。
+pub fn check_remote_url(url: &str) -> Result<()> {
+    let parsed = ParsedUrl::parse(url)?;
+    validate_host_before_connect(&parsed.host, false)
+}
+
+/// 下载一张远程公网图片：安全策略与 [`fetch_url`] 相同（每一跳重定向都重新检查目标地址），
+/// 另外要求最终响应的 `Content-Type` 是 `image/*`，不是图片时在读取响应体之前就放弃。
+pub async fn fetch_image(
+    url: &str,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<FetchedResource> {
+    fetch_resource_with_policy(url, timeout, max_bytes, false, true).await
+}
+
+/// 与 [`fetch_image`] 相同，但**允许访问本机和内网地址**。只给集成测试用本机模拟图床时使用，
+/// 正式代码不要调用。
+#[doc(hidden)]
+pub async fn fetch_image_allowing_private_net_for_tests(
+    url: &str,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<FetchedResource> {
+    fetch_resource_with_policy(url, timeout, max_bytes, true, true).await
+}
+
 async fn fetch_url_with_policy(
     url: &str,
     timeout: Duration,
     max_bytes: usize,
     allow_private_net: bool,
 ) -> Result<Vec<u8>> {
+    fetch_resource_with_policy(url, timeout, max_bytes, allow_private_net, false)
+        .await
+        .map(|resource| resource.body)
+}
+
+async fn fetch_resource_with_policy(
+    url: &str,
+    timeout: Duration,
+    max_bytes: usize,
+    allow_private_net: bool,
+    image_only: bool,
+) -> Result<FetchedResource> {
     tokio::time::timeout(
         timeout,
-        fetch_with_redirects(url, max_bytes, allow_private_net),
+        fetch_with_redirects(url, max_bytes, allow_private_net, image_only),
     )
     .await
     .map_err(|_| anyhow!("下载远程资源超时"))?
@@ -104,25 +167,29 @@ async fn fetch_with_redirects(
     start_url: &str,
     max_bytes: usize,
     allow_private_net: bool,
-) -> Result<Vec<u8>> {
+    image_only: bool,
+) -> Result<FetchedResource> {
     let mut current = start_url.trim().to_owned();
     let mut ever_https = false;
     for _ in 0..=MAX_REDIRECTS {
         let parsed = ParsedUrl::parse(&current)?;
         if ever_https && !parsed.https {
-            bail!("安全策略拒绝从 HTTPS 降级重定向到 HTTP：{current}");
+            return Err(BlockedTarget(format!(
+                "安全策略拒绝从 HTTPS 降级重定向到 HTTP：{current}"
+            ))
+            .into());
         }
         if parsed.https {
             ever_https = true;
         }
-        let response = fetch_once(&parsed, max_bytes, allow_private_net).await?;
+        let response = fetch_once(&parsed, max_bytes, allow_private_net, image_only).await?;
         if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
             let Some(location) = response.location else {
                 bail!("服务器返回重定向（{}）但缺少 Location 头", response.status);
             };
             let next_url = resolve_redirect(&parsed, &location)?;
             if parsed.https && next_url.to_ascii_lowercase().starts_with("http://") {
-                bail!("安全策略拒绝从 HTTPS 降级重定向到 HTTP");
+                return Err(BlockedTarget("安全策略拒绝从 HTTPS 降级重定向到 HTTP".into()).into());
             }
             current = next_url;
             continue;
@@ -130,14 +197,26 @@ async fn fetch_with_redirects(
         if !(200..300).contains(&response.status) {
             bail!("远程资源返回 HTTP {}", response.status);
         }
-        return Ok(response.body);
+        return Ok(FetchedResource {
+            content_type: response.content_type,
+            body: response.body,
+        });
     }
     bail!("远程资源重定向次数超过上限（{MAX_REDIRECTS}）")
+}
+
+/// `Content-Type` 是否为 `image/*`（忽略大小写和参数）。
+fn is_image_content_type(content_type: Option<&str>) -> bool {
+    content_type
+        .and_then(|value| value.split(';').next())
+        .map(|mime| mime.trim().to_ascii_lowercase())
+        .is_some_and(|mime| mime.starts_with("image/") && mime.len() > "image/".len())
 }
 
 struct HttpResponse {
     status: u16,
     location: Option<String>,
+    content_type: Option<String>,
     body: Vec<u8>,
 }
 
@@ -356,12 +435,15 @@ fn validate_host_before_connect(host: &str, allow_private_net: bool) -> Result<(
         return Ok(());
     }
     if is_forbidden_hostname(host) {
-        bail!("安全策略拒绝远程图片访问本机地址：{host}");
+        return Err(BlockedTarget(format!("安全策略拒绝远程图片访问本机地址：{host}")).into());
     }
     if let Some(ip) = parse_literal_ip(host)
         && is_forbidden_ip(ip)
     {
-        bail!("安全策略拒绝远程图片访问本机或内网地址：{host} ({ip})");
+        return Err(BlockedTarget(format!(
+            "安全策略拒绝远程图片访问本机或内网地址：{host} ({ip})"
+        ))
+        .into());
     }
     Ok(())
 }
@@ -387,7 +469,10 @@ fn filter_safe_addrs(
             .map(SocketAddr::ip)
             .find(|&ip| is_forbidden_ip(ip) && !is_tun_fake_ip(ip) && !is_tun_ula_ipv6(ip))
         {
-            bail!("安全策略拒绝远程图片访问本机或内网地址：{host} ({bad})");
+            return Err(BlockedTarget(format!(
+                "安全策略拒绝远程图片访问本机或内网地址：{host} ({bad})"
+            ))
+            .into());
         }
         let has_fake_ipv4 = is_domain && addrs.iter().any(|a| is_tun_fake_ip(a.ip()));
         let kept: Vec<SocketAddr> = addrs
@@ -398,7 +483,10 @@ fn filter_safe_addrs(
             })
             .collect();
         if kept.is_empty() {
-            bail!("安全策略拒绝远程图片访问本机或内网地址：{host} ({first_ip})");
+            return Err(BlockedTarget(format!(
+                "安全策略拒绝远程图片访问本机或内网地址：{host} ({first_ip})"
+            ))
+            .into());
         }
         kept
     };
@@ -456,6 +544,7 @@ async fn fetch_once(
     url: &ParsedUrl,
     max_bytes: usize,
     allow_private_net: bool,
+    image_only: bool,
 ) -> Result<HttpResponse> {
     validate_host_before_connect(&url.host, allow_private_net)?;
     let proxy = if allow_private_net {
@@ -463,13 +552,21 @@ async fn fetch_once(
     } else {
         detect_http_proxy(&url.host, url.https)
     };
-    fetch_once_with_proxy(url, max_bytes, allow_private_net, proxy.as_ref()).await
+    fetch_once_with_proxy(
+        url,
+        max_bytes,
+        allow_private_net,
+        image_only,
+        proxy.as_ref(),
+    )
+    .await
 }
 
 async fn fetch_once_with_proxy(
     url: &ParsedUrl,
     max_bytes: usize,
     allow_private_net: bool,
+    image_only: bool,
     proxy: Option<&HttpProxy>,
 ) -> Result<HttpResponse> {
     validate_host_before_connect(&url.host, allow_private_net)?;
@@ -487,9 +584,9 @@ async fn fetch_once_with_proxy(
                 .connect(server_name, tcp)
                 .await
                 .with_context(|| format!("与 {} 建立 TLS 失败", url.host))?;
-            return exchange_http(&mut tls, url, None, max_bytes).await;
+            return exchange_http(&mut tls, url, None, max_bytes, image_only).await;
         }
-        return exchange_http(&mut tcp, url, Some(proxy), max_bytes).await;
+        return exchange_http(&mut tcp, url, Some(proxy), max_bytes, image_only).await;
     }
 
     // 先解析并校验 DNS 结果，然后直接连接已校验的 SocketAddr，防止 DNS Rebinding 绕过。
@@ -530,10 +627,10 @@ async fn fetch_once_with_proxy(
             .connect(server_name, tcp)
             .await
             .with_context(|| format!("与 {} 建立 TLS 失败", url.host))?;
-        exchange_http(&mut tls, url, None, max_bytes).await
+        exchange_http(&mut tls, url, None, max_bytes, image_only).await
     } else {
         let mut plain = tcp;
-        exchange_http(&mut plain, url, None, max_bytes).await
+        exchange_http(&mut plain, url, None, max_bytes, image_only).await
     }
 }
 
@@ -542,6 +639,7 @@ async fn exchange_http<S>(
     url: &ParsedUrl,
     http_proxy: Option<&HttpProxy>,
     max_bytes: usize,
+    image_only: bool,
 ) -> Result<HttpResponse>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -573,9 +671,10 @@ where
     // 先逐行读出响应头（上限 64 KiB），自动跳过 1xx 临时响应（如 100 Continue）。
     let mut reader = BufReader::new(stream);
     let mut header_bytes = 0usize;
-    let (status, location, content_length, chunked) = loop {
+    let (status, location, content_type, content_length, chunked) = loop {
         let mut status: Option<u16> = None;
         let mut location = None;
+        let mut content_type: Option<String> = None;
         let mut content_length: Option<usize> = None;
         let mut chunked = false;
 
@@ -610,6 +709,8 @@ where
                 let val = v.trim();
                 if key.eq_ignore_ascii_case("location") {
                     location = Some(val.to_owned());
+                } else if key.eq_ignore_ascii_case("content-type") {
+                    content_type = Some(val.to_owned());
                 } else if key.eq_ignore_ascii_case("content-length") {
                     content_length = val.parse::<usize>().ok();
                 } else if key.eq_ignore_ascii_case("transfer-encoding")
@@ -624,15 +725,24 @@ where
         if (100..200).contains(&status) {
             continue;
         }
-        break (status, location, content_length, chunked);
+        break (status, location, content_type, content_length, chunked);
     };
 
-    if matches!(status, 301 | 302 | 303 | 307 | 308) {
+    // 重定向和错误响应的正文用不上，不读，调用方据状态码处理。
+    if !(200..300).contains(&status) {
         return Ok(HttpResponse {
             status,
             location,
+            content_type,
             body: Vec::new(),
         });
+    }
+
+    if image_only && !is_image_content_type(content_type.as_deref()) {
+        bail!(
+            "远程资源不是图片（Content-Type：{}）",
+            content_type.as_deref().unwrap_or("未声明")
+        );
     }
 
     if let Some(len) = content_length
@@ -704,6 +814,7 @@ where
     Ok(HttpResponse {
         status,
         location,
+        content_type,
         body,
     })
 }
@@ -883,7 +994,7 @@ mod tests {
             basic_auth: Some("dXNlcjpwYXNz".into()),
         };
         let target = ParsedUrl::parse("HTTP://img.example.com/pic.png?w=200#top").unwrap();
-        let resp = fetch_once_with_proxy(&target, 1024, false, Some(&proxy))
+        let resp = fetch_once_with_proxy(&target, 1024, false, false, Some(&proxy))
             .await
             .unwrap();
         assert_eq!(resp.status, 200);
@@ -902,11 +1013,13 @@ mod tests {
             "http://metadata.internal/token",
         ] {
             let ssrf = ParsedUrl::parse(blocked).unwrap();
+            let err = fetch_once_with_proxy(&ssrf, 1024, false, false, Some(&proxy))
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("走代理时必须拦截 SSRF 目标：{blocked}"));
             assert!(
-                fetch_once_with_proxy(&ssrf, 1024, false, Some(&proxy))
-                    .await
-                    .is_err(),
-                "走代理时必须拦截 SSRF 目标：{blocked}"
+                is_blocked_target(&err),
+                "SSRF 拦截应返回 BlockedTarget：{blocked} → {err:#}"
             );
         }
 
@@ -918,6 +1031,103 @@ mod tests {
         assert!(filter_safe_addrs("evil.example", poisoned, false).is_err());
 
         proxy_server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fetch_image_keeps_content_type_and_rejects_non_images() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp: &[u8] = if req.starts_with("GET /a.png ") {
+                    b"HTTP/1.1 200 OK\r\nContent-Type: Image/PNG; foo=bar\r\nContent-Length: 4\r\n\r\n\x89PNG"
+                } else if req.starts_with("GET /page ") {
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 5\r\n\r\n<b>x"
+                } else if req.starts_with("GET /untyped ") {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n\x89PNG"
+                } else {
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+                };
+                let _ = sock.write_all(resp).await;
+            }
+        });
+
+        let base = format!("http://127.0.0.1:{port}");
+        let img = fetch_resource_with_policy(
+            &format!("{base}/a.png"),
+            Duration::from_secs(5),
+            1024,
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(img.body, b"\x89PNG");
+        assert_eq!(img.content_type.as_deref(), Some("Image/PNG; foo=bar"));
+
+        for path in ["/page", "/untyped"] {
+            let err = fetch_resource_with_policy(
+                &format!("{base}{path}"),
+                Duration::from_secs(5),
+                1024,
+                true,
+                true,
+            )
+            .await
+            .unwrap_err();
+            assert!(format!("{err:#}").contains("不是图片"), "{path}: {err:#}");
+            assert!(!is_blocked_target(&err));
+        }
+
+        let err = fetch_resource_with_policy(
+            &format!("{base}/missing"),
+            Duration::from_secs(5),
+            1024,
+            true,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("404"), "{err:#}");
+        server.abort();
+
+        // 不允许内网时，本机地址在连接前就以 BlockedTarget 拒绝。
+        let err = fetch_image(&format!("{base}/a.png"), Duration::from_secs(2), 1024)
+            .await
+            .unwrap_err();
+        assert!(is_blocked_target(&err), "{err:#}");
+    }
+
+    #[test]
+    fn check_remote_url_separates_invalid_urls_from_blocked_hosts() {
+        assert!(check_remote_url("https://example.com/a.png").is_ok());
+        assert!(check_remote_url("http://93.184.216.34/a.png").is_ok());
+
+        for invalid in ["ftp://example.com/a.png", "not a url", "file:///etc/passwd"] {
+            let err = check_remote_url(invalid).unwrap_err();
+            assert!(!is_blocked_target(&err), "{invalid} 应是无效 URL：{err:#}");
+        }
+        for blocked in [
+            "http://127.0.0.1/a.png",
+            "http://localhost/a.png",
+            "http://[::1]/a.png",
+            "http://169.254.169.254/latest",
+            "http://10.1.2.3/x",
+            "http://127.0.0.1.nip.io/x",
+        ] {
+            let err = check_remote_url(blocked).unwrap_err();
+            assert!(is_blocked_target(&err), "{blocked} 应被拦截：{err:#}");
+        }
+        assert!(is_image_content_type(Some("image/webp")));
+        assert!(!is_image_content_type(Some("image/")));
+        assert!(!is_image_content_type(Some("text/plain")));
+        assert!(!is_image_content_type(None));
     }
 
     #[test]

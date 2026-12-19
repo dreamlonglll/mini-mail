@@ -17,6 +17,7 @@ path = "src/main.rs"
 [dependencies]
 mail-core.workspace = true
 anyhow.workspace = true
+thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
@@ -37,6 +38,7 @@ rcgen.workspace = true
 clap.workspace = true
 qrcode.workspace = true
 subtle.workspace = true
+flate2.workspace = true
 
 [dev-dependencies]
 tower.workspace = true

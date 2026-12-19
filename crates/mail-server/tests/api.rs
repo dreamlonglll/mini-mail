@@ -11,7 +11,8 @@ use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use mail_core::model::{AccountId, AuthMethod};
 use mail_core::relay::proto::{
-    API_VERSION, AccountList, DeviceList, Info, PairResponse, Scope, Secret,
+    API_VERSION, AccountList, ChangeBatch, DeviceList, Info, MAX_OPS_PER_REQUEST, OpStatus,
+    OpsResponse, PairResponse, Scope, Secret,
 };
 use mail_core::store::Store;
 use mail_server::api::{self, AppConfig, AppState, PeerAddr};
@@ -173,6 +174,19 @@ impl Harness {
             uri,
             Call {
                 token: Some(token),
+                ..Call::default()
+            },
+        )
+        .await
+    }
+
+    async fn post(&self, uri: &str, token: &str, body: Value) -> Reply {
+        self.send(
+            Method::POST,
+            uri,
+            Call {
+                token: Some(token),
+                body: Some(body),
                 ..Call::default()
             },
         )
@@ -448,7 +462,49 @@ async fn forwarded_for_is_trusted_only_behind_proxy() {
 }
 
 #[tokio::test]
-async fn unimplemented_routes_return_501_after_auth() {
+async fn change_stream_resets_on_new_cursor_and_epoch_mismatch() {
+    let h = Harness::new();
+    let reader = h.pair(&[Scope::Read], None).await;
+    let token = reader.token.expose();
+
+    // since = 0：reset，空库没有文件夹，游标从日志头（至少为 1）继续。
+    let first = h.get("/v1/changes?since=0&wait=0", token).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    let first: ChangeBatch = serde_json::from_value(first.body).unwrap();
+    assert!(first.reset);
+    assert!(first.next >= 1);
+    assert!(first.folders.is_empty() && first.messages.is_empty());
+    assert_eq!(first.epoch, h.state.server_epoch);
+
+    // 游标在日志头、没有新变更：wait = 0 立即返回空批次，游标不变。
+    let uri = format!("/v1/changes?since={}&wait=0", first.next);
+    let idle: ChangeBatch = serde_json::from_value(h.get(&uri, token).await.body).unwrap();
+    assert!(!idle.reset && idle.is_empty() && !idle.has_more);
+    assert_eq!(idle.next, first.next);
+
+    // 游标超过日志头（来自别的库）、epoch 对不上：都 reset。
+    let ahead: ChangeBatch =
+        serde_json::from_value(h.get("/v1/changes?since=999999&wait=0", token).await.body).unwrap();
+    assert!(ahead.reset);
+    let uri = format!("/v1/changes?since={}&wait=0&epoch=other-server", first.next);
+    let mismatch: ChangeBatch = serde_json::from_value(h.get(&uri, token).await.body).unwrap();
+    assert!(mismatch.reset);
+    let uri = format!(
+        "/v1/changes?since={}&wait=0&epoch={}",
+        first.next, h.state.server_epoch
+    );
+    let same: ChangeBatch = serde_json::from_value(h.get(&uri, token).await.body).unwrap();
+    assert!(!same.reset);
+
+    // 未鉴权：401。
+    let anonymous = h
+        .send(Method::GET, "/v1/changes?since=0", Call::default())
+        .await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn data_routes_validate_requests_before_touching_imap() {
     let h = Harness::new();
     let all = h
         .pair(
@@ -458,65 +514,142 @@ async fn unimplemented_routes_return_501_after_auth() {
         .await;
     let token = all.token.expose();
     let locator = json!({"account": 1, "folder": "INBOX", "uidvalidity": 3, "uid": 5});
-    let cases = [
-        (Method::GET, "/v1/changes?since=0&wait=0", None),
-        (Method::POST, "/v1/messages/raw", Some(locator)),
+
+    // 账户 / 文件夹不存在：404。
+    for (uri, body) in [
+        ("/v1/messages/raw", locator.clone()),
         (
-            Method::POST,
             "/v1/folders/older",
-            Some(json!({"account": 1, "folder": "INBOX"})),
+            json!({"account": 1, "folder": "INBOX"}),
         ),
         (
-            Method::POST,
             "/v1/search",
-            Some(json!({"account": 1, "folder": "INBOX", "query": "x"})),
+            json!({"account": 1, "folder": "INBOX", "query": "x"}),
         ),
-        (
-            Method::GET,
-            "/v1/proxy/image?url=https%3A%2F%2Fexample.com%2Fa.png",
-            None,
-        ),
-        (Method::POST, "/v1/ops", Some(json!({"ops": []}))),
-        (
+    ] {
+        let reply = h.post(uri, token, body).await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{uri}：{}", reply.body);
+        assert_eq!(reply.error_code(), "not_found");
+    }
+    // 搜索词为空：400。
+    let blank = h
+        .post(
+            "/v1/search",
+            token,
+            json!({"account": 1, "folder": "INBOX", "query": "  "}),
+        )
+        .await;
+    assert_eq!(blank.status, StatusCode::BAD_REQUEST);
+
+    // 图片代理：内网与云元数据地址 403，非 http(s) 400，都不发出任何请求。
+    for target in [
+        "http%3A%2F%2F127.0.0.1%2Fa.png",
+        "http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data%2F",
+        "http%3A%2F%2F%5B%3A%3A1%5D%2Fa.png",
+    ] {
+        let reply = h.get(&format!("/v1/proxy/image?url={target}"), token).await;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{target}");
+        assert_eq!(reply.error_code(), "forbidden");
+    }
+    let ftp = h
+        .get("/v1/proxy/image?url=ftp%3A%2F%2Fexample.com%2Fa.png", token)
+        .await;
+    assert_eq!(ftp.status, StatusCode::BAD_REQUEST);
+
+    // 写操作：空列表照常返回；超过上限整个请求 400；逐条校验。
+    let empty = h.post("/v1/ops", token, json!({"ops": []})).await;
+    assert_eq!(empty.status, StatusCode::OK);
+    assert_eq!(empty.body, json!({"results": []}));
+    let set_seen = |op_id: String| json!({"op_id": op_id, "kind": "set_seen", "message": locator.clone(), "seen": true});
+    let too_many: Vec<Value> = (0..=MAX_OPS_PER_REQUEST)
+        .map(|i| set_seen(format!("d:{i}")))
+        .collect();
+    let oversize = h.post("/v1/ops", token, json!({"ops": too_many})).await;
+    assert_eq!(oversize.status, StatusCode::BAD_REQUEST);
+    let mixed = h
+        .post(
+            "/v1/ops",
+            token,
+            json!({"ops": [
+                set_seen("d:1".into()),
+                set_seen("  ".into()),
+                {"op_id": "d:2", "kind": "create_folder", "account": 1, "path": "新建"},
+            ]}),
+        )
+        .await;
+    assert_eq!(mixed.status, StatusCode::OK, "{}", mixed.body);
+    let mixed: OpsResponse = serde_json::from_value(mixed.body).unwrap();
+    let codes: Vec<(OpStatus, String)> = mixed
+        .results
+        .iter()
+        .map(|r| (r.status, r.error.as_ref().unwrap().code.clone()))
+        .collect();
+    assert_eq!(
+        codes,
+        vec![
+            (OpStatus::Rejected, "not_found".to_owned()),
+            (OpStatus::Rejected, "bad_request".to_owned()),
+            (OpStatus::Rejected, "not_found".to_owned()),
+        ]
+    );
+    // 被拒绝的操作不占用 op_id：条件满足后用同一个 op_id 重试会重新执行。
+    let again: OpsResponse = serde_json::from_value(
+        h.post("/v1/ops", token, json!({"ops": [set_seen("d:1".into())]}))
+            .await
+            .body,
+    )
+    .unwrap();
+    assert_eq!(again.results[0].status, OpStatus::Rejected);
+    // 限定账户的设备操作别的账户：逐条 forbidden。
+    let limited = h.pair(&[Scope::Write], Some(vec![2])).await;
+    let denied: OpsResponse = serde_json::from_value(
+        h.post(
+            "/v1/ops",
+            limited.token.expose(),
+            json!({"ops": [set_seen("d:9".into())]}),
+        )
+        .await
+        .body,
+    )
+    .unwrap();
+    assert_eq!(denied.results[0].error.as_ref().unwrap().code, "forbidden");
+
+    // 发信：缺幂等键 400；账户不存在 404。
+    let mail =
+        json!({"account": 1, "envelope_from": "a@b.c", "recipients": ["d@e.f"], "raw": "SGk="});
+    let no_key = h.post("/v1/send", token, mail.clone()).await;
+    assert_eq!(no_key.status, StatusCode::BAD_REQUEST);
+    let no_account = h
+        .send(
             Method::POST,
             "/v1/send",
-            Some(
-                json!({"account": 1, "envelope_from": "a@b.c", "recipients": ["d@e.f"], "raw": "SGk="}),
-            ),
-        ),
-        (
-            Method::POST,
-            "/v1/admin/accounts",
-            Some(json!({"format": "mini-mail.account/v1", "accounts": []})),
-        ),
-        (Method::DELETE, "/v1/admin/accounts/1", None),
-    ];
-    for (method, uri, body) in cases {
-        let reply = h
-            .send(
-                method.clone(),
-                uri,
-                Call {
-                    token: Some(token),
-                    body,
-                    ..Call::default()
-                },
-            )
-            .await;
-        assert_eq!(
-            reply.status,
-            StatusCode::NOT_IMPLEMENTED,
-            "{method} {uri}：{}",
-            reply.body
-        );
-        assert_eq!(reply.error_code(), "not_implemented");
-    }
-
-    // 未鉴权时先报 401，而不是 501。
-    let anonymous = h
-        .send(Method::GET, "/v1/changes?since=0", Call::default())
+            Call {
+                token: Some(token),
+                body: Some(mail),
+                headers: vec![("Idempotency-Key", "key-1")],
+                ..Call::default()
+            },
+        )
         .await;
-    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        no_account.status,
+        StatusCode::NOT_FOUND,
+        "{}",
+        no_account.body
+    );
+
+    // 管理：空导入包 400；删除不存在的账户 404。
+    let bundle = h
+        .post(
+            "/v1/admin/accounts",
+            token,
+            json!({"format": "mini-mail.account/v1", "accounts": []}),
+        )
+        .await;
+    assert_eq!(bundle.status, StatusCode::BAD_REQUEST);
+    assert_eq!(bundle.error_code(), "bad_request");
+    let missing = h.delete("/v1/admin/accounts/1", token).await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
