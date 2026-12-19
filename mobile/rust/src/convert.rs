@@ -313,7 +313,7 @@ pub(crate) fn pair_failure(err: &anyhow::Error) -> PairFailure {
         return pair_failure_of(kind, rejected.message.clone());
     }
     let kind = match err.downcast_ref::<RelayError>() {
-        Some(RelayError::Network(_) | RelayError::Timeout) => PairFailureKind::Unreachable,
+        Some(RelayError::Network { .. } | RelayError::Timeout) => PairFailureKind::Unreachable,
         Some(RelayError::CertUntrusted(_)) => PairFailureKind::Untrusted,
         Some(RelayError::CertPinMismatch { .. }) => PairFailureKind::PinMismatch,
         Some(RelayError::Unauthorized) => PairFailureKind::InvalidCode,
@@ -798,7 +798,11 @@ mod tests {
         });
         assert_eq!(pair_failure(&limited).kind, PairFailureKind::Rejected);
 
-        let net = anyhow::Error::new(RelayError::Network("拒绝连接".into())).context("配对失败");
+        let net = anyhow::Error::new(RelayError::network(
+            mail_core::relay::transport::NetworkErrorKind::Refused,
+            "拒绝连接",
+        ))
+        .context("配对失败");
         let failure = pair_failure(&net);
         assert_eq!(failure.kind, PairFailureKind::Unreachable);
         assert_eq!(failure.title, "连不上服务器");

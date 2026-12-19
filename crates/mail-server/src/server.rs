@@ -242,15 +242,47 @@ pub fn open_data_dir(paths: &ServerPaths) -> Result<ServerDb> {
 /// 新建（首次启动，或邮件数据被删掉重建）时先轮换 `server_epoch`：变更序号从头开始，让手里还有
 /// 旧游标的客户端全量重同步，而不是把新库里同号的变更当成自己已经见过的。`serve` 与
 /// `accounts import` 都经过这里，谁先建库结果都一样。
+///
+/// 重建（以前建过 `mail.db`，见 [`MAIL_DB_CREATED_KEY`]）时账户会按重新导入的顺序重新编号，
+/// 按旧 id 记的东西都不能再用：清空原始邮件缓存（按账户 id 分目录），吊销限定了账户的设备、
+/// 删掉限定了账户的配对码（[`ServerDb::revoke_account_scoped_grants`]），免得它们按旧 id 看到别人的邮件。
+/// 这些都在新建 `mail.db` 之前做，中途退出的话下次启动会再做一遍。
 pub fn ensure_mail_db(paths: &ServerPaths, db: &ServerDb) -> Result<bool> {
     let mail_db = paths.mail_db();
     if mail_db.exists() {
+        // 老版本建的库没有这个记录：补上，之后它被删掉重建时才认得出是重建。
+        if db.meta(MAIL_DB_CREATED_KEY)?.is_none() {
+            db.set_meta(MAIL_DB_CREATED_KEY, Some(&crate::now_unix().to_string()))?;
+        }
         return Ok(false);
+    }
+    let raw_cache = paths.raw_cache_dir();
+    if raw_cache.exists() {
+        std::fs::remove_dir_all(&raw_cache).with_context(|| {
+            format!(
+                "邮件数据重建，清空原始邮件缓存失败，请手动删除 {} 后再启动",
+                raw_cache.display()
+            )
+        })?;
+    }
+    if db.meta(MAIL_DB_CREATED_KEY)?.is_some() {
+        let revoked = db.revoke_account_scoped_grants(crate::now_unix())?;
+        for device in &revoked {
+            log::warn!(
+                "邮件数据重建后账户 id 会重新分配，已吊销限定了账户的设备 {}（{}），需要重新配对",
+                device.id,
+                device.name
+            );
+        }
     }
     db.rotate_server_epoch()?;
     MailDb::new(mail_db).init()?;
+    db.set_meta(MAIL_DB_CREATED_KEY, Some(&crate::now_unix().to_string()))?;
     Ok(true)
 }
+
+/// `server.db` 元数据：建过 `mail.db` 的时间。有它而 `mail.db` 不存在，说明邮件数据被删掉重建了。
+pub const MAIL_DB_CREATED_KEY: &str = "mail_db_created_at";
 
 /// 确保自签名证书存在：已有则原样沿用（指纹不变），没有则生成。返回指纹，以及这次是否新生成。
 ///
@@ -483,6 +515,106 @@ pub fn is_loopback(ip: IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 首次建 `mail.db` 不动设备；邮件数据被删掉重建时清空原始邮件缓存、吊销限定了账户的设备、
+    /// 删掉限定了账户的配对码（账户 id 会被重新分配），不限账户的设备和配对码保留。
+    /// 老版本建的库没有记录，启动时补记，之后的重建照样认得出。
+    #[test]
+    fn rebuilding_mail_db_drops_grants_by_old_account_ids() {
+        use crate::db::{NewDevice, PairingGrant};
+        use mail_core::relay::proto::Scope;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ServerPaths::new(dir.path().join("data"));
+        let mut db = open_data_dir(&paths).unwrap();
+        let add_device = |db: &mut ServerDb, id: &str, accounts: Option<Vec<i64>>| {
+            let code = [id.as_bytes()[0]; 32];
+            let grant = PairingGrant {
+                device_name: id.into(),
+                scopes: vec![Scope::Read],
+                allowed_accounts: accounts,
+            };
+            db.insert_pairing_code(&code, &grant, 0, i64::MAX).unwrap();
+            let token = [id.as_bytes()[0].wrapping_add(1); 32];
+            db.redeem_pairing_code(
+                &code,
+                &NewDevice {
+                    id,
+                    requested_name: "",
+                    platform: "test",
+                    token_hash: &token,
+                },
+                1,
+            )
+            .unwrap()
+            .unwrap();
+        };
+        let revoked =
+            |db: &ServerDb, id: &str| db.device(id).unwrap().unwrap().revoked_at.is_some();
+
+        // 首次建库之前配对的限定设备：不受影响。
+        add_device(&mut db, "a", Some(vec![1]));
+        assert!(ensure_mail_db(&paths, &db).unwrap());
+        assert!(!revoked(&db, "a"), "首次建库不是重建，不吊销");
+        assert!(!ensure_mail_db(&paths, &db).unwrap());
+
+        add_device(&mut db, "b", None);
+        let pending_scoped = PairingGrant {
+            device_name: "待配对".into(),
+            scopes: vec![Scope::Read],
+            allowed_accounts: Some(vec![2]),
+        };
+        db.insert_pairing_code(&[9; 32], &pending_scoped, 0, i64::MAX)
+            .unwrap();
+        let pending_all = PairingGrant {
+            allowed_accounts: None,
+            ..pending_scoped.clone()
+        };
+        db.insert_pairing_code(&[8; 32], &pending_all, 0, i64::MAX)
+            .unwrap();
+        let cached = paths.raw_cache_dir().join("1");
+        std::fs::create_dir_all(&cached).unwrap();
+        std::fs::write(cached.join("x.eml"), b"alice").unwrap();
+        let epoch = db.server_epoch().unwrap();
+
+        // 删掉邮件数据后重建。
+        std::fs::remove_file(paths.mail_db()).unwrap();
+        assert!(ensure_mail_db(&paths, &db).unwrap());
+        assert!(revoked(&db, "a"), "限定了账户的设备应被吊销");
+        assert!(!revoked(&db, "b"), "不限账户的设备保留");
+        assert!(!paths.raw_cache_dir().exists(), "原始邮件缓存应清空");
+        assert_ne!(db.server_epoch().unwrap(), epoch);
+        let redeem = |db: &mut ServerDb, code: [u8; 32], id: &str| {
+            db.redeem_pairing_code(
+                &code,
+                &NewDevice {
+                    id,
+                    requested_name: "",
+                    platform: "test",
+                    token_hash: &[code[0].wrapping_add(100); 32],
+                },
+                2,
+            )
+            .unwrap()
+        };
+        assert!(
+            redeem(&mut db, [9; 32], "c").is_none(),
+            "限定了账户的配对码应作废"
+        );
+        assert!(
+            redeem(&mut db, [8; 32], "e").is_some(),
+            "不限账户的配对码保留"
+        );
+
+        // 老版本建的库（没有记录）：启动时补记，之后删掉重建照样吊销。
+        add_device(&mut db, "d", Some(vec![3]));
+        db.set_meta(MAIL_DB_CREATED_KEY, None).unwrap();
+        assert!(!ensure_mail_db(&paths, &db).unwrap());
+        assert!(db.meta(MAIL_DB_CREATED_KEY).unwrap().is_some());
+        std::fs::remove_file(paths.mail_db()).unwrap();
+        assert!(ensure_mail_db(&paths, &db).unwrap());
+        assert!(revoked(&db, "d"));
+    }
 
     /// 规则与客户端解析配对链接一致：https（回环地址可 http），可带反向代理的路径前缀。
     #[test]

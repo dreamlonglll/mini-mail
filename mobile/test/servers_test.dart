@@ -50,7 +50,10 @@ void main() {
 
     await tester.tap(find.text('邮件服务器'));
     await tester.pumpAndSettle();
-    expect(find.text('本机会以「Test Phone」的名称登记到服务器'), findsOneWidget);
+    expect(
+      find.text('本机在服务器上的设备名，以生成配对码时 --name 指定的为准；留空时登记为「Test Phone」。'),
+      findsOneWidget,
+    );
 
     await _tapVisible(tester, find.text('从剪贴板读取'));
     expect(_field(tester, '配对链接').text, _link);
@@ -136,7 +139,7 @@ void main() {
     final repo = _repoWithServer(
       relayStatus: const AccountStatus(
         kind: SyncStateKind.authFailed,
-        detail: '服务器令牌已失效，请重新配对',
+        detail: '邮件服务器「家里的服务器」的设备令牌已失效（可能已被吊销），请重新配对。',
       ),
     );
     repo.accounts.add(makeAccount(3, 'work@outlook.com', serverId: 2));
@@ -154,7 +157,11 @@ void main() {
     expect(office < tester.getTopLeft(find.text('work')).dy, isTrue);
 
     expect(find.text('邮件服务器「家里的服务器」需要重新配对'), findsOneWidget);
-    expect(find.textContaining('需要重新配对：服务器令牌已失效'), findsOneWidget);
+    // 内核的文案已写明是哪台服务器、怎么处理，原样显示，不再加「需要重新配对：」前缀
+    expect(
+      find.text('me@gmail.com\n邮件服务器「家里的服务器」的设备令牌已失效（可能已被吊销），请重新配对。'),
+      findsOneWidget,
+    );
 
     await tester.tap(find.widgetWithText(TextButton, '重新配对'));
     await tester.pumpAndSettle();
@@ -173,6 +180,35 @@ void main() {
     expect(repo.pairRequests.single.$1.pin, _homePin);
     expect(find.text('已重新配对邮件服务器「家里的服务器」'), findsOneWidget);
     expect(find.text('重新配对邮件服务器'), findsNothing, reason: '成功后回到账户列表');
+    expect(find.text('邮件服务器「家里的服务器」需要重新配对'), findsNothing);
+  });
+
+  testWidgets('经服务器的账户连不上服务器：显示写明服务器的文案，直连账户的错误文案不变', (tester) async {
+    const relayError =
+        '连不上邮件服务器「家里的服务器」：服务器可能已停止，或网络不通。稍后会自动重试。';
+    final repo = _repoWithServer(
+      relayStatus: const AccountStatus(
+        kind: SyncStateKind.error,
+        detail: relayError,
+      ),
+    );
+    repo.accounts[0] = makeAccount(
+      1,
+      'lilei@qq.com',
+      status: const AccountStatus(
+        kind: SyncStateKind.error,
+        detail: '无法连接 imap.qq.com:993',
+      ),
+    );
+    await pumpApp(tester, repo);
+
+    expect(find.text('me@gmail.com\n$relayError'), findsOneWidget);
+    expect(find.textContaining('连接出错：连不上'), findsNothing);
+    expect(
+      find.text('lilei@qq.com\n连接出错：无法连接 imap.qq.com:993'),
+      findsOneWidget,
+    );
+    // 连不上不是令牌问题，不提示重新配对
     expect(find.text('邮件服务器「家里的服务器」需要重新配对'), findsNothing);
   });
 

@@ -64,9 +64,13 @@ pub enum RelayError {
     /// 响应体超过调用方给定的大小上限。
     #[error("服务器返回的数据超过大小上限（{limit} 字节）")]
     TooLarge { limit: usize },
-    /// 连接失败、TLS 握手失败、连接中断等网络错误。
-    #[error("无法连接邮件服务器：{0}")]
-    Network(String),
+    /// 连接失败、TLS 握手失败、连接中断等网络错误。`kind` 是细分类别（界面据此给出不同提示），
+    /// `detail` 是底层原因（含 os error 等），只适合放进详情或日志。
+    #[error("无法连接邮件服务器：{detail}")]
+    Network {
+        kind: NetworkErrorKind,
+        detail: String,
+    },
     /// 2xx 响应体不是预期的 JSON 结构。
     #[error("无法解析服务器响应：{0}")]
     Decode(String),
@@ -82,7 +86,7 @@ impl RelayError {
     /// 数据失效、解析失败等重试也不会好，同步引擎应停下来提示用户或走专门的恢复流程。
     pub fn is_retryable(&self) -> bool {
         match self {
-            Self::Network(_) | Self::Timeout | Self::RateLimited { .. } => true,
+            Self::Network { .. } | Self::Timeout | Self::RateLimited { .. } => true,
             Self::Server { status, .. } => *status >= 500 || *status == 408,
             Self::Unauthorized
             | Self::Forbidden
@@ -95,6 +99,69 @@ impl RelayError {
             | Self::Invalid(_) => false,
         }
     }
+
+    /// 网络错误（[`RelayError::Network`]），测试和调用方构造错误时用。
+    pub fn network(kind: NetworkErrorKind, detail: impl Into<String>) -> Self {
+        Self::Network {
+            kind,
+            detail: detail.into(),
+        }
+    }
+}
+
+/// 网络错误的细分类别：连不上的原因不同，给用户的提示也不同（见 [`crate::relay::error_text`]）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetworkErrorKind {
+    /// 连接被拒绝：服务器没有运行，或端口没有开放。
+    Refused,
+    /// 连接被重置或中途断开（含 TLS 握手时被断开）：服务器停了、正在重启，或中间的网络设备掐断了连接。
+    Reset,
+    /// 域名解析失败。
+    Dns,
+    /// 本机网络不通，或到服务器的路由不通。
+    Unreachable,
+    /// 其他网络错误（响应不完整、代理隧道失败等）。
+    Other,
+}
+
+impl NetworkErrorKind {
+    /// 按错误链里的 `std::io::Error` 归类；找不到能归类的就是 [`NetworkErrorKind::Other`]。
+    pub(crate) fn classify(err: &anyhow::Error) -> NetworkErrorKind {
+        use std::io::ErrorKind;
+        for cause in err.chain() {
+            let Some(io) = cause.downcast_ref::<std::io::Error>() else {
+                continue;
+            };
+            if is_dns_failure(io) {
+                return NetworkErrorKind::Dns;
+            }
+            match io.kind() {
+                ErrorKind::ConnectionRefused => return NetworkErrorKind::Refused,
+                ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+                | ErrorKind::NotConnected
+                // TLS 握手时对方直接关掉连接（tokio-rustls 报 EOF）。
+                | ErrorKind::UnexpectedEof => return NetworkErrorKind::Reset,
+                ErrorKind::HostUnreachable
+                | ErrorKind::NetworkUnreachable
+                | ErrorKind::NetworkDown
+                | ErrorKind::AddrNotAvailable => return NetworkErrorKind::Unreachable,
+                _ => {}
+            }
+        }
+        NetworkErrorKind::Other
+    }
+}
+
+/// 域名解析失败：Windows 上 `getaddrinfo` 返回 WSAHOST_NOT_FOUND 等错误码（11001–11004）；
+/// Unix（含 Android）上标准库把它报成「failed to lookup address information: …」，没有专门的 `ErrorKind`。
+fn is_dns_failure(io: &std::io::Error) -> bool {
+    if cfg!(windows) && matches!(io.raw_os_error(), Some(11001..=11004)) {
+        return true;
+    }
+    io.to_string()
+        .starts_with("failed to lookup address information")
 }
 
 /// 一台邮件服务器的传输层：服务器地址、可选的证书指纹和设备令牌。
@@ -362,7 +429,7 @@ fn decode_json<T: DeserializeOwned>(body: &[u8]) -> Result<T, RelayError> {
     serde_json::from_slice(body).map_err(|e| RelayError::Decode(e.to_string()))
 }
 
-/// 把 `http_client` 的错误归类：指纹不符、超时、超出大小、证书不受信任，其余算网络错误。
+/// 把 `http_client` 的错误归类：指纹不符、超时、超出大小、证书不受信任，其余算网络错误（再按 io 错误细分）。
 fn map_send_error(err: &anyhow::Error, max_bytes: usize) -> RelayError {
     if let Some(mismatch) = find_cert_pin_mismatch(err) {
         return RelayError::CertPinMismatch {
@@ -378,7 +445,10 @@ fn map_send_error(err: &anyhow::Error, max_bytes: usize) -> RelayError {
     if let Some(rustls::Error::InvalidCertificate(cert_err)) = find_tls_error(err) {
         return RelayError::CertUntrusted(describe_cert_error(cert_err));
     }
-    RelayError::Network(format!("{err:#}"))
+    RelayError::Network {
+        kind: NetworkErrorKind::classify(err),
+        detail: format!("{err:#}"),
+    }
 }
 
 fn describe_cert_error(err: &CertificateError) -> String {
@@ -951,8 +1021,95 @@ mod tests {
             .get_json::<serde_json::Value>("/v1/info", &[], TIMEOUT)
             .await
             .unwrap_err();
-        assert!(matches!(err, RelayError::Network(_)), "{err:?}");
+        assert!(
+            matches!(
+                err,
+                RelayError::Network {
+                    kind: NetworkErrorKind::Refused,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
         assert!(err.is_retryable());
+    }
+
+    /// e2e 里停掉服务器后的情形：端口还有人接（例如 WSL 的端口转发），但握手时连接被关掉或重置。
+    #[tokio::test]
+    async fn connection_dropped_during_handshake_is_reset() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                drop(tcp);
+            }
+        });
+        let transport = RelayTransport::new(&format!("https://{addr}"), None, None)
+            .unwrap()
+            .bypass_proxy(true);
+        let err = transport
+            .get_json::<serde_json::Value>("/v1/info", &[], TIMEOUT)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                RelayError::Network {
+                    kind: NetworkErrorKind::Reset,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(err.is_retryable());
+    }
+
+    #[test]
+    fn network_errors_are_classified_by_io_kind() {
+        use std::io::{Error, ErrorKind};
+        let classify = |io: Error, context: &'static str| {
+            NetworkErrorKind::classify(&anyhow::Error::new(io).context(context))
+        };
+        assert_eq!(
+            classify(
+                Error::from(ErrorKind::ConnectionRefused),
+                "无法连接服务器 a:1"
+            ),
+            NetworkErrorKind::Refused
+        );
+        assert_eq!(
+            classify(Error::from(ErrorKind::ConnectionReset), "TLS 握手失败"),
+            NetworkErrorKind::Reset
+        );
+        assert_eq!(
+            classify(Error::from(ErrorKind::UnexpectedEof), "TLS 握手失败"),
+            NetworkErrorKind::Reset
+        );
+        assert_eq!(
+            classify(
+                Error::from(ErrorKind::NetworkUnreachable),
+                "无法连接服务器 a:1"
+            ),
+            NetworkErrorKind::Unreachable
+        );
+        assert_eq!(
+            classify(
+                Error::other("failed to lookup address information: Name or service not known"),
+                "无法连接服务器 nowhere.invalid:443"
+            ),
+            NetworkErrorKind::Dns
+        );
+        if cfg!(windows) {
+            // WSAHOST_NOT_FOUND：「不知道这样的主机。」
+            assert_eq!(
+                classify(Error::from_raw_os_error(11001), "无法连接服务器 a:1"),
+                NetworkErrorKind::Dns
+            );
+        }
+        assert_eq!(
+            NetworkErrorKind::classify(&anyhow::anyhow!("服务器返回了不完整的 HTTP 响应")),
+            NetworkErrorKind::Other
+        );
     }
 
     #[test]

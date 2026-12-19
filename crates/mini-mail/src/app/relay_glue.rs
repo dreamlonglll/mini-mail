@@ -8,6 +8,7 @@
 
 use anyhow::Context as _;
 use mail_core::model::{MailServer, MailServerId, sanitize_account_note};
+use mail_core::relay::error_text::{RelayErrorText, RetryHint, relay_error_text};
 use mail_core::relay::pair_link::PairLink;
 use mail_core::relay::proto::{AccountImportResponse, Info, Scope};
 use mail_core::relay::setup::{
@@ -74,7 +75,8 @@ pub(super) enum RelayJobResult {
     },
     Info {
         server_id: MailServerId,
-        result: Result<Info, String>,
+        /// 失败时是给用户看的文案（连不上服务器等按 `relay_error_text` 生成，底层原因在 `detail` 里）。
+        result: Result<Info, RelayErrorText>,
     },
 }
 
@@ -171,12 +173,21 @@ fn run_relay_job(data_dir: &Path, job: RelayJob) -> RelayJobResult {
             }
         }
         RelayJob::Info { server_id } => {
+            let plain = |err: anyhow::Error| RelayErrorText {
+                message: format!("{err:#}"),
+                detail: None,
+            };
             let result = open()
-                .and_then(|(store, vault)| {
-                    let (_, client) = relay_client_for(&store, &vault, server_id)?;
-                    block_on(client.info())?.map_err(anyhow::Error::new)
-                })
-                .map_err(|e| format!("{e:#}"));
+                .and_then(|(store, vault)| relay_client_for(&store, &vault, server_id))
+                .map_err(plain)
+                .and_then(|(server, client)| match block_on(client.info()) {
+                    Ok(Ok(info)) => Ok(info),
+                    Ok(Err(err)) => {
+                        log::warn!("检查邮件服务器「{}」的信息失败：{err}", server.name);
+                        Err(relay_error_text(&err, &server.name, RetryHint::Manual))
+                    }
+                    Err(err) => Err(plain(err)),
+                });
             RelayJobResult::Info { server_id, result }
         }
     }
@@ -357,7 +368,9 @@ impl MailApp {
             RelayJobResult::Info { server_id, result } => {
                 let state = match result {
                     Ok(info) => ServerInfoState::Ready {
-                        admin: info.scopes.contains(&Scope::Admin),
+                        // 只能访问部分账户的 admin 设备也不能用管理接口（服务器回 403）。
+                        admin: info.scopes.contains(&Scope::Admin)
+                            && info.allowed_accounts.is_none(),
                         version: info.server_version,
                     },
                     Err(err) => ServerInfoState::Failed(err),
@@ -541,9 +554,14 @@ impl MailApp {
         for server_id in ids {
             self.relay_server_info
                 .insert(server_id, ServerInfoState::Checking);
-            if let Err(err) = self.start_relay_job(RelayJob::Info { server_id }) {
-                self.relay_server_info
-                    .insert(server_id, ServerInfoState::Failed(err));
+            if let Err(message) = self.start_relay_job(RelayJob::Info { server_id }) {
+                self.relay_server_info.insert(
+                    server_id,
+                    ServerInfoState::Failed(RelayErrorText {
+                        message,
+                        detail: None,
+                    }),
+                );
             }
         }
     }
