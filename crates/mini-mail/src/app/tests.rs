@@ -3417,6 +3417,7 @@ fn long_error_banners_across_main_window_render_cleanly_at_standard_and_narrow_w
         subject: "季度项目复盘与下月排期同步（含最终附件版本）".into(),
         error: "SMTP 投递被服务器拒收：550 Mail content denied. https://service.mail.qq.com/cgi-bin/help?subtype=1&id=20022&no=1000726".into(),
         compose_snapshot: Box::new(ComposeState::default()),
+        repair_server: None,
     });
     app.query = "after:2026-99-99-invalid-date-format-example".into();
     app.reload_list();

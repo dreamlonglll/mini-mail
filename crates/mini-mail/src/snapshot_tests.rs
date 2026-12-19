@@ -1115,6 +1115,7 @@ fn error_message_wrapping_snapshots() {
             subject: "项目周报与线上问题复盘汇总".into(),
             error: "SMTP 投递失败：550 Mail content denied. https://service.mail.qq.com/cgi-bin/help?subtype=1&id=20022&no=1000726".into(),
             compose_snapshot: Box::new(crate::compose::ComposeState::default()),
+            repair_server: None,
         });
         if !query.is_empty() {
             app.query = query.into();

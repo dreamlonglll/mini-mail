@@ -704,9 +704,12 @@ fn render_add_calendar_dialog(
                             "手动输入用户名与授权码 / 密码".to_owned(),
                         ))
                         .chain(
+                            // 经邮件服务器收发的账户在本机没有邮箱凭据，不能复用。
                             accounts
                                 .iter()
-                                .filter(|a| matches!(a.auth, AuthMethod::Password))
+                                .filter(|a| {
+                                    a.source.is_direct() && matches!(a.auth, AuthMethod::Password)
+                                })
                                 .map(|a| (Some(a.id), format!("复用邮箱凭据：{}", a.title_label()))),
                         )
                         .collect();
@@ -846,10 +849,16 @@ fn render_add_calendar_dialog(
                     }
 
                     AddCalendarTab::CloudOAuth => {
+                        // 经邮件服务器收发的账户在本机没有 OAuth2 令牌，不能用来同步云端日历。
                         let oauth_accounts: Vec<&Account> = accounts
                             .iter()
-                            .filter(|a| matches!(a.auth, AuthMethod::OAuth2(_)))
+                            .filter(|a| {
+                                a.source.is_direct() && matches!(a.auth, AuthMethod::OAuth2(_))
+                            })
                             .collect();
+                        let relay_oauth = accounts.iter().any(|a| {
+                            !a.source.is_direct() && matches!(a.auth, AuthMethod::OAuth2(_))
+                        });
                         if oauth_accounts.is_empty() {
                             ui.column().w_fill().p(16).gap(6).rounded(8).bg(t.muted.alpha(0.4)).children(|ui| {
                                 ui.text("尚未添加使用浏览器 OAuth2 登录的 Gmail 或 Outlook 账户。")
@@ -858,6 +867,11 @@ fn render_add_calendar_dialog(
                                 ui.text("请先在主界面的「添加账户」向导里使用浏览器 OAuth2 登录 Gmail 或 Outlook / Microsoft 365，即可在此直接双向同步云端日历。")
                                     .text_size(12)
                                     .muted();
+                                if relay_oauth {
+                                    ui.text("经邮件服务器收发的账户在本机没有登录凭据，不能用来同步云端日历。")
+                                        .text_size(12)
+                                        .muted();
+                                }
                             });
                         } else {
                             let acc_opts: Vec<(Option<i64>, String)> = oauth_accounts

@@ -51,9 +51,12 @@ use mail_core::update::{
 use mail_core::vault::{Credential, Vault};
 use mail_html::{Appearance as BodyAppearance, BodyScheme, FindMatch, LinkHit};
 
-use crate::body::{BODY_TAG, BodyView, COMPOSE_PREVIEW_TAG, render_fallback_body};
+use crate::body::{
+    BODY_TAG, BodyView, COMPOSE_PREVIEW_TAG, RemoteImageSource, render_fallback_body,
+};
 use crate::compose::{
-    ComposeAction, ComposeCommand, ComposeFocus, ComposeState, SendOutcome, spawn_smtp_send,
+    ComposeAction, ComposeCommand, ComposeFocus, ComposeState, SendFailure, SendOutcome, SendRoute,
+    select_send_route, spawn_send,
 };
 use crate::notify_popup::{
     IncomingNotice, NotifyPopupState, PopupAction, popup_options, popup_window,
@@ -600,11 +603,11 @@ pub(super) struct PendingSend {
     pub(super) total_duration: Duration,
 }
 
-/// 倒计时结束后在后台线程投递中的 SMTP 任务。
+/// 倒计时结束后在后台线程投递中的发信任务（直连 SMTP 或经邮件服务器）。
 pub(super) struct InFlightSend {
     pub(super) subject: String,
     pub(super) compose_snapshot: Box<ComposeState>,
-    pub(super) rx: mpsc::Receiver<Result<SendOutcome, String>>,
+    pub(super) rx: mpsc::Receiver<Result<SendOutcome, SendFailure>>,
 }
 
 /// 后台投递失败后保留的邮件快照，支持主窗口一键“重新编辑”避免丢信。
@@ -612,6 +615,8 @@ pub(super) struct FailedSend {
     pub(super) subject: String,
     pub(super) error: String,
     pub(super) compose_snapshot: Box<ComposeState>,
+    /// 经服务器发信因令牌失效或证书变化失败：失败条上给出「重新配对服务器」。
+    pub(super) repair_server: Option<MailServerId>,
 }
 
 pub struct MailApp {
