@@ -5,11 +5,13 @@
 //! - 弹窗使用 CPUI 原生 `dialog`（居中柔和淡入 + 8px 上浮）。
 //! - 分页切换使用 200ms 方向感知平移（`motion::slide()`，减弱动效折叠为纯淡入），随时可打断。
 
+use std::collections::{BTreeSet, HashMap};
+
 use cpui::{IconName, Scrollbar, Theme, Ui};
 use mail_core::mcp::{McpServerStatus, generate_mcp_token};
 use mail_core::model::{
-    Account, AccountId, AppSettings, AuthMethod, ComposeFormat, MotionPreference, OAuthProvider,
-    Security, ServerConfig, ThemeMode,
+    Account, AccountId, AppSettings, AuthMethod, ComposeFormat, MailServerId, MotionPreference,
+    OAuthProvider, Security, ServerConfig, ThemeMode,
 };
 use mail_core::update::{
     GITHUB_REPO_URL, ReleaseInfo, compare_versions, format_published_at, format_size,
@@ -17,6 +19,7 @@ use mail_core::update::{
 };
 
 use crate::motion;
+use crate::relay_ui::{ServerHealth, ServerInfoState, ServerView, pin_tooltip, short_pin};
 use crate::update_dialog::{
     render_release_notes_box, render_update_status, sanitize_release_notes,
 };
@@ -77,6 +80,33 @@ pub enum SettingsAction {
     InstallReadyUpdate(String),
     RevealDownloadedUpdate(String),
     OpenUrl(String),
+    /// 打开添加账户向导的「连接邮件服务器」。
+    ConnectServer,
+    RenameServer {
+        server_id: MailServerId,
+        name: String,
+    },
+    /// 打开配对界面重新配对（预填地址）。
+    RepairServer(MailServerId),
+    /// 打开向导列出这台服务器上的账户供添加。
+    AddAccountsFromServer(MailServerId),
+    /// 把本机直连账户连同凭据推送到服务器（需要 admin 权限）。
+    PushAccountsToServer {
+        request: u64,
+        server_id: MailServerId,
+        account_ids: Vec<AccountId>,
+    },
+    /// 已二次确认：移除服务器并删除名下账户的本地缓存。
+    RemoveServer(MailServerId),
+    /// 重新检查服务器信息（权限）。
+    RecheckServer(MailServerId),
+}
+
+/// 推送账户到服务器的进度。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PushStatus {
+    Running(u64),
+    Done(Result<String, String>),
 }
 
 /// 存在未保存的账户修改时，用户尝试关闭设置或切换账户所挂起的确认目标。
@@ -110,6 +140,15 @@ pub struct SettingsDialog {
     edit_mcp_port: String,
     mcp_port_dirty: bool,
     show_mcp_token: bool,
+    /// 正在改名的服务器与草稿名称。
+    renaming_server: Option<(MailServerId, String)>,
+    /// 展开了「推送直连账户」面板的服务器与勾选的直连账户。
+    push_panel: Option<MailServerId>,
+    push_selected: BTreeSet<AccountId>,
+    push_status: HashMap<MailServerId, PushStatus>,
+    next_push_request: u64,
+    /// 等待二次确认移除的服务器。
+    confirm_remove_server: Option<MailServerId>,
     #[cfg(test)]
     last_layout: Option<LayoutMetrics>,
     #[cfg(test)]
@@ -148,12 +187,53 @@ impl SettingsDialog {
         self.edit_mcp_port = settings.mcp.port.to_string();
         self.mcp_port_dirty = false;
         self.show_mcp_token = false;
+        self.renaming_server = None;
+        self.push_panel = None;
+        self.push_selected.clear();
+        self.confirm_remove_server = None;
+        self.push_status
+            .retain(|_, s| matches!(s, PushStatus::Running(_)));
         ui.open_dialog(DIALOG_KEY);
     }
 
     #[cfg(test)]
     pub(crate) fn set_tab_for_test(&mut self, tab: SettingsTab) {
         self.tab = tab;
+    }
+
+    /// 快照用：选中要编辑的账户。
+    #[cfg(test)]
+    pub(crate) fn select_account_for_test(&mut self, accounts: &[Account], id: AccountId) {
+        self.selected_account = Some(id);
+        self.sync_selected_account(accounts, true);
+    }
+
+    /// 快照用：展开某台服务器的移除确认。
+    #[cfg(test)]
+    pub(crate) fn confirm_remove_server_for_test(&mut self, server_id: MailServerId) {
+        self.confirm_remove_server = Some(server_id);
+    }
+
+    /// 是否停在「账户与签名」分页（主应用据此检查各服务器的权限）。
+    pub fn on_accounts_tab(&self) -> bool {
+        self.tab == SettingsTab::Accounts
+    }
+
+    /// 推送账户的结果到了：显示在对应服务器下，成功时收起推送面板。
+    pub fn relay_push_finished(
+        &mut self,
+        request: u64,
+        server_id: MailServerId,
+        result: Result<String, String>,
+    ) {
+        if self.push_status.get(&server_id) != Some(&PushStatus::Running(request)) {
+            return;
+        }
+        if result.is_ok() && self.push_panel == Some(server_id) {
+            self.push_panel = None;
+            self.push_selected.clear();
+        }
+        self.push_status.insert(server_id, PushStatus::Done(result));
     }
 
     fn sync_selected_account(&mut self, accounts: &[Account], force: bool) {
@@ -193,7 +273,16 @@ impl SettingsDialog {
     }
 
     /// 校验当前账户草稿（含服务器设置）并构造待保存的 [`Account`] 与“服务器配置是否有变更”标记。
+    ///
+    /// 经邮件服务器收发的账户，登录名与 IMAP / SMTP 只是服务器上的展示值，原样保留，不算服务器配置变更。
     fn build_updated_account(&self, original: &Account) -> Result<(Account, bool), String> {
+        if !original.source.is_direct() {
+            let mut updated = original.clone();
+            updated.note = self.edit_note.clone();
+            updated.display_name = self.edit_display_name.clone();
+            updated.signature = self.edit_signature.clone();
+            return Ok((updated, false));
+        }
         let imap_host = self.edit_imap_host.trim();
         let smtp_host = self.edit_smtp_host.trim();
         if imap_host.is_empty() || imap_host.chars().any(char::is_whitespace) {
@@ -241,12 +330,26 @@ impl SettingsDialog {
         autostart: bool,
         trusted_senders: &[String],
         accounts: &[Account],
+        servers: &[ServerView],
         updater: &UpdaterService,
         mcp_status: &McpServerStatus,
         demo_mode: bool,
         reduced_motion: bool,
     ) -> SettingsAction {
         self.sync_selected_account(accounts, false);
+        if self
+            .renaming_server
+            .as_ref()
+            .is_some_and(|(id, _)| !servers.iter().any(|s| s.server.id == *id))
+        {
+            self.renaming_server = None;
+        }
+        if self
+            .confirm_remove_server
+            .is_some_and(|id| !servers.iter().any(|s| s.server.id == id))
+        {
+            self.confirm_remove_server = None;
+        }
 
         let mut action = SettingsAction::None;
         let mut close = false;
@@ -317,6 +420,7 @@ impl SettingsDialog {
                                             self.tab_accounts(
                                                 ui,
                                                 accounts,
+                                                servers,
                                                 demo_mode,
                                                 reduced_motion,
                                                 inner_h,
@@ -780,21 +884,38 @@ impl SettingsDialog {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn tab_accounts(
         &mut self,
         ui: &mut Ui<'_>,
         accounts: &[Account],
+        servers: &[ServerView],
         demo_mode: bool,
         reduced_motion: bool,
         inner_h: f32,
         action: &mut SettingsAction,
     ) {
-        if accounts.is_empty() {
+        if accounts.is_empty() && servers.is_empty() {
             ui.column().w_fill().h(inner_h).children(|ui| {
                 ui.empty("尚未添加邮箱账户，请先在主界面点击「添加账户」。");
             });
             return;
         }
+        if !accounts.is_empty() {
+            self.account_editor(ui, accounts, servers, demo_mode, reduced_motion, action);
+        }
+        self.server_section(ui, accounts, servers, reduced_motion, action);
+    }
+
+    fn account_editor(
+        &mut self,
+        ui: &mut Ui<'_>,
+        accounts: &[Account],
+        servers: &[ServerView],
+        demo_mode: bool,
+        reduced_motion: bool,
+        action: &mut SettingsAction,
+    ) {
         let options: Vec<(AccountId, String)> = accounts
             .iter()
             .map(|a| (a.id, a.selector_label()))
@@ -805,7 +926,9 @@ impl SettingsDialog {
         if accounts.len() > 1 {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 ui.text("选择账户").text_sm().muted();
-                ui.select(&mut active_id, &options).w_fill();
+                ui.select(&mut active_id, &options)
+                    .aria_label("选择要编辑的账户")
+                    .w_fill();
             });
         }
         if active_id != prev_id {
@@ -822,6 +945,13 @@ impl SettingsDialog {
         let Some(acc) = accounts.iter().find(|a| a.id == active_id) else {
             return;
         };
+        // 经服务器收发的账户：服务器名称（服务器记录缺失时用 id）。
+        let relay_server: Option<String> = acc.source.server_id().map(|id| {
+            servers
+                .iter()
+                .find(|s| s.server.id == id)
+                .map_or_else(|| format!("服务器 {id}"), |s| s.server.name.clone())
+        });
 
         let theme = ui.theme();
         ui.row()
@@ -841,7 +971,11 @@ impl SettingsDialog {
                     ui.text(&acc.email).font_bold().truncate();
                 }
                 ui.spacer();
-                ui.badge(auth_badge_label(acc.auth)).primary();
+                if relay_server.is_some() {
+                    ui.badge("经服务器收发").primary();
+                } else {
+                    ui.badge(auth_badge_label(acc.auth)).primary();
+                }
             });
 
         let mut note_changed = false;
@@ -876,7 +1010,9 @@ impl SettingsDialog {
         });
 
         let mut server_changed_input = false;
-        if self.server_editor_expanded {
+        if let Some(server_name) = &relay_server {
+            relay_server_fields(ui, acc, server_name);
+        } else if self.server_editor_expanded {
             let reveal = motion::enter_on_change(
                 ui,
                 ("settings-server-editor", acc.id),
@@ -978,7 +1114,12 @@ impl SettingsDialog {
         }
 
         ui.row().w_fill().gap(8).items_center().children(|ui| {
-            if demo_mode {
+            if let Some(server_name) = &relay_server {
+                ui.text(format!("经服务器 {server_name} 收发"))
+                    .text_sm()
+                    .muted()
+                    .truncate();
+            } else if demo_mode {
                 ui.text("演示模式下的修改仅在当前会话生效")
                     .text_sm()
                     .muted();
@@ -997,20 +1138,22 @@ impl SettingsDialog {
             } else {
                 "服务器设置"
             };
-            if motion::animated_action(
-                ui,
-                ("settings-toggle-server", acc.id),
-                self.server_editor_expanded,
-                reduced_motion,
-                |ui| {
-                    ui.button(toggle_label)
-                        .icon(IconName::Settings)
-                        .small()
-                        .outline()
-                        .response()
-                },
-            )
-            .clicked()
+            // 经服务器的账户直接显示只读的服务器信息，没有可编辑的服务器设置。
+            if relay_server.is_none()
+                && motion::animated_action(
+                    ui,
+                    ("settings-toggle-server", acc.id),
+                    self.server_editor_expanded,
+                    reduced_motion,
+                    |ui| {
+                        ui.button(toggle_label)
+                            .icon(IconName::Settings)
+                            .small()
+                            .outline()
+                            .response()
+                    },
+                )
+                .clicked()
             {
                 self.server_editor_expanded = !self.server_editor_expanded;
             }
@@ -1038,6 +1181,405 @@ impl SettingsDialog {
                 };
             }
         });
+    }
+
+    /// 「邮件服务器」：已连接的服务器与每台服务器的操作（改名、重新配对、添加账户、推送直连账户、移除）。
+    fn server_section(
+        &mut self,
+        ui: &mut Ui<'_>,
+        accounts: &[Account],
+        servers: &[ServerView],
+        reduced_motion: bool,
+        action: &mut SettingsAction,
+    ) {
+        let t = ui.theme();
+        ui.row()
+            .w_fill()
+            .pt(4)
+            .gap(8)
+            .items_center()
+            .children(|ui| {
+                ui.icon(IconName::Server).text_color(t.accent);
+                ui.text("邮件服务器").font_semibold();
+                ui.spacer();
+                if motion::animated_action(
+                    ui,
+                    "settings-connect-server",
+                    false,
+                    reduced_motion,
+                    |ui| {
+                        ui.button("连接邮件服务器…")
+                            .icon(IconName::Plus)
+                            .small()
+                            .outline()
+                            .response()
+                    },
+                )
+                .clicked()
+                {
+                    *action = SettingsAction::ConnectServer;
+                }
+            });
+        if servers.is_empty() {
+            ui.text("还没有连接邮件服务器。经服务器收发时，邮箱凭据保存在你自己部署的 mail-server 上，本机只保存设备令牌。")
+                .text_sm()
+                .muted()
+                .w_fill();
+            return;
+        }
+        let direct: Vec<&Account> = accounts.iter().filter(|a| a.source.is_direct()).collect();
+        for view in servers {
+            ui.key(("relay-server", view.server.id), |ui| {
+                self.server_card(ui, view, &direct, action);
+            });
+        }
+    }
+
+    fn server_card(
+        &mut self,
+        ui: &mut Ui<'_>,
+        view: &ServerView,
+        direct: &[&Account],
+        action: &mut SettingsAction,
+    ) {
+        let t = ui.theme();
+        let id = view.server.id;
+        let name = view.server.name.as_str();
+        let busy_push = matches!(self.push_status.get(&id), Some(PushStatus::Running(_)));
+        let (push_enabled, push_hint, offer_recheck) = match &view.info {
+            None | Some(ServerInfoState::Checking) => (
+                false,
+                Some("正在检查这台设备在服务器上的权限…".to_owned()),
+                false,
+            ),
+            Some(ServerInfoState::Failed(err)) => (
+                false,
+                Some(format!("无法确认这台设备的权限，暂时不能推送账户：{err}")),
+                true,
+            ),
+            Some(ServerInfoState::Ready { admin: false, .. }) => (
+                false,
+                Some("这台设备没有管理权限（admin），不能推送账户。需要时请在服务器上执行 mail-server pair --scopes read,write,send,admin 生成新的配对码，再用「重新配对」更新。".to_owned()),
+                false,
+            ),
+            Some(ServerInfoState::Ready { admin: true, .. }) if direct.is_empty() => (
+                false,
+                Some("本机没有可以推送的直连账户。".to_owned()),
+                false,
+            ),
+            Some(ServerInfoState::Ready { admin: true, .. }) => (true, None, false),
+        };
+        if !push_enabled && self.push_panel == Some(id) {
+            self.push_panel = None;
+        }
+
+        settings_group(ui, |ui| {
+            ui.column().w_fill().py(10).gap(6).children(|ui| {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.icon(IconName::Server).text_color(t.accent);
+                    ui.text(name).font_semibold().truncate().tooltip(name);
+                    ui.spacer();
+                    health_badge(ui, &view.health);
+                });
+                ui.text(format!("地址：{}", view.server.base_url))
+                    .text_sm()
+                    .mono()
+                    .muted()
+                    .truncate()
+                    .tooltip(&view.server.base_url);
+                ui.text(format!("证书：{}", short_pin(view.server.tls_pin.as_deref())))
+                    .text_sm()
+                    .muted()
+                    .truncate()
+                    .tooltip(pin_tooltip(view.server.tls_pin.as_deref()));
+                if view.accounts.is_empty() {
+                    ui.text("名下账户：还没有添加").text_sm().muted().truncate();
+                } else {
+                    let list = view.accounts.join("、");
+                    ui.text(format!("名下账户：{} 个（{list}）", view.accounts.len()))
+                        .text_sm()
+                        .muted()
+                        .truncate()
+                        .tooltip(list.clone());
+                }
+                if let Some(detail) = view.health.detail() {
+                    let color = if matches!(view.health, ServerHealth::NeedsRepair(_)) {
+                        t.warning
+                    } else {
+                        t.danger
+                    };
+                    ui.text(detail).text_sm().text_color(color).w_fill();
+                }
+
+                // 改名：就地编辑。
+                let mut rename_commit = None;
+                let mut rename_cancel = false;
+                if let Some((rid, draft)) = &mut self.renaming_server
+                    && *rid == id
+                {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        let res = ui
+                            .text_input(draft)
+                            .placeholder("服务器名称")
+                            .aria_label("服务器名称")
+                            .small()
+                            .w_fill()
+                            .response();
+                        let save = ui
+                            .button("保存名称")
+                            .icon(IconName::Check)
+                            .small()
+                            .primary()
+                            .disabled(draft.trim().is_empty())
+                            .response();
+                        if (save.clicked() || res.submitted()) && !draft.trim().is_empty() {
+                            rename_commit = Some(draft.clone());
+                        }
+                        if ui.button("取消改名").small().ghost().clicked() {
+                            rename_cancel = true;
+                        }
+                    });
+                }
+                if let Some(new_name) = rename_commit {
+                    self.renaming_server = None;
+                    *action = SettingsAction::RenameServer {
+                        server_id: id,
+                        name: new_name,
+                    };
+                } else if rename_cancel {
+                    self.renaming_server = None;
+                }
+
+                // 操作按钮分两行，最小窗口宽度下也不挤出卡片。
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    if ui
+                        .button("改名")
+                        .icon(IconName::Edit)
+                        .small()
+                        .outline()
+                        .aria_label(format!("改名 {name}"))
+                        .clicked()
+                    {
+                        self.renaming_server = Some((id, name.to_owned()));
+                    }
+                    if ui
+                        .button("重新配对…")
+                        .icon(IconName::Link)
+                        .small()
+                        .outline()
+                        .aria_label(format!("重新配对 {name}"))
+                        .clicked()
+                    {
+                        *action = SettingsAction::RepairServer(id);
+                    }
+                    if ui
+                        .button("添加账户…")
+                        .icon(IconName::Plus)
+                        .small()
+                        .outline()
+                        .aria_label(format!("从 {name} 添加账户"))
+                        .clicked()
+                    {
+                        *action = SettingsAction::AddAccountsFromServer(id);
+                    }
+                });
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    if ui
+                        .button("推送直连账户…")
+                        .icon(IconName::Upload)
+                        .small()
+                        .outline()
+                        .disabled(!push_enabled || busy_push)
+                        .aria_label(format!("推送直连账户到 {name}"))
+                        .clicked()
+                    {
+                        self.push_panel = if self.push_panel == Some(id) {
+                            None
+                        } else {
+                            Some(id)
+                        };
+                        self.push_selected.clear();
+                        self.confirm_remove_server = None;
+                    }
+                    ui.spacer();
+                    if ui
+                        .button("移除服务器…")
+                        .icon(IconName::Trash)
+                        .small()
+                        .ghost()
+                        .aria_label(format!("移除服务器 {name}"))
+                        .clicked()
+                    {
+                        self.confirm_remove_server = Some(id);
+                        self.push_panel = None;
+                    }
+                });
+                if let Some(hint) = &push_hint {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.text(hint).text_sm().muted().w_fill();
+                        if offer_recheck
+                            && ui
+                                .button("重新检查权限")
+                                .icon(IconName::Refresh)
+                                .small()
+                                .ghost()
+                                .aria_label(format!("重新检查权限 {name}"))
+                                .clicked()
+                        {
+                            *action = SettingsAction::RecheckServer(id);
+                        }
+                    });
+                }
+
+                if self.push_panel == Some(id) {
+                    self.push_panel_ui(ui, view, direct, busy_push, action);
+                }
+                match self.push_status.get(&id) {
+                    Some(PushStatus::Running(_)) => {
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            ui.spinner();
+                            ui.text("正在推送账户到服务器…").text_sm();
+                        });
+                    }
+                    Some(PushStatus::Done(Ok(text))) => {
+                        ui.text(text).text_sm().text_color(t.success).w_fill();
+                    }
+                    Some(PushStatus::Done(Err(err))) => {
+                        ui.alert(err).danger().title("推送账户失败");
+                    }
+                    None => {}
+                }
+
+                if self.confirm_remove_server == Some(id) {
+                    let mut confirm = false;
+                    let mut cancel = false;
+                    ui.column()
+                        .w_fill()
+                        .px(10)
+                        .py(8)
+                        .gap(6)
+                        .rounded_md()
+                        .bg(t.danger.alpha(if t.is_dark() { 0.14 } else { 0.07 }))
+                        .border(1, t.danger.alpha(0.38))
+                        .children(|ui| {
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                ui.icon(IconName::Warning).text_color(t.danger);
+                                ui.text(format!("移除「{name}」？"))
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(t.danger)
+                                    .truncate();
+                            });
+                            ui.text(format!(
+                                "会删除名下 {} 个账户在本机的文件夹、邮件和还没同步的修改，并清除本机保存的设备令牌；服务器上的邮件不受影响。以后要再用，需要重新配对。",
+                                view.accounts.len()
+                            ))
+                            .text_sm()
+                            .w_fill();
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                ui.spacer();
+                                cancel = ui
+                                    .button("取消")
+                                    .small()
+                                    .ghost()
+                                    .aria_label("取消移除")
+                                    .clicked();
+                                confirm = ui
+                                    .button("确认移除")
+                                    .icon(IconName::Trash)
+                                    .small()
+                                    .danger()
+                                    .aria_label(format!("确认移除 {name}"))
+                                    .clicked();
+                            });
+                        });
+                    if confirm {
+                        self.confirm_remove_server = None;
+                        *action = SettingsAction::RemoveServer(id);
+                    } else if cancel {
+                        self.confirm_remove_server = None;
+                    }
+                }
+            });
+        });
+    }
+
+    /// 勾选要推送到服务器的直连账户。
+    fn push_panel_ui(
+        &mut self,
+        ui: &mut Ui<'_>,
+        view: &ServerView,
+        direct: &[&Account],
+        busy: bool,
+        action: &mut SettingsAction,
+    ) {
+        let t = ui.theme();
+        let id = view.server.id;
+        let mut cancel = false;
+        let mut push = false;
+        ui.column()
+            .w_fill()
+            .p(10)
+            .gap(6)
+            .rounded_md()
+            .bg(t.muted)
+            .border(1, t.border)
+            .children(|ui| {
+                ui.text(format!(
+                    "把本机的直连账户连同凭据推送到「{}」。推送后服务器开始代收代发这些邮箱，本机的账户仍然直连。",
+                    view.server.name
+                ))
+                .text_sm()
+                .muted()
+                .w_fill();
+                for acc in direct {
+                    let mut checked = self.push_selected.contains(&acc.id);
+                    ui.key(("push-acc", acc.id), |ui| {
+                        ui.checkbox(&mut checked, acc.title_label())
+                            .aria_label(format!("推送 {}", acc.email))
+                            .disabled(busy);
+                    });
+                    if checked {
+                        self.push_selected.insert(acc.id);
+                    } else {
+                        self.push_selected.remove(&acc.id);
+                    }
+                }
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.spacer();
+                    cancel = ui
+                        .button("取消")
+                        .small()
+                        .ghost()
+                        .aria_label("取消推送")
+                        .clicked();
+                    push = ui
+                        .button("推送到服务器")
+                        .icon(IconName::Upload)
+                        .small()
+                        .primary()
+                        .loading(busy)
+                        .disabled(self.push_selected.is_empty() || busy)
+                        .clicked();
+                });
+            });
+        if cancel {
+            self.push_panel = None;
+            self.push_selected.clear();
+        } else if push && !self.push_selected.is_empty() && !busy {
+            self.next_push_request = self.next_push_request.wrapping_add(1);
+            let request = self.next_push_request;
+            self.push_status.insert(id, PushStatus::Running(request));
+            *action = SettingsAction::PushAccountsToServer {
+                request,
+                server_id: id,
+                account_ids: direct
+                    .iter()
+                    .map(|a| a.id)
+                    .filter(|aid| self.push_selected.contains(aid))
+                    .collect(),
+            };
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1953,6 +2495,89 @@ fn settings_group(ui: &mut Ui<'_>, content: impl FnOnce(&mut Ui<'_>)) {
         .children(content);
 }
 
+/// 经服务器收发的账户：登录名与 IMAP / SMTP 只读显示，并注明经哪台服务器收发。
+fn relay_server_fields(ui: &mut Ui<'_>, acc: &Account, server_name: &str) {
+    let t = ui.theme();
+    let mut login = acc.login.clone();
+    let mut imap = format!(
+        "{}:{}（{}）",
+        acc.imap.host,
+        acc.imap.port,
+        security_text(acc.imap.security)
+    );
+    let mut smtp = format!(
+        "{}:{}（{}）",
+        acc.smtp.host,
+        acc.smtp.port,
+        security_text(acc.smtp.security)
+    );
+    settings_group(ui, |ui| {
+        ui.column().w_fill().py(8).gap(8).children(|ui| {
+            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                ui.icon(IconName::Server).text_color(t.accent);
+                ui.text(format!("经服务器 {server_name} 收发"))
+                    .text_sm()
+                    .font_semibold()
+                    .truncate();
+                ui.spacer();
+                ui.badge("只读");
+            });
+            ui.text("收信、发信都由这台邮件服务器完成。下面是服务器上这个邮箱的设置，只能在服务器上修改。")
+                .text_sm()
+                .muted()
+                .w_fill();
+            ui.form().children(|ui| {
+                ui.field("登录用户名").children(|ui| {
+                    ui.text_input(&mut login)
+                        .read_only()
+                        .aria_label("登录用户名（只读）")
+                        .w_fill();
+                });
+                ui.field("IMAP 收信服务器").children(|ui| {
+                    ui.text_input(&mut imap)
+                        .read_only()
+                        .aria_label("IMAP 收信服务器（只读）")
+                        .w_fill();
+                });
+                ui.field("SMTP 发信服务器").children(|ui| {
+                    ui.text_input(&mut smtp)
+                        .read_only()
+                        .aria_label("SMTP 发信服务器（只读）")
+                        .w_fill();
+                });
+            });
+        });
+    });
+}
+
+fn security_text(security: Security) -> &'static str {
+    match security {
+        Security::Tls => "SSL/TLS",
+        Security::StartTls => "STARTTLS",
+        Security::None => "不加密",
+    }
+}
+
+/// 服务器状态徽标：按名下账户同步状态汇总的颜色。
+fn health_badge(ui: &mut Ui<'_>, health: &ServerHealth) {
+    let badge = ui.badge(health.label());
+    match health {
+        ServerHealth::Connected => {
+            badge.success();
+        }
+        ServerHealth::Syncing => {
+            badge.primary();
+        }
+        ServerHealth::NeedsRepair(_) => {
+            badge.warning();
+        }
+        ServerHealth::Error(_) => {
+            badge.danger();
+        }
+        ServerHealth::NoAccounts | ServerHealth::Idle => {}
+    }
+}
+
 /// 一条设置项：左侧标题 + 一行说明，右侧控件。
 fn setting_row(ui: &mut Ui<'_>, title: &str, hint: &str, control: impl FnOnce(&mut Ui<'_>)) {
     ui.row()
@@ -2031,6 +2656,7 @@ mod tests {
                 false,
                 &self.trusted_senders,
                 &self.accounts,
+                &[],
                 &self.updater,
                 &self.mcp_status,
                 true,

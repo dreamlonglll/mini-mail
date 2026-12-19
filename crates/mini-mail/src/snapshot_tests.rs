@@ -8,9 +8,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use cpui::{App, Context, Frame, Offscreen, Rect, Theme, Ui};
-use mail_core::model::{Account, AccountSource, AuthMethod, ThemeMode};
+use mail_core::model::{Account, AccountId, AccountSource, AuthMethod, MailServerId, ThemeMode};
 use mail_core::preset::{ProviderId, preset_by_id};
+use mail_core::relay::proto::AccountSyncStatus;
+use mail_core::relay::setup::annotate_remote_accounts;
 
+use crate::relay_ui::{PairFailure, PairFailureKind, ServerInfoState, remote_info_for_test};
 use crate::settings::SettingsTab;
 
 use super::MailApp;
@@ -34,6 +37,18 @@ enum Scene {
     OpenLink(&'static str, &'static str),
     /// 点击附件（文件名）后的打开确认。
     OpenAttachment(&'static str),
+    /// 「连接邮件服务器」配对页：是否分别填写，以及要显示的配对失败。
+    RelayPair {
+        manual: bool,
+        failure: Option<PairFailureKind>,
+    },
+    /// 「连接邮件服务器」选择账户页（服务器取应用里的第一台）。
+    RelayAccounts,
+    /// 设置「账户与签名」：选中某个账户、展开某台服务器的移除确认。
+    RelaySettings {
+        account: Option<AccountId>,
+        confirm_remove: Option<MailServerId>,
+    },
 }
 
 struct Harness {
@@ -140,6 +155,95 @@ impl App for Harness {
             Scene::NotifyPopup => {
                 self.app.render_notify_popup(ui);
             }
+            Scene::RelayPair { manual, failure } => {
+                if !self.opened {
+                    self.opened = true;
+                    self.app.wizard.open_relay(ui);
+                    let form = self.app.wizard.relay_form_for_test();
+                    form.manual = manual;
+                    if manual {
+                        form.server_url = "https://mail-relay.home-lab.example.test:8443".into();
+                        form.code = "K7QF-2M9X".into();
+                        form.pin = format!("sha256:{}", "3f9a".repeat(16));
+                    } else {
+                        form.link = "minimail://pair?url=https%3A%2F%2Fmail-relay.home-lab.example.test%3A8443&code=K7QF-2M9X".into();
+                    }
+                    if let Some(kind) = failure {
+                        let message = match kind {
+                            PairFailureKind::InvalidCode => {
+                                "配对码无效、已使用或已过期，请在服务器上重新生成配对码".to_owned()
+                            }
+                            PairFailureKind::PinMismatch => {
+                                "服务器证书与配对链接里的指纹不一致，请确认链接确实来自这台服务器"
+                                    .to_owned()
+                            }
+                            _ => "配对失败: 无法连接邮件服务器：tcp connect error: 由于目标计算机积极拒绝，无法连接。 (os error 10061)".to_owned(),
+                        };
+                        self.app
+                            .wizard
+                            .relay_show_failure_for_test(PairFailure { kind, message });
+                    }
+                }
+                self.app.main_window(ui);
+            }
+            Scene::RelayAccounts => {
+                if !self.opened {
+                    self.opened = true;
+                    self.app.wizard.open_relay(ui);
+                    let servers = self.app.mail_servers.clone();
+                    let server = servers[0].clone();
+                    let direct_email = self.app.accounts[0].email.clone();
+                    let mut alice = remote_info_for_test(102, "alice@example.test");
+                    alice.display_name = "Alice Wang".into();
+                    let mut bob = remote_info_for_test(103, "bob.zhang@example.test");
+                    bob.display_name = "张伯".into();
+                    bob.sync = AccountSyncStatus::AuthFailed {
+                        message: "AUTHENTICATE failed: Invalid credentials".into(),
+                    };
+                    let infos = vec![
+                        alice,
+                        bob,
+                        remote_info_for_test(104, &direct_email),
+                        remote_info_for_test(
+                            101,
+                            "carol.li.long-mailbox-name@relay-example-company.test",
+                        ),
+                        remote_info_for_test(105, "dave@example.test"),
+                    ];
+                    let accounts =
+                        annotate_remote_accounts(&self.app.store, server.id, infos).unwrap();
+                    self.app.wizard.relay_show_accounts_for_test(
+                        server,
+                        accounts,
+                        &servers,
+                        &[102],
+                    );
+                }
+                self.app.main_window(ui);
+            }
+            Scene::RelaySettings {
+                account,
+                confirm_remove,
+            } => {
+                if !self.opened {
+                    self.opened = true;
+                    self.app
+                        .settings_dialog
+                        .open(ui, &self.app.accounts, &self.app.settings);
+                    self.app
+                        .settings_dialog
+                        .set_tab_for_test(SettingsTab::Accounts);
+                    if let Some(id) = account {
+                        self.app
+                            .settings_dialog
+                            .select_account_for_test(&self.app.accounts, id);
+                    }
+                    if let Some(id) = confirm_remove {
+                        self.app.settings_dialog.confirm_remove_server_for_test(id);
+                    }
+                }
+                self.app.main_window(ui);
+            }
         }
     }
 
@@ -173,6 +277,11 @@ fn select_by_sender(app: &mut MailApp, sender: &str) {
 }
 
 fn render(name: &str, app: MailApp, scene: Scene, size: (f32, f32)) {
+    render_scrolled(name, app, scene, size, 0.0);
+}
+
+/// 同 [`render`]，入场落定后在窗口中央向下滚动 `scroll` 逻辑像素再截图（看弹窗里靠下的内容）。
+fn render_scrolled(name: &str, app: MailApp, scene: Scene, size: (f32, f32), scroll: f32) {
     let mut harness = Harness {
         app,
         scene,
@@ -182,8 +291,17 @@ fn render(name: &str, app: MailApp, scene: Scene, size: (f32, f32)) {
     let mut ctx = Context::new(Theme::light());
     // Context::new 把明暗两套都设成同一个主题；补上深色，`Appearance::Dark` 才会生效。
     ctx.set_themes(Theme::light(), Theme::dark());
-    for _ in 0..50 {
+    for i in 0..50 {
+        if scroll != 0.0 && i == 25 {
+            ctx.input.pointer = Some((size.0 * 0.5, size.1 * 0.5));
+            ctx.input.scroll = scroll;
+        }
         ctx.frame(&mut target, &mut harness);
+        if ctx.input.scroll != 0.0 {
+            // 滚完移开指针，免得截图里出现悬停提示。
+            ctx.input.scroll = 0.0;
+            ctx.input.pointer = None;
+        }
         std::thread::sleep(Duration::from_millis(16));
     }
     let snap = target.snapshot();
@@ -294,6 +412,140 @@ fn ui_snapshots() {
     let mut edit_note = demo_app(ThemeMode::Light);
     select_first(&mut edit_note);
     render("16-edit-account-note", edit_note, Scene::EditNote, full);
+}
+
+/// 演示应用加两台邮件服务器：「家里的服务器」（本设备有管理权限）名下一个长邮箱账户，
+/// 名字和地址都很长的「实验室」服务器（没有管理权限）名下一个账户。
+fn relay_demo_app(theme: ThemeMode) -> (MailApp, Vec<MailServerId>, AccountId) {
+    let mut app = demo_app(theme);
+    let (home, home_accounts) = app.add_relay_server_for_test(
+        "家里的服务器",
+        "https://mail-relay.home-lab.example.test:8443",
+        Some(&format!("sha256:{}", "3f9a".repeat(16))),
+        &["carol.li.long-mailbox-name@relay-example-company.test"],
+    );
+    let (lab, _) = app.add_relay_server_for_test(
+        "实验室机房的 mail-server（北京亦庄第二数据中心 3 号机柜）",
+        "https://relay-gateway-cluster-02.research-lab.internal.example.test:18443/mail",
+        None,
+        &["dave@example.test"],
+    );
+    app.relay_server_info.insert(
+        home.id,
+        ServerInfoState::Ready {
+            admin: true,
+            version: "0.3.1".into(),
+        },
+    );
+    app.relay_server_info.insert(
+        lab.id,
+        ServerInfoState::Ready {
+            admin: false,
+            version: "0.3.1".into(),
+        },
+    );
+    (app, vec![home.id, lab.id], home_accounts[0].id)
+}
+
+#[test]
+#[ignore = "生成经邮件服务器收发相关界面快照 PNG：配对页、选择账户、服务器管理、只读服务器信息"]
+fn relay_ui_snapshots() {
+    let full = (1240.0, 780.0);
+    let min_win = (860.0, 580.0);
+
+    render(
+        "relay-01-pair-link",
+        demo_app(ThemeMode::Light),
+        Scene::RelayPair {
+            manual: false,
+            failure: None,
+        },
+        full,
+    );
+    render(
+        "relay-02-pair-invalid-code-dark",
+        demo_app(ThemeMode::Dark),
+        Scene::RelayPair {
+            manual: false,
+            failure: Some(PairFailureKind::InvalidCode),
+        },
+        full,
+    );
+    render(
+        "relay-03-pair-manual-pin-mismatch",
+        demo_app(ThemeMode::Light),
+        Scene::RelayPair {
+            manual: true,
+            failure: Some(PairFailureKind::PinMismatch),
+        },
+        full,
+    );
+    render(
+        "relay-04-pair-manual-unreachable-min",
+        demo_app(ThemeMode::Light),
+        Scene::RelayPair {
+            manual: true,
+            failure: Some(PairFailureKind::Unreachable),
+        },
+        min_win,
+    );
+
+    for (name, theme, size) in [
+        ("relay-05-pick-accounts", ThemeMode::Light, full),
+        ("relay-06-pick-accounts-dark", ThemeMode::Dark, full),
+        ("relay-07-pick-accounts-min", ThemeMode::Light, min_win),
+    ] {
+        let (app, _, _) = relay_demo_app(theme);
+        render(name, app, Scene::RelayAccounts, size);
+    }
+
+    for (name, theme, size, confirm) in [
+        ("relay-08-settings-servers", ThemeMode::Light, full, false),
+        (
+            "relay-09-settings-servers-dark",
+            ThemeMode::Dark,
+            full,
+            true,
+        ),
+        (
+            "relay-10-settings-servers-min",
+            ThemeMode::Light,
+            min_win,
+            true,
+        ),
+    ] {
+        let (app, servers, _) = relay_demo_app(theme);
+        let scene = Scene::RelaySettings {
+            account: None,
+            confirm_remove: confirm.then_some(servers[1]),
+        };
+        render_scrolled(name, app, scene, size, 4000.0);
+    }
+
+    for (name, theme, size) in [
+        ("relay-11-relay-account-readonly", ThemeMode::Light, full),
+        (
+            "relay-12-relay-account-readonly-dark",
+            ThemeMode::Dark,
+            full,
+        ),
+        (
+            "relay-13-relay-account-readonly-min",
+            ThemeMode::Light,
+            min_win,
+        ),
+    ] {
+        let (app, _, relay_account) = relay_demo_app(theme);
+        let scene = Scene::RelaySettings {
+            account: Some(relay_account),
+            confirm_remove: None,
+        };
+        render(name, app, scene, size);
+    }
+
+    // 侧栏：经服务器的账户在名称后带服务器标记。
+    let (sidebar, _, _) = relay_demo_app(ThemeMode::Light);
+    render("relay-14-sidebar", sidebar, Scene::Main, full);
 }
 
 #[test]
@@ -1115,6 +1367,7 @@ fn error_message_wrapping_snapshots() {
             subject: "项目周报与线上问题复盘汇总".into(),
             error: "SMTP 投递失败：550 Mail content denied. https://service.mail.qq.com/cgi-bin/help?subtype=1&id=20022&no=1000726".into(),
             compose_snapshot: Box::new(crate::compose::ComposeState::default()),
+            repair_server: None,
         });
         if !query.is_empty() {
             app.query = query.into();

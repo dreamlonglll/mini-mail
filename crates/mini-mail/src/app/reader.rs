@@ -1534,7 +1534,7 @@ impl MailApp {
                 .unwrap_or_default();
             let inline = self.store.inline_resources(message.id).unwrap_or_default();
             let remote_loader = if allow_remote {
-                self.ensure_remote_loader()
+                self.remote_image_source(message.account_id)
             } else {
                 None
             };
@@ -2074,6 +2074,31 @@ impl MailApp {
         }
         self.remote_loader.clone()
     }
+
+    /// 放行远程图片后从哪里取：直连账户直接下载；经服务器收发的账户走服务器的图片代理，
+    /// 连不上服务器时如实报错，不改走直连。
+    pub(super) fn remote_image_source(
+        &mut self,
+        account_id: AccountId,
+    ) -> Option<RemoteImageSource> {
+        let loader = self.ensure_remote_loader()?;
+        let account = self.accounts.iter().find(|a| a.id == account_id);
+        Some(match remote_image_server(account) {
+            None => RemoteImageSource::Direct(loader),
+            Some(server_id) => {
+                match mail_core::relay::setup::relay_client_for(&self.store, &self.vault, server_id)
+                {
+                    Ok((_, client)) => RemoteImageSource::Relay { loader, client },
+                    Err(err) => RemoteImageSource::Unavailable(format!("{err:#}")),
+                }
+            }
+        })
+    }
+}
+
+/// 远程图片要经哪台邮件服务器的图片代理取：经服务器收发的账户返回服务器 id，直连账户为 `None`。
+pub(super) fn remote_image_server(account: Option<&Account>) -> Option<MailServerId> {
+    account.and_then(|a| a.source.server_id())
 }
 
 /// 把 URL 拆成 `(协议前缀, 加粗域名/目标, 路径后缀)`，供防钓鱼链接状态栏与打开确认弹窗渲染。

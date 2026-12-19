@@ -45,6 +45,7 @@ impl MailApp {
             log::error!("读取账户分组列表失败：{e}");
             Vec::new()
         });
+        self.refresh_mail_servers();
         self.refresh_folders_and_unread();
     }
 
@@ -112,7 +113,7 @@ impl MailApp {
     }
 
     /// 账户的默认落点：收件箱优先，没有收件箱时回退到首个可选文件夹。
-    fn default_folder_of(&self, account_id: AccountId) -> Option<FolderId> {
+    pub(super) fn default_folder_of(&self, account_id: AccountId) -> Option<FolderId> {
         let folders = self.folders_of(account_id);
         folders
             .iter()
@@ -739,6 +740,26 @@ impl MailApp {
 
     pub(super) fn leave_demo_mode(&mut self) {
         let backend = open_real_backend(&self.data_dir);
+        self.adopt_real_backend(backend);
+    }
+
+    /// 演示模式下开始连接邮件服务器前切到真实数据目录；数据库或凭据文件打不开时不切换并返回原因。
+    pub(super) fn leave_demo_for_setup(&mut self) -> Result<(), String> {
+        if !self.demo_mode {
+            return Ok(());
+        }
+        let backend = open_real_backend(&self.data_dir);
+        if let Some(err) = &backend.storage_error {
+            return Err(format!("无法打开本地数据库：{}", err.error));
+        }
+        if let Some(err) = &backend.vault_error {
+            return Err(format!("无法打开本地凭据文件：{err}"));
+        }
+        self.adopt_real_backend(backend);
+        Ok(())
+    }
+
+    fn adopt_real_backend(&mut self, backend: BackendInit) {
         self.store = backend.store;
         self.vault = backend.vault;
         self.demo_mode = backend.demo_mode;

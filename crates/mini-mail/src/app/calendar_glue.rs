@@ -25,7 +25,7 @@ use crate::calendar_ui::{
     event_color, format_event_time_range, format_short_clock_range, naive_to_cpui_date,
     safe_ics_filename,
 };
-use crate::compose::spawn_smtp_send;
+use crate::compose::spawn_send;
 use crate::motion;
 
 use super::*;
@@ -683,10 +683,13 @@ impl MailApp {
     }
 
     pub(super) fn open_add_calendar_wizard(&mut self, ui: &mut Ui<'_>) {
+        // 经邮件服务器收发的账户没有本机令牌，不作为云端日历的默认账户。
         let first_oauth = self
             .accounts
             .iter()
-            .find(|a| matches!(a.auth, mail_core::model::AuthMethod::OAuth2(_)))
+            .find(|a| {
+                a.source.is_direct() && matches!(a.auth, mail_core::model::AuthMethod::OAuth2(_))
+            })
             .map(|a| a.id);
         let next_color = mail_core::calendar::model::CALENDAR_PALETTE
             [self.calendar_ui.calendars.len() % mail_core::calendar::model::CALENDAR_PALETTE.len()];
@@ -903,10 +906,21 @@ impl MailApp {
             return;
         }
         let _ = self.vault.reload();
-        let Some(cred) = self.vault.get(account.id).cloned() else {
-            ui.toast("本地日程已保存，但缺少发信凭据未能发送邮件通知")
-                .warning();
-            return;
+        // 直连账户用本机凭据走 SMTP；经服务器的账户交给所属邮件服务器发出（本机没有邮箱凭据）。
+        let route = match select_send_route(&self.store, &self.vault, account) {
+            Ok(route) => route,
+            Err(failure) => {
+                let text = if account.source.is_direct() {
+                    "本地日程已保存，但缺少发信凭据未能发送邮件通知".to_owned()
+                } else {
+                    format!(
+                        "本地日程已保存，但未能经邮件服务器发送通知：{}",
+                        failure.message
+                    )
+                };
+                ui.toast(text).warning();
+                return;
+            }
         };
         let Some(waker) = self.waker.clone() else {
             ui.toast("本地日程已保存，当前环境无法启动后台发信线程")
@@ -914,9 +928,9 @@ impl MailApp {
             return;
         };
         let subject = outgoing.subject.clone();
-        let rx = spawn_smtp_send(
+        let rx = spawn_send(
             account.clone(),
-            cred,
+            route,
             Some(self.data_dir.clone()),
             outgoing,
             None,

@@ -550,6 +550,56 @@ impl MailApp {
             SettingsAction::OpenUrl(url) => {
                 self.open_app_url(ui, &url);
             }
+            SettingsAction::ConnectServer => {
+                ui.close_dialog(settings::DIALOG_KEY);
+                self.set_workspace_mode(WorkspaceMode::Mail, true);
+                self.wizard.open_relay(ui);
+            }
+            SettingsAction::RenameServer { server_id, name } => {
+                match self.rename_mail_server(server_id, &name) {
+                    Ok(name) => {
+                        ui.toast(format!("服务器已改名为「{name}」")).success();
+                    }
+                    Err(err) => {
+                        ui.toast(format!("服务器改名失败：{err}")).danger();
+                    }
+                }
+            }
+            SettingsAction::RepairServer(server_id) => {
+                ui.close_dialog(settings::DIALOG_KEY);
+                self.open_repair_wizard(ui, server_id);
+            }
+            SettingsAction::AddAccountsFromServer(server_id) => {
+                ui.close_dialog(settings::DIALOG_KEY);
+                self.open_add_from_server_wizard(ui, server_id);
+            }
+            SettingsAction::PushAccountsToServer {
+                request,
+                server_id,
+                account_ids,
+            } => {
+                let job = relay_glue::RelayJob::Push {
+                    request,
+                    server_id,
+                    account_ids,
+                };
+                if let Err(err) = self.start_relay_job(job) {
+                    self.settings_dialog
+                        .relay_push_finished(request, server_id, Err(err));
+                }
+            }
+            SettingsAction::RemoveServer(server_id) => match self.remove_mail_server(server_id) {
+                Ok(name) => {
+                    ui.toast(format!("已移除邮件服务器「{name}」及其账户在本机的缓存"))
+                        .success();
+                }
+                Err(err) => {
+                    ui.toast(format!("移除邮件服务器失败：{err}")).danger();
+                }
+            },
+            SettingsAction::RecheckServer(server_id) => {
+                self.relay_server_info.remove(&server_id);
+            }
         }
     }
 

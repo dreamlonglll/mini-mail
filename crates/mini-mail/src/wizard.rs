@@ -7,6 +7,11 @@
 //! - 步骤切换带方向感知平移（前进右入、后退左入，200ms `EASE_DRAWER`，减弱动效仅 150ms 淡入）。
 //! - 单容器入场：步骤内表单字段不逐个 stagger，不拖慢填写。
 //! - 测试连接在后台线程异步执行，测试中随时可点「上一步」或「取消」中断。
+//! - 第一步还可以选「连接邮件服务器」，改走经 mail-server 收发的流程（配对 → 选择账户），见 [`relay`]。
+
+mod relay;
+
+pub use relay::RelayRequest;
 
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
@@ -43,6 +48,15 @@ pub enum WizardAction {
     None,
     Submit(Box<WizardSubmission>),
     OpenUrl(String),
+    /// 经邮件服务器收发的流程要在后台执行的请求（配对、列出账户、添加账户）。
+    Relay(RelayRequest),
+}
+
+/// 向导走哪条流程：直连邮箱（选服务商 → 凭据 → 验证），或经邮件服务器（配对 → 选择账户）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WizardFlow {
+    Direct,
+    Relay,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -101,6 +115,8 @@ pub struct AccountWizard {
     probe: ProbeState,
     /// 供连接测试结果面板入场过渡使用。
     probe_seq: u64,
+    flow: WizardFlow,
+    relay: relay::RelayFlow,
 }
 
 impl Default for AccountWizard {
@@ -136,6 +152,8 @@ impl Default for AccountWizard {
             error: None,
             probe: ProbeState::Idle,
             probe_seq: 0,
+            flow: WizardFlow::Direct,
+            relay: relay::RelayFlow::default(),
         };
         wizard.apply_preset(ProviderId::Qq);
         wizard
@@ -191,9 +209,32 @@ impl AccountWizard {
         self.poll_oauth();
         self.poll_probe();
 
-        let mut action = WizardAction::None;
+        let mut action = match self.relay.queued.take() {
+            Some(request) => WizardAction::Relay(request),
+            None => WizardAction::None,
+        };
         let mut close = false;
         let mut focus = FocusRing::default();
+        let relay_flow = self.flow == WizardFlow::Relay;
+        let (heading, step_labels, step_index): (&str, &[&str], usize) = if relay_flow {
+            (
+                self.relay.heading(),
+                &["配对服务器", "选择账户"],
+                self.relay.step,
+            )
+        } else {
+            (
+                "添加邮箱账户",
+                &["选择服务商", "账号与凭据", "验证并完成"],
+                self.step,
+            )
+        };
+        // 两条流程的步骤编号分开，切换流程时也有方向感知的入场过渡。
+        let step_key = if relay_flow {
+            10 + self.relay.step
+        } else {
+            self.step
+        };
 
         let shown = motion::enter_on_change(
             ui,
@@ -240,18 +281,18 @@ impl AccountWizard {
                             .w_fill()
                             .gap(theme.spacing * 0.75)
                             .children(|ui| {
-                                ui.heading("添加邮箱账户").text_size(18.0).font_semibold();
+                                ui.heading(heading).text_size(18.0).font_semibold();
                             });
 
                         ui.column().w_fill().gap(14).children(|ui| {
-                            ui.steps(self.step).children(|steps| {
-                                steps.item("选择服务商");
-                                steps.item("账号与凭据");
-                                steps.item("验证并完成");
+                            ui.steps(step_index).children(|steps| {
+                                for label in step_labels {
+                                    steps.item(*label);
+                                }
                             });
 
                             // 屏内进度条滑移（33% ↔ 66% ↔ 100%）：已存在元素在屏内变形，用强 ease-in-out；减弱动效下直接落位。
-                            let target_ratio = (self.step + 1) as f32 / 3.0;
+                            let target_ratio = (step_index + 1) as f32 / step_labels.len() as f32;
                             let ratio = ui.animate_with(
                                 "wizard-progress",
                                 target_ratio,
@@ -276,7 +317,7 @@ impl AccountWizard {
                             let p = motion::enter_on_change(
                                 ui,
                                 "wizard-step",
-                                self.step,
+                                step_key,
                                 0.0,
                                 motion::slide(),
                                 reduced_motion,
@@ -292,21 +333,28 @@ impl AccountWizard {
                                 .gap(12)
                                 .opacity(p)
                                 .offset(shift_x, 0.0)
-                                .children(|ui| match self.step {
-                                    0 => self.step_provider(
-                                        ui,
-                                        &mut close,
-                                        &mut focus,
-                                        reduced_motion,
-                                    ),
-                                    1 => self.step_credentials(
+                                .children(|ui| match (self.flow, self.step) {
+                                    (WizardFlow::Relay, _) => self.relay_step(
                                         ui,
                                         &mut action,
                                         &mut close,
                                         &mut focus,
                                         reduced_motion,
                                     ),
-                                    _ => self.step_verify(
+                                    (WizardFlow::Direct, 0) => self.step_provider(
+                                        ui,
+                                        &mut close,
+                                        &mut focus,
+                                        reduced_motion,
+                                    ),
+                                    (WizardFlow::Direct, 1) => self.step_credentials(
+                                        ui,
+                                        &mut action,
+                                        &mut close,
+                                        &mut focus,
+                                        reduced_motion,
+                                    ),
+                                    (WizardFlow::Direct, _) => self.step_verify(
                                         ui,
                                         &mut action,
                                         &mut close,
@@ -476,6 +524,12 @@ impl AccountWizard {
 
         let current = preset_by_id(self.provider);
         ui.alert(current.secret_hint);
+
+        // 另一条流程：经自己部署的邮件服务器收发（不进 Tab 焦点环，与服务商卡片一致）。
+        if self.relay_entry_card(ui, reduced_motion) {
+            self.start_relay_flow();
+            return;
+        }
 
         ui.row().w_fill().gap(8).justify_end().children(|ui| {
             let cancel_btn = ui.button("取消").outline().response();
