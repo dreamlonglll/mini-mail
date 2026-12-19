@@ -687,7 +687,8 @@ async fn ops_write_back_to_imap_idempotently_and_failures_carry_op_id() {
     assert!(MockImap::count_commands(&imap, "UID STORE") >= 2);
     assert!(MockImap::count_commands(&imap, "UID MOVE") >= 2);
 
-    // 变更流带回正确状态。
+    // 变更流带回正确状态；移进服务器还没同步过的文件夹的邮件也带着新位置下发
+    // （COPYUID 给的 UID 与那个文件夹的 UIDVALIDITY），客户端靠它升级本地占位行。
     assert!(
         mirror
             .sync_until(&writer, Duration::from_secs(15), |m| {
@@ -695,6 +696,100 @@ async fn ops_write_back_to_imap_idempotently_and_failures_carry_op_id() {
                     && m.message(account, "INBOX", 2).is_some_and(|s| s.flagged)
                     && m.message(account, "INBOX", 3).is_none()
                     && m.message(account, "INBOX", 4).is_none()
+                    && m.message(account, "工作/项目A", 3).is_some_and(|s| {
+                        s.uidvalidity == 1004 && s.message_id.as_deref() == Some("in3@mock.local")
+                    })
+                    && m.message(account, "Deleted Messages", 1).is_some_and(|s| {
+                        s.uidvalidity == 1003 && s.message_id.as_deref() == Some("in4@mock.local")
+                    })
+            })
+            .await,
+        "变更流：{:?}",
+        mirror.messages.keys().collect::<Vec<_>>()
+    );
+    // 服务器还没同步过「工作/项目A」，按邮件自己的位置照样能下载原文、再操作（不是 uidvalidity_changed）。
+    let moved = MessageLocator {
+        account,
+        folder: "工作/项目A".into(),
+        uidvalidity: 1004,
+        uid: 3,
+    };
+    let raw = writer
+        .post_json_for_bytes(
+            endpoint::MESSAGES_RAW,
+            &RawMessageRequest {
+                message: moved.clone(),
+            },
+            TIMEOUT,
+            MAX_RAW,
+        )
+        .await
+        .unwrap();
+    assert_eq!(raw, MockImap::raw_of(&imap, "工作/项目A", 3));
+    let stale = writer
+        .post_json_for_bytes(
+            endpoint::MESSAGES_RAW,
+            &RawMessageRequest {
+                message: MessageLocator {
+                    uidvalidity: 2,
+                    ..moved.clone()
+                },
+            },
+            TIMEOUT,
+            MAX_RAW,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(server_code(&stale), (409, "uidvalidity_changed".into()));
+    let flagged_moved = submit(vec![item(
+        "d:moved-flag",
+        Op::SetFlagged {
+            message: moved.clone(),
+            flagged: true,
+        },
+    )])
+    .await;
+    assert_eq!(
+        flagged_moved.results[0].status,
+        OpStatus::Accepted,
+        "{:?}",
+        flagged_moved.results[0].error
+    );
+    let purge = submit(vec![item(
+        "d:purge",
+        Op::Delete {
+            message: MessageLocator {
+                account,
+                folder: "Deleted Messages".into(),
+                uidvalidity: 1003,
+                uid: 1,
+            },
+        },
+    )])
+    .await;
+    assert_eq!(
+        purge.results[0].status,
+        OpStatus::Accepted,
+        "{:?}",
+        purge.results[0].error
+    );
+    let mock = Arc::clone(&imap);
+    assert!(
+        wait_until(Duration::from_secs(15), move || {
+            MockImap::flags_of(&mock, "工作/项目A", 3)
+                .is_some_and(|f| f.iter().any(|x| x == r"\Flagged"))
+                && MockImap::uids_of(&mock, "Deleted Messages").is_empty()
+        })
+        .await,
+        "命令：{:?}",
+        imap.lock().unwrap().commands
+    );
+    assert!(
+        mirror
+            .sync_until(&writer, Duration::from_secs(15), |m| {
+                m.message(account, "工作/项目A", 3)
+                    .is_some_and(|s| s.flagged)
+                    && m.message(account, "Deleted Messages", 1).is_none()
             })
             .await
     );

@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result};
-use rusqlite::{Transaction, TransactionBehavior, params, params_from_iter};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params, params_from_iter};
 
 use super::{Store, map_folder, map_message};
 use crate::model::{AccountId, Folder, FolderId, MessageId, MessageSummary};
@@ -202,6 +202,33 @@ impl Store {
         let rows = stmt.query_map(params![folder_id, before_uid, limit], map_message)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .context("读取更早的邮件失败")
+    }
+
+    /// 按定位（账户 + 文件夹路径 + UID）读取一封已与服务器对齐的真实邮件，连同这一行记下的 UIDVALIDITY。
+    ///
+    /// 调用方拿邮件行自己的 UIDVALIDITY 核对客户端给的定位，而不只看文件夹的：邮件移进、追加进
+    /// 服务器还没完整同步过的文件夹（`COPYUID` / `APPENDUID`）后，文件夹本身还没有 UIDVALIDITY，
+    /// 邮件行却已经是真实位置，变更流、写操作和下载原文都要能按它定位。占位行、草稿不返回。
+    pub fn real_message_at(
+        &self,
+        account_id: AccountId,
+        folder_path: &str,
+        uid: u32,
+    ) -> Result<Option<(MessageSummary, u32)>> {
+        self.conn
+            .query_row(
+                &format!(
+                    "SELECT {MESSAGE_COLUMNS}, m.uidvalidity
+                       FROM messages m
+                       JOIN folders f ON f.id = m.folder_id
+                      WHERE f.account_id = ?1 AND f.path = ?2 AND m.uid = ?3
+                        AND m.uidvalidity IS NOT NULL"
+                ),
+                params![account_id, folder_path, uid],
+                |r| Ok((map_message(r)?, r.get::<_, u32>(23)?)),
+            )
+            .optional()
+            .context("按定位读取邮件失败")
     }
 
     /// 账户当前全部待回写操作的轻量信息，按行 id 升序。
@@ -441,6 +468,74 @@ mod tests {
         assert_eq!(real.len(), 5);
         assert!(real.values().all(|uv| *uv == 7));
         assert!(!real.contains_key(&draft));
+    }
+
+    /// 移进服务器还没同步过的文件夹的邮件：文件夹没有 UIDVALIDITY，但 `COPYUID` 回填后邮件行有，
+    /// 按定位能读到它和它自己的 UIDVALIDITY；回填之前的占位行读不到。
+    #[test]
+    fn real_message_at_uses_row_uidvalidity_in_unsynced_folder() {
+        let (mut store, account_id, inbox) = server_store();
+        store
+            .update_folder_sync_state(inbox, Some(7), None)
+            .unwrap();
+        let saved = store
+            .upsert_messages_batch(
+                &(1..=3)
+                    .map(|uid| message(account_id, inbox, uid))
+                    .collect::<Vec<_>>(),
+                Some(7),
+            )
+            .unwrap();
+        let (found, uv) = store
+            .real_message_at(account_id, "INBOX", 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!((found.uid, uv), (2, 7));
+        assert!(
+            store
+                .real_message_at(account_id, "INBOX", 9)
+                .unwrap()
+                .is_none()
+        );
+
+        let trash = store
+            .folders_of(account_id)
+            .unwrap()
+            .into_iter()
+            .find(|f| f.role == FolderRole::Trash)
+            .unwrap()
+            .id;
+        let id = saved[1].0;
+        assert!(store.queue_move_message(id, trash).unwrap());
+        let placeholder = store.message(id).unwrap().unwrap();
+        assert!(
+            store
+                .real_message_at(account_id, "Trash", placeholder.uid)
+                .unwrap()
+                .is_none(),
+            "占位行不对应服务商上的邮件"
+        );
+        let op = store.list_pending_ops(account_id).unwrap().remove(0);
+        assert!(
+            store
+                .bind_remote_uid_and_complete_op(op.id, op.version, Some(id), trash, 40, 9)
+                .unwrap()
+        );
+        assert_eq!(
+            store.folder_sync_state(trash).unwrap().unwrap().uidvalidity,
+            None
+        );
+        let (moved, uv) = store
+            .real_message_at(account_id, "Trash", 40)
+            .unwrap()
+            .unwrap();
+        assert_eq!((moved.id, uv), (id, 9));
+        assert!(
+            store
+                .real_message_at(account_id, "INBOX", 2)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
