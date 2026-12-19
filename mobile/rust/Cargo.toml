@@ -9,6 +9,8 @@ description = "Mini Mail 手机版的 Rust 桥接层：把 mail-core 经 flutter
 [lib]
 # cdylib：Android 加载的 .so；staticlib：以后做 iOS 时由 cargokit 把 .a 经 -force_load 链进 framework
 # （rust_builder/ios/mini_mail_mobile.podspec）。Android 的 cargokit 只拷 .so（多出的 .a 不进 APK）
+# 不要为了集成测试加 rlib：crate-type 里混进 rlib 后 Cargo 不再给 cdylib / staticlib 传 `-C lto=thin`，
+# release 的 .so 会变大。集成测试的做法见 tests/e2e_wsl.rs 开头的说明
 crate-type = ["cdylib", "staticlib"]
 
 # 独立的 Cargo 工程，不进根目录的桌面端 workspace：桌面端的 CI 不必编 flutter_rust_bridge。
