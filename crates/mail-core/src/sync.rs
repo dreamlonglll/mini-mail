@@ -21,18 +21,16 @@ use ring::rand::{SecureRandom, SystemRandom};
 use tokio::sync::{Notify, mpsc as tokio_mpsc};
 
 use self::server_worker::{ServerCmd, server_worker};
-use crate::imap::{self, IdleOutcome, ImapAuth, ImapClient};
+use crate::account_auth::{self, CredentialError, provider_auto_saves_sent};
+use crate::imap::{self, IdleOutcome, ImapClient};
 use crate::mime;
 use crate::model::{
     Account, AccountId, Address, Folder, FolderId, FolderRole, MailServerId, MessageId,
     MessageSummary,
 };
-use crate::oauth::{
-    OAuthConfig, is_oauth_reauth_required, is_token_expiring, refresh_access_token,
-};
 use crate::security::evaluate_sender_auth;
 use crate::store::{PendingOp, PendingOpKind, Store};
-use crate::vault::{Credential, Vault};
+use crate::vault::Credential;
 
 /// 同步引擎参数（默认值面向真实邮箱；单元测试可缩短超时与轮询间隔）。
 #[derive(Clone, Debug)]
@@ -876,17 +874,10 @@ async fn account_worker(
                     state: AccountSyncState::Syncing("正在连接…".into()),
                 });
 
-                let auth = match &credential {
-                    Credential::Password { secret } => ImapAuth::Password(secret.as_str()),
-                    Credential::OAuth2 { access_token, .. } => {
-                        ImapAuth::XOAuth2(access_token.as_str())
-                    }
-                };
-
                 let mut client = match ImapClient::connect_with_auth(
                     &account.imap,
                     &account.login,
-                    auth,
+                    account_auth::imap_auth(&credential),
                     config.io_timeout,
                 )
                 .await
@@ -1737,18 +1728,6 @@ async fn execute_single_pending_op(
         }
     };
     Ok(completed)
-}
-
-/// 识别 SMTP 发信后服务端会自动在“已发送”文件夹留档的主流邮箱服务商。
-fn provider_auto_saves_sent(imap_host: &str) -> bool {
-    let host = imap_host.trim().to_ascii_lowercase();
-    host.ends_with("gmail.com")
-        || host.ends_with("googlemail.com")
-        || host.ends_with("office365.com")
-        || host.ends_with("outlook.com")
-        || host.ends_with("hotmail.com")
-        || host.ends_with("live.com")
-        || host.ends_with("qq.com")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2630,6 +2609,8 @@ async fn find_role(
         .await
 }
 
+/// 读出账户配置与凭据。凭据的读取与 OAuth2 令牌刷新（快过期时先刷新并写回 vault）复用
+/// [`account_auth::load_fresh_credential`]，与 mail-server 按需连 IMAP / SMTP 的规则一致。
 async fn load_account_credential(
     store: &AsyncStore,
     data_dir: &Path,
@@ -2642,105 +2623,16 @@ async fn load_account_credential(
             return CredentialLoadOutcome::TransientError(format!("读取账户配置失败：{err:#}"));
         }
     };
-
-    let vault_path = data_dir.join("vault.bin");
-    let vault_path_open = vault_path.clone();
-    let cred_res = tokio::task::spawn_blocking(move || {
-        let vault = Vault::open(&vault_path_open)?;
-        Ok::<Option<Credential>, anyhow::Error>(vault.get(account_id).cloned())
-    })
-    .await;
-
-    let cred = match cred_res {
-        Ok(Ok(Some(c))) => c,
-        Ok(Ok(None)) => {
-            return CredentialLoadOutcome::AuthFailed(
-                "未找到该账户的凭据，请重新输入密码或授权".into(),
-            );
-        }
-        Ok(Err(err)) => {
-            return CredentialLoadOutcome::AuthFailed(format!("读取加密凭据失败：{err:#}"));
-        }
-        Err(err) => {
-            return CredentialLoadOutcome::TransientError(format!("凭据读取任务失败：{err}"));
-        }
-    };
-
-    if let Credential::OAuth2 {
-        provider,
-        client_id,
-        client_secret,
-        refresh_token,
-        expires_at: Some(exp),
-        graph_access_token,
-        graph_expires_at,
-        ..
-    } = &cred
-        && is_token_expiring(*exp)
-    {
-        let cid = if !client_id.trim().is_empty() {
-            client_id.clone()
-        } else {
-            OAuthConfig::env_client_id(*provider)
-        };
-        let cfg = OAuthConfig::for_provider_with_secret(*provider, &cid, client_secret.as_deref());
-        let effective_secret = cfg.client_secret.clone();
-        match refresh_access_token(&cfg, refresh_token).await {
-            Ok(new_tok) => {
-                let mut updated = new_tok.into_credential_with_secret(cid, effective_secret);
-                if let Credential::OAuth2 {
-                    graph_access_token: dst_gt,
-                    graph_expires_at: dst_ge,
-                    ..
-                } = &mut updated
-                {
-                    *dst_gt = graph_access_token.clone();
-                    *dst_ge = *graph_expires_at;
-                }
-                let updated_save = updated.clone();
-                let save_res = tokio::task::spawn_blocking(move || {
-                    let mut vault = Vault::open(&vault_path)?;
-                    vault.set(account_id, updated_save)
-                })
-                .await;
-                match save_res {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => {
-                        log::error!("保存刷新后的 OAuth2 令牌到 vault 失败：{err:#}");
-                    }
-                    Err(err) => {
-                        log::error!("保存 OAuth2 令牌任务异常：{err}");
-                    }
-                }
-                return CredentialLoadOutcome::Ready(Box::new((account, updated)));
-            }
-            Err(err) => {
-                let detail = format!("刷新账户 {} 的 OAuth2 令牌失败：{err:#}", account.email);
-                log::warn!("{detail}");
-                if is_oauth_reauth_required(&err) {
-                    return CredentialLoadOutcome::AuthFailed(detail);
-                }
-                return CredentialLoadOutcome::TransientError(detail);
-            }
-        }
+    match account_auth::load_fresh_credential(&data_dir.join("vault.bin"), &account).await {
+        Ok(credential) => CredentialLoadOutcome::Ready(Box::new((account, credential))),
+        Err(CredentialError::AuthFailed(reason)) => CredentialLoadOutcome::AuthFailed(reason),
+        Err(CredentialError::Transient(reason)) => CredentialLoadOutcome::TransientError(reason),
     }
-
-    CredentialLoadOutcome::Ready(Box::new((account, cred)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn provider_auto_save_detection_covers_gmail_outlook_and_qq() {
-        assert!(provider_auto_saves_sent("imap.gmail.com"));
-        assert!(provider_auto_saves_sent("outlook.office365.com"));
-        assert!(provider_auto_saves_sent("imap.qq.com"));
-        assert!(provider_auto_saves_sent("imap.exmail.qq.com"));
-        assert!(!provider_auto_saves_sent("imap.163.com"));
-        assert!(!provider_auto_saves_sent("127.0.0.1"));
-    }
 
     #[test]
     fn jittered_duration_stays_within_expected_bounds() {
