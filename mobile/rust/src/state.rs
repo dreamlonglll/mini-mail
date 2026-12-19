@@ -76,6 +76,40 @@ pub(crate) fn close_background() -> bool {
     closed
 }
 
+/// 测试用：不管是界面还是后台任务打开的，关闭进程里的内核（停掉同步引擎、关闭本地库、释放引擎锁），
+/// 返回是否在这里析构完了。
+///
+/// 单例平时活到进程结束，而 Windows 上打开着的 `mail.db` 删不掉：用到单例的测试（含 `tests/e2e_wsl.rs`）
+/// 在删除临时数据目录之前先调它，否则临时目录会留在系统临时目录里。
+#[cfg(test)]
+pub(crate) fn close_for_tests() -> bool {
+    use std::time::{Duration, Instant};
+
+    let taken = {
+        let mut slot = slot();
+        slot.ui = false;
+        slot.service.take()
+    };
+    let Some(mut service) = taken else {
+        return false;
+    };
+    // 事件转发线程分发事件时会临时升级出一个强引用：等它放手，让内核在这里析构（析构里停引擎最多等 0.5 秒）
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match Arc::try_unwrap(service) {
+            Ok(inner) => {
+                drop(inner);
+                return true;
+            }
+            Err(shared) if Instant::now() < deadline => {
+                service = shared;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
 /// 已打开的邮件内核；还没打开时报错（Dart 侧必须先 `init`）。
 pub(crate) fn service() -> Result<Arc<MailService>, String> {
     slot()

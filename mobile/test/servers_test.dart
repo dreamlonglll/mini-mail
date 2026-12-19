@@ -29,8 +29,18 @@ FakeRepository _repoWithServer({AccountStatus? relayStatus}) => FakeRepository(
     makeAccount(1, 'lilei@qq.com'),
     makeAccount(2, 'me@gmail.com', serverId: 1, status: relayStatus),
   ],
-  servers: [makeServer(1, '家里的服务器', baseUrl: 'https://home.example')],
+  servers: [
+    makeServer(
+      1,
+      '家里的服务器',
+      baseUrl: 'https://home.example',
+      tlsPin: _homePin,
+    ),
+  ],
 );
+
+/// 「家里的服务器」用自签名证书，配对时记下的指纹
+final _homePin = 'sha256:${'ab' * 32}';
 
 void main() {
   testWidgets('首次进入：从剪贴板读取配对链接，配对失败显示原因，成功后勾选服务器上的账户添加', (tester) async {
@@ -153,11 +163,14 @@ void main() {
 
     await _tapVisible(tester, find.text('分别填写服务器地址和配对码'));
     expect(_field(tester, '服务器地址').text, 'https://home.example');
+    // 预填已记下的证书指纹：自签名证书的服务器只填新配对码就能重新配对
+    expect(_field(tester, '证书指纹（可选）').text, _homePin);
     await tester.enterText(find.widgetWithText(TextField, '配对码'), 'NEW-CODE');
     await _tapVisible(tester, find.text('重新配对'));
 
     expect(repo.calls, contains('repairServer(1)'));
     expect(repo.pairRequests.single.$1.code, 'NEW-CODE');
+    expect(repo.pairRequests.single.$1.pin, _homePin);
     expect(find.text('已重新配对邮件服务器「家里的服务器」'), findsOneWidget);
     expect(find.text('重新配对邮件服务器'), findsNothing, reason: '成功后回到账户列表');
     expect(find.text('邮件服务器「家里的服务器」需要重新配对'), findsNothing);

@@ -103,5 +103,11 @@ mod tests {
         let report = run_background_sync(data_dir, 5).unwrap();
         assert!(!report.opened_engine);
         assert!(state::service().is_ok());
+
+        // 单例平时活到进程结束：先关掉它再删临时目录（Windows 上打开着的 mail.db 删不掉，临时目录会残留）
+        assert!(state::close_for_tests());
+        assert!(state::service().is_err());
+        assert!(!state::close_for_tests(), "已经关闭，再调一次什么也不做");
+        dir.close().expect("关闭内核后临时数据目录应能删除");
     }
 }

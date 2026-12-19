@@ -36,12 +36,14 @@ MailServerInfo makeServer(
   int id,
   String name, {
   String? baseUrl,
+  String? tlsPin,
   ServerHealthKind health = ServerHealthKind.noAccounts,
   List<String> accountEmails = const [],
 }) => MailServerInfo(
   id: id,
   name: name,
   baseUrl: baseUrl ?? 'https://$name',
+  tlsPin: tlsPin,
   accountCount: accountEmails.length,
   accountEmails: accountEmails,
   health: health,

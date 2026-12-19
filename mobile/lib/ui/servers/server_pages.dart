@@ -353,6 +353,7 @@ class RepairServerPage extends StatelessWidget {
                     '重新配对后，「${server.name}」名下的账户和本机已下载的邮件都会保留。',
                 submitLabel: '重新配对',
                 initialBaseUrl: server.baseUrl,
+                initialPin: server.tlsPin,
                 onSubmit: (input, deviceName) =>
                     state.repairServer(serverId, input, deviceName: deviceName),
                 onPaired: (paired) {
