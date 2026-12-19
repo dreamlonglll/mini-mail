@@ -786,6 +786,56 @@ async fn accounts_are_filtered_by_device_whitelist() {
     assert_eq!(only_qq.accounts[0].email, "me@qq.com");
 }
 
+/// 只授权了部分账户的 admin 设备不能用全局管理接口：列出 / 吊销设备、导入 / 移除账户都是 403，
+/// 错误码说明原因；被拒绝的请求不改动任何东西，不限账户的 admin 设备照常可用。
+#[tokio::test]
+async fn account_scoped_admin_cannot_use_global_admin_routes() {
+    let h = Harness::new();
+    let scoped = h.pair(&[Scope::Read, Scope::Admin], Some(vec![1])).await;
+    let admin = h.pair(&[Scope::Admin], None).await;
+    let token = scoped.token.expose();
+    let denied = |reply: Reply, what: &str| {
+        assert_eq!(
+            reply.status,
+            StatusCode::FORBIDDEN,
+            "{what}：{}",
+            reply.body
+        );
+        assert_eq!(reply.error_code(), "admin_requires_all_accounts", "{what}");
+        assert!(
+            reply.body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("--accounts"),
+            "{what}：{}",
+            reply.body
+        );
+    };
+    denied(h.get("/v1/admin/devices", token).await, "列出设备");
+    let other = format!("/v1/admin/devices/{}", admin.device_id);
+    denied(h.delete(&other, token).await, "吊销别的设备");
+    let own = format!("/v1/admin/devices/{}", scoped.device_id);
+    denied(h.delete(&own, token).await, "吊销自己");
+    denied(
+        h.post(
+            "/v1/admin/accounts",
+            token,
+            json!({"format": "mini-mail.account/v1", "accounts": []}),
+        )
+        .await,
+        "导入账户",
+    );
+    denied(h.delete("/v1/admin/accounts/1", token).await, "移除账户");
+
+    // 什么都没改：两台设备都没被吊销；受限设备在自己的范围内照常可用。
+    let list = h.get("/v1/admin/devices", admin.token.expose()).await;
+    assert_eq!(list.status, StatusCode::OK, "{}", list.body);
+    let list: DeviceList = serde_json::from_value(list.body).unwrap();
+    assert_eq!(list.devices.len(), 2);
+    assert!(list.devices.iter().all(|d| d.revoked_at.is_none()));
+    assert_eq!(h.get("/v1/info", token).await.status, StatusCode::OK);
+}
+
 #[tokio::test]
 async fn admin_can_list_and_revoke_devices() {
     let h = Harness::new();

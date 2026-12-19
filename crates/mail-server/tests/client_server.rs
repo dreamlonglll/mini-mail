@@ -1804,13 +1804,17 @@ fn server_outage_restart_and_rebuild() {
     w.open_body(carol, inbox.id, &contract);
     let epoch = w.b.epoch();
 
-    // 1. B 停掉：carol 显示错误，A 上的账户照常收信。
+    // 1. B 停掉：carol 显示错误（写明是哪台服务器、会自动重试，不带 os error 之类的底层原因），
+    //    A 上的账户照常收信。
     let mark = w.client.mark();
     w.b.stop();
     w.client
         .wait_event("B 停掉后 carol 显示错误", mark, WAIT, |ev| {
-            matches!(ev, SyncEvent::AccountState { account_id, state: AccountSyncState::Error(_) }
-            if *account_id == carol)
+            matches!(ev, SyncEvent::AccountState { account_id, state: AccountSyncState::Error(msg) }
+            if *account_id == carol
+                && msg.starts_with("连不上邮件服务器「中转 B」：")
+                && msg.ends_with("稍后会自动重试。")
+                && !msg.contains("os error"))
         });
     w.deliver_expect_new_mail(ALICE, alice, "alice-during-b-outage");
     let down_mid = "carol-while-b-down@relay-it.test";
@@ -2128,6 +2132,202 @@ fn cursor_expiry_and_device_revocation() {
 // ---------------------------------------------------------------------------
 // 场景四：首次 serve 之前先导入账户、生成配对码
 // ---------------------------------------------------------------------------
+
+/// 删掉 `mail.db` 后按不同顺序重新导入账户（原来先 alice 后 bob，重建后先导 bob，两人的 id 互换）：
+/// - 服务器：清空原始邮件缓存；吊销只授权了部分账户的设备，它不能再按旧 id 看到别人的邮件；
+///   不限账户的设备照常可用；
+/// - 客户端：按邮箱核对，id 错位的账户标为「服务器上的账户已变化」，不把对方的邮件写进来，
+///   也不经错位的账户发信。
+#[test]
+fn rebuild_with_reordered_import_never_mixes_accounts() {
+    let provider = Provider::start();
+    let mut r = Server::start("中转 R", Duration::from_secs(15));
+    let ids = r.import_via_api(&provider, &[ALICE, BOB]);
+    let (alice_old, bob_old) = (ids[0], ids[1]);
+
+    // 只授权 alice 的设备。
+    let scoped_link = r.pair_via_cli(&[
+        "--name",
+        "只看 alice",
+        "--scopes",
+        "read",
+        "--accounts",
+        &alice_old.to_string(),
+    ]);
+    let scoped_link = PairLink::parse(&scoped_link).expect("解析配对链接失败");
+    let scoped = r
+        .block_on(request_pairing(&scoped_link, "受限设备", "test"))
+        .expect("受限设备配对失败");
+    let scoped_client = RelayClient::new(
+        RelayTransport::new(
+            &scoped_link.base_url,
+            scoped_link.pin,
+            Some(scoped.token.expose().to_owned()),
+        )
+        .unwrap(),
+    );
+    let visible = r
+        .block_on(scoped_client.accounts())
+        .expect("受限设备读取账户失败");
+    let visible: Vec<&str> = visible.accounts.iter().map(|a| a.email.as_str()).collect();
+    assert_eq!(visible, [ALICE]);
+
+    // 不限账户的客户端经 R 添加 alice、bob，下载一封 alice 的正文（服务器把原文放进缓存）。
+    let mut client = Client::new();
+    let server = client.pair(&r);
+    let added = client.add_relay(&server, &[ALICE, BOB]);
+    let (alice, bob) = (added[0].id, added[1].id);
+    client.start_engine();
+    client.wait_until(
+        "alice、bob 首次同步完成",
+        WAIT,
+        |c| {
+            [alice, bob]
+                .iter()
+                .all(|id| c.account_state(*id) == Some(AccountSyncState::Listening))
+                && c.store
+                    .folder_by_path(alice, "INBOX")
+                    .unwrap()
+                    .is_some_and(|f| !c.rows(f.id).is_empty())
+        },
+        |c| format!("{:?} {:?}", c.account_state(alice), c.account_state(bob)),
+    );
+    let alice_inbox = client.folder(alice, "INBOX");
+    let bob_inbox = client.folder(bob, "INBOX");
+    let row = client.rows(alice_inbox.id).remove(0);
+    let mark = client.mark();
+    client
+        .engine()
+        .fetch_body(alice, alice_inbox.id, row.id, row.uid);
+    client.wait_event(
+        "下载 alice 的一封正文",
+        mark,
+        WAIT,
+        |ev| matches!(ev, SyncEvent::BodyReady { message_id } if *message_id == row.id),
+    );
+    let cache = r.paths.raw_cache_dir();
+    assert!(
+        cache.join(alice_old.to_string()).exists(),
+        "服务器应缓存了 alice 的原文"
+    );
+
+    // 重建：停服务，只删 mail.db（原始邮件缓存、server.db 都留着），先导 bob 再导 alice。
+    r.stop();
+    for name in ["mail.db", "mail.db-wal", "mail.db-shm"] {
+        remove_file_eventually(&r.paths.data_dir().join(name));
+    }
+    r.import_via_cli(&provider, &[(BOB, PASSWORD)]);
+    assert!(!cache.exists(), "重建邮件数据时应清空原始邮件缓存");
+    r.import_via_cli(&provider, &[(ALICE, PASSWORD)]);
+    let devices = ServerDb::open(&r.paths.server_db())
+        .unwrap()
+        .list_devices()
+        .unwrap();
+    let scoped_device = devices
+        .iter()
+        .find(|d| d.id == scoped.device_id)
+        .expect("设备列表里应有受限设备");
+    assert!(
+        scoped_device.revoked_at.is_some(),
+        "只授权了部分账户的设备应被吊销"
+    );
+    assert!(
+        devices
+            .iter()
+            .filter(|d| d.allowed_accounts.is_none())
+            .all(|d| d.revoked_at.is_none()),
+        "不限账户的设备保留"
+    );
+
+    // 重建期间两人各到一封新信。
+    let alice_mid = "alice-after-reorder@relay-it.test";
+    let bob_mid = "bob-after-reorder@relay-it.test";
+    provider
+        .deliver(ALICE, plain_mail(alice_mid, ALICE, "给 alice 的新信", "a"))
+        .unwrap();
+    provider
+        .deliver(BOB, plain_mail(bob_mid, BOB, "给 bob 的新信", "b"))
+        .unwrap();
+    let mark = client.mark();
+    r.launch();
+    let new_ids: HashMap<String, AccountId> = r.mail(|s| {
+        Ok(s.list_accounts()?
+            .into_iter()
+            .map(|a| (a.email, a.id))
+            .collect())
+    });
+    assert_eq!(
+        new_ids[BOB], alice_old,
+        "先导入的 bob 拿到了 alice 原来的 id"
+    );
+    assert_eq!(new_ids[ALICE], bob_old);
+
+    // 受限设备：令牌已失效，不能按旧 id 看到 bob 的邮件。
+    assert_eq!(
+        r.block_on(scoped_client.accounts()).unwrap_err(),
+        mail_core::relay::transport::RelayError::Unauthorized
+    );
+
+    // 不限账户的客户端：两个账户都标为「服务器上的账户已变化」，跟上新 epoch 后也不串号。
+    for account in [alice, bob] {
+        client.wait_event("id 错位的账户标为账户已变化", mark, WAIT, |ev| {
+            matches!(ev, SyncEvent::AccountState { account_id, state: AccountSyncState::Error(msg) }
+                if *account_id == account && msg.contains("服务器上的账户已变化"))
+        });
+    }
+    let epoch = r.epoch();
+    client.wait_until(
+        "客户端跟上新 epoch",
+        WAIT,
+        |c| c.server_record(&server).server_epoch == epoch,
+        |c| format!("{:?}", c.server_record(&server)),
+    );
+    std::thread::sleep(Duration::from_secs(1));
+    client.pump();
+    for (folder, user, other) in [(alice_inbox.id, ALICE, BOB), (bob_inbox.id, BOB, ALICE)] {
+        let own = provider.snapshot(user, "INBOX");
+        for local in client.rows(folder) {
+            let mid = local.message_id.clone().unwrap_or_default();
+            assert!(
+                own.by_message_id(&mid).is_some(),
+                "{user} 的本地收件箱里混进了别人的信：{local:?}"
+            );
+        }
+        assert!(
+            provider
+                .snapshot(other, "INBOX")
+                .by_message_id(if other == BOB { bob_mid } else { alice_mid })
+                .is_some()
+        );
+    }
+    assert!(client.real_row(alice_inbox.id, bob_mid).is_none());
+    assert!(client.real_row(bob_inbox.id, alice_mid).is_none());
+
+    // 发信：服务器上 alice 原来的 id 现在是 bob，不能经它替 alice 发信。
+    let account = client.store.account(alice).unwrap().unwrap();
+    let target = RelaySendTarget::resolve(&client.store, &client.vault(), &account).unwrap();
+    let outgoing = OutgoingMessage {
+        from: Address::new("Alice", ALICE),
+        to: vec![Address::new("Dave", DAVE)],
+        subject: "不该经别人的邮箱发出".into(),
+        body_text: "x".into(),
+        ..Default::default()
+    };
+    let err = send_outgoing_via_server_blocking(&target, &outgoing).unwrap_err();
+    assert!(
+        matches!(err, mail_core::relay::send::RelaySendError::AccountChanged),
+        "{err:?}"
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        provider
+            .snapshot(DAVE, "INBOX")
+            .messages
+            .iter()
+            .all(|m| m.subject != "不该经别人的邮箱发出"),
+        "不能发出"
+    );
+}
 
 /// 正常的部署流程：在全新的数据目录上先用命令行导入账户、生成配对码，再启动服务。
 /// 服务接着用命令行建好的数据（epoch 不变，证书与配对链接里的指纹一致），客户端用这个配对码

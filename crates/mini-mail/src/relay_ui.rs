@@ -4,6 +4,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use mail_core::model::{AccountId, MailServer, MailServerId};
+use mail_core::relay::error_text::RelayErrorText;
 use mail_core::relay::pair_link::PairLink;
 use mail_core::relay::proto::AccountSyncStatus;
 use mail_core::relay::setup::{PairingError, PairingErrorKind, RemoteAccount, RemoteAccountState};
@@ -111,7 +112,7 @@ impl PairFailure {
             };
         }
         let kind = match err.downcast_ref::<RelayError>() {
-            Some(RelayError::Network(_) | RelayError::Timeout) => PairFailureKind::Unreachable,
+            Some(RelayError::Network { .. } | RelayError::Timeout) => PairFailureKind::Unreachable,
             Some(RelayError::CertUntrusted(_)) => PairFailureKind::Untrusted,
             Some(RelayError::CertPinMismatch { .. }) => PairFailureKind::PinMismatch,
             Some(RelayError::Unauthorized) => PairFailureKind::InvalidCode,
@@ -336,8 +337,12 @@ pub(crate) fn summarize_server_health<'a>(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ServerInfoState {
     Checking,
-    Ready { admin: bool, version: String },
-    Failed(String),
+    Ready {
+        admin: bool,
+        version: String,
+    },
+    /// 检查失败：主文案，以及悬停提示里显示的底层原因。
+    Failed(RelayErrorText),
 }
 
 /// 设置页服务器列表的一行。
@@ -496,7 +501,11 @@ mod tests {
             PairFailure::from_error(&pin).kind,
             PairFailureKind::PinMismatch
         );
-        let net = anyhow::Error::new(RelayError::Network("拒绝连接".into())).context("配对失败");
+        let net = anyhow::Error::new(RelayError::network(
+            mail_core::relay::transport::NetworkErrorKind::Refused,
+            "拒绝连接",
+        ))
+        .context("配对失败");
         let failure = PairFailure::from_error(&net);
         assert_eq!(failure.kind, PairFailureKind::Unreachable);
         assert!(failure.message.contains("拒绝连接"), "{}", failure.message);

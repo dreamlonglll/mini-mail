@@ -177,7 +177,9 @@ class _RepairBanner extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    // 内核的文案已写明是哪台服务器、出了什么事，放在标题下面单独一段，不和标题拼成一句
     final detail = server.healthDetail;
     return Card(
       color: scheme.errorContainer,
@@ -193,10 +195,23 @@ class _RepairBanner extends StatelessWidget {
                 Icon(Icons.link_off, color: scheme.onErrorContainer),
                 const SizedBox(width: 8),
                 Expanded(
-                  child: Text(
-                    '邮件服务器「${server.name}」需要重新配对'
-                    '${detail == null ? '' : '：$detail'}',
-                    style: TextStyle(color: scheme.onErrorContainer),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '邮件服务器「${server.name}」需要重新配对',
+                        style: TextStyle(color: scheme.onErrorContainer),
+                      ),
+                      if (detail != null && detail.isNotEmpty) ...[
+                        const SizedBox(height: 4),
+                        Text(
+                          detail,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: scheme.onErrorContainer,
+                          ),
+                        ),
+                      ],
+                    ],
                   ),
                 ),
               ],

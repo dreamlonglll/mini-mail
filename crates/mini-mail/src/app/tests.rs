@@ -4517,6 +4517,12 @@ fn relay_wizard_pairs_lists_accounts_and_adds_checked_ones() {
     let mut ax = AxDriver::new(1240.0, 780.0);
     open_relay_wizard(&mut ax, &mut app);
     assert!(ax.has(Role::TextInput, "配对链接"));
+    // 设备名以服务器上 `pair --name` 指定的为准，本机名字只在留空时才用：不能再说「会以本机名称登记」。
+    let own_name = crate::platform::device_name();
+    assert!(ax.has_text(&format!(
+        "本机在服务器上的设备名，以生成配对码时 --name 指定的为准；留空时登记为「{own_name}」。"
+    )));
+    assert!(!ax.has_text("的名称登记到服务器"));
 
     ax.set_text(
         &mut app,
@@ -4686,7 +4692,11 @@ fn relay_wizard_explains_pairing_failures_and_list_errors() {
         ),
         (
             PairFailure::from_error(
-                &anyhow::Error::new(RelayError::Network("连接被拒绝".into())).context("配对失败"),
+                &anyhow::Error::new(RelayError::network(
+                    mail_core::relay::transport::NetworkErrorKind::Refused,
+                    "连接被拒绝",
+                ))
+                .context("配对失败"),
             ),
             PairFailureKind::Unreachable,
             "连不上服务器",
@@ -4833,6 +4843,61 @@ fn relay_settings_manage_server_rename_push_and_remove_with_confirm() {
     let push = "推送直连账户到 家里的服务器";
     assert!(ax.is_disabled(Role::Button, push));
     assert!(ax.has_text("正在检查这台设备在服务器上的权限"));
+
+    // 连不上服务器：提示写明是哪台服务器、出了什么事，os error 只在悬停提示里。
+    {
+        use mail_core::relay::error_text::{RetryHint, relay_error_text};
+        use mail_core::relay::transport::{NetworkErrorKind, RelayError};
+        let raw = "TLS 握手失败: 远程主机强迫关闭了一个现有的连接。 (os error 10054)";
+        app.relay_jobs.inject(RelayJobResult::Info {
+            server_id: server.id,
+            result: Err(relay_error_text(
+                &RelayError::network(NetworkErrorKind::Reset, raw),
+                "家里的服务器",
+                RetryHint::Manual,
+            )),
+        });
+        ax.frames(&mut app, 5);
+        assert!(ax.has_text(
+            "无法确认这台设备的权限，暂时不能推送账户：连不上邮件服务器「家里的服务器」：服务器可能已停止，或网络不通。请稍后再试。"
+        ));
+        let hints: Vec<String> = ax
+            .ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .flat_map(|(_, n)| {
+                [n.label(), n.value(), n.description()]
+                    .into_iter()
+                    .flatten()
+                    .map(|s| s.to_string())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|text| text.contains("无法确认这台设备的权限"))
+            .collect();
+        assert!(!hints.is_empty());
+        assert!(
+            hints.iter().all(|label| !label.contains("os error")),
+            "底层原因不进主文案：{hints:?}"
+        );
+        assert!(ax.has_text("原因：TLS 握手失败"), "底层原因在悬停提示里");
+        assert!(ax.is_disabled(Role::Button, push));
+        assert!(ax.has(Role::Button, "重新检查权限 家里的服务器"));
+    }
+
+    // 有 admin 权限但只能访问部分账户：服务器不让它用管理接口，也不能推送。
+    let mut scoped_admin = info(Scope::ALL.to_vec());
+    scoped_admin.allowed_accounts = Some(vec![101]);
+    app.relay_jobs.inject(RelayJobResult::Info {
+        server_id: server.id,
+        result: Ok(scoped_admin),
+    });
+    ax.frames(&mut app, 5);
+    assert!(
+        ax.is_disabled(Role::Button, push),
+        "只能访问部分账户的设备不能推送"
+    );
+    assert!(ax.has_text("或只能访问部分账户"));
 
     app.relay_jobs.inject(RelayJobResult::Info {
         server_id: server.id,

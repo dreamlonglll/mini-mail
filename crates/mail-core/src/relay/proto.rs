@@ -135,7 +135,8 @@ pub enum Scope {
     Write,
     /// 发信（`POST /v1/send`）。
     Send,
-    /// 管理：导入 / 移除账户，查看 / 吊销设备。
+    /// 管理：导入 / 移除账户，查看 / 吊销设备。这些接口是全局的，只有不限账户的设备能用
+    /// （配对时带了 `--accounts` 的设备调用会得到 403 [`error_code::ADMIN_REQUIRES_ALL_ACCOUNTS`]）。
     Admin,
 }
 
@@ -232,6 +233,9 @@ pub mod error_code {
     pub const INVALID_PAIRING_CODE: &str = "invalid_pairing_code";
     /// 403：令牌缺少该接口要求的权限，或无权访问该账户。
     pub const FORBIDDEN: &str = "forbidden";
+    /// 403：只能访问部分账户的设备调用了全局管理接口（导入 / 移除账户、查看 / 吊销设备）。
+    /// 这些接口会越过它的账户范围，只有不限账户的 admin 设备能用。
+    pub const ADMIN_REQUIRES_ALL_ACCOUNTS: &str = "admin_requires_all_accounts";
     /// 404：路径、账户、文件夹或邮件不存在。
     pub const NOT_FOUND: &str = "not_found";
     /// 405：路径存在但不支持该方法。
@@ -335,6 +339,11 @@ pub struct DeviceInfo {
 impl DeviceInfo {
     pub fn has_scope(&self, scope: Scope) -> bool {
         self.scopes.contains(&scope)
+    }
+
+    /// 能否使用全局管理接口：要有 `admin` 权限，并且不限账户。
+    pub fn can_administer(&self) -> bool {
+        self.has_scope(Scope::Admin) && self.allowed_accounts.is_none()
     }
 
     /// 能否访问服务器上的某个账户。
@@ -1958,6 +1967,13 @@ mod tests {
         assert!(!device.can_access_account(2));
         device.allowed_accounts = Some(Vec::new());
         assert!(!device.can_access_account(1));
+
+        // 全局管理接口：要 admin 权限，并且不限账户。
+        assert!(!device.can_administer());
+        device.scopes.push(Scope::Admin);
+        assert!(!device.can_administer(), "限定了账户的 admin 设备不能管理");
+        device.allowed_accounts = None;
+        assert!(device.can_administer());
 
         let account: Account = serde_json::from_value(json!({
             "id": 9,

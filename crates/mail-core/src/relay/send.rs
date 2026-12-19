@@ -42,6 +42,14 @@ pub enum RelaySendError {
     ServerMissing,
     #[error("没有这台邮件服务器的设备令牌，请重新配对")]
     TokenMissing,
+    /// 服务器上已没有这个账户（或本设备无权访问）。
+    #[error("服务器上已没有这个账户，或这台设备无权访问它，没有发出")]
+    AccountMissing,
+    /// 服务器上同一 id 的账户已换成别的邮箱：服务器重建后账户 id 被重新分配，绝不能用它发信。
+    #[error(
+        "服务器上的账户已变化（服务器可能重建过），为免用别人的邮箱发信，没有发出；请移除这个账户后重新添加"
+    )]
+    AccountChanged,
     #[error("请至少填写一位有效收件人")]
     NoRecipients,
     #[error("构造邮件失败：{0}")]
@@ -70,6 +78,8 @@ pub struct RelaySendTarget {
     pub server: MailServer,
     /// 该账户在服务器上的 id。
     pub remote_account_id: AccountId,
+    /// 本机记下的这个账户的邮箱：发信前核对服务器上 `remote_account_id` 的账户确实还是它。
+    pub account_email: String,
     token: Secret,
 }
 
@@ -98,6 +108,7 @@ impl RelaySendTarget {
         Ok(RelaySendTarget {
             server,
             remote_account_id,
+            account_email: account.email.trim().to_owned(),
             token: Secret::new(token),
         })
     }
@@ -114,6 +125,7 @@ impl fmt::Debug for RelaySendTarget {
         f.debug_struct("RelaySendTarget")
             .field("server", &self.server.base_url)
             .field("remote_account_id", &self.remote_account_id)
+            .field("account_email", &self.account_email)
             .field("token", &"<已隐藏>")
             .finish()
     }
@@ -163,6 +175,10 @@ pub fn idempotency_key_for(remote_account_id: AccountId, raw: &[u8]) -> String {
 /// - `envelope_from` / `recipients`：SMTP 信封，收件人要含密送（见 [`envelope_of`]）；
 /// - `idempotency_key`：同一封邮件的所有重试都用同一个键（见 [`idempotency_key_for`]）。
 ///
+/// 发信前先取服务器上的账户列表，核对 `remote_account_id` 的账户邮箱就是本机这个账户
+/// （服务器重建 `mail.db` 后账户 id 可能被重新分配给别的邮箱），对不上时不发，返回
+/// [`RelaySendError::AccountChanged`]。
+///
 /// 网络失败等可重试的错误按 1、2、4 秒退避，用同一个幂等键最多尝试 [`SEND_ATTEMPTS`] 次。
 /// 成功后界面照旧调用 `record_sent_message` 记下密送，但不要排 `AppendSent`（见模块说明）。
 pub async fn send_via_server(
@@ -188,6 +204,24 @@ pub async fn send_via_server(
         raw: raw.to_vec(),
     };
     let mut attempt = 1;
+    loop {
+        match client.accounts().await {
+            Ok(list) => {
+                check_remote_account(target, &list.accounts)?;
+                break;
+            }
+            Err(err) if attempt < SEND_ATTEMPTS && should_retry(&err) => {
+                let delay = retry_delay(&err, attempt);
+                log::warn!(
+                    "经邮件服务器发信前核对账户失败，{} 秒后重试：{err}",
+                    delay.as_secs_f32()
+                );
+                tokio::time::sleep(delay).await;
+                attempt += 1;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
     loop {
         match client.send(&request, idempotency_key).await {
             Ok(response) => return Ok(response),
@@ -258,6 +292,33 @@ pub fn send_outgoing_via_server_blocking(
 ) -> Result<SentReceipt, RelaySendError> {
     block_on(send_outgoing_via_server(target, outgoing))
         .map_err(|e| RelaySendError::Local(format!("{e:#}")))?
+}
+
+/// 核对服务器上 `remote_account_id` 的账户就是本机记下的邮箱。
+fn check_remote_account(
+    target: &RelaySendTarget,
+    remote: &[crate::relay::proto::AccountInfo],
+) -> Result<(), RelaySendError> {
+    let info = remote
+        .iter()
+        .find(|a| a.id == target.remote_account_id)
+        .ok_or(RelaySendError::AccountMissing)?;
+    if info
+        .email
+        .trim()
+        .eq_ignore_ascii_case(target.account_email.trim())
+    {
+        Ok(())
+    } else {
+        log::warn!(
+            "邮件服务器「{}」上 id={} 的账户是 {}，与本机的 {} 对不上，拒绝经它发信",
+            target.server.name,
+            target.remote_account_id,
+            info.email,
+            target.account_email
+        );
+        Err(RelaySendError::AccountChanged)
+    }
 }
 
 /// 可重试：网络、超时、5xx、429，以及服务器还在处理同一个幂等键的请求（409 conflict）。

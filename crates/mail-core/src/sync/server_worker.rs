@@ -12,10 +12,14 @@
 //! - **按需请求**：下载正文（与直连共用解析入库流程）、加载更早邮件、服务器端搜索、同步单个文件夹；
 //! - **状态与错误**：长轮询时为 Listening，同步时为 Syncing；令牌失效、证书变化标为 AuthFailed 并停止重试，
 //!   直到 ReloadAccounts 或 Reconnect；可重试的错误按 SyncConfig 的退避参数加抖动重试，429 按 Retry-After 等待；
-//!   离线期间写操作一直留在 `pending_ops` 里，绝不丢弃。
+//!   离线期间写操作一直留在 `pending_ops` 里，绝不丢弃；
+//! - **账户核对**：每次连上先取 `/v1/accounts`，按 id **和邮箱**对照本地账户。服务器重建 `mail.db` 后账户
+//!   可能被重新编号，同一 id 换成了别的邮箱的账户标为「服务器上的账户已变化」，不写入它的变更、不提交它的写操作、
+//!   不为它请求正文和搜索，直到 id 与邮箱重新对上。
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -31,6 +35,7 @@ use crate::model::{
     MessageId,
 };
 use crate::relay::client::{RelayClient, error_code_of};
+use crate::relay::error_text::{RetryHint, relay_error_text};
 use crate::relay::proto::{
     AccountInfo, AccountSyncStatus, ChangeBatch, ChangesQuery, DEFAULT_CHANGES_LIMIT,
     MAX_CHANGES_WAIT_SECS, MAX_OLDER_LIMIT, MAX_OPS_PER_REQUEST, MessageLocator, OlderRequest, Op,
@@ -43,15 +48,21 @@ use crate::store::{
 };
 use crate::vault::Vault;
 
-/// 设备令牌失效（401）或本地没有令牌。
-pub(super) const TOKEN_INVALID: &str = "服务器令牌已失效，请重新配对";
-/// 服务器证书指纹与配对时记录的不一致。
-const CERT_CHANGED: &str =
-    "服务器证书已变化，与配对时记录的指纹不一致；请确认服务器没有被冒充后重新配对";
-const READ_FORBIDDEN: &str = "这台设备没有读取邮件的权限（read），请在服务器上重新配对";
+/// 本地没有这台服务器的设备令牌。
+fn token_missing(server_name: &str) -> String {
+    format!("没有邮件服务器「{server_name}」的设备令牌（令牌已失效或被清除），请重新配对。")
+}
+/// 会话层面的 403：设备令牌没有 read 权限。
+fn read_forbidden(server_name: &str) -> String {
+    format!(
+        "这台设备在邮件服务器「{server_name}」上没有读取邮件的权限（read），请在服务器上重新配对并授予 read 权限。"
+    )
+}
 const WRITE_FORBIDDEN: &str =
     "这台设备没有修改邮件的权限（write），请在服务器上重新配对并授予 write 权限";
 const ACCOUNT_MISSING: &str = "服务器上已没有这个账户，或这台设备无权访问它";
+/// 服务器上同一 id 的账户已换成别的邮箱：服务器重建后重新导入的顺序变了，账户 id 被重新分配。
+const ACCOUNT_CHANGED: &str = "服务器上的账户已变化（服务器可能重建过），为免收发错邮箱已停止同步这个账户，请移除后重新添加。";
 const MISSING_UIDVALIDITY: &str = "本地缺少这封邮件的 UIDVALIDITY，无法提交到服务器，已恢复原状";
 
 /// 全量重同步时，除收件箱外最多刷新多少个已同步过的文件夹。
@@ -68,7 +79,10 @@ const RATE_LIMIT_MAX_WAIT: Duration = Duration::from_secs(600);
 const MAX_RELOCATIONS: usize = 1024;
 /// 一次会话里连续多少次轮询都要求全量重同步就判定服务器异常，按最大退避间隔再试。
 const MAX_RESETS_IN_ROW: u32 = 3;
-const RESET_LOOP: &str = "邮件服务器反复要求全量重同步，稍后再试";
+
+fn reset_loop(server_name: &str) -> String {
+    format!("邮件服务器「{server_name}」反复要求全量重同步，稍后会再试。")
+}
 
 /// 发给某台服务器的 server_worker 的指令。
 #[derive(Debug)]
@@ -88,54 +102,94 @@ pub(super) enum ServerCmd {
 
 /// 一次会话（连上服务器到断开）失败的原因。
 #[derive(Clone, Debug)]
-enum Failure {
+struct Failure {
+    kind: FailureKind,
+    /// 同步状态（错误条、侧栏）显示的文案。
+    message: String,
+    /// 失败期间打开邮件、搜索等一次性请求直接回报的文案（不说「会自动重试」）。
+    request_message: String,
+    /// 底层原因（os error、TLS 细节等），只写日志，不进界面文案。
+    detail: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FailureKind {
     /// 令牌失效、证书变化、没有权限：标为授权失效，等 ReloadAccounts 或 Reconnect 再试。
-    Auth(String),
+    Auth,
     /// 网络、超时、5xx、429：按退避参数（或服务器给的 `Retry-After`）重试。
-    Retry {
-        message: String,
-        after: Option<Duration>,
-    },
+    Retry { after: Option<Duration> },
     /// 重试也不会好（接口不存在、响应解析失败等）：报错，按最大退避间隔再试。
-    Fatal(String),
+    Fatal,
 }
 
 impl Failure {
-    fn from_relay(err: RelayError) -> Failure {
-        match err {
-            RelayError::Unauthorized => Failure::Auth(TOKEN_INVALID.to_owned()),
-            RelayError::CertPinMismatch { .. } => Failure::Auth(CERT_CHANGED.to_owned()),
-            RelayError::CertUntrusted(msg) => Failure::Auth(format!("服务器证书校验失败：{msg}")),
-            RelayError::Forbidden => Failure::Auth(READ_FORBIDDEN.to_owned()),
-            // 本地参数无效（令牌、指纹格式不对），只有重新配对才能好。
-            RelayError::Invalid(msg) => Failure::Auth(msg),
-            RelayError::RateLimited { retry_after } => Failure::Retry {
-                message: RelayError::RateLimited { retry_after }.to_string(),
+    fn new(kind: FailureKind, message: impl Into<String>) -> Failure {
+        let message = message.into();
+        Failure {
+            kind,
+            request_message: message.clone(),
+            message,
+            detail: None,
+        }
+    }
+
+    fn auth(message: impl Into<String>) -> Failure {
+        Failure::new(FailureKind::Auth, message)
+    }
+
+    fn fatal(message: impl Into<String>) -> Failure {
+        Failure::new(FailureKind::Fatal, message)
+    }
+
+    /// 访问服务器出错：按错误类别决定怎么等，文案用 [`relay_error_text`] 生成（写明是哪台服务器）。
+    fn relay(err: RelayError, server_name: &str) -> Failure {
+        let kind = match &err {
+            // 本地参数无效（令牌、指纹格式不对）也只有重新配对才能好。
+            RelayError::Unauthorized
+            | RelayError::CertPinMismatch { .. }
+            | RelayError::CertUntrusted(_)
+            | RelayError::Forbidden
+            | RelayError::Invalid(_) => FailureKind::Auth,
+            RelayError::RateLimited { retry_after } => FailureKind::Retry {
                 after: Some(
                     retry_after
                         .unwrap_or(RATE_LIMIT_DEFAULT_WAIT)
                         .min(RATE_LIMIT_MAX_WAIT),
                 ),
             },
-            other if other.is_retryable() => Failure::Retry {
-                message: other.to_string(),
-                after: None,
+            other if other.is_retryable() => FailureKind::Retry { after: None },
+            _ => FailureKind::Fatal,
+        };
+        let state = relay_error_text(&err, server_name, RetryHint::Automatic);
+        let request = relay_error_text(&err, server_name, RetryHint::Manual);
+        let message = match err {
+            // 会话里的 403 只会是读取类接口：说清楚缺的是 read 权限。
+            RelayError::Forbidden => read_forbidden(server_name),
+            _ => state.message,
+        };
+        Failure {
+            kind,
+            request_message: match kind {
+                FailureKind::Auth => message.clone(),
+                _ => request.message,
             },
-            other => Failure::Fatal(other.to_string()),
+            message,
+            detail: state.detail,
         }
     }
 
     fn local(err: anyhow::Error) -> Failure {
-        Failure::Retry {
-            message: format!("读写本地数据库失败：{err:#}"),
-            after: None,
-        }
+        Failure::new(
+            FailureKind::Retry { after: None },
+            format!("读写本地数据库失败：{err:#}"),
+        )
     }
 
-    fn message(&self) -> &str {
-        match self {
-            Failure::Auth(message) | Failure::Fatal(message) => message,
-            Failure::Retry { message, .. } => message,
+    /// 写日志用：文案加上底层原因。
+    fn log_text(&self) -> String {
+        match &self.detail {
+            Some(detail) => format!("{}（原因：{detail}）", self.message),
+            None => self.message.clone(),
         }
     }
 }
@@ -171,35 +225,53 @@ struct ServerContext {
     server: MailServer,
     token: Secret,
     accounts: Vec<Account>,
+    /// 服务器上同一 id 的账户已换成别的邮箱（服务器重建后账户 id 被重新分配）的本地账户。
+    /// 与 [`ServerWorker::mismatched`] 共用；核对账户列表时更新，立即生效：这些账户的变更不写进本地、
+    /// 写操作不提交、正文与搜索不请求。
+    mismatched: Arc<Mutex<HashSet<AccountId>>>,
 }
 
 impl ServerContext {
+    /// 服务器上这个 id 的账户已经不是本机记下的邮箱。
+    fn is_mismatched(&self, account_id: AccountId) -> bool {
+        lock_set(&self.mismatched).contains(&account_id)
+    }
+
+    /// 访问这台服务器出错结束会话：文案写明服务器名称。
+    fn fail(&self, err: RelayError) -> Failure {
+        Failure::relay(err, &self.server.name)
+    }
+
+    /// 一次性请求（打开邮件、搜索）出错时直接回报给界面的文案。
+    fn request_error(&self, err: &RelayError) -> String {
+        relay_error_text(err, &self.server.name, RetryHint::Manual).message
+    }
+
+    /// 本地账户与服务器账户的对照（不含 [`Self::is_mismatched`] 的账户）。
     fn links(&self) -> Vec<RelayAccountRef> {
+        let mismatched = lock_set(&self.mismatched);
         self.accounts
             .iter()
-            .filter_map(|a| match a.source {
-                AccountSource::Relay {
-                    remote_account_id, ..
-                } => Some(RelayAccountRef {
+            .filter(|a| !mismatched.contains(&a.id))
+            .filter_map(|a| {
+                relay_remote_id(a).map(|remote| RelayAccountRef {
                     local: a.id,
-                    remote: remote_account_id,
-                }),
-                AccountSource::Direct => None,
+                    remote,
+                })
             })
             .collect()
     }
 
+    /// 名下可以收发的账户（服务器上邮箱对不上的不算）。
     fn account(&self, account_id: AccountId) -> Option<&Account> {
+        if self.is_mismatched(account_id) {
+            return None;
+        }
         self.accounts.iter().find(|a| a.id == account_id)
     }
 
     fn remote_id(&self, account_id: AccountId) -> Option<AccountId> {
-        match self.account(account_id)?.source {
-            AccountSource::Relay {
-                remote_account_id, ..
-            } => Some(remote_account_id),
-            AccountSource::Direct => None,
-        }
+        relay_remote_id(self.account(account_id)?)
     }
 
     /// 连接参数、令牌与名下账户都没变时不必重连（游标、epoch、名称、签名等的变化不影响收发）。
@@ -213,6 +285,24 @@ impl ServerContext {
             && self.token == other.token
             && key(self) == key(other)
     }
+}
+
+fn relay_remote_id(account: &Account) -> Option<AccountId> {
+    match account.source {
+        AccountSource::Relay {
+            remote_account_id, ..
+        } => Some(remote_account_id),
+        AccountSource::Direct => None,
+    }
+}
+
+fn lock_set(set: &Mutex<HashSet<AccountId>>) -> MutexGuard<'_, HashSet<AccountId>> {
+    set.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// 服务器上的账户与本机记下的是不是同一个邮箱（不分大小写）。
+fn same_mailbox(local: &str, remote: &str) -> bool {
+    local.trim().eq_ignore_ascii_case(remote.trim())
 }
 
 /// 已被服务器受理的移动 / 删除：本地占位行和它的原位置。服务器之后回写 IMAP 失败时据此放回原处。
@@ -368,6 +458,7 @@ pub(super) async fn server_worker(
         states: HashMap::new(),
         remote_status: HashMap::new(),
         missing: HashSet::new(),
+        mismatched: Arc::default(),
         relocations: HashMap::new(),
         refresh_folders: false,
         poll_now: false,
@@ -392,30 +483,29 @@ pub(super) async fn server_worker(
                 "这台邮件服务器名下没有账户".to_owned(),
             ),
             SessionEnd::Failed(failure) => {
-                log::warn!("邮件服务器 id={server_id} 同步中断：{}", failure.message());
-                worker.set_connection(match &failure {
-                    Failure::Auth(message) => AccountSyncState::AuthFailed(message.clone()),
-                    other => AccountSyncState::Error(other.message().to_owned()),
+                log::warn!("邮件服务器 id={server_id} 同步中断：{}", failure.log_text());
+                worker.set_connection(match failure.kind {
+                    FailureKind::Auth => AccountSyncState::AuthFailed(failure.message.clone()),
+                    _ => AccountSyncState::Error(failure.message.clone()),
                 });
-                let mode = match &failure {
-                    Failure::Auth(_) => WaitMode::UntilReload,
-                    Failure::Retry {
-                        after: Some(after), ..
-                    } => WaitMode::Strict {
-                        wait: *after,
+                let mode = match failure.kind {
+                    FailureKind::Auth => WaitMode::UntilReload,
+                    FailureKind::Retry { after: Some(after) } => WaitMode::Strict {
+                        wait: after,
                         sync_retries: false,
                     },
-                    Failure::Retry { after: None, .. } => {
+                    FailureKind::Retry { after: None } => {
                         let wait = jittered_duration(backoff);
                         backoff = (backoff * 2).min(max);
                         WaitMode::Backoff(wait)
                     }
-                    Failure::Fatal(_) => WaitMode::Strict {
+                    FailureKind::Fatal => WaitMode::Strict {
                         wait: jittered_duration(max),
                         sync_retries: true,
                     },
                 };
-                (mode, failure.message().to_owned())
+                // 等待期间打开邮件、搜索直接回报这条（不说「会自动重试」）。
+                (mode, failure.request_message)
             }
         };
         match worker.wait(&mut cmd_rx, mode, &reason).await {
@@ -464,11 +554,11 @@ async fn load_server_token(
     .await;
     match loaded {
         Ok(Ok(token)) => Ok(token.filter(|t| !t.is_empty())),
-        Ok(Err(err)) => Err(Failure::Auth(format!("读取加密凭据失败：{err:#}"))),
-        Err(err) => Err(Failure::Retry {
-            message: format!("凭据读取任务失败：{err}"),
-            after: None,
-        }),
+        Ok(Err(err)) => Err(Failure::auth(format!("读取加密凭据失败：{err:#}"))),
+        Err(err) => Err(Failure::new(
+            FailureKind::Retry { after: None },
+            format!("凭据读取任务失败：{err}"),
+        )),
     }
 }
 
@@ -489,6 +579,8 @@ struct ServerWorker {
     remote_status: HashMap<AccountId, AccountSyncStatus>,
     /// 服务器上已经没有、或本设备无权访问的账户。
     missing: HashSet<AccountId>,
+    /// 服务器上同一 id 的账户已换成别的邮箱的账户（与会话的 [`ServerContext::mismatched`] 共用）。
+    mismatched: Arc<Mutex<HashSet<AccountId>>>,
     /// 已被服务器受理的移动 / 删除：`op_id` → 占位行与原位置。
     relocations: HashMap<String, Relocation>,
     /// 下一轮按服务器的文件夹快照对齐本地文件夹（文件夹操作被拒绝后）。
@@ -538,6 +630,9 @@ impl ServerWorker {
         if !healthy {
             return self.connection.clone();
         }
+        if lock_set(&self.mismatched).contains(&account_id) {
+            return AccountSyncState::Error(ACCOUNT_CHANGED.to_owned());
+        }
         if self.missing.contains(&account_id) {
             return AccountSyncState::Error(ACCOUNT_MISSING.to_owned());
         }
@@ -559,20 +654,39 @@ impl ServerWorker {
         self.states.retain(|id, _| ids.contains(id));
         self.remote_status.retain(|id, _| ids.contains(id));
         self.missing.retain(|id| ids.contains(id));
+        lock_set(&self.mismatched).retain(|id| ids.contains(id));
         self.accounts = ids;
     }
 
+    /// 按服务器上的账户列表更新各账户的状态。账户按 id 对照，**还要核对邮箱**：服务器重建 `mail.db` 后
+    /// 账户按导入顺序重新编号，同一个 id 可能已是别人的邮箱，这样的账户标为「账户已变化」，
+    /// 之后不写入它的变更、不提交它的写操作，直到服务器上的 id 与邮箱重新对上（或用户移除后重新添加）。
     fn update_remote_accounts(&mut self, ctx: &ServerContext, remote: &[AccountInfo]) {
         for account in &ctx.accounts {
-            let Some(remote_id) = ctx.remote_id(account.id) else {
+            let Some(remote_id) = relay_remote_id(account) else {
                 continue;
             };
+            let mut mismatched = lock_set(&self.mismatched);
             match remote.iter().find(|r| r.id == remote_id) {
+                Some(info) if !same_mailbox(&account.email, &info.email) => {
+                    if mismatched.insert(account.id) {
+                        log::warn!(
+                            "邮件服务器「{}」上 id={remote_id} 的账户是 {}，与本机的 {} 对不上（服务器可能重建过），停止同步这个账户",
+                            ctx.server.name,
+                            info.email,
+                            account.email
+                        );
+                    }
+                    self.missing.remove(&account.id);
+                    self.remote_status.remove(&account.id);
+                }
                 Some(info) => {
+                    mismatched.remove(&account.id);
                     self.missing.remove(&account.id);
                     self.remote_status.insert(account.id, info.sync.clone());
                 }
                 None => {
+                    mismatched.remove(&account.id);
                     self.missing.insert(account.id);
                     self.remote_status.remove(&account.id);
                 }
@@ -589,7 +703,7 @@ impl ServerWorker {
         client: &RelayClient,
     ) -> Result<Vec<AccountId>, Failure> {
         let before = self.missing.clone();
-        let remote = client.accounts().await.map_err(Failure::from_relay)?;
+        let remote = client.accounts().await.map_err(|e| ctx.fail(e))?;
         self.update_remote_accounts(ctx, &remote.accounts);
         Ok(before
             .into_iter()
@@ -631,12 +745,13 @@ impl ServerWorker {
             return Ok(None);
         }
         let Some(token) = load_server_token(&self.config.data_dir, server_id).await? else {
-            return Err(Failure::Auth(TOKEN_INVALID.to_owned()));
+            return Err(Failure::auth(token_missing(&server.name)));
         };
         Ok(Some(ServerContext {
             server,
             token: Secret::new(token),
             accounts,
+            mismatched: Arc::clone(&self.mismatched),
         }))
     }
 
@@ -646,21 +761,24 @@ impl ServerWorker {
         cmd_rx: &mut tokio_mpsc::UnboundedReceiver<ServerCmd>,
     ) -> Result<SessionEnd, Failure> {
         self.set_connection(AccountSyncState::Syncing("正在连接邮件服务器…".into()));
-        let client = RelayClient::for_server(&ctx.server, ctx.token.expose())
-            .map_err(Failure::from_relay)?;
+        let client =
+            RelayClient::for_server(&ctx.server, ctx.token.expose()).map_err(|e| ctx.fail(e))?;
         self.ops_retry_at = None;
 
-        // 1. 用户的写操作优先：离线期间排下的 pending_ops 先提交。
+        // 1. 先核对服务器上的账户（id 与邮箱，设计文档 6.2）：服务器重建后 id 可能错位，
+        //    邮箱对不上的账户不能提交写操作，也不能写入它的变更。
+        self.refresh_remote_accounts(ctx, &client).await?;
+        // 账户列表是刚取的：开始长轮询之前的全量重同步不必再取一次。
+        let mut accounts_fresh = true;
+
+        // 2. 用户的写操作优先：离线期间排下的 pending_ops 先提交。
         if let Some(end) = self.absorb(ctx, cmd_rx).await? {
             return Ok(end);
         }
         self.flush_ops(ctx, &client).await?;
 
-        // 2. 服务器信息（epoch）与账户状态（设计文档 6.2）。
-        let info = client.info().await.map_err(Failure::from_relay)?;
-        self.refresh_remote_accounts(ctx, &client).await?;
-        // 账户列表是刚取的：开始长轮询之前的全量重同步不必再取一次。
-        let mut accounts_fresh = true;
+        // 3. 服务器信息（epoch）。
+        let info = client.info().await.map_err(|e| ctx.fail(e))?;
 
         let mut cursor = ctx.server.change_cursor;
         let mut epoch = ctx.server.server_epoch.trim().to_owned();
@@ -671,7 +789,7 @@ impl ServerWorker {
         let mut resets_in_row = 0u32;
 
         loop {
-            // 3. 吸收新指令、提交写操作、执行排队的指令。
+            // 4. 吸收新指令、提交写操作、执行排队的指令。
             if let Some(end) = self.absorb(ctx, cmd_rx).await? {
                 return Ok(end);
             }
@@ -686,7 +804,7 @@ impl ServerWorker {
                 self.flush_ops(ctx, &client).await?;
             }
 
-            // 4. 初始同步 / 全量重同步；文件夹操作被拒绝后只对齐文件夹。
+            // 5. 初始同步 / 全量重同步；文件夹操作被拒绝后只对齐文件夹。
             if need_reset {
                 let batch = client
                     .changes(ChangesQuery {
@@ -695,7 +813,7 @@ impl ServerWorker {
                         limit: DEFAULT_CHANGES_LIMIT,
                     })
                     .await
-                    .map_err(Failure::from_relay)?;
+                    .map_err(|e| ctx.fail(e))?;
                 let refresh_accounts = !std::mem::take(&mut accounts_fresh);
                 (cursor, epoch) = self
                     .full_resync(ctx, &client, batch, refresh_accounts)
@@ -708,7 +826,7 @@ impl ServerWorker {
                 continue;
             }
 
-            // 5. 服务器的变更日志还是空的（新装、账户还没同步完）：`since=0` 总会置 reset，
+            // 6. 服务器的变更日志还是空的（新装、账户还没同步完）：`since=0` 总会置 reset，
             //    不能拿它长轮询，隔一个轮询周期（或收到「立即同步」时）再全量核对一次。
             if cursor <= 0 {
                 if !self.poll_now {
@@ -734,7 +852,7 @@ impl ServerWorker {
                 continue;
             }
 
-            // 6. 长轮询：等变更或界面的指令，谁先到先处理。
+            // 7. 长轮询：等变更或界面的指令，谁先到先处理。
             accounts_fresh = false;
             let wait = if self.poll_now {
                 0
@@ -766,18 +884,18 @@ impl ServerWorker {
                 Polled::Batch(Err(RelayError::Gone)) => {
                     resets_in_row += 1;
                     if resets_in_row > MAX_RESETS_IN_ROW {
-                        return Err(Failure::Fatal(RESET_LOOP.to_owned()));
+                        return Err(Failure::fatal(reset_loop(&ctx.server.name)));
                     }
                     need_reset = true;
                     continue;
                 }
-                Polled::Batch(result) => result.map_err(Failure::from_relay)?,
+                Polled::Batch(result) => result.map_err(|e| ctx.fail(e))?,
             };
             self.poll_now = batch.has_more;
             if batch.reset {
                 resets_in_row += 1;
                 if resets_in_row > MAX_RESETS_IN_ROW {
-                    return Err(Failure::Fatal(RESET_LOOP.to_owned()));
+                    return Err(Failure::fatal(reset_loop(&ctx.server.name)));
                 }
                 (cursor, epoch) = self.full_resync(ctx, &client, batch, true).await?;
             } else if batch.epoch.trim() != epoch {
@@ -787,7 +905,7 @@ impl ServerWorker {
                 );
                 resets_in_row += 1;
                 if resets_in_row > MAX_RESETS_IN_ROW {
-                    return Err(Failure::Fatal(RESET_LOOP.to_owned()));
+                    return Err(Failure::fatal(reset_loop(&ctx.server.name)));
                 }
                 need_reset = true;
             } else {
@@ -970,12 +1088,12 @@ impl ServerWorker {
                 if !matches!(cmd, ServerCmd::Reload | ServerCmd::Reconnect)
                     && let Err(failure) = self.accept(None, cmd, None).await
                 {
-                    log::warn!("收下指令失败：{}", failure.message());
+                    log::warn!("收下指令失败：{}", failure.log_text());
                 }
                 return WaitEnd::Interrupted;
             }
             if let Err(failure) = self.accept(None, cmd, Some(reason)).await {
-                log::warn!("收下指令失败：{}", failure.message());
+                log::warn!("收下指令失败：{}", failure.log_text());
             }
         }
     }
@@ -1015,7 +1133,7 @@ impl ServerWorker {
             .accounts
             .iter()
             .map(|a| a.id)
-            .filter(|id| !self.missing.contains(id))
+            .filter(|id| !self.missing.contains(id) && !ctx.is_mismatched(*id))
             .collect();
         self.store
             .run(move |s| {
@@ -1072,7 +1190,7 @@ impl ServerWorker {
 
         self.set_connection(AccountSyncState::Syncing("正在同步收件箱…".into()));
         for account in &ctx.accounts {
-            if self.missing.contains(&account.id) {
+            if self.missing.contains(&account.id) || ctx.is_mismatched(account.id) {
                 continue;
             }
             let account_id = account.id;
@@ -1120,7 +1238,7 @@ impl ServerWorker {
                 limit: DEFAULT_CHANGES_LIMIT,
             })
             .await
-            .map_err(Failure::from_relay)?;
+            .map_err(|e| ctx.fail(e))?;
         let server_id = self.server_id;
         let links = ctx.links();
         let applied = self
@@ -1293,7 +1411,7 @@ impl ServerWorker {
         };
         let response = match client.older(&request).await {
             Ok(response) => response,
-            Err(err) if is_session_error(&err) => return Err(Failure::from_relay(err)),
+            Err(err) if is_session_error(&err) => return Err(ctx.fail(err)),
             Err(err) => {
                 log::warn!("同步文件夹「{}」失败：{err}", folder.path);
                 return Ok(None);
@@ -1428,6 +1546,9 @@ impl ServerWorker {
         let Some(uidvalidity) = target.uidvalidity else {
             return BodyFetch::Failed("这封邮件还在等服务器确认新的位置，请稍后再打开".into());
         };
+        if ctx.is_mismatched(target.account_id) {
+            return BodyFetch::Failed(ACCOUNT_CHANGED.into());
+        }
         let (Some(account), Some(remote)) = (
             ctx.account(target.account_id),
             ctx.remote_id(target.account_id),
@@ -1456,9 +1577,13 @@ impl ServerWorker {
                 )
             }
             Err(err) if is_session_error(&err) => {
-                BodyFetch::Lost(err.to_string(), Failure::from_relay(err))
+                let failure = ctx.fail(err);
+                BodyFetch::Lost(failure.request_message.clone(), failure)
             }
-            Err(err) => BodyFetch::Failed(err.to_string()),
+            Err(err) => {
+                log::warn!("下载邮件正文失败（id={message_id}）：{err}");
+                BodyFetch::Failed(ctx.request_error(&err))
+            }
         }
     }
 
@@ -1626,7 +1751,7 @@ impl ServerWorker {
                 // 连不上：留到重连后再加载，界面不会收到「没有更多」的误报。
                 self.queued
                     .push_front((account_id, AccountCmd::LoadOlder { folder_id, limit }));
-                return Err(Failure::from_relay(err));
+                return Err(ctx.fail(err));
             }
             Err(err) => {
                 log::warn!("加载「{}」更早的邮件失败：{err}", folder.path);
@@ -1670,7 +1795,12 @@ impl ServerWorker {
                 error,
             };
         let Some(remote) = ctx.remote_id(account_id) else {
-            self.emit(done(Vec::new(), Some("该账户不在这台邮件服务器上".into())));
+            let reason = if ctx.is_mismatched(account_id) {
+                ACCOUNT_CHANGED
+            } else {
+                "该账户不在这台邮件服务器上"
+            };
+            self.emit(done(Vec::new(), Some(reason.into())));
             return Ok(());
         };
         let request = SearchRequest {
@@ -1703,10 +1833,13 @@ impl ServerWorker {
                 self.emit(done(applied.ids, None));
             }
             Err(err) if is_session_error(&err) => {
-                self.emit(done(Vec::new(), Some(err.to_string())));
-                return Err(Failure::from_relay(err));
+                self.emit(done(Vec::new(), Some(ctx.request_error(&err))));
+                return Err(ctx.fail(err));
             }
-            Err(err) => self.emit(done(Vec::new(), Some(err.to_string()))),
+            Err(err) => {
+                log::warn!("服务器端搜索「{}」失败：{err}", folder.path);
+                self.emit(done(Vec::new(), Some(ctx.request_error(&err))));
+            }
         }
         Ok(())
     }
@@ -1766,7 +1899,7 @@ impl ServerWorker {
                         continue;
                     }
                     Err(err) if is_session_error(&err) && !err.is_retryable() => {
-                        return Err(Failure::from_relay(err));
+                        return Err(ctx.fail(err));
                     }
                     // 其余错误（断网、5xx、整批被拒等）：操作留在 pending_ops 里，退避后整批重提，
                     // 用户的修改不会丢；收信不受影响。
@@ -2226,37 +2359,71 @@ mod tests {
 
     #[test]
     fn failures_map_relay_errors() {
-        assert!(matches!(
-            Failure::from_relay(RelayError::Unauthorized),
-            Failure::Auth(ref m) if m == TOKEN_INVALID
-        ));
-        assert!(matches!(
-            Failure::from_relay(RelayError::CertPinMismatch {
+        let name = "我的 VPS";
+        let token = Failure::relay(RelayError::Unauthorized, name);
+        assert_eq!(token.kind, FailureKind::Auth);
+        assert!(token.message.contains("「我的 VPS」"), "{}", token.message);
+        assert!(token.message.contains("令牌已失效"), "{}", token.message);
+        let pin = Failure::relay(
+            RelayError::CertPinMismatch {
                 expected: crate::tls::CertPin::from_sha256([1; 32]),
                 actual: crate::tls::CertPin::from_sha256([2; 32]),
-            }),
-            Failure::Auth(ref m) if m == CERT_CHANGED
-        ));
-        assert!(matches!(
-            Failure::from_relay(RelayError::Timeout),
-            Failure::Retry { after: None, .. }
-        ));
-        assert!(matches!(
-            Failure::from_relay(RelayError::RateLimited {
-                retry_after: Some(Duration::from_secs(3))
-            }),
-            Failure::Retry {
-                after: Some(d),
-                ..
-            } if d == Duration::from_secs(3)
-        ));
-        assert!(matches!(
-            Failure::from_relay(RelayError::Decode("x".into())),
-            Failure::Fatal(_)
-        ));
-        assert!(is_session_error(&RelayError::Network("x".into())));
+            },
+            name,
+        );
+        assert_eq!(pin.kind, FailureKind::Auth);
+        assert!(pin.message.contains("证书变了"), "{}", pin.message);
+        assert!(pin.detail.as_deref().unwrap().contains("sha256:"));
+        let read = Failure::relay(RelayError::Forbidden, name);
+        assert_eq!(read.kind, FailureKind::Auth);
+        assert!(read.message.contains("（read）"), "{}", read.message);
+        assert_eq!(
+            Failure::relay(RelayError::Timeout, name).kind,
+            FailureKind::Retry { after: None }
+        );
+        assert_eq!(
+            Failure::relay(
+                RelayError::RateLimited {
+                    retry_after: Some(Duration::from_secs(3))
+                },
+                name
+            )
+            .kind,
+            FailureKind::Retry {
+                after: Some(Duration::from_secs(3))
+            }
+        );
+        assert_eq!(
+            Failure::relay(RelayError::Decode("x".into()), name).kind,
+            FailureKind::Fatal
+        );
+        assert!(is_session_error(&RelayError::network(
+            crate::relay::transport::NetworkErrorKind::Other,
+            "x"
+        )));
         assert!(!is_session_error(&RelayError::NotFound));
         assert!(!is_session_error(&RelayError::Forbidden));
+    }
+
+    /// 连不上服务器：同步状态写明服务器、会自动重试；同期的一次性请求说「请稍后再试」；os error 只进日志。
+    #[test]
+    fn network_failure_texts_name_server_and_keep_detail_for_logs() {
+        let raw = "TLS 握手失败: 远程主机强迫关闭了一个现有的连接。 (os error 10054)";
+        let failure = Failure::relay(
+            RelayError::network(crate::relay::transport::NetworkErrorKind::Reset, raw),
+            "e2e 服务器 B",
+        );
+        assert_eq!(failure.kind, FailureKind::Retry { after: None });
+        assert_eq!(
+            failure.message,
+            "连不上邮件服务器「e2e 服务器 B」：服务器可能已停止，或网络不通。稍后会自动重试。"
+        );
+        assert_eq!(
+            failure.request_message,
+            "连不上邮件服务器「e2e 服务器 B」：服务器可能已停止，或网络不通。请稍后再试。"
+        );
+        assert!(!failure.message.contains("os error"));
+        assert!(failure.log_text().contains("(os error 10054)"));
     }
 
     #[test]

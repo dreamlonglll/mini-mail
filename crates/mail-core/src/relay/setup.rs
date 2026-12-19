@@ -540,7 +540,7 @@ pub async fn push_bundle(
         .await
         .map_err(|err| match err {
             RelayError::Forbidden => anyhow!(
-                "这台设备没有管理权限（admin），无法推送账户；请在服务器上用 --scopes 加上 admin 重新配对"
+                "这台设备没有管理权限（admin），或只能访问部分账户，无法推送账户；请在服务器上用 --scopes 加上 admin、不带 --accounts 生成配对码后重新配对"
             ),
             other => anyhow::Error::new(other).context("推送账户到服务器失败"),
         })

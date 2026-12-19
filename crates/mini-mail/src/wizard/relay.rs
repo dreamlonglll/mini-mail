@@ -347,13 +347,10 @@ impl AccountWizard {
         ui.row().w_fill().gap(6).items_center().children(|ui| {
             let t = ui.theme();
             ui.icon(IconName::Monitor).text_color(t.muted_foreground);
-            ui.text(format!(
-                "本机会以「{}」的名称登记到服务器",
-                platform::device_name()
-            ))
-            .text_sm()
-            .muted()
-            .truncate();
+            ui.text(device_name_note(&platform::device_name()))
+                .text_sm()
+                .muted()
+                .w_fill();
         });
 
         if let Some(failure) = &self.relay.failure {
@@ -703,6 +700,14 @@ impl AccountWizard {
         self.relay.server = Some(server);
         self.relay.picker = Some(picker);
     }
+}
+
+/// 配对页对设备名的说明：服务器以 `mail-server pair --name` 指定的名字登记本机，
+/// 本机自报的名字只在 `--name` 留空时才用。
+pub(crate) fn device_name_note(own_name: &str) -> String {
+    format!(
+        "本机在服务器上的设备名，以生成配对码时 --name 指定的为准；留空时登记为「{own_name}」。"
+    )
 }
 
 /// 选择账户列表里的一行：复选框（邮箱）、服务器上的显示名，以及不能勾选的原因或同步问题。

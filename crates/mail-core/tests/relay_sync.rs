@@ -1528,7 +1528,9 @@ fn unauthorized_marks_all_accounts_auth_failed_and_stops_retrying() {
 
     // 令牌被吊销：挂住的长轮询立即拿到 401，名下所有账户都标为授权失效。
     fake.with(|f| f.unauthorized = true);
-    let auth_failed = AccountSyncState::AuthFailed("服务器令牌已失效，请重新配对".into());
+    let auth_failed = AccountSyncState::AuthFailed(
+        "邮件服务器「srv」的设备令牌已失效（可能已被吊销），请重新配对。".into(),
+    );
     assert!(
         wait_events(&engine, &mut events, Duration::from_secs(10), |ev| {
             last_state(ev, alice) == Some(auth_failed.clone())
@@ -1656,4 +1658,151 @@ fn send_via_server_retries_with_the_same_idempotency_key() {
     assert_eq!(request.envelope_from, "alice@relay.test");
     assert_eq!(request.recipients, recipients);
     assert_eq!(request.raw, raw);
+}
+
+/// 服务器重建 `mail.db` 后按不同顺序重新导入账户，账户 id 错位（原来 alice=1、bob=2，重建后先导 bob）：
+/// 客户端按邮箱核对，两个账户都标为「服务器上的账户已变化」，不把对方的邮件写进本地，
+/// 也不经错位的账户发信；id 与邮箱重新对上后恢复同步。
+#[test]
+fn reassigned_account_ids_after_rebuild_never_mix_mailboxes() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeServer::start("srv", "deva");
+    seed_account(&fake, 1, "alice@relay.test");
+    seed_account(&fake, 2, "bob@relay.test");
+    let (server_id, accounts) = pair_and_add(dir.path(), &fake, "CODE-1", &[1, 2]);
+    let (alice, bob) = (accounts[0].id, accounts[1].id);
+    assert_eq!(accounts[0].email, "alice@relay.test");
+
+    let engine = SyncEngine::start_with_config(test_config(dir.path()), Arc::new(|| {})).unwrap();
+    let mut events = Vec::new();
+    assert!(wait_events(
+        &engine,
+        &mut events,
+        Duration::from_secs(10),
+        |ev| is_listening(ev, alice) && is_listening(ev, bob)
+    ));
+    let store = Store::open(dir.path().join("mail.db")).unwrap();
+    let vault = Vault::open(dir.path().join("vault.bin")).unwrap();
+    let (alice_inbox, bob_inbox) = (
+        folder_id(&store, alice, "INBOX"),
+        folder_id(&store, bob, "INBOX"),
+    );
+    let count = |folder: FolderId| store.list_messages(folder, "").unwrap().len();
+    let (alice_before, bob_before) = (count(alice_inbox), count(bob_inbox));
+
+    // 服务器重建：epoch 变了，先导入 bob（得到 id 1），再导入 alice（id 2），各有一封新信。
+    let mark = events.len();
+    fake.with(|f| {
+        f.epoch = "srv-epoch-2".into();
+        f.floor = f.seq + 1;
+        f.seq = f.floor;
+        f.accounts.clear();
+        f.folders.clear();
+        f.messages.clear();
+        f.raws.clear();
+        f.uidnext.clear();
+        f.ops.clear();
+        f.accounts.push(account_info(1, "bob@relay.test"));
+        f.add_folder(1, "INBOX", FolderRole::Inbox, 70);
+        f.add_message(1, "INBOX", "给 bob 的私信", false, None);
+        f.accounts.push(account_info(2, "alice@relay.test"));
+        f.add_folder(2, "INBOX", FolderRole::Inbox, 80);
+        f.add_message(2, "INBOX", "给 alice 的私信", false, None);
+    });
+    let changed = |state: Option<AccountSyncState>| matches!(state, Some(AccountSyncState::Error(message)) if message.contains("服务器上的账户已变化"));
+    assert!(
+        wait_events(&engine, &mut events, Duration::from_secs(10), |ev| {
+            changed(last_state(ev, alice)) && changed(last_state(ev, bob))
+        }),
+        "id 错位的账户应标为「服务器上的账户已变化」：{events:?}"
+    );
+    assert!(wait_until(Duration::from_secs(10), || {
+        store.mail_server(server_id).unwrap().unwrap().server_epoch == "srv-epoch-2"
+    }));
+    // 错位之后的写操作：绝不能提交到别人的邮箱，留在本地队列里。
+    engine.set_seen(alice, alice_inbox, 3, true);
+    // 再等一会儿（含一轮提交写操作），确认之后也没有写进去、没有提交。
+    thread::sleep(Duration::from_millis(800));
+    events.extend(engine.drain_events());
+    for (folder, subject) in [
+        (alice_inbox, "给 bob 的私信"),
+        (alice_inbox, "给 alice 的私信"),
+        (bob_inbox, "给 alice 的私信"),
+        (bob_inbox, "给 bob 的私信"),
+    ] {
+        assert!(
+            message_by_subject(&store, folder, subject).is_none(),
+            "「{subject}」不应写进错位的账户"
+        );
+    }
+    assert_eq!(count(alice_inbox), alice_before, "本地已有的邮件不动");
+    assert_eq!(count(bob_inbox), bob_before);
+    assert!(
+        new_mail_ids(&events[mark..]).is_empty(),
+        "不提醒别人的新邮件"
+    );
+    assert!(
+        fake.lock().ops.is_empty(),
+        "错位账户的写操作不能提交到别人的邮箱"
+    );
+    assert!(
+        !store.list_pending_ops(alice).unwrap().is_empty(),
+        "写操作留在本地队列里，不丢"
+    );
+
+    // 发信：服务器上 id 1 已是 bob，不能用它替 alice 发信。
+    let target = RelaySendTarget::resolve(&store, &vault, &accounts[0]).unwrap();
+    let raw = raw_mail("out-x@relay.test", "Hello", None);
+    let key = idempotency_key_for(target.remote_account_id, &raw);
+    let err = send_via_server_blocking(
+        &target,
+        &raw,
+        "alice@relay.test",
+        &["carol@relay.test".to_owned()],
+        &key,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, mail_core::relay::send::RelaySendError::AccountChanged),
+        "{err:?}"
+    );
+    assert!(!err.needs_repair());
+    assert!(fake.lock().send_attempts.is_empty(), "不能发出");
+
+    // 运维按原来的顺序重新编号后，id 与邮箱对上：恢复同步，补上各自的新信。
+    fake.with(|f| {
+        for account in &mut f.accounts {
+            account.id = if account.email.starts_with("alice") {
+                1
+            } else {
+                2
+            };
+        }
+        let swap = |id: AccountId| if id == 1 { 2 } else { 1 };
+        for folder in &mut f.folders {
+            folder.account = swap(folder.account);
+        }
+        for message in &mut f.messages {
+            message.account = swap(message.account);
+        }
+        f.raws = std::mem::take(&mut f.raws)
+            .into_iter()
+            .map(|((id, path, uid), raw)| ((swap(id), path, uid), raw))
+            .collect();
+        f.epoch = "srv-epoch-3".into();
+        f.floor = f.seq + 1;
+        f.seq = f.floor;
+    });
+    assert!(
+        wait_events(&engine, &mut events, Duration::from_secs(10), |ev| {
+            is_listening(ev, alice) && is_listening(ev, bob)
+        }),
+        "id 与邮箱重新对上后恢复同步：{events:?}"
+    );
+    assert!(wait_until(Duration::from_secs(10), || {
+        message_by_subject(&store, alice_inbox, "给 alice 的私信").is_some()
+            && message_by_subject(&store, bob_inbox, "给 bob 的私信").is_some()
+    }));
+    assert!(message_by_subject(&store, alice_inbox, "给 bob 的私信").is_none());
+    assert!(message_by_subject(&store, bob_inbox, "给 alice 的私信").is_none());
 }
