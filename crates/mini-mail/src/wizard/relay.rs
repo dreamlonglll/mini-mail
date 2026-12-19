@@ -297,7 +297,7 @@ impl AccountWizard {
                 ui.field("配对码").children(|ui| {
                     let res = ui
                         .text_input(&mut form.code)
-                        .placeholder("XXXX-XXXX")
+                        .placeholder("XXXX-XXXX-XXXX")
                         .aria_label("配对码")
                         .w_fill()
                         .autofocus()

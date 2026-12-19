@@ -213,7 +213,7 @@ CREATE TABLE change_log (
    mail-server pair --name 我的手机 --scopes read,write,send [--accounts 1,2]
    ```
 
-   命令输出一次性配对码（10 分钟有效）和配对链接 `minimail://pair?url=https://1.2.3.4:8443&code=XXXX-XXXX&pin=sha256:…`，同时在终端打印二维码。
+   命令输出一次性配对码（12 位 Crockford Base32，显示为 `XXXX-XXXX-XXXX`，默认 10 分钟有效）和配对链接 `minimail://pair?url=https://1.2.3.4:8443&code=XXXX-XXXX-XXXX&pin=sha256:…`，同时在终端打印二维码。
 2. 手机扫码，或在桌面端粘贴链接。客户端调用 `POST /v1/pair` 拿到设备令牌，存入 vault。
 3. 配对码和令牌校验失败都要限流；服务器只保存令牌的哈希。
 

@@ -1021,11 +1021,13 @@ mod tests {
             .get_json::<serde_json::Value>("/v1/info", &[], TIMEOUT)
             .await
             .unwrap_err();
+        // 多数环境下连没人监听的端口会被直接拒绝（Refused）；但 WSL 的 consomme / 镜像网络模式下，
+        // TCP 会先被本机网络栈接受、随即关闭，表现为连接被重置（Reset）。两种都是「连不上」，都应可重试。
         assert!(
             matches!(
                 err,
                 RelayError::Network {
-                    kind: NetworkErrorKind::Refused,
+                    kind: NetworkErrorKind::Refused | NetworkErrorKind::Reset,
                     ..
                 }
             ),
