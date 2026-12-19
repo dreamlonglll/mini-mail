@@ -7,7 +7,7 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
 class AccountInfo {
   final PlatformInt64 id;
@@ -68,10 +68,7 @@ class AccountInfo {
           status == other.status;
 }
 
-/// 账户的收发来源。
-///
-/// 本阶段只有直连（客户端自己连 IMAP / SMTP）。经 mail-server 收发的账户由后续任务接入：
-/// mail-core 合并 `Account::source` 之后，在 `crate::convert::account_info` 里按来源填这两个字段。
+/// 账户的收发来源（mail-core `AccountSource`）。经服务器的账户 `imap_host` / `smtp_host` 只是服务器报的展示值。
 enum AccountSourceKind {
   /// 直连 IMAP / SMTP（QQ、163 等国内邮箱）
   direct,
@@ -380,6 +377,19 @@ class HtmlBody {
   /// 因超过大小上限没有显示的 `cid:` 内嵌图片数
   final int inlineOmitted;
 
+  /// 经服务器收发的账户：远程图片只经服务器的图片代理加载（下载后内嵌成 data: URI），WebView 从不直连图床
+  final bool remoteViaServer;
+
+  /// 放行了远程图片、但这次没有经服务器代理加载（调用时 `load_proxied = false`）：界面先显示正文，
+  /// 再带 `load_proxied = true` 取一次已内嵌图片的版本
+  final bool proxyPending;
+
+  /// 经服务器代理加载成功的远程图片数
+  final int remoteLoaded;
+
+  /// 经服务器代理加载失败（或超过数量、大小上限）的远程图片数
+  final int remoteFailed;
+
   const HtmlBody({
     required this.html,
     required this.linkPrefix,
@@ -390,6 +400,10 @@ class HtmlBody {
     required this.senderTrusted,
     required this.senderTrustedUnverified,
     required this.inlineOmitted,
+    required this.remoteViaServer,
+    required this.proxyPending,
+    required this.remoteLoaded,
+    required this.remoteFailed,
   });
 
   @override
@@ -402,7 +416,11 @@ class HtmlBody {
       senderEmail.hashCode ^
       senderTrusted.hashCode ^
       senderTrustedUnverified.hashCode ^
-      inlineOmitted.hashCode;
+      inlineOmitted.hashCode ^
+      remoteViaServer.hashCode ^
+      proxyPending.hashCode ^
+      remoteLoaded.hashCode ^
+      remoteFailed.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -417,7 +435,11 @@ class HtmlBody {
           senderEmail == other.senderEmail &&
           senderTrusted == other.senderTrusted &&
           senderTrustedUnverified == other.senderTrustedUnverified &&
-          inlineOmitted == other.inlineOmitted;
+          inlineOmitted == other.inlineOmitted &&
+          remoteViaServer == other.remoteViaServer &&
+          proxyPending == other.proxyPending &&
+          remoteLoaded == other.remoteLoaded &&
+          remoteFailed == other.remoteFailed;
 }
 
 /// 打开链接前的检查结果（mail-core `security::inspect_link`）。
@@ -540,6 +562,73 @@ enum MailEventKind {
 
   /// 历史邮件回填完成：`account_id`、`folder_id`、`added`、`has_more`
   olderLoaded,
+}
+
+class MailServerInfo {
+  final PlatformInt64 id;
+  final String name;
+  final String baseUrl;
+
+  /// 固定的证书指纹；按公共 CA 校验时为空
+  final String? tlsPin;
+
+  /// 名下账户数
+  final int accountCount;
+
+  /// 名下账户的邮箱
+  final List<String> accountEmails;
+  final ServerHealthKind health;
+
+  /// 汇总状态的说明文字（「已连接」「需要重新配对」…）
+  final String healthLabel;
+
+  /// 要重新配对或出错时的详情
+  final String? healthDetail;
+
+  /// 添加时间，Unix 秒（UTC）
+  final PlatformInt64 createdAt;
+
+  const MailServerInfo({
+    required this.id,
+    required this.name,
+    required this.baseUrl,
+    this.tlsPin,
+    required this.accountCount,
+    required this.accountEmails,
+    required this.health,
+    required this.healthLabel,
+    this.healthDetail,
+    required this.createdAt,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      name.hashCode ^
+      baseUrl.hashCode ^
+      tlsPin.hashCode ^
+      accountCount.hashCode ^
+      accountEmails.hashCode ^
+      health.hashCode ^
+      healthLabel.hashCode ^
+      healthDetail.hashCode ^
+      createdAt.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MailServerInfo &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          name == other.name &&
+          baseUrl == other.baseUrl &&
+          tlsPin == other.tlsPin &&
+          accountCount == other.accountCount &&
+          accountEmails == other.accountEmails &&
+          health == other.health &&
+          healthLabel == other.healthLabel &&
+          healthDetail == other.healthDetail &&
+          createdAt == other.createdAt;
 }
 
 /// 手动填写服务器的直连账户。
@@ -739,6 +828,60 @@ class MessagePage {
           hasMoreLocal == other.hasMoreLocal;
 }
 
+/// 通知里的一封新邮件（`mailbox::new_mail_notices`、后台收信的结果）。
+class NewMailNotice {
+  final PlatformInt64 messageId;
+  final PlatformInt64 accountId;
+
+  /// 账户的短名称（`AccountInfo::label`）
+  final String accountLabel;
+  final PlatformInt64 folderId;
+
+  /// 发件人显示名；没有时为空，界面改用邮箱
+  final String? fromName;
+  final String? fromEmail;
+  final String subject;
+
+  /// 发信时间，Unix 秒（UTC）
+  final PlatformInt64 date;
+
+  const NewMailNotice({
+    required this.messageId,
+    required this.accountId,
+    required this.accountLabel,
+    required this.folderId,
+    this.fromName,
+    this.fromEmail,
+    required this.subject,
+    required this.date,
+  });
+
+  @override
+  int get hashCode =>
+      messageId.hashCode ^
+      accountId.hashCode ^
+      accountLabel.hashCode ^
+      folderId.hashCode ^
+      fromName.hashCode ^
+      fromEmail.hashCode ^
+      subject.hashCode ^
+      date.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is NewMailNotice &&
+          runtimeType == other.runtimeType &&
+          messageId == other.messageId &&
+          accountId == other.accountId &&
+          accountLabel == other.accountLabel &&
+          folderId == other.folderId &&
+          fromName == other.fromName &&
+          fromEmail == other.fromEmail &&
+          subject == other.subject &&
+          date == other.date;
+}
+
 /// 打开一封邮件（桌面端 `select_message`）的结果。
 class OpenedMessage {
   final MessageDetail detail;
@@ -766,6 +909,141 @@ class OpenedMessage {
           detail == other.detail &&
           body == other.body &&
           bodyRequested == other.bodyRequested;
+}
+
+class PairFailure {
+  final PairFailureKind kind;
+
+  /// 错误卡片的标题，例如「配对码无效」
+  final String title;
+
+  /// 内核返回的中文错误
+  final String message;
+
+  /// 处理建议
+  final String? hint;
+
+  const PairFailure({
+    required this.kind,
+    required this.title,
+    required this.message,
+    this.hint,
+  });
+
+  @override
+  int get hashCode =>
+      kind.hashCode ^ title.hashCode ^ message.hashCode ^ hint.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PairFailure &&
+          runtimeType == other.runtimeType &&
+          kind == other.kind &&
+          title == other.title &&
+          message == other.message &&
+          hint == other.hint;
+}
+
+/// 配对失败的类别（与桌面端 `relay_ui::PairFailureKind` 一致），界面按类别显示标题与处理建议。
+enum PairFailureKind {
+  /// 填写的内容不对（链接格式、地址、配对码、指纹），还没有发出请求
+  input,
+
+  /// 配对码无效、已使用或已过期
+  invalidCode,
+
+  /// 服务器证书与配对链接里的指纹不一致
+  pinMismatch,
+
+  /// 连不上服务器：网络不通、地址或端口不对、超时
+  unreachable,
+
+  /// 服务器证书不受信任（自签名证书却没有给指纹）
+  untrusted,
+
+  /// 服务器拒绝了这次配对（权限或限流）
+  rejected,
+
+  /// 其余错误（接口版本不兼容、本地保存失败、重新配对时地址不一致等）
+  other,
+}
+
+/// 配对参数：配对链接，或者分别填写的服务器地址 + 配对码 + 可选的证书指纹。
+class PairInput {
+  /// `minimail://pair?...` 配对链接；非空时只用它，忽略下面三项
+  final String? link;
+
+  /// 服务器地址，没写协议时按 `https://` 补全。重新配对时为空表示沿用这台服务器的地址
+  final String baseUrl;
+  final String code;
+
+  /// 证书指纹（`sha256:` 加 64 位十六进制，可用冒号分隔）；为空表示按公共 CA 校验
+  final String? pin;
+
+  const PairInput({
+    this.link,
+    required this.baseUrl,
+    required this.code,
+    this.pin,
+  });
+
+  @override
+  int get hashCode =>
+      link.hashCode ^ baseUrl.hashCode ^ code.hashCode ^ pin.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PairInput &&
+          runtimeType == other.runtimeType &&
+          link == other.link &&
+          baseUrl == other.baseUrl &&
+          code == other.code &&
+          pin == other.pin;
+}
+
+/// 解析出的配对信息（`servers::parse_pair_link`），界面用它回填「地址、配对码、指纹」三个输入框。
+class PairLinkInfo {
+  /// 规范化后的服务器地址（`https://主机[:端口]`）
+  final String baseUrl;
+  final String code;
+
+  /// 自签名证书的指纹（`sha256:` 加 64 位十六进制）；按公共 CA 校验时为空
+  final String? pin;
+
+  const PairLinkInfo({required this.baseUrl, required this.code, this.pin});
+
+  @override
+  int get hashCode => baseUrl.hashCode ^ code.hashCode ^ pin.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PairLinkInfo &&
+          runtimeType == other.runtimeType &&
+          baseUrl == other.baseUrl &&
+          code == other.code &&
+          pin == other.pin;
+}
+
+/// 配对 / 重新配对的结果：成功时 `server` 非空，失败时 `failure` 说明原因。
+class PairOutcome {
+  final MailServerInfo? server;
+  final PairFailure? failure;
+
+  const PairOutcome({this.server, this.failure});
+
+  @override
+  int get hashCode => server.hashCode ^ failure.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PairOutcome &&
+          runtimeType == other.runtimeType &&
+          server == other.server &&
+          failure == other.failure;
 }
 
 /// 连接测试结果（mail-core `ProbeReport`）。
@@ -862,6 +1140,101 @@ class ProviderInfo {
           smtpSecurity == other.smtpSecurity;
 }
 
+/// 服务器上本设备可见的一个账户（`servers::list_remote_accounts`）。
+class RemoteAccountItem {
+  /// 服务器上的账户 id（添加时传回）
+  final PlatformInt64 remoteId;
+  final String email;
+  final String displayName;
+  final RemoteAccountStateKind state;
+
+  /// 能否勾选添加
+  final bool canAdd;
+
+  /// 不能勾选（或已添加）的原因
+  final String? note;
+
+  /// 本机对应的账户（已添加、同邮箱的直连账户或经别的服务器的账户）
+  final PlatformInt64? localAccountId;
+
+  /// 服务器上这个邮箱的同步问题（授权失效、出错）；正常时为空
+  final String? remoteProblem;
+
+  const RemoteAccountItem({
+    required this.remoteId,
+    required this.email,
+    required this.displayName,
+    required this.state,
+    required this.canAdd,
+    this.note,
+    this.localAccountId,
+    this.remoteProblem,
+  });
+
+  @override
+  int get hashCode =>
+      remoteId.hashCode ^
+      email.hashCode ^
+      displayName.hashCode ^
+      state.hashCode ^
+      canAdd.hashCode ^
+      note.hashCode ^
+      localAccountId.hashCode ^
+      remoteProblem.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is RemoteAccountItem &&
+          runtimeType == other.runtimeType &&
+          remoteId == other.remoteId &&
+          email == other.email &&
+          displayName == other.displayName &&
+          state == other.state &&
+          canAdd == other.canAdd &&
+          note == other.note &&
+          localAccountId == other.localAccountId &&
+          remoteProblem == other.remoteProblem;
+}
+
+/// 服务器上的一个账户在本机的状态（mail-core `RemoteAccountState`）。
+enum RemoteAccountStateKind {
+  /// 还没添加，可以添加
+  notAdded,
+
+  /// 已经经这台服务器添加到本机
+  added,
+
+  /// 本机已有同一邮箱的直连账户（同一邮箱只能有一个来源）
+  directExists,
+
+  /// 本机已有同一邮箱、经另一台服务器收发的账户
+  otherServer,
+}
+
+/// 发信结果（`compose::send_message`）：成功时 `sent` 非空；失败时 `error` 是面向用户的提示。
+class SendOutcome {
+  final SentInfo? sent;
+  final String? error;
+
+  /// 经服务器发信失败且要重新配对（设备令牌缺失、失效或证书变化）：所属服务器的本地 id，界面给出「重新配对」入口
+  final PlatformInt64? repairServerId;
+
+  const SendOutcome({this.sent, this.error, this.repairServerId});
+
+  @override
+  int get hashCode => sent.hashCode ^ error.hashCode ^ repairServerId.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SendOutcome &&
+          runtimeType == other.runtimeType &&
+          sent == other.sent &&
+          error == other.error &&
+          repairServerId == other.repairServerId;
+}
+
 /// 写信内容（纯文本）。收件人支持中英文逗号、分号分隔，`张三 <a@b.com>` 或裸地址。
 class SendRequest {
   final PlatformInt64 accountId;
@@ -871,6 +1244,9 @@ class SendRequest {
   final String subject;
   final String body;
 
+  /// 回复的原邮件（本地 id）：带上 In-Reply-To / References，发出后把原邮件标为已回复并回写
+  final PlatformInt64? replyToMessageId;
+
   const SendRequest({
     required this.accountId,
     required this.to,
@@ -878,6 +1254,7 @@ class SendRequest {
     required this.bcc,
     required this.subject,
     required this.body,
+    this.replyToMessageId,
   });
 
   @override
@@ -887,7 +1264,8 @@ class SendRequest {
       cc.hashCode ^
       bcc.hashCode ^
       subject.hashCode ^
-      body.hashCode;
+      body.hashCode ^
+      replyToMessageId.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -899,7 +1277,8 @@ class SendRequest {
           cc == other.cc &&
           bcc == other.bcc &&
           subject == other.subject &&
-          body == other.body;
+          body == other.body &&
+          replyToMessageId == other.replyToMessageId;
 }
 
 class SentInfo {
@@ -921,6 +1300,25 @@ class SentInfo {
           runtimeType == other.runtimeType &&
           messageIdHeader == other.messageIdHeader &&
           localMessageId == other.localMessageId;
+}
+
+/// 一台已配对的邮件服务器的汇总状态（与桌面端设置页的服务器列表一致）。
+enum ServerHealthKind {
+  /// 名下还没有账户
+  noAccounts,
+
+  /// 至少一个账户在长轮询（实时接收）
+  connected,
+  syncing,
+
+  /// 都空闲或还没开始同步
+  idle,
+
+  /// 设备令牌失效、证书变化或本机没有令牌：要重新配对
+  needsRepair,
+
+  /// 连接或同步出错
+  error,
 }
 
 /// 收发信服务器的加密方式（mail-core `Security`）。
@@ -961,6 +1359,45 @@ class ServerSettings {
           host == other.host &&
           port == other.port &&
           security == other.security;
+}
+
+/// 一轮同步的结果（后台收信，或界面替后台任务做的那一轮）。
+class SyncRoundReport {
+  /// 这一轮收到的新邮件（收件箱里仍未读的），按账户、时间排序
+  final List<NewMailNotice> newMail;
+
+  /// 到了时限还没同步完
+  final bool timedOut;
+
+  /// 参与同步的账户数（0 表示还没有账户，什么也没做）
+  final int accountCount;
+
+  /// 这一轮是否打开了邮件内核（界面不在、由后台任务自己打开；结束时已关闭）
+  final bool openedEngine;
+
+  const SyncRoundReport({
+    required this.newMail,
+    required this.timedOut,
+    required this.accountCount,
+    required this.openedEngine,
+  });
+
+  @override
+  int get hashCode =>
+      newMail.hashCode ^
+      timedOut.hashCode ^
+      accountCount.hashCode ^
+      openedEngine.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SyncRoundReport &&
+          runtimeType == other.runtimeType &&
+          newMail == other.newMail &&
+          timedOut == other.timedOut &&
+          accountCount == other.accountCount &&
+          openedEngine == other.openedEngine;
 }
 
 /// 同步引擎报告的账户状态（对应 mail-core `AccountSyncState`）。

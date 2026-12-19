@@ -1,12 +1,17 @@
 //! mail-core 模型与同步事件 → Dart 侧数据类型（`api::models`）。只做字段搬运，不加业务规则。
 
+use std::collections::HashMap;
+
 use mail_core::content::Document;
 use mail_core::model::{
-    Account, AccountSource, Address, Attachment, Folder, FolderRole, MessageBody, MessageSummary,
-    Security,
+    Account, AccountSource, Address, Attachment, Folder, FolderRole, MailServer, MailServerId,
+    MessageBody, MessageSummary, Security,
 };
 use mail_core::preset::ProviderPreset;
 use mail_core::probe::ProbeReport;
+use mail_core::relay::proto::AccountSyncStatus;
+use mail_core::relay::setup::{PairingError, PairingErrorKind, RemoteAccount, RemoteAccountState};
+use mail_core::relay::transport::RelayError;
 use mail_core::security::{
     InspectedLink, is_dangerous_attachment_ext, sanitize_attachment_filename,
 };
@@ -14,8 +19,9 @@ use mail_core::sync::{AccountSyncState, SyncEvent};
 
 use crate::api::models::{
     AccountInfo, AccountSourceKind, AccountStatus, AddressInfo, AttachmentInfo, BodyInfo,
-    FolderInfo, FolderRoleKind, LinkCheck, MailEvent, MailEventKind, MessageItem, ProbeOutcome,
-    ProviderInfo, ServerSecurity, SyncStateKind,
+    FolderInfo, FolderRoleKind, LinkCheck, MailEvent, MailEventKind, MailServerInfo, MessageItem,
+    PairFailure, PairFailureKind, ProbeOutcome, ProviderInfo, RemoteAccountItem,
+    RemoteAccountStateKind, ServerHealthKind, ServerSecurity, SyncStateKind,
 };
 
 /// 不允许直接打开的安装包类扩展名。桌面端拒绝直接运行 `.exe` 等可执行文件（`platform::is_safe_to_open_directly`），
@@ -285,6 +291,219 @@ pub(crate) fn mail_event(event: SyncEvent) -> Option<MailEvent> {
     Some(out)
 }
 
+// ---------------------------------------------------------------------------
+// 邮件服务器（与桌面端 `crates/mini-mail/src/relay_ui.rs` 的归类与文案一致）
+// ---------------------------------------------------------------------------
+
+/// 填写内容不对（还没发出请求）的配对失败。
+pub(crate) fn pair_input_failure(message: impl Into<String>) -> PairFailure {
+    pair_failure_of(PairFailureKind::Input, message.into())
+}
+
+/// 配对失败按内核错误归类：配对被拒（`PairingError`）、传输层错误（`RelayError`），其余归为「配对失败」。
+pub(crate) fn pair_failure(err: &anyhow::Error) -> PairFailure {
+    if let Some(rejected) = err.downcast_ref::<PairingError>() {
+        let kind = match rejected.kind {
+            PairingErrorKind::InvalidCode => PairFailureKind::InvalidCode,
+            PairingErrorKind::CertPinMismatch => PairFailureKind::PinMismatch,
+            PairingErrorKind::RateLimited | PairingErrorKind::Forbidden => {
+                PairFailureKind::Rejected
+            }
+        };
+        return pair_failure_of(kind, rejected.message.clone());
+    }
+    let kind = match err.downcast_ref::<RelayError>() {
+        Some(RelayError::Network(_) | RelayError::Timeout) => PairFailureKind::Unreachable,
+        Some(RelayError::CertUntrusted(_)) => PairFailureKind::Untrusted,
+        Some(RelayError::CertPinMismatch { .. }) => PairFailureKind::PinMismatch,
+        Some(RelayError::Unauthorized) => PairFailureKind::InvalidCode,
+        _ => PairFailureKind::Other,
+    };
+    pair_failure_of(kind, format!("{err:#}"))
+}
+
+fn pair_failure_of(kind: PairFailureKind, message: String) -> PairFailure {
+    let title = match kind {
+        PairFailureKind::Input => "请检查填写的内容",
+        PairFailureKind::InvalidCode => "配对码无效",
+        PairFailureKind::PinMismatch => "证书指纹不符",
+        PairFailureKind::Unreachable => "连不上服务器",
+        PairFailureKind::Untrusted => "服务器证书不受信任",
+        PairFailureKind::Rejected => "服务器拒绝了配对",
+        PairFailureKind::Other => "配对失败",
+    };
+    let hint = match kind {
+        PairFailureKind::InvalidCode => Some(
+            "配对码只能用一次，10 分钟内有效。请在服务器上重新执行 mail-server pair 生成新的配对码。",
+        ),
+        PairFailureKind::PinMismatch => Some(
+            "服务器出示的证书与指纹对不上：可能是链接没有复制完整，也可能连接被人冒充。请重新复制完整的配对链接，确认无误前不要继续。",
+        ),
+        PairFailureKind::Unreachable => {
+            Some("请确认服务器地址和端口无误、mail-server 正在运行、防火墙已放行，并检查手机网络。")
+        }
+        PairFailureKind::Untrusted => Some(
+            "使用自签名证书的服务器需要证书指纹：请粘贴完整的配对链接，或在「证书指纹」里填写 mail-server 输出的 sha256 指纹。",
+        ),
+        PairFailureKind::Input | PairFailureKind::Rejected | PairFailureKind::Other => None,
+    };
+    PairFailure {
+        kind,
+        title: title.to_owned(),
+        message,
+        hint: hint.map(str::to_owned),
+    }
+}
+
+/// 服务器上的一个账户 → Dart。`server_names` 用来说明「已经经另一台服务器添加」时写出那台服务器的名称。
+pub(crate) fn remote_account_item(
+    account: &RemoteAccount,
+    server_names: &HashMap<MailServerId, String>,
+) -> RemoteAccountItem {
+    let (state, local_account_id, note) = match account.state {
+        RemoteAccountState::NotAdded => (RemoteAccountStateKind::NotAdded, None, None),
+        RemoteAccountState::Added { account_id } => (
+            RemoteAccountStateKind::Added,
+            Some(account_id),
+            Some("已添加到本机".to_owned()),
+        ),
+        RemoteAccountState::DirectExists { account_id } => (
+            RemoteAccountStateKind::DirectExists,
+            Some(account_id),
+            Some("本机已有同一邮箱的直连账户，同一邮箱只能有一个来源".to_owned()),
+        ),
+        RemoteAccountState::OtherServer {
+            account_id,
+            server_id,
+        } => {
+            let name = server_names
+                .get(&server_id)
+                .cloned()
+                .unwrap_or_else(|| format!("id={server_id}"));
+            (
+                RemoteAccountStateKind::OtherServer,
+                Some(account_id),
+                Some(format!("已经经邮件服务器「{name}」添加到本机")),
+            )
+        }
+    };
+    RemoteAccountItem {
+        remote_id: account.info.id,
+        email: account.info.email.trim().to_owned(),
+        display_name: account.info.display_name.trim().to_owned(),
+        state,
+        can_add: account.state.can_add(),
+        note,
+        local_account_id,
+        remote_problem: remote_sync_problem(&account.info.sync),
+    }
+}
+
+/// 服务器上这个邮箱的同步问题（授权失效或出错），没有问题时为 `None`。
+fn remote_sync_problem(status: &AccountSyncStatus) -> Option<String> {
+    match status {
+        AccountSyncStatus::AuthFailed { message } => {
+            Some(join_detail("服务器上这个邮箱的授权已失效", message))
+        }
+        AccountSyncStatus::Error { message } => {
+            Some(join_detail("服务器同步这个邮箱出错", message))
+        }
+        _ => None,
+    }
+}
+
+fn join_detail(head: &str, detail: &str) -> String {
+    let detail = detail.trim();
+    if detail.is_empty() {
+        head.to_owned()
+    } else {
+        format!("{head}：{detail}")
+    }
+}
+
+/// 汇总名下各账户的同步状态：要重新配对 > 出错 > 同步中 > 已连接 > 空闲（`None` 表示引擎还没报告过）。
+pub(crate) fn server_health(
+    states: &[Option<AccountStatus>],
+) -> (ServerHealthKind, Option<String>) {
+    if states.is_empty() {
+        return (ServerHealthKind::NoAccounts, None);
+    }
+    let mut repair = None;
+    let mut error = None;
+    let mut syncing = false;
+    let mut listening = false;
+    for status in states.iter().flatten() {
+        let detail = || status.detail.clone().unwrap_or_default();
+        match status.kind {
+            SyncStateKind::AuthFailed => {
+                repair.get_or_insert_with(detail);
+            }
+            SyncStateKind::Error => {
+                error.get_or_insert_with(detail);
+            }
+            SyncStateKind::Syncing => syncing = true,
+            SyncStateKind::Listening => listening = true,
+            SyncStateKind::Idle => {}
+        }
+    }
+    if let Some(detail) = repair {
+        (ServerHealthKind::NeedsRepair, Some(detail))
+    } else if let Some(detail) = error {
+        (ServerHealthKind::Error, Some(detail))
+    } else if syncing {
+        (ServerHealthKind::Syncing, None)
+    } else if listening {
+        (ServerHealthKind::Connected, None)
+    } else {
+        (ServerHealthKind::Idle, None)
+    }
+}
+
+pub(crate) fn server_health_label(kind: ServerHealthKind) -> &'static str {
+    match kind {
+        ServerHealthKind::NoAccounts => "没有账户",
+        ServerHealthKind::Connected => "已连接",
+        ServerHealthKind::Syncing => "同步中",
+        ServerHealthKind::Idle => "空闲",
+        ServerHealthKind::NeedsRepair => "需要重新配对",
+        ServerHealthKind::Error => "出错",
+    }
+}
+
+/// 本机没有这台服务器的设备令牌时的说明（也算要重新配对）。
+pub(crate) const TOKEN_MISSING: &str = "没有这台邮件服务器的设备令牌，请重新配对";
+
+/// 一台服务器 → Dart：名下账户与它们的状态汇总；`token_missing` 时直接算作要重新配对。
+pub(crate) fn mail_server_info(
+    server: &MailServer,
+    accounts: &[Account],
+    states: &[Option<AccountStatus>],
+    token_missing: bool,
+) -> MailServerInfo {
+    let (mut health, mut detail) = server_health(states);
+    if token_missing {
+        health = ServerHealthKind::NeedsRepair;
+        detail = Some(TOKEN_MISSING.to_owned());
+    }
+    MailServerInfo {
+        id: server.id,
+        name: server.name.clone(),
+        base_url: server.base_url.clone(),
+        tls_pin: server
+            .tls_pin
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned),
+        account_count: u32::try_from(accounts.len()).unwrap_or(u32::MAX),
+        account_emails: accounts.iter().map(|a| a.email.clone()).collect(),
+        health,
+        health_label: server_health_label(health).to_owned(),
+        health_detail: detail.filter(|d| !d.trim().is_empty()),
+        created_at: server.created_at,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -414,6 +633,187 @@ mod tests {
         let check = link_check(&link);
         assert_eq!(check.host.as_deref(), Some("evil.example"));
         assert!(check.warning.unwrap().contains("www.bank.com"));
+    }
+
+    fn remote(id: i64, email: &str, state: RemoteAccountState) -> RemoteAccount {
+        use mail_core::model::{AuthMethod, ServerConfig};
+        let config = |host: &str| ServerConfig {
+            host: host.into(),
+            port: 993,
+            security: Security::Tls,
+        };
+        RemoteAccount {
+            info: mail_core::relay::proto::AccountInfo {
+                id,
+                email: format!(" {email} "),
+                display_name: " 张三 ".into(),
+                signature: String::new(),
+                login: String::new(),
+                imap: config("imap.gmail.com"),
+                smtp: config("smtp.gmail.com"),
+                auth: AuthMethod::Password,
+                sync: AccountSyncStatus::Listening,
+            },
+            state,
+        }
+    }
+
+    #[test]
+    fn converts_remote_account_states() {
+        let names = HashMap::from([(7, "公司服务器".to_owned())]);
+        let item = remote_account_item(
+            &remote(1, "me@gmail.com", RemoteAccountState::NotAdded),
+            &names,
+        );
+        assert_eq!(item.state, RemoteAccountStateKind::NotAdded);
+        assert!(item.can_add);
+        assert_eq!(item.note, None);
+        assert_eq!(item.local_account_id, None);
+        assert_eq!(item.email, "me@gmail.com");
+        assert_eq!(item.display_name, "张三");
+        assert_eq!(item.remote_problem, None);
+
+        let item = remote_account_item(
+            &remote(2, "a@b.com", RemoteAccountState::Added { account_id: 11 }),
+            &names,
+        );
+        assert_eq!(
+            (item.state, item.can_add, item.local_account_id),
+            (RemoteAccountStateKind::Added, false, Some(11))
+        );
+        assert_eq!(item.note.as_deref(), Some("已添加到本机"));
+
+        let item = remote_account_item(
+            &remote(
+                3,
+                "c@qq.com",
+                RemoteAccountState::DirectExists { account_id: 12 },
+            ),
+            &names,
+        );
+        assert_eq!(item.state, RemoteAccountStateKind::DirectExists);
+        assert!(!item.can_add);
+        assert!(item.note.unwrap().contains("直连账户"));
+
+        let other = |server_id| {
+            remote_account_item(
+                &remote(
+                    4,
+                    "d@corp.com",
+                    RemoteAccountState::OtherServer {
+                        account_id: 13,
+                        server_id,
+                    },
+                ),
+                &names,
+            )
+        };
+        assert_eq!(
+            other(7).note.as_deref(),
+            Some("已经经邮件服务器「公司服务器」添加到本机")
+        );
+        assert!(other(99).note.unwrap().contains("「id=99」"));
+        assert_eq!(other(7).state, RemoteAccountStateKind::OtherServer);
+
+        let mut problem = remote(5, "e@gmail.com", RemoteAccountState::NotAdded);
+        problem.info.sync = AccountSyncStatus::AuthFailed {
+            message: "invalid_grant".into(),
+        };
+        assert_eq!(
+            remote_account_item(&problem, &names)
+                .remote_problem
+                .as_deref(),
+            Some("服务器上这个邮箱的授权已失效：invalid_grant")
+        );
+    }
+
+    fn status(kind: SyncStateKind, detail: Option<&str>) -> Option<AccountStatus> {
+        Some(AccountStatus {
+            kind,
+            detail: detail.map(str::to_owned),
+        })
+    }
+
+    #[test]
+    fn server_health_prefers_repair_then_error() {
+        assert_eq!(server_health(&[]).0, ServerHealthKind::NoAccounts);
+        assert_eq!(server_health(&[None]).0, ServerHealthKind::Idle);
+        assert_eq!(
+            server_health(&[status(SyncStateKind::Listening, None), None]).0,
+            ServerHealthKind::Connected
+        );
+        assert_eq!(
+            server_health(&[
+                status(SyncStateKind::Listening, None),
+                status(SyncStateKind::Syncing, Some("正在同步收件箱…")),
+            ])
+            .0,
+            ServerHealthKind::Syncing
+        );
+        assert_eq!(
+            server_health(&[
+                status(SyncStateKind::Error, Some("超时")),
+                status(SyncStateKind::Syncing, None),
+            ]),
+            (ServerHealthKind::Error, Some("超时".into()))
+        );
+        assert_eq!(
+            server_health(&[
+                status(SyncStateKind::Error, Some("超时")),
+                status(
+                    SyncStateKind::AuthFailed,
+                    Some("服务器令牌已失效，请重新配对")
+                ),
+            ]),
+            (
+                ServerHealthKind::NeedsRepair,
+                Some("服务器令牌已失效，请重新配对".into())
+            )
+        );
+        assert_eq!(
+            server_health_label(ServerHealthKind::NeedsRepair),
+            "需要重新配对"
+        );
+    }
+
+    #[test]
+    fn classifies_pairing_failures() {
+        let rejected = anyhow::Error::new(PairingError {
+            kind: PairingErrorKind::InvalidCode,
+            message: "配对码无效、已使用或已过期".into(),
+        });
+        let failure = pair_failure(&rejected);
+        assert_eq!(failure.kind, PairFailureKind::InvalidCode);
+        assert_eq!(failure.title, "配对码无效");
+        assert!(failure.hint.unwrap().contains("mail-server pair"));
+
+        let pin = anyhow::Error::new(PairingError {
+            kind: PairingErrorKind::CertPinMismatch,
+            message: "指纹不一致".into(),
+        });
+        assert_eq!(pair_failure(&pin).kind, PairFailureKind::PinMismatch);
+        let limited = anyhow::Error::new(PairingError {
+            kind: PairingErrorKind::RateLimited,
+            message: "太频繁".into(),
+        });
+        assert_eq!(pair_failure(&limited).kind, PairFailureKind::Rejected);
+
+        let net = anyhow::Error::new(RelayError::Network("拒绝连接".into())).context("配对失败");
+        let failure = pair_failure(&net);
+        assert_eq!(failure.kind, PairFailureKind::Unreachable);
+        assert_eq!(failure.title, "连不上服务器");
+        assert!(failure.message.contains("拒绝连接"), "{}", failure.message);
+
+        let untrusted =
+            anyhow::Error::new(RelayError::CertUntrusted("自签名".into())).context("配对失败");
+        assert_eq!(pair_failure(&untrusted).kind, PairFailureKind::Untrusted);
+        let other = anyhow::anyhow!("服务器的接口版本不兼容");
+        let failure = pair_failure(&other);
+        assert_eq!((failure.kind, failure.hint), (PairFailureKind::Other, None));
+        assert_eq!(
+            pair_input_failure("配对链接为空").kind,
+            PairFailureKind::Input
+        );
     }
 
     #[test]

@@ -1,8 +1,10 @@
-//! 启动：日志、打开数据目录、同步事件流。
+//! 启动：日志、打开数据目录、同步事件流；后台收信（WorkManager 周期任务）的入口。
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use crate::api::models::MailEvent;
+use crate::api::models::{MailEvent, SyncRoundReport};
+use crate::background::RoundTiming;
 use crate::frb_generated::StreamSink;
 use crate::service::EventSink;
 use crate::state;
@@ -54,6 +56,21 @@ pub fn mail_events(sink: StreamSink<MailEvent>) -> Result<(), String> {
     Ok(())
 }
 
+/// 后台收信（界面不在时由 WorkManager 的后台 isolate 调用）：进程里还没打开邮件内核时打开它、启动同步引擎，
+/// 等一轮同步（各账户都同步完且安静几秒，或到 `timeout_secs`），返回收到的新邮件，再关闭内核；
+/// 已经打开（界面开过、进程还在）时复用、立即同步一轮，不关闭。
+///
+/// 同一进程里的界面 isolate 与后台 isolate 共用一个内核，不会出现两个同步引擎；后台任务不要订阅 [`mail_events`]
+/// （那会抢走界面的事件流）。界面在等待期间启动的话会接管内核，这里就不再关闭。
+pub fn run_background_sync(data_dir: String, timeout_secs: u32) -> Result<SyncRoundReport, String> {
+    let (service, opened) = state::open_for_background(&data_dir)?;
+    let timing = RoundTiming::with_timeout(Duration::from_secs(u64::from(timeout_secs.max(1))));
+    let mut report = service.sync_round(timing, !opened);
+    drop(service);
+    report.opened_engine = opened && state::close_background();
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -65,14 +82,26 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path().join("mini-mail").display().to_string();
 
+        // 界面不在：后台收信自己打开内核，没有账户时立即结束，并把内核关掉
+        let report = run_background_sync(data_dir.clone(), 5).unwrap();
+        assert_eq!(report.account_count, 0);
+        assert!(report.opened_engine);
+        assert!(!report.timed_out);
+        assert!(state::service().is_err(), "后台任务打开的内核用完就关闭");
+
         let info = init(data_dir.clone()).unwrap();
         assert_eq!(info.account_count, 0);
         assert_eq!(info.data_dir, data_dir);
         assert!(accounts::list_accounts().unwrap().is_empty());
 
         // 热重启再调一次：复用；换目录：拒绝
-        assert_eq!(init(data_dir).unwrap().account_count, 0);
+        assert_eq!(init(data_dir.clone()).unwrap().account_count, 0);
         let other = dir.path().join("other").display().to_string();
         assert!(init(other).is_err());
+
+        // 界面开着：后台收信复用同一个内核，不关闭它
+        let report = run_background_sync(data_dir, 5).unwrap();
+        assert!(!report.opened_engine);
+        assert!(state::service().is_ok());
     }
 }

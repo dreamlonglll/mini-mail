@@ -3,31 +3,45 @@
 //! 调用顺序一律照搬桌面端（`crates/mini-mail/src/app/*`），不自创流程：
 //! - 写操作：`Store::queue_*` 在同一事务里改本地库并写 `pending_ops`，返回「是否入队」，入队了再 `flush_pending_ops`
 //!   （`actions.rs` 的批量操作、`mailbox.rs::select_message`）；
-//! - 发信：`send_mail_blocking_with_auth` → `record_sent_message` → `queue_append_sent` → `flush_pending_ops`
-//!   （`compose.rs::send_with_credential`、`compose_glue.rs::finish_sent_mail`）；
+//! - 发信按账户来源选路（`compose.rs`、`app/relay_glue.rs`）：直连 `send_mail_blocking_with_auth` → `record_sent_message`
+//!   → `queue_append_sent`；经服务器 `RelaySendTarget::resolve` → `send_outgoing_via_server_blocking` →
+//!   `record_sent_message`（**不**排 `AppendSent`，服务器发信时已按服务商规则追加到「已发送」）；回复的原邮件
+//!   `queue_set_answered`；最后 `flush_pending_ops`；
 //! - 账户：`add_account` → `Vault::set`（失败回滚账户）→ `reload_accounts`；删除是 `delete_account` → `Vault::remove`
-//!   → `reload_accounts`（`mailbox.rs`）。
+//!   → `reload_accounts`（`mailbox.rs`）。邮件服务器的配对、添加账户、移除见 `crate::servers`。
+//!
+//! 线程：门面的方法都是阻塞的，由 flutter_rust_bridge 的线程池（普通 OS 线程，不在任何 tokio 运行时里）执行，
+//! 所以可以直接调用 mail-core 的 `*_blocking` 函数（它们自建单线程运行时，在 tokio 运行时里调用会 panic）。
+//!
+//! 多实例：同一个数据目录同时只能有一个同步引擎（两个引擎会各自重放同一批 `pending_ops`、各连一遍 IMAP）。
+//! mail-core 本身不拦：`Store` 是 SQLite WAL + `busy_timeout`，多个连接（甚至多个进程）可以同时打开；
+//! `Vault` 只在每次读写时持有进程内互斥锁加 `vault.bin.lock` 文件锁。所以这里打开时在数据目录里另取一把
+//! `engine.lock` 排他文件锁，进程内再由 `crate::state` 的单例保证只打开一次。
 //!
 //! 本模块不依赖 flutter_rust_bridge：事件经 [`EventSink`] 回调送出，测试里可以换成普通通道。
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Display;
+use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 use mail_core::model::{
-    Account, AccountId, AccountSource, Address, AuthMethod, FolderId, FolderRole, MessageBody,
-    MessageId, ServerConfig,
+    Account, AccountId, AccountSource, Address, AuthMethod, FolderId, FolderRole, MailServerId,
+    MessageBody, MessageId, ServerConfig,
 };
 use mail_core::preset::{ProviderId, detect_preset_by_email, normalize_secret_for_provider};
 use mail_core::probe::{ProbeConfig, probe_account_blocking};
+use mail_core::relay::send::{RelaySendTarget, send_outgoing_via_server_blocking};
+use mail_core::relay::setup::relay_client_for;
+use mail_core::remote_fetch::RemoteImageLoader;
 use mail_core::security::{
     inspect_link, is_dangerous_attachment_ext, sanitize_attachment_filename,
 };
 use mail_core::smtp::{
-    OutgoingMessage, SmtpAuth, parse_recipient_input, send_mail_blocking_with_auth,
+    OutgoingMessage, SentReceipt, SmtpAuth, parse_recipient_input, send_mail_blocking_with_auth,
 };
 use mail_core::store::Store;
 use mail_core::sync::{SyncConfig, SyncEngine};
@@ -36,9 +50,9 @@ use mail_core::vault::{Credential, Vault};
 use crate::api::models::{
     AccountInfo, AccountStatus, AddAccountOutcome, BodyInfo, BodyLink, ExportedAttachment,
     FolderInfo, HtmlBody, LinkCheck, MailEvent, MailEventKind, ManualAccountRequest, MessageDetail,
-    MessagePage, OpenedMessage, ProviderInfo, SendRequest, SentInfo, ServerSettings,
+    MessagePage, OpenedMessage, ProviderInfo, SendOutcome, SendRequest, SentInfo, ServerSettings,
 };
-use crate::body_html::{self, InlineImage};
+use crate::body_html::{self, InlineImage, RemoteImages};
 use crate::convert;
 
 /// 连接测试超时（与桌面端添加账户向导一致）。
@@ -47,22 +61,35 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// 还没有人订阅事件流时最多暂存多少条事件（启动瞬间的账户状态等），订阅时一次补发。
 const EVENT_BACKLOG_LIMIT: usize = 256;
+/// 数据目录的引擎锁被占用时最多等多久（后台任务刚关闭引擎、界面紧接着打开时，上一个引擎可能还没完全释放）。
+const ENGINE_LOCK_WAIT: Duration = Duration::from_secs(3);
+/// 一封邮件最多经服务器代理加载多少张远程图片。
+const MAX_PROXY_IMAGES: usize = 40;
+/// 经服务器代理加载的远程图片合计上限（原始字节；内嵌成 data: URI 后整份 HTML 要经平台通道传给 WebView）。
+const MAX_PROXY_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+/// 等经服务器代理加载远程图片的总时限（超时的当作失败，照样拦截）。
+const PROXY_DEADLINE: Duration = Duration::from_secs(25);
+/// 经服务器代理加载过的图片在内存里缓存的合计上限（来回切换「显示远程图片」时不重复下载）。
+const PROXY_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 /// 事件出口：返回 `false` 表示订阅方已经关闭（例如 Flutter 热重启后旧的 Dart Stream），之后不再往里送。
 pub(crate) type EventSink = Arc<dyn Fn(MailEvent) -> bool + Send + Sync>;
 
+/// 事件旁听者（后台收信等一轮同步时用）：不影响 Dart 的事件流。
+pub(crate) type EventObserver = Arc<dyn Fn(&MailEvent) + Send + Sync>;
+
 /// mail-core 的错误（anyhow）连同原因链转成面向用户的中文提示。
-fn text(err: impl Display) -> String {
+pub(crate) fn text(err: impl Display) -> String {
     format!("{err:#}")
 }
 
-fn vault_path(data_dir: &Path) -> PathBuf {
+pub(crate) fn vault_path(data_dir: &Path) -> PathBuf {
     data_dir.join("vault.bin")
 }
 
 /// 事件分发：转发给当前订阅方，同时记下每个账户最近的状态（`list_accounts` 用）。
 #[derive(Default)]
-struct EventHub {
+pub(crate) struct EventHub {
     inner: Mutex<HubInner>,
 }
 
@@ -71,6 +98,8 @@ struct HubInner {
     sink: Option<EventSink>,
     backlog: VecDeque<MailEvent>,
     states: HashMap<AccountId, AccountStatus>,
+    observers: Vec<(u64, EventObserver)>,
+    next_observer: u64,
 }
 
 impl EventHub {
@@ -78,12 +107,15 @@ impl EventHub {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn dispatch(&self, event: MailEvent) {
+    pub(crate) fn dispatch(&self, event: MailEvent) {
         let mut inner = self.lock();
         if event.kind == MailEventKind::AccountState
             && let (Some(id), Some(status)) = (event.account_id, event.status.clone())
         {
             inner.states.insert(id, status);
+        }
+        for (_, observer) in &inner.observers {
+            observer(&event);
         }
         if let Some(sink) = inner.sink.clone() {
             if sink(event.clone()) {
@@ -108,7 +140,7 @@ impl EventHub {
         inner.sink = Some(sink);
     }
 
-    fn status_of(&self, account_id: AccountId) -> AccountStatus {
+    pub(crate) fn status_of(&self, account_id: AccountId) -> AccountStatus {
         self.lock()
             .states
             .get(&account_id)
@@ -116,8 +148,26 @@ impl EventHub {
             .unwrap_or_else(convert::idle_status)
     }
 
-    fn forget(&self, account_id: AccountId) {
+    /// 引擎报告过的最近状态；还没报告过时为 `None`。
+    pub(crate) fn reported_status(&self, account_id: AccountId) -> Option<AccountStatus> {
+        self.lock().states.get(&account_id).cloned()
+    }
+
+    pub(crate) fn forget(&self, account_id: AccountId) {
         self.lock().states.remove(&account_id);
+    }
+
+    /// 加一个旁听者（在分发线程上、持锁调用，只能做很轻的事）；返回注销用的 id。
+    pub(crate) fn add_observer(&self, observer: EventObserver) -> u64 {
+        let mut inner = self.lock();
+        inner.next_observer += 1;
+        let id = inner.next_observer;
+        inner.observers.push((id, observer));
+        id
+    }
+
+    pub(crate) fn remove_observer(&self, id: u64) {
+        self.lock().observers.retain(|(i, _)| *i != id);
     }
 }
 
@@ -129,6 +179,111 @@ pub(crate) struct MailService {
     /// `SyncEngine` 内含 std 通道的接收端，不是 `Sync`，放进互斥锁
     engine: Mutex<SyncEngine>,
     hub: Arc<EventHub>,
+    /// 经服务器代理加载远程图片的下载器（第一次用到时创建）
+    image_loader: OnceLock<Arc<RemoteImageLoader>>,
+    proxy_cache: Mutex<ProxyCache>,
+    /// 数据目录的 `engine.lock` 排他锁，随服务释放（字段最后析构：引擎先停，再放锁）
+    _engine_lock: File,
+}
+
+/// 经服务器代理下载到的图片：（原地址，图片数据）。
+type FetchedImages = Vec<(String, Arc<Vec<u8>>)>;
+
+/// 经服务器代理加载过的图片（服务器 id + 原地址 → 图片数据），按加入顺序淘汰。
+#[derive(Default)]
+struct ProxyCache {
+    entries: HashMap<(MailServerId, String), Arc<Vec<u8>>>,
+    order: VecDeque<(MailServerId, String)>,
+    bytes: usize,
+}
+
+impl ProxyCache {
+    fn get(&self, server_id: MailServerId, url: &str) -> Option<Arc<Vec<u8>>> {
+        self.entries.get(&(server_id, url.to_owned())).cloned()
+    }
+
+    fn put(&mut self, server_id: MailServerId, url: String, data: Arc<Vec<u8>>) {
+        if data.len() > PROXY_CACHE_BYTES {
+            return;
+        }
+        let key = (server_id, url);
+        if let Some(old) = self.entries.insert(key.clone(), Arc::clone(&data)) {
+            self.bytes -= old.len();
+            self.order.retain(|k| *k != key);
+        }
+        self.bytes += data.len();
+        self.order.push_back(key);
+        while self.bytes > PROXY_CACHE_BYTES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(old) = self.entries.remove(&oldest) {
+                self.bytes -= old.len();
+            }
+        }
+    }
+}
+
+/// 发信失败：提示文字，以及要重新配对的服务器。
+struct SendFailure {
+    message: String,
+    repair_server_id: Option<MailServerId>,
+}
+
+impl From<String> for SendFailure {
+    fn from(message: String) -> Self {
+        SendFailure {
+            message,
+            repair_server_id: None,
+        }
+    }
+}
+
+/// 一封信按账户来源走哪条路发出。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SendRoute {
+    /// 直连：用本机凭据连 SMTP，发出后排 `AppendSent` 保存到服务器的「已发送」
+    Smtp,
+    /// 经服务器：`POST /v1/send`，服务器负责追加到「已发送」
+    Relay { server_id: MailServerId },
+}
+
+impl SendRoute {
+    pub(crate) fn of(account: &Account) -> SendRoute {
+        match account.source {
+            AccountSource::Direct => SendRoute::Smtp,
+            AccountSource::Relay { server_id, .. } => SendRoute::Relay { server_id },
+        }
+    }
+}
+
+/// 在数据目录里取 `engine.lock` 排他锁（见模块说明）；被占用时等一会儿再试。
+fn lock_data_dir(data_dir: &Path) -> Result<File, String> {
+    let path = data_dir.join("engine.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| format!("打开引擎锁文件失败（{}）：{e}", path.display()))?;
+    let deadline = Instant::now() + ENGINE_LOCK_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(
+                    "邮件数据正被另一个同步引擎使用（可能是后台收信任务），请稍后再试".into(),
+                );
+            }
+            Err(TryLockError::Error(e)) => {
+                return Err(format!("获取引擎锁失败（{}）：{e}", path.display()));
+            }
+        }
+    }
 }
 
 impl MailService {
@@ -141,6 +296,7 @@ impl MailService {
         let data_dir = config.data_dir.clone();
         std::fs::create_dir_all(&data_dir)
             .map_err(|e| format!("创建数据目录失败（{}）：{e}", data_dir.display()))?;
+        let engine_lock = lock_data_dir(&data_dir)?;
         let store = Store::open(data_dir.join("mail.db")).map_err(text)?;
         // 凭据文件损坏时尽早报错（桌面端启动时同样先检查）；同步引擎与发信各自按需重新打开
         Vault::open(vault_path(&data_dir)).map_err(|e| format!("打开凭据文件失败：{e:#}"))?;
@@ -157,6 +313,9 @@ impl MailService {
             store: Mutex::new(store),
             engine: Mutex::new(engine),
             hub,
+            image_loader: OnceLock::new(),
+            proxy_cache: Mutex::new(ProxyCache::default()),
+            _engine_lock: engine_lock,
         });
         spawn_event_forwarder(Arc::downgrade(&service), wake_rx)?;
         log::info!("邮件内核已打开：{}", service.data_dir.display());
@@ -167,12 +326,21 @@ impl MailService {
         &self.data_dir
     }
 
-    fn store(&self) -> MutexGuard<'_, Store> {
+    pub(crate) fn store(&self) -> MutexGuard<'_, Store> {
         self.store.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn engine(&self) -> MutexGuard<'_, SyncEngine> {
+    pub(crate) fn engine(&self) -> MutexGuard<'_, SyncEngine> {
         self.engine.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn hub(&self) -> &EventHub {
+        &self.hub
+    }
+
+    /// 每次重新打开凭据文件，拿到同步引擎可能刚刷新过的内容（与桌面端一致）。
+    pub(crate) fn open_vault(&self) -> Result<Vault, String> {
+        Vault::open(vault_path(&self.data_dir)).map_err(|e| format!("打开凭据文件失败：{e:#}"))
     }
 
     /// 设置事件出口；之前暂存的事件先按顺序补发。重复调用时新的出口替换旧的。
@@ -467,12 +635,18 @@ impl MailService {
     ///
     /// 远程图片放行规则与桌面端阅读区一致：本封邮件用户选了「显示远程图片」（`allow_remote`），
     /// 或发件人在信任列表里且本封邮件通过 DMARC / DKIM 对齐认证（防 From 伪造）。
+    ///
+    /// 放行后按账户来源选路（桌面端 `body.rs`）：直连账户由 WebView 直接加载（CSP 放行 `http:` / `https:`）；
+    /// 经服务器的账户只经服务器的图片代理加载——`load_proxied` 时在这里下载并内嵌成 data: URI，CSP 仍不放行远程地址，
+    /// 取不到的照样拦截，不改走直连；不带 `load_proxied` 时先返回拦截着图片的正文（`proxy_pending`），
+    /// 界面先显示，再带 `load_proxied` 取一次。
     pub(crate) fn html_body(
         &self,
         id: MessageId,
         allow_remote: bool,
+        load_proxied: bool,
     ) -> Result<Option<HtmlBody>, String> {
-        let (msg, body, sender_trusted, inline) = {
+        let (msg, body, sender_trusted, inline, relay_server) = {
             let store = self.store();
             let Some(msg) = store.message(id).map_err(text)? else {
                 return Ok(None);
@@ -491,11 +665,32 @@ impl MailService {
             } else {
                 Vec::new()
             };
-            (msg, body, sender_trusted, inline)
+            let relay_server = store
+                .account(msg.account_id)
+                .map_err(text)?
+                .and_then(|a| a.source.server_id());
+            (msg, body, sender_trusted, inline, relay_server)
         };
         let html = body.html.as_deref().unwrap_or_default();
         let remote_allowed = allow_remote || (sender_trusted && msg.sender_auth_aligned);
-        let prepared = body_html::prepare(html, &inline, remote_allowed);
+        let mut proxy_pending = false;
+        let mut remote_loaded = 0usize;
+        let mut remote_failed = 0usize;
+        let prepared = match relay_server {
+            None => body_html::prepare(html, &inline, remote_allowed),
+            Some(server_id) if remote_allowed && load_proxied => {
+                let urls = body_html::remote_image_urls(html);
+                let fetched = self.proxy_images(server_id, &urls);
+                remote_loaded = fetched.len();
+                remote_failed = urls.len().saturating_sub(fetched.len());
+                body_html::prepare_with(html, &inline, RemoteImages::Proxied(&fetched))
+            }
+            Some(_) => {
+                let prepared = body_html::prepare(html, &inline, false);
+                proxy_pending = remote_allowed && prepared.remote_images > 0;
+                prepared
+            }
+        };
         let sender_email = msg
             .from
             .as_ref()
@@ -518,7 +713,113 @@ impl MailService {
             sender_trusted,
             sender_trusted_unverified: sender_trusted && !msg.sender_auth_aligned,
             inline_omitted: u32::try_from(prepared.inline_omitted).unwrap_or(u32::MAX),
+            remote_via_server: relay_server.is_some(),
+            proxy_pending,
+            remote_loaded: u32::try_from(remote_loaded).unwrap_or(u32::MAX),
+            remote_failed: u32::try_from(remote_failed).unwrap_or(u32::MAX),
         }))
+    }
+
+    /// 经服务器的图片代理（`GET /v1/proxy/image`）下载远程图片，返回 原地址 → data: URI。
+    ///
+    /// 用 mail-core 的 `RemoteImageLoader::fetch_via_relay`（与桌面端共用并发上限）；数量、单张与合计大小有上限，
+    /// 认不出是图片的、超时的都算失败。拿不到服务器的客户端（没有令牌等）时全部算失败，不改走直连。
+    fn proxy_images(&self, server_id: MailServerId, urls: &[String]) -> HashMap<String, String> {
+        let mut out = HashMap::new();
+        if urls.is_empty() {
+            return out;
+        }
+        let urls = &urls[..urls.len().min(MAX_PROXY_IMAGES)];
+        let mut images: FetchedImages = Vec::new();
+        let mut missing = Vec::new();
+        {
+            let cache = self.proxy_cache.lock().unwrap_or_else(|e| e.into_inner());
+            for url in urls {
+                match cache.get(server_id, url) {
+                    Some(data) => images.push((url.clone(), data)),
+                    None => missing.push(url.clone()),
+                }
+            }
+        }
+        if !missing.is_empty() {
+            match self.fetch_via_server(server_id, &missing) {
+                Ok(fetched) => {
+                    let mut cache = self.proxy_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    for (url, data) in fetched {
+                        cache.put(server_id, url.clone(), Arc::clone(&data));
+                        images.push((url, data));
+                    }
+                }
+                Err(err) => log::warn!("经邮件服务器加载远程图片失败：{err}"),
+            }
+        }
+        // 按正文里出现的顺序内嵌，超过合计上限的不再内嵌
+        images.sort_by_key(|(url, _)| urls.iter().position(|u| u == url));
+        let mut total = 0usize;
+        for (url, data) in images {
+            if data.len() > body_html::MAX_INLINE_ITEM_BYTES
+                || total + data.len() > MAX_PROXY_TOTAL_BYTES
+            {
+                continue;
+            }
+            if let Some(uri) = body_html::image_data_uri(&data) {
+                total += data.len();
+                out.insert(url, uri);
+            }
+        }
+        out
+    }
+
+    /// 并发下载，等到全部返回或 [`PROXY_DEADLINE`]。
+    fn fetch_via_server(
+        &self,
+        server_id: MailServerId,
+        urls: &[String],
+    ) -> Result<FetchedImages, String> {
+        let client = {
+            let store = self.store();
+            let vault = self.open_vault()?;
+            relay_client_for(&store, &vault, server_id).map_err(text)?.1
+        };
+        let loader = match self.image_loader.get() {
+            Some(loader) => Arc::clone(loader),
+            None => {
+                let loader = RemoteImageLoader::new().map_err(text)?;
+                Arc::clone(self.image_loader.get_or_init(|| loader))
+            }
+        };
+        let (tx, rx) = mpsc::channel::<(String, Result<Vec<u8>, String>)>();
+        for url in urls {
+            // 省略协议的 `//host/...` 按 https 取
+            let target = match url.strip_prefix("//") {
+                Some(rest) => format!("https://{rest}"),
+                None => url.clone(),
+            };
+            let tx = tx.clone();
+            let key = url.clone();
+            loader.fetch_via_relay(
+                client.clone(),
+                target,
+                Box::new(move |result| {
+                    let _ = tx.send((key, result));
+                }),
+            );
+        }
+        drop(tx);
+        let deadline = Instant::now() + PROXY_DEADLINE;
+        let mut fetched = Vec::new();
+        for _ in 0..urls.len() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left) {
+                Ok((url, Ok(data))) => fetched.push((url, Arc::new(data))),
+                Ok((url, Err(err))) => log::info!("远程图片没有加载（{url}）：{err}"),
+                Err(_) => {
+                    log::info!("经邮件服务器加载远程图片超时，其余的不再等待");
+                    break;
+                }
+            }
+        }
+        Ok(fetched)
     }
 
     /// 把发件人加入或移出远程图片信任列表（与桌面端共用 `trusted_senders`，不区分大小写）。
@@ -687,61 +988,172 @@ impl MailService {
     // 发信
     // ------------------------------------------------------------------
 
-    /// 发送纯文本邮件并保存到「已发送」。阻塞到 SMTP 完成（由 flutter_rust_bridge 的线程池执行）。
-    pub(crate) fn send_message(&self, req: &SendRequest) -> Result<SentInfo, String> {
-        let account = self
-            .store()
-            .account(req.account_id)
-            .map_err(text)?
-            .ok_or_else(|| "请先选择有效的发件账户".to_owned())?;
-        let outgoing = build_plain_outgoing(&account, req)?;
+    /// 发送纯文本邮件并保存到「已发送」，按账户来源选路（见模块说明）。阻塞到发送完成（由 flutter_rust_bridge 的线程池执行）。
+    ///
+    /// 经服务器发信失败且要重新配对（令牌缺失、失效或证书变化，`RelaySendError::needs_repair`）时，
+    /// 结果带上所属服务器，界面给出「重新配对」入口。
+    pub(crate) fn send_message(&self, req: &SendRequest) -> SendOutcome {
+        match self.try_send(req) {
+            Ok(sent) => SendOutcome {
+                sent: Some(sent),
+                error: None,
+                repair_server_id: None,
+            },
+            Err(failure) => SendOutcome {
+                sent: None,
+                error: Some(failure.message),
+                repair_server_id: failure.repair_server_id,
+            },
+        }
+    }
 
-        // 与桌面端一样每次发信前重新读取凭据文件，拿到同步引擎可能刚刷新过的内容
-        let vault = Vault::open(vault_path(&self.data_dir))
-            .map_err(|e| format!("打开凭据文件失败：{e:#}"))?;
-        let receipt = match vault.get(account.id) {
-            Some(Credential::Password { secret }) => send_mail_blocking_with_auth(
+    fn try_send(&self, req: &SendRequest) -> Result<SentInfo, SendFailure> {
+        let (account, original) = {
+            let store = self.store();
+            let account = store
+                .account(req.account_id)
+                .map_err(text)?
+                .ok_or_else(|| "请先选择有效的发件账户".to_owned())?;
+            let original = match req.reply_to_message_id {
+                Some(id) => store.message(id).map_err(text)?,
+                None => None,
+            };
+            (account, original)
+        };
+        let mut outgoing = build_plain_outgoing(&account, req)?;
+        if let Some(original) = &original {
+            set_reply_headers(&mut outgoing, original);
+        }
+        let route = SendRoute::of(&account);
+        let receipt = match route {
+            SendRoute::Smtp => self.send_via_smtp(&account, &outgoing)?,
+            SendRoute::Relay { server_id } => {
+                self.send_via_relay(&account, server_id, &outgoing)?
+            }
+        };
+        Ok(self.finish_sent(&account, route, &outgoing, receipt, original.as_ref()))
+    }
+
+    /// 直连：每次发信前重新读取凭据文件（与桌面端一致，拿到同步引擎可能刚刷新过的内容）。
+    fn send_via_smtp(
+        &self,
+        account: &Account,
+        outgoing: &OutgoingMessage,
+    ) -> Result<SentReceipt, SendFailure> {
+        let vault = self.open_vault()?;
+        match vault.get(account.id) {
+            Some(Credential::Password { secret }) => Ok(send_mail_blocking_with_auth(
                 &account.smtp,
                 &account.login,
                 SmtpAuth::Password(secret),
-                &outgoing,
+                outgoing,
                 SEND_TIMEOUT,
             )
-            .map_err(text)?,
+            .map_err(text)?),
             // 手机端只能添加密码 / 授权码账户；OAuth2（含令牌刷新）留给后续任务
             Some(Credential::OAuth2 { .. }) => {
-                return Err("该账户使用浏览器授权登录，手机端暂不支持用它发信".into());
+                Err("该账户使用浏览器授权登录，手机端暂不支持用它发信"
+                    .to_owned()
+                    .into())
             }
-            None => return Err("未找到该账户的发信凭据，请重新添加账户".into()),
-        };
-        drop(vault);
+            None => Err("未找到该账户的发信凭据，请重新添加账户".to_owned().into()),
+        }
+    }
 
-        // 桌面端 `finish_sent_mail`：先写本地「已发送」让用户立即可见，再把 IMAP APPEND 持久化进 pending_ops
+    /// 经服务器：在持锁时取出发信目标（服务器、令牌、服务器上的账户 id），放锁后再发。
+    fn send_via_relay(
+        &self,
+        account: &Account,
+        server_id: MailServerId,
+        outgoing: &OutgoingMessage,
+    ) -> Result<SentReceipt, SendFailure> {
+        let failure = |err: mail_core::relay::send::RelaySendError| SendFailure {
+            repair_server_id: err.needs_repair().then_some(server_id),
+            message: err.to_string(),
+        };
+        let target = {
+            let store = self.store();
+            let vault = self.open_vault()?;
+            RelaySendTarget::resolve(&store, &vault, account).map_err(failure)?
+        };
+        send_outgoing_via_server_blocking(&target, outgoing).map_err(failure)
+    }
+
+    /// 发出后（桌面端 `finish_sent_mail`）：先写本地「已发送」让用户立即可见（记下密送）；直连再把 IMAP APPEND
+    /// 持久化进 pending_ops（经服务器的不排，服务器已追加）；回复的原邮件标为已回复并回写。
+    fn finish_sent(
+        &self,
+        account: &Account,
+        route: SendRoute,
+        outgoing: &OutgoingMessage,
+        receipt: SentReceipt,
+        original: Option<&mail_core::model::MessageSummary>,
+    ) -> SentInfo {
+        let mut store = self.store();
         let local_message_id =
-            match self
-                .store()
-                .record_sent_message(account.id, &outgoing, &receipt.message_id)
-            {
+            match store.record_sent_message(account.id, outgoing, &receipt.message_id) {
                 Ok(id) => Some(id),
                 Err(err) => {
                     log::warn!("写入本地已发送失败：{err:#}");
                     None
                 }
             };
-        match self.store().queue_append_sent(
-            account.id,
-            local_message_id,
-            Some(&receipt.message_id),
-            &receipt.raw_rfc5322,
-        ) {
-            Ok(_) => self.engine().flush_pending_ops(account.id),
-            Err(err) => log::error!("持久化已发送 APPEND 任务失败：{err:#}"),
+        let mut flush = Vec::new();
+        if route == SendRoute::Smtp {
+            match store.queue_append_sent(
+                account.id,
+                local_message_id,
+                Some(&receipt.message_id),
+                &receipt.raw_rfc5322,
+            ) {
+                Ok(_) => flush.push(account.id),
+                Err(err) => log::error!("持久化已发送 APPEND 任务失败：{err:#}"),
+            }
         }
-        Ok(SentInfo {
+        if let Some(original) = original {
+            match store.queue_set_answered(original.id, true) {
+                Ok(true) => flush.push(original.account_id),
+                Ok(false) => {}
+                Err(err) => log::warn!("标记原邮件已回复失败：{err:#}"),
+            }
+        }
+        drop(store);
+        flush.dedup();
+        let engine = self.engine();
+        for account_id in flush {
+            engine.flush_pending_ops(account_id);
+        }
+        SentInfo {
             message_id_header: receipt.message_id,
             local_message_id,
-        })
+        }
     }
+}
+
+/// 回复：In-Reply-To 是原邮件的 Message-ID，References 在原邮件的 References 后面接上它（RFC 5322 §3.6.4）。
+fn set_reply_headers(outgoing: &mut OutgoingMessage, original: &mail_core::model::MessageSummary) {
+    let Some(id) = original
+        .message_id
+        .as_deref()
+        .map(|id| id.trim().trim_start_matches('<').trim_end_matches('>'))
+        .filter(|id| !id.is_empty())
+    else {
+        return;
+    };
+    outgoing.in_reply_to = Some(id.to_owned());
+    let mut references = original
+        .references
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
+    if !references.contains(&format!("<{id}>")) {
+        if !references.is_empty() {
+            references.push(' ');
+        }
+        references.push_str(&format!("<{id}>"));
+    }
+    outgoing.references = Some(references);
 }
 
 /// 后台线程：同步引擎每产出事件就唤醒一次，取出全部事件转换后分发。服务释放或引擎停止后退出。
@@ -1124,22 +1536,27 @@ mod tests {
         assert_eq!(service.list_messages(inbox, 0, 10).unwrap().items.len(), 1);
     }
 
+    fn send_request(account_id: AccountId, to: &str) -> SendRequest {
+        SendRequest {
+            account_id,
+            to: to.into(),
+            cc: String::new(),
+            bcc: String::new(),
+            subject: "主题".into(),
+            body: "正文".into(),
+            reply_to_message_id: None,
+        }
+    }
+
     #[test]
     fn send_rejects_missing_recipients() {
         let dir = tempfile::tempdir().unwrap();
         let service = MailService::open(dir.path()).unwrap();
         let (account, ..) = seed_messages(&service, 0);
-        let err = service
-            .send_message(&SendRequest {
-                account_id: account.id,
-                to: String::new(),
-                cc: String::new(),
-                bcc: String::new(),
-                subject: "主题".into(),
-                body: "正文".into(),
-            })
-            .unwrap_err();
-        assert_eq!(err, "请至少填写一位收件人");
+        let outcome = service.send_message(&send_request(account.id, ""));
+        assert!(outcome.sent.is_none());
+        assert_eq!(outcome.error.as_deref(), Some("请至少填写一位收件人"));
+        assert_eq!(outcome.repair_server_id, None);
     }
 
     #[test]
@@ -1392,7 +1809,7 @@ mod tests {
         let service = MailService::open(dir.path()).unwrap();
         let id = seed_html_message(&service, true);
 
-        let body = service.html_body(id, false).unwrap().unwrap();
+        let body = service.html_body(id, false, false).unwrap().unwrap();
         assert!(!body.remote_allowed);
         assert_eq!(body.remote_images, 1);
         assert!(body.html.contains("img-src data: cid:;"));
@@ -1406,7 +1823,7 @@ mod tests {
         assert!(!body.sender_trusted);
 
         // 本封放行
-        let body = service.html_body(id, true).unwrap().unwrap();
+        let body = service.html_body(id, true, false).unwrap().unwrap();
         assert!(body.remote_allowed);
         assert!(body.html.contains("img-src data: cid: http: https:;"));
 
@@ -1414,7 +1831,7 @@ mod tests {
         service
             .set_sender_trusted("news@example.com", true)
             .unwrap();
-        let body = service.html_body(id, false).unwrap().unwrap();
+        let body = service.html_body(id, false, false).unwrap().unwrap();
         assert!(body.sender_trusted && body.remote_allowed);
         assert!(!body.sender_trusted_unverified);
         service
@@ -1422,20 +1839,20 @@ mod tests {
             .unwrap();
         assert!(
             !service
-                .html_body(id, false)
+                .html_body(id, false, false)
                 .unwrap()
                 .unwrap()
                 .remote_allowed
         );
 
         // 不存在的邮件、还没下载正文、只有纯文本正文：都没有 HTML 正文
-        assert!(service.html_body(999_999, false).unwrap().is_none());
+        assert!(service.html_body(999_999, false, false).unwrap().is_none());
         let mut summary = service.store().message(id).unwrap().unwrap();
         summary.id = 0;
         summary.uid = 501;
         summary.message_id = Some("plain@example.com".into());
         let plain = service.store().upsert_message(&summary, Some(7)).unwrap();
-        assert!(service.html_body(plain, false).unwrap().is_none());
+        assert!(service.html_body(plain, false, false).unwrap().is_none());
         service
             .store()
             .save_body(
@@ -1447,7 +1864,7 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(service.html_body(plain, false).unwrap().is_none());
+        assert!(service.html_body(plain, false, false).unwrap().is_none());
     }
 
     #[test]
@@ -1458,7 +1875,7 @@ mod tests {
         service
             .set_sender_trusted("news@example.com", true)
             .unwrap();
-        let body = service.html_body(id, false).unwrap().unwrap();
+        let body = service.html_body(id, false, false).unwrap().unwrap();
         assert!(body.sender_trusted);
         assert!(body.sender_trusted_unverified);
         assert!(

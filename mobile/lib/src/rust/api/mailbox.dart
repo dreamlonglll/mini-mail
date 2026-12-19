@@ -80,3 +80,14 @@ Future<void> loadOlder({required PlatformInt64 folderId, required int limit}) =>
       folderId: folderId,
       limit: limit,
     );
+
+/// 立即同步全部账户并等这一轮结束（各账户都同步完且安静几秒，或到 `timeout_secs`）。
+///
+/// 后台收信任务把活交给界面时由界面调用：新邮件照常经事件流（`NewMail`）通知，这里只是等到这一轮结束，
+/// 后台任务随后才结束（进程在那之后可能被系统冻结）。
+Future<SyncRoundReport> syncRound({required int timeoutSecs}) =>
+    RustLib.instance.api.crateApiMailboxSyncRound(timeoutSecs: timeoutSecs);
+
+/// 新邮件通知的内容：`NewMail` 事件里的邮件 → 账户、发件人、主题。去重，只留还在收件箱里、仍未读的。
+Future<List<NewMailNotice>> newMailNotices({required Int64List messageIds}) =>
+    RustLib.instance.api.crateApiMailboxNewMailNotices(messageIds: messageIds);

@@ -13,12 +13,18 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 ///
 /// `allow_remote = true`：用户对这封邮件选了「显示远程图片」。发件人在信任列表里且本封通过 DMARC / DKIM 对齐认证时
 /// 不传也会放行（与桌面端一致）。正文没下载或没有 HTML 时返回空（界面显示纯文本）。
+///
+/// 经服务器收发的账户放行后，远程图片只经服务器的图片代理加载（`remote_via_server`）：`load_proxied = false` 时
+/// 立即返回、图片仍拦截，并以 `proxy_pending` 提示；界面先显示，再带 `load_proxied = true` 调一次，
+/// 这次会经服务器下载图片（最多约 25 秒）并内嵌成 data: URI。直连账户忽略 `load_proxied`。
 Future<HtmlBody?> getHtmlBody({
   required PlatformInt64 messageId,
   required bool allowRemote,
+  required bool loadProxied,
 }) => RustLib.instance.api.crateApiReaderGetHtmlBody(
   messageId: messageId,
   allowRemote: allowRemote,
+  loadProxied: loadProxied,
 );
 
 /// 把发件人加入（`trusted = true`）或移出远程图片信任列表，与桌面端共用同一张表。

@@ -14,6 +14,7 @@ import 'api/diagnostics.dart';
 import 'api/mailbox.dart';
 import 'api/models.dart';
 import 'api/reader.dart';
+import 'api/servers.dart';
 
 import 'dart:async';
 import 'dart:convert';
@@ -85,12 +86,21 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PlatformInt64 dco_decode_box_autoadd_i_64(dynamic raw);
 
   @protected
+  MailServerInfo dco_decode_box_autoadd_mail_server_info(dynamic raw);
+
+  @protected
   ManualAccountRequest dco_decode_box_autoadd_manual_account_request(
     dynamic raw,
   );
 
   @protected
   MessageDetail dco_decode_box_autoadd_message_detail(dynamic raw);
+
+  @protected
+  PairFailure dco_decode_box_autoadd_pair_failure(dynamic raw);
+
+  @protected
+  PairInput dco_decode_box_autoadd_pair_input(dynamic raw);
 
   @protected
   ProbeOutcome dco_decode_box_autoadd_probe_outcome(dynamic raw);
@@ -100,6 +110,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   SendRequest dco_decode_box_autoadd_send_request(dynamic raw);
+
+  @protected
+  SentInfo dco_decode_box_autoadd_sent_info(dynamic raw);
 
   @protected
   ExportedAttachment dco_decode_exported_attachment(dynamic raw);
@@ -126,6 +139,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   LinkCheck dco_decode_link_check(dynamic raw);
 
   @protected
+  List<String> dco_decode_list_String(dynamic raw);
+
+  @protected
   List<AccountInfo> dco_decode_list_account_info(dynamic raw);
 
   @protected
@@ -141,7 +157,13 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<FolderInfo> dco_decode_list_folder_info(dynamic raw);
 
   @protected
+  List<MailServerInfo> dco_decode_list_mail_server_info(dynamic raw);
+
+  @protected
   List<MessageItem> dco_decode_list_message_item(dynamic raw);
+
+  @protected
+  List<NewMailNotice> dco_decode_list_new_mail_notice(dynamic raw);
 
   @protected
   Int64List dco_decode_list_prim_i_64_strict(dynamic raw);
@@ -150,10 +172,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Uint8List dco_decode_list_prim_u_8_strict(dynamic raw);
 
   @protected
+  List<RemoteAccountItem> dco_decode_list_remote_account_item(dynamic raw);
+
+  @protected
   MailEvent dco_decode_mail_event(dynamic raw);
 
   @protected
   MailEventKind dco_decode_mail_event_kind(dynamic raw);
+
+  @protected
+  MailServerInfo dco_decode_mail_server_info(dynamic raw);
 
   @protected
   ManualAccountRequest dco_decode_manual_account_request(dynamic raw);
@@ -166,6 +194,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   MessagePage dco_decode_message_page(dynamic raw);
+
+  @protected
+  NewMailNotice dco_decode_new_mail_notice(dynamic raw);
 
   @protected
   OpenedMessage dco_decode_opened_message(dynamic raw);
@@ -192,7 +223,13 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PlatformInt64? dco_decode_opt_box_autoadd_i_64(dynamic raw);
 
   @protected
+  MailServerInfo? dco_decode_opt_box_autoadd_mail_server_info(dynamic raw);
+
+  @protected
   MessageDetail? dco_decode_opt_box_autoadd_message_detail(dynamic raw);
+
+  @protected
+  PairFailure? dco_decode_opt_box_autoadd_pair_failure(dynamic raw);
 
   @protected
   ProbeOutcome? dco_decode_opt_box_autoadd_probe_outcome(dynamic raw);
@@ -201,10 +238,37 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ProviderInfo? dco_decode_opt_box_autoadd_provider_info(dynamic raw);
 
   @protected
+  SentInfo? dco_decode_opt_box_autoadd_sent_info(dynamic raw);
+
+  @protected
+  PairFailure dco_decode_pair_failure(dynamic raw);
+
+  @protected
+  PairFailureKind dco_decode_pair_failure_kind(dynamic raw);
+
+  @protected
+  PairInput dco_decode_pair_input(dynamic raw);
+
+  @protected
+  PairLinkInfo dco_decode_pair_link_info(dynamic raw);
+
+  @protected
+  PairOutcome dco_decode_pair_outcome(dynamic raw);
+
+  @protected
   ProbeOutcome dco_decode_probe_outcome(dynamic raw);
 
   @protected
   ProviderInfo dco_decode_provider_info(dynamic raw);
+
+  @protected
+  RemoteAccountItem dco_decode_remote_account_item(dynamic raw);
+
+  @protected
+  RemoteAccountStateKind dco_decode_remote_account_state_kind(dynamic raw);
+
+  @protected
+  SendOutcome dco_decode_send_outcome(dynamic raw);
 
   @protected
   SendRequest dco_decode_send_request(dynamic raw);
@@ -213,10 +277,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   SentInfo dco_decode_sent_info(dynamic raw);
 
   @protected
+  ServerHealthKind dco_decode_server_health_kind(dynamic raw);
+
+  @protected
   ServerSecurity dco_decode_server_security(dynamic raw);
 
   @protected
   ServerSettings dco_decode_server_settings(dynamic raw);
+
+  @protected
+  SyncRoundReport dco_decode_sync_round_report(dynamic raw);
 
   @protected
   SyncStateKind dco_decode_sync_state_kind(dynamic raw);
@@ -296,6 +366,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PlatformInt64 sse_decode_box_autoadd_i_64(SseDeserializer deserializer);
 
   @protected
+  MailServerInfo sse_decode_box_autoadd_mail_server_info(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   ManualAccountRequest sse_decode_box_autoadd_manual_account_request(
     SseDeserializer deserializer,
   );
@@ -304,6 +379,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   MessageDetail sse_decode_box_autoadd_message_detail(
     SseDeserializer deserializer,
   );
+
+  @protected
+  PairFailure sse_decode_box_autoadd_pair_failure(SseDeserializer deserializer);
+
+  @protected
+  PairInput sse_decode_box_autoadd_pair_input(SseDeserializer deserializer);
 
   @protected
   ProbeOutcome sse_decode_box_autoadd_probe_outcome(
@@ -317,6 +398,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   SendRequest sse_decode_box_autoadd_send_request(SseDeserializer deserializer);
+
+  @protected
+  SentInfo sse_decode_box_autoadd_sent_info(SseDeserializer deserializer);
 
   @protected
   ExportedAttachment sse_decode_exported_attachment(
@@ -345,6 +429,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   LinkCheck sse_decode_link_check(SseDeserializer deserializer);
 
   @protected
+  List<String> sse_decode_list_String(SseDeserializer deserializer);
+
+  @protected
   List<AccountInfo> sse_decode_list_account_info(SseDeserializer deserializer);
 
   @protected
@@ -362,7 +449,17 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<FolderInfo> sse_decode_list_folder_info(SseDeserializer deserializer);
 
   @protected
+  List<MailServerInfo> sse_decode_list_mail_server_info(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<MessageItem> sse_decode_list_message_item(SseDeserializer deserializer);
+
+  @protected
+  List<NewMailNotice> sse_decode_list_new_mail_notice(
+    SseDeserializer deserializer,
+  );
 
   @protected
   Int64List sse_decode_list_prim_i_64_strict(SseDeserializer deserializer);
@@ -371,10 +468,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Uint8List sse_decode_list_prim_u_8_strict(SseDeserializer deserializer);
 
   @protected
+  List<RemoteAccountItem> sse_decode_list_remote_account_item(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   MailEvent sse_decode_mail_event(SseDeserializer deserializer);
 
   @protected
   MailEventKind sse_decode_mail_event_kind(SseDeserializer deserializer);
+
+  @protected
+  MailServerInfo sse_decode_mail_server_info(SseDeserializer deserializer);
 
   @protected
   ManualAccountRequest sse_decode_manual_account_request(
@@ -389,6 +494,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   MessagePage sse_decode_message_page(SseDeserializer deserializer);
+
+  @protected
+  NewMailNotice sse_decode_new_mail_notice(SseDeserializer deserializer);
 
   @protected
   OpenedMessage sse_decode_opened_message(SseDeserializer deserializer);
@@ -421,7 +529,17 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PlatformInt64? sse_decode_opt_box_autoadd_i_64(SseDeserializer deserializer);
 
   @protected
+  MailServerInfo? sse_decode_opt_box_autoadd_mail_server_info(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   MessageDetail? sse_decode_opt_box_autoadd_message_detail(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PairFailure? sse_decode_opt_box_autoadd_pair_failure(
     SseDeserializer deserializer,
   );
 
@@ -436,10 +554,41 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  SentInfo? sse_decode_opt_box_autoadd_sent_info(SseDeserializer deserializer);
+
+  @protected
+  PairFailure sse_decode_pair_failure(SseDeserializer deserializer);
+
+  @protected
+  PairFailureKind sse_decode_pair_failure_kind(SseDeserializer deserializer);
+
+  @protected
+  PairInput sse_decode_pair_input(SseDeserializer deserializer);
+
+  @protected
+  PairLinkInfo sse_decode_pair_link_info(SseDeserializer deserializer);
+
+  @protected
+  PairOutcome sse_decode_pair_outcome(SseDeserializer deserializer);
+
+  @protected
   ProbeOutcome sse_decode_probe_outcome(SseDeserializer deserializer);
 
   @protected
   ProviderInfo sse_decode_provider_info(SseDeserializer deserializer);
+
+  @protected
+  RemoteAccountItem sse_decode_remote_account_item(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  RemoteAccountStateKind sse_decode_remote_account_state_kind(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  SendOutcome sse_decode_send_outcome(SseDeserializer deserializer);
 
   @protected
   SendRequest sse_decode_send_request(SseDeserializer deserializer);
@@ -448,10 +597,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   SentInfo sse_decode_sent_info(SseDeserializer deserializer);
 
   @protected
+  ServerHealthKind sse_decode_server_health_kind(SseDeserializer deserializer);
+
+  @protected
   ServerSecurity sse_decode_server_security(SseDeserializer deserializer);
 
   @protected
   ServerSettings sse_decode_server_settings(SseDeserializer deserializer);
+
+  @protected
+  SyncRoundReport sse_decode_sync_round_report(SseDeserializer deserializer);
 
   @protected
   SyncStateKind sse_decode_sync_state_kind(SseDeserializer deserializer);
@@ -556,6 +711,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_mail_server_info(
+    MailServerInfo self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_manual_account_request(
     ManualAccountRequest self,
     SseSerializer serializer,
@@ -564,6 +725,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_box_autoadd_message_detail(
     MessageDetail self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_pair_failure(
+    PairFailure self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_pair_input(
+    PairInput self,
     SseSerializer serializer,
   );
 
@@ -582,6 +755,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_box_autoadd_send_request(
     SendRequest self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_sent_info(
+    SentInfo self,
     SseSerializer serializer,
   );
 
@@ -616,6 +795,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_link_check(LinkCheck self, SseSerializer serializer);
 
   @protected
+  void sse_encode_list_String(List<String> self, SseSerializer serializer);
+
+  @protected
   void sse_encode_list_account_info(
     List<AccountInfo> self,
     SseSerializer serializer,
@@ -643,8 +825,20 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_mail_server_info(
+    List<MailServerInfo> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_message_item(
     List<MessageItem> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_new_mail_notice(
+    List<NewMailNotice> self,
     SseSerializer serializer,
   );
 
@@ -661,10 +855,22 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_remote_account_item(
+    List<RemoteAccountItem> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_mail_event(MailEvent self, SseSerializer serializer);
 
   @protected
   void sse_encode_mail_event_kind(MailEventKind self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_mail_server_info(
+    MailServerInfo self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_manual_account_request(
@@ -680,6 +886,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_message_page(MessagePage self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_new_mail_notice(NewMailNotice self, SseSerializer serializer);
 
   @protected
   void sse_encode_opened_message(OpenedMessage self, SseSerializer serializer);
@@ -724,8 +933,20 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_mail_server_info(
+    MailServerInfo? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_box_autoadd_message_detail(
     MessageDetail? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_pair_failure(
+    PairFailure? self,
     SseSerializer serializer,
   );
 
@@ -742,16 +963,61 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_sent_info(
+    SentInfo? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_pair_failure(PairFailure self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_pair_failure_kind(
+    PairFailureKind self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_pair_input(PairInput self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_pair_link_info(PairLinkInfo self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_pair_outcome(PairOutcome self, SseSerializer serializer);
+
+  @protected
   void sse_encode_probe_outcome(ProbeOutcome self, SseSerializer serializer);
 
   @protected
   void sse_encode_provider_info(ProviderInfo self, SseSerializer serializer);
 
   @protected
+  void sse_encode_remote_account_item(
+    RemoteAccountItem self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_remote_account_state_kind(
+    RemoteAccountStateKind self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_send_outcome(SendOutcome self, SseSerializer serializer);
+
+  @protected
   void sse_encode_send_request(SendRequest self, SseSerializer serializer);
 
   @protected
   void sse_encode_sent_info(SentInfo self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_server_health_kind(
+    ServerHealthKind self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_server_security(
@@ -762,6 +1028,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_server_settings(
     ServerSettings self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_sync_round_report(
+    SyncRoundReport self,
     SseSerializer serializer,
   );
 
