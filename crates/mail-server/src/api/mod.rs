@@ -19,6 +19,7 @@
 //! | `GET /v1/admin/devices` | admin | `admin::list_devices` |
 //! | `DELETE /v1/admin/devices/{id}` | admin | `admin::revoke_device` |
 
+use std::future::Future;
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,7 +37,7 @@ use axum::routing::{delete, get, post};
 use mail_core::relay::proto::{endpoint, error_code};
 use mail_core::store::Store;
 use mail_core::sync::{SyncConfig, SyncEngine};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 
 use crate::db::ServerDb;
 use crate::engine::{self, EngineHub};
@@ -174,8 +175,23 @@ pub struct AppInner {
     pub ops: OpsTracker,
     /// 图片代理的并发上限。
     pub proxy_permits: Semaphore,
+    /// 正在运行的「不随请求取消」的任务数，见 [`AppState::spawn_detached`]。
+    detached: Arc<watch::Sender<usize>>,
     event_loop_started: AtomicBool,
     db: Mutex<ServerDb>,
+}
+
+/// 服务退出前最多等多久，让发信、写操作这类不随请求取消的任务做完。
+const DETACHED_TASKS_GRACE: Duration = Duration::from_secs(60);
+
+/// [`AppState::spawn_detached`] 的任务结束（含 panic）时把计数减一。
+struct DetachedGuard(Arc<watch::Sender<usize>>);
+
+impl Drop for DetachedGuard {
+    fn drop(&mut self) {
+        self.0
+            .send_modify(|running| *running = running.saturating_sub(1));
+    }
 }
 
 impl Deref for AppState {
@@ -219,6 +235,7 @@ impl AppState {
             hub: EngineHub::new(),
             ops: OpsTracker::new(),
             proxy_permits: Semaphore::new(MAX_CONCURRENT_PROXY_FETCHES),
+            detached: Arc::new(watch::channel(0).0),
             event_loop_started: AtomicBool::new(false),
             paths,
             server_name: config.server_name,
@@ -257,8 +274,43 @@ impl AppState {
         Ok(())
     }
 
-    /// 停止同步引擎（在阻塞线程里等它关闭）。
+    /// 在独立任务里执行 `work`，handler 只 await 返回的 `JoinHandle`。
+    ///
+    /// 客户端断开连接时 axum / hyper 会丢弃 handler 的 future；有副作用、做到一半不能停的流程
+    /// （发信：登记幂等键 → SMTP 投递 → 记结果 → 记「已发送」→ 回写；写操作：登记 → 改库 → 记结果 → 回写）
+    /// 放在这里跑，handler 被丢弃时任务照样做完，同一个幂等键重试拿到的是任务记下的结果。
+    /// 服务退出时 [`AppState::stop_engine`] 先等这些任务做完。
+    pub fn spawn_detached<F>(&self, work: F) -> tokio::task::JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.detached.send_modify(|running| *running += 1);
+        let guard = DetachedGuard(Arc::clone(&self.detached));
+        tokio::spawn(async move {
+            let _guard = guard;
+            work.await
+        })
+    }
+
+    /// 等 [`AppState::spawn_detached`] 起的任务全部做完，最多等 `timeout`；返回是否都做完了。
+    pub async fn wait_detached_tasks(&self, timeout: Duration) -> bool {
+        let mut running = self.detached.subscribe();
+        matches!(
+            tokio::time::timeout(timeout, running.wait_for(|n| *n == 0)).await,
+            Ok(Ok(_))
+        )
+    }
+
+    /// 停止同步引擎（在阻塞线程里等它关闭）。先等还在做的发信、写操作（最多 60 秒），
+    /// 它们最后要通知同步引擎回写。
     pub async fn stop_engine(&self) {
+        if !self.wait_detached_tasks(DETACHED_TASKS_GRACE).await {
+            log::warn!(
+                "还有发信或写操作没做完（已等 {} 秒），继续退出；没做完的写操作留在回写队列里，下次启动后继续",
+                DETACHED_TASKS_GRACE.as_secs()
+            );
+        }
         if let Some(engine) = self.hub.take() {
             let stopped = tokio::task::spawn_blocking(move || engine::drop_engine(engine)).await;
             if let Err(err) = stopped {

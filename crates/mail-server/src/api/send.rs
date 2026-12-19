@@ -10,7 +10,10 @@
 //! - 正文结束标记已发出却没拿到确认：邮件**可能已经发出**，保留占位（同一个键再发返回 409），
 //!   返回 502 并提示先去「已发送」确认，避免重复发送；
 //! - 发出后与桌面端一致：在服务器本地「已发送」里记一份（含密送），排一条 `AppendSent`
-//!   回写任务，由同步引擎按服务商规则（`provider_auto_saves_sent`）决定是否追加到 IMAP「已发送」。
+//!   回写任务，由同步引擎按服务商规则（`provider_auto_saves_sent`）决定是否追加到 IMAP「已发送」；
+//! - 「登记幂等键 → 投递 → 记结果 → 记已发送 → 回写」整个流程在独立任务里执行
+//!   （[`AppState::spawn_detached`]），handler 只等它的结果：客户端中途断开、handler 被丢弃时
+//!   流程照样做完，不会留下「处理中」的占位却没发信，也不会发出了却没记结果、没进「已发送」。
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -57,7 +60,17 @@ pub(super) async fn send(
         return Err(ApiError::bad_request("邮件内容为空"));
     }
 
-    let device_id = auth.device.id.clone();
+    let task = state.spawn_detached(send_task(state.clone(), auth.device.id, key, request));
+    task.await.map_err(ApiError::internal)?
+}
+
+/// 发信的完整流程（在独立任务里执行，见模块说明）。
+async fn send_task(
+    state: AppState,
+    device_id: String,
+    key: String,
+    request: SendRequest,
+) -> ApiResult<Json<SendResponse>> {
     let record_key = format!("send:{key}");
     let request_hash = request_hash(&request);
     let (device, k) = (device_id.clone(), record_key.clone());

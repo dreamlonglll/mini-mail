@@ -16,6 +16,10 @@
 //! 受理之后 IMAP 回写失败时，同步引擎回滚本地库，正确状态随变更流下发，并附一条
 //! `operation_failed` 事件；`op_id` 由 [`OpsTracker`](crate::ops_tracker::OpsTracker) 尽力推断，
 //! 推断不出时为空。
+//!
+//! 整批操作（逐条登记、执行、记结果，最后通知回写）在独立任务里执行（[`AppState::spawn_detached`]），
+//! handler 只等它的结果：客户端中途断开、handler 被丢弃时这一批照样做完、照样通知同步引擎回写，
+//! 不会留下「处理中」的占位却没执行，也不会执行了却没记结果、没触发回写。
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -99,11 +103,17 @@ pub(super) async fn ops(
             "一次最多提交 {MAX_OPS_PER_REQUEST} 条操作"
         )));
     }
-    let device = auth.device;
-    let mut results = Vec::with_capacity(request.ops.len());
+    let task = state.spawn_detached(process_batch(state.clone(), auth.device, request.ops));
+    let results = task.await.map_err(ApiError::internal)?;
+    Ok(Json(OpsResponse { results }))
+}
+
+/// 处理一整批操作并通知回写（在独立任务里执行，见模块说明）。
+async fn process_batch(state: AppState, device: DeviceInfo, ops: Vec<OpItem>) -> Vec<OpResult> {
+    let mut results = Vec::with_capacity(ops.len());
     let mut flush = BTreeSet::new();
     let mut changed = false;
-    for item in request.ops {
+    for item in ops {
         let (result, effect) = process(&state, &device, item).await;
         if let Some(effect) = effect {
             changed = true;
@@ -121,7 +131,7 @@ pub(super) async fn ops(
     if changed {
         state.hub.notify_changed();
     }
-    Ok(Json(OpsResponse { results }))
+    results
 }
 
 async fn process(
