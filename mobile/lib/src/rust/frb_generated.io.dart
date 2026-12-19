@@ -5,10 +5,12 @@
 
 import 'api/accounts.dart';
 import 'api/app.dart';
+import 'api/attachments.dart';
 import 'api/compose.dart';
 import 'api/diagnostics.dart';
 import 'api/mailbox.dart';
 import 'api/models.dart';
+import 'api/reader.dart';
 
 import 'dart:async';
 import 'dart:convert';
@@ -57,6 +59,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   BodyInfo dco_decode_body_info(dynamic raw);
 
   @protected
+  BodyLink dco_decode_body_link(dynamic raw);
+
+  @protected
   bool dco_decode_bool(dynamic raw);
 
   @protected
@@ -72,7 +77,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   BodyInfo dco_decode_box_autoadd_body_info(dynamic raw);
 
   @protected
+  HtmlBody dco_decode_box_autoadd_html_body(dynamic raw);
+
+  @protected
   PlatformInt64 dco_decode_box_autoadd_i_64(dynamic raw);
+
+  @protected
+  ManualAccountRequest dco_decode_box_autoadd_manual_account_request(
+    dynamic raw,
+  );
 
   @protected
   MessageDetail dco_decode_box_autoadd_message_detail(dynamic raw);
@@ -87,10 +100,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   SendRequest dco_decode_box_autoadd_send_request(dynamic raw);
 
   @protected
+  ExportedAttachment dco_decode_exported_attachment(dynamic raw);
+
+  @protected
   FolderInfo dco_decode_folder_info(dynamic raw);
 
   @protected
   FolderRoleKind dco_decode_folder_role_kind(dynamic raw);
+
+  @protected
+  HtmlBody dco_decode_html_body(dynamic raw);
 
   @protected
   int dco_decode_i_32(dynamic raw);
@@ -102,6 +121,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   InitInfo dco_decode_init_info(dynamic raw);
 
   @protected
+  LinkCheck dco_decode_link_check(dynamic raw);
+
+  @protected
   List<AccountInfo> dco_decode_list_account_info(dynamic raw);
 
   @protected
@@ -109,6 +131,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<AttachmentInfo> dco_decode_list_attachment_info(dynamic raw);
+
+  @protected
+  List<BodyLink> dco_decode_list_body_link(dynamic raw);
 
   @protected
   List<FolderInfo> dco_decode_list_folder_info(dynamic raw);
@@ -127,6 +152,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   MailEventKind dco_decode_mail_event_kind(dynamic raw);
+
+  @protected
+  ManualAccountRequest dco_decode_manual_account_request(dynamic raw);
 
   @protected
   MessageDetail dco_decode_message_detail(dynamic raw);
@@ -156,6 +184,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   BodyInfo? dco_decode_opt_box_autoadd_body_info(dynamic raw);
 
   @protected
+  HtmlBody? dco_decode_opt_box_autoadd_html_body(dynamic raw);
+
+  @protected
   PlatformInt64? dco_decode_opt_box_autoadd_i_64(dynamic raw);
 
   @protected
@@ -178,6 +209,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   SentInfo dco_decode_sent_info(dynamic raw);
+
+  @protected
+  ServerSecurity dco_decode_server_security(dynamic raw);
+
+  @protected
+  ServerSettings dco_decode_server_settings(dynamic raw);
 
   @protected
   SyncStateKind dco_decode_sync_state_kind(dynamic raw);
@@ -231,6 +268,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   BodyInfo sse_decode_body_info(SseDeserializer deserializer);
 
   @protected
+  BodyLink sse_decode_body_link(SseDeserializer deserializer);
+
+  @protected
   bool sse_decode_bool(SseDeserializer deserializer);
 
   @protected
@@ -248,7 +288,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   BodyInfo sse_decode_box_autoadd_body_info(SseDeserializer deserializer);
 
   @protected
+  HtmlBody sse_decode_box_autoadd_html_body(SseDeserializer deserializer);
+
+  @protected
   PlatformInt64 sse_decode_box_autoadd_i_64(SseDeserializer deserializer);
+
+  @protected
+  ManualAccountRequest sse_decode_box_autoadd_manual_account_request(
+    SseDeserializer deserializer,
+  );
 
   @protected
   MessageDetail sse_decode_box_autoadd_message_detail(
@@ -269,10 +317,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   SendRequest sse_decode_box_autoadd_send_request(SseDeserializer deserializer);
 
   @protected
+  ExportedAttachment sse_decode_exported_attachment(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   FolderInfo sse_decode_folder_info(SseDeserializer deserializer);
 
   @protected
   FolderRoleKind sse_decode_folder_role_kind(SseDeserializer deserializer);
+
+  @protected
+  HtmlBody sse_decode_html_body(SseDeserializer deserializer);
 
   @protected
   int sse_decode_i_32(SseDeserializer deserializer);
@@ -284,6 +340,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   InitInfo sse_decode_init_info(SseDeserializer deserializer);
 
   @protected
+  LinkCheck sse_decode_link_check(SseDeserializer deserializer);
+
+  @protected
   List<AccountInfo> sse_decode_list_account_info(SseDeserializer deserializer);
 
   @protected
@@ -293,6 +352,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<AttachmentInfo> sse_decode_list_attachment_info(
     SseDeserializer deserializer,
   );
+
+  @protected
+  List<BodyLink> sse_decode_list_body_link(SseDeserializer deserializer);
 
   @protected
   List<FolderInfo> sse_decode_list_folder_info(SseDeserializer deserializer);
@@ -311,6 +373,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   MailEventKind sse_decode_mail_event_kind(SseDeserializer deserializer);
+
+  @protected
+  ManualAccountRequest sse_decode_manual_account_request(
+    SseDeserializer deserializer,
+  );
 
   @protected
   MessageDetail sse_decode_message_detail(SseDeserializer deserializer);
@@ -346,6 +413,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   BodyInfo? sse_decode_opt_box_autoadd_body_info(SseDeserializer deserializer);
 
   @protected
+  HtmlBody? sse_decode_opt_box_autoadd_html_body(SseDeserializer deserializer);
+
+  @protected
   PlatformInt64? sse_decode_opt_box_autoadd_i_64(SseDeserializer deserializer);
 
   @protected
@@ -374,6 +444,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   SentInfo sse_decode_sent_info(SseDeserializer deserializer);
+
+  @protected
+  ServerSecurity sse_decode_server_security(SseDeserializer deserializer);
+
+  @protected
+  ServerSettings sse_decode_server_settings(SseDeserializer deserializer);
 
   @protected
   SyncStateKind sse_decode_sync_state_kind(SseDeserializer deserializer);
@@ -436,6 +512,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_body_info(BodyInfo self, SseSerializer serializer);
 
   @protected
+  void sse_encode_body_link(BodyLink self, SseSerializer serializer);
+
+  @protected
   void sse_encode_bool(bool self, SseSerializer serializer);
 
   @protected
@@ -463,8 +542,20 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_html_body(
+    HtmlBody self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_i_64(
     PlatformInt64 self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_manual_account_request(
+    ManualAccountRequest self,
     SseSerializer serializer,
   );
 
@@ -493,6 +584,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_exported_attachment(
+    ExportedAttachment self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_folder_info(FolderInfo self, SseSerializer serializer);
 
   @protected
@@ -502,6 +599,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_html_body(HtmlBody self, SseSerializer serializer);
+
+  @protected
   void sse_encode_i_32(int self, SseSerializer serializer);
 
   @protected
@@ -509,6 +609,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_init_info(InitInfo self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_link_check(LinkCheck self, SseSerializer serializer);
 
   @protected
   void sse_encode_list_account_info(
@@ -527,6 +630,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
     List<AttachmentInfo> self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_list_body_link(List<BodyLink> self, SseSerializer serializer);
 
   @protected
   void sse_encode_list_folder_info(
@@ -557,6 +663,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_mail_event_kind(MailEventKind self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_manual_account_request(
+    ManualAccountRequest self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_message_detail(MessageDetail self, SseSerializer serializer);
@@ -598,6 +710,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_html_body(
+    HtmlBody? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_box_autoadd_i_64(
     PlatformInt64? self,
     SseSerializer serializer,
@@ -632,6 +750,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_sent_info(SentInfo self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_server_security(
+    ServerSecurity self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_server_settings(
+    ServerSettings self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_sync_state_kind(SyncStateKind self, SseSerializer serializer);

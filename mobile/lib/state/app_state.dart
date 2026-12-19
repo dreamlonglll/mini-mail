@@ -82,6 +82,16 @@ class AppState extends ChangeNotifier {
     return outcome;
   }
 
+  /// 添加手动填写服务器的直连账户；成功（`account` 非空）时刷新账户列表
+  Future<AddAccountOutcome> addManualAccount(
+    ManualAccountRequest request, {
+    bool skipProbe = false,
+  }) async {
+    final outcome = await repo.addManualAccount(request, skipProbe: skipProbe);
+    if (outcome.account != null) await reloadAccounts();
+    return outcome;
+  }
+
   Future<void> removeAccount(int accountId) async {
     await repo.removeAccount(accountId);
     await reloadAccounts();

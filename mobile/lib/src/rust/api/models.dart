@@ -7,7 +7,7 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
 class AccountInfo {
   final PlatformInt64 id;
@@ -140,30 +140,47 @@ class AddressInfo {
 class AttachmentInfo {
   /// 在这封邮件的附件里的序号
   final int index;
+
+  /// 邮件里声明的原始文件名（可能含路径、Bidi 控制字符，只用于排查，界面显示 `safe_name`）
   final String filename;
+
+  /// 消毒后的文件名（mail-core `sanitize_attachment_filename`：去掉路径、Bidi / 零宽控制字符、非法字符）
+  final String safeName;
   final String mimeType;
 
   /// 字节（用 `i64`：Dart 侧是普通 `int`，`u64` 会变成 `BigInt`）
   final PlatformInt64 size;
 
-  /// `cid:` 内嵌资源
+  /// 正文里用 `cid:` 引用的内嵌资源（显示在正文里，不列进附件）
   final bool inline;
+
+  /// 危险扩展名（可执行程序、脚本、含宏文档等，mail-core `is_dangerous_attachment_ext`）：打开前醒目警告
+  final bool dangerous;
+
+  /// 安装包类附件（`.apk` 等）：不允许直接打开（相当于桌面端拒绝直接运行 `.exe`）
+  final bool openBlocked;
 
   const AttachmentInfo({
     required this.index,
     required this.filename,
+    required this.safeName,
     required this.mimeType,
     required this.size,
     required this.inline,
+    required this.dangerous,
+    required this.openBlocked,
   });
 
   @override
   int get hashCode =>
       index.hashCode ^
       filename.hashCode ^
+      safeName.hashCode ^
       mimeType.hashCode ^
       size.hashCode ^
-      inline.hashCode;
+      inline.hashCode ^
+      dangerous.hashCode ^
+      openBlocked.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -172,9 +189,12 @@ class AttachmentInfo {
           runtimeType == other.runtimeType &&
           index == other.index &&
           filename == other.filename &&
+          safeName == other.safeName &&
           mimeType == other.mimeType &&
           size == other.size &&
-          inline == other.inline;
+          inline == other.inline &&
+          dangerous == other.dangerous &&
+          openBlocked == other.openBlocked;
 }
 
 /// 已下载的正文。
@@ -182,7 +202,7 @@ class BodyInfo {
   /// 纯文本正文：有 text/plain 用它，只有 HTML 时由 mail-core 的 `content::Document` 转成纯文本
   final String text;
 
-  /// 原始 HTML（未清理）。手机端显示 HTML 留给后续任务（WebView，禁用 JS、默认拦截远程图片）
+  /// 原始 HTML（未清理，不能直接显示）。阅读页用 `reader::get_html_body` 取整理后的文档
   final String? html;
   final List<AttachmentInfo> attachments;
 
@@ -199,6 +219,64 @@ class BodyInfo {
           text == other.text &&
           html == other.html &&
           attachments == other.attachments;
+}
+
+/// 正文里的一个链接：真实地址与链接文字（反钓鱼比对用）。
+class BodyLink {
+  final String href;
+
+  /// 链接文字（已压缩空白）；图片链接等没有文字时为空
+  final String? text;
+
+  const BodyLink({required this.href, this.text});
+
+  @override
+  int get hashCode => href.hashCode ^ text.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is BodyLink &&
+          runtimeType == other.runtimeType &&
+          href == other.href &&
+          text == other.text;
+}
+
+/// 写到缓存目录里的附件（`attachments::export_attachment`）。
+class ExportedAttachment {
+  /// 文件的完整路径
+  final String path;
+  final String safeName;
+  final String mimeType;
+  final PlatformInt64 size;
+  final bool dangerous;
+
+  const ExportedAttachment({
+    required this.path,
+    required this.safeName,
+    required this.mimeType,
+    required this.size,
+    required this.dangerous,
+  });
+
+  @override
+  int get hashCode =>
+      path.hashCode ^
+      safeName.hashCode ^
+      mimeType.hashCode ^
+      size.hashCode ^
+      dangerous.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ExportedAttachment &&
+          runtimeType == other.runtimeType &&
+          path == other.path &&
+          safeName == other.safeName &&
+          mimeType == other.mimeType &&
+          size == other.size &&
+          dangerous == other.dangerous;
 }
 
 class FolderInfo {
@@ -272,6 +350,117 @@ enum FolderRoleKind {
   all,
   important,
   other,
+}
+
+/// 交给 WebView 的 HTML 正文（`reader::get_html_body`）。
+class HtmlBody {
+  /// 完整的 HTML 文档：第一个元素是 CSP（禁止脚本、框架、插件、表单提交；远程图片按 `remote_allowed` 放行），
+  /// `cid:` 内嵌图片已换成 data: URI，链接地址已换成 `link_prefix` + `links` 的下标
+  final String html;
+
+  /// 正文里点链接时 WebView 导航到的地址前缀，后面跟 `links` 的下标
+  final String linkPrefix;
+  final List<BodyLink> links;
+
+  /// 正文引用的远程图片数（`<img>`、背景图、CSS `url()`）
+  final int remoteImages;
+
+  /// 这次是否放行了远程图片：本封邮件用户选了「显示远程图片」，或发件人在信任列表里且本封通过 DMARC / DKIM 对齐认证
+  final bool remoteAllowed;
+
+  /// 发件人地址；没有发件人时为空
+  final String? senderEmail;
+
+  /// 发件人在远程图片信任列表里（与桌面端共用 `trusted_senders`）
+  final bool senderTrusted;
+
+  /// 发件人在信任列表里，但这封邮件没有通过 DMARC / DKIM 对齐认证，所以没有自动放行（防 From 伪造）
+  final bool senderTrustedUnverified;
+
+  /// 因超过大小上限没有显示的 `cid:` 内嵌图片数
+  final int inlineOmitted;
+
+  const HtmlBody({
+    required this.html,
+    required this.linkPrefix,
+    required this.links,
+    required this.remoteImages,
+    required this.remoteAllowed,
+    this.senderEmail,
+    required this.senderTrusted,
+    required this.senderTrustedUnverified,
+    required this.inlineOmitted,
+  });
+
+  @override
+  int get hashCode =>
+      html.hashCode ^
+      linkPrefix.hashCode ^
+      links.hashCode ^
+      remoteImages.hashCode ^
+      remoteAllowed.hashCode ^
+      senderEmail.hashCode ^
+      senderTrusted.hashCode ^
+      senderTrustedUnverified.hashCode ^
+      inlineOmitted.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is HtmlBody &&
+          runtimeType == other.runtimeType &&
+          html == other.html &&
+          linkPrefix == other.linkPrefix &&
+          links == other.links &&
+          remoteImages == other.remoteImages &&
+          remoteAllowed == other.remoteAllowed &&
+          senderEmail == other.senderEmail &&
+          senderTrusted == other.senderTrusted &&
+          senderTrustedUnverified == other.senderTrustedUnverified &&
+          inlineOmitted == other.inlineOmitted;
+}
+
+/// 打开链接前的检查结果（mail-core `security::inspect_link`）。
+class LinkCheck {
+  /// 解析并重新序列化后的完整地址，确认框显示、确认后打开的都是它
+  final String url;
+
+  /// `http` / `https` 链接的真实主机名（小写 / Punycode）；`mailto:` 为空
+  final String? host;
+  final bool isMailto;
+
+  /// `mailto:` 的收件人（不含 `?subject=` 等参数）
+  final String? mailtoAddress;
+
+  /// 钓鱼风险说明（链接文字与真实域名不一致、地址带用户名段、国际化编码域名）；没有明显风险时为空
+  final String? warning;
+
+  const LinkCheck({
+    required this.url,
+    this.host,
+    required this.isMailto,
+    this.mailtoAddress,
+    this.warning,
+  });
+
+  @override
+  int get hashCode =>
+      url.hashCode ^
+      host.hashCode ^
+      isMailto.hashCode ^
+      mailtoAddress.hashCode ^
+      warning.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is LinkCheck &&
+          runtimeType == other.runtimeType &&
+          url == other.url &&
+          host == other.host &&
+          isMailto == other.isMailto &&
+          mailtoAddress == other.mailtoAddress &&
+          warning == other.warning;
 }
 
 /// 推给 Dart 的同步事件。各种类用到的字段见 [`MailEventKind`]，没用到的为空 / 0 / false。
@@ -351,6 +540,50 @@ enum MailEventKind {
 
   /// 历史邮件回填完成：`account_id`、`folder_id`、`added`、`has_more`
   olderLoaded,
+}
+
+/// 手动填写服务器的直连账户。
+class ManualAccountRequest {
+  final String email;
+
+  /// 登录用户名；为空时用邮箱地址（与桌面端向导一致）
+  final String? login;
+
+  /// 密码 / 授权码，原样保存（自定义邮箱的普通密码可能含空格，不做清理）
+  final String secret;
+  final String? displayName;
+  final ServerSettings imap;
+  final ServerSettings smtp;
+
+  const ManualAccountRequest({
+    required this.email,
+    this.login,
+    required this.secret,
+    this.displayName,
+    required this.imap,
+    required this.smtp,
+  });
+
+  @override
+  int get hashCode =>
+      email.hashCode ^
+      login.hashCode ^
+      secret.hashCode ^
+      displayName.hashCode ^
+      imap.hashCode ^
+      smtp.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ManualAccountRequest &&
+          runtimeType == other.runtimeType &&
+          email == other.email &&
+          login == other.login &&
+          secret == other.secret &&
+          displayName == other.displayName &&
+          imap == other.imap &&
+          smtp == other.smtp;
 }
 
 /// 单封邮件的详情（不含正文）。
@@ -580,7 +813,11 @@ class ProviderInfo {
   /// 官方申请页（浏览器打开），没有时为空
   final String? guideUrl;
   final String imapHost;
+  final int imapPort;
+  final ServerSecurity imapSecurity;
   final String smtpHost;
+  final int smtpPort;
+  final ServerSecurity smtpSecurity;
 
   const ProviderInfo({
     required this.name,
@@ -588,7 +825,11 @@ class ProviderInfo {
     required this.secretHint,
     this.guideUrl,
     required this.imapHost,
+    required this.imapPort,
+    required this.imapSecurity,
     required this.smtpHost,
+    required this.smtpPort,
+    required this.smtpSecurity,
   });
 
   @override
@@ -598,7 +839,11 @@ class ProviderInfo {
       secretHint.hashCode ^
       guideUrl.hashCode ^
       imapHost.hashCode ^
-      smtpHost.hashCode;
+      imapPort.hashCode ^
+      imapSecurity.hashCode ^
+      smtpHost.hashCode ^
+      smtpPort.hashCode ^
+      smtpSecurity.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -610,7 +855,11 @@ class ProviderInfo {
           secretHint == other.secretHint &&
           guideUrl == other.guideUrl &&
           imapHost == other.imapHost &&
-          smtpHost == other.smtpHost;
+          imapPort == other.imapPort &&
+          imapSecurity == other.imapSecurity &&
+          smtpHost == other.smtpHost &&
+          smtpPort == other.smtpPort &&
+          smtpSecurity == other.smtpSecurity;
 }
 
 /// 写信内容（纯文本）。收件人支持中英文逗号、分号分隔，`张三 <a@b.com>` 或裸地址。
@@ -672,6 +921,46 @@ class SentInfo {
           runtimeType == other.runtimeType &&
           messageIdHeader == other.messageIdHeader &&
           localMessageId == other.localMessageId;
+}
+
+/// 收发信服务器的加密方式（mail-core `Security`）。
+enum ServerSecurity {
+  /// 直接 TLS（IMAPS 993 / SMTPS 465），界面显示「SSL/TLS」
+  tls,
+
+  /// 明文连上后用 STARTTLS 升级（IMAP 143 / SMTP 587）
+  startTls,
+
+  /// 不加密（只建议用于本机测试服务器）
+  none,
+}
+
+/// 一台收信或发信服务器（手动设置用）。
+class ServerSettings {
+  /// 主机名或 IP，不带 `imaps://` 之类的前缀
+  final String host;
+
+  /// 1–65535；用 `u32` 是为了让超出范围的输入也能传进来、由 Rust 统一校验并给出提示
+  final int port;
+  final ServerSecurity security;
+
+  const ServerSettings({
+    required this.host,
+    required this.port,
+    required this.security,
+  });
+
+  @override
+  int get hashCode => host.hashCode ^ port.hashCode ^ security.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ServerSettings &&
+          runtimeType == other.runtimeType &&
+          host == other.host &&
+          port == other.port &&
+          security == other.security;
 }
 
 /// 同步引擎报告的账户状态（对应 mail-core `AccountSyncState`）。

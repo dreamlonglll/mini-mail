@@ -8,7 +8,9 @@
 
 pub mod accounts;
 pub mod app;
+pub mod attachments;
 pub mod compose;
 pub mod diagnostics;
 pub mod mailbox;
 pub mod models;
+pub mod reader;

@@ -1,10 +1,12 @@
-// App 根组件：Material 3 主题（跟随系统深浅色）、中文本地化、注入 AppState，首页。
+// App 根组件：Material 3 主题（跟随系统深浅色）、中文本地化、注入 AppState 与 DeviceServices（原生能力），首页。
 // 首页：还没有账户时直接是「添加账户」（首次进入），有账户后是账户列表。
 
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
 import 'data/repository.dart';
+import 'platform/device_services.dart';
+import 'platform/plugin_services.dart';
 import 'state/app_state.dart';
 import 'ui/accounts_page.dart';
 import 'ui/add_account_page.dart';
@@ -17,9 +19,16 @@ ThemeData buildTheme(Brightness brightness) => ThemeData(
 );
 
 class MiniMailApp extends StatefulWidget {
-  const MiniMailApp({super.key, required this.repository});
+  const MiniMailApp({
+    super.key,
+    required this.repository,
+    this.services = const PluginDeviceServices(),
+  });
 
   final MailRepository repository;
+
+  /// WebView、系统浏览器、打开附件等原生能力（widget 测试换成假实现）
+  final DeviceServices services;
 
   @override
   State<MiniMailApp> createState() => _MiniMailAppState();
@@ -35,8 +44,11 @@ class _MiniMailAppState extends State<MiniMailApp> {
   }
 
   @override
-  Widget build(BuildContext context) => ChangeNotifierProvider<AppState>.value(
-    value: _state,
+  Widget build(BuildContext context) => MultiProvider(
+    providers: [
+      ChangeNotifierProvider<AppState>.value(value: _state),
+      Provider<DeviceServices>.value(value: widget.services),
+    ],
     child: MaterialApp(
       title: 'Mini Mail',
       debugShowCheckedModeBanner: false,

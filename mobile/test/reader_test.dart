@@ -1,0 +1,209 @@
+// 阅读页：HTML 正文的远程图片拦截提示、信任发件人、链接二次确认（反钓鱼警告）、附件打开确认。
+// 全部用假仓库与假原生能力（HTML 正文不建 WebView），不需要 Rust 动态库。
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:mini_mail/data/repository.dart';
+
+import 'support/fake_repository.dart';
+import 'support/harness.dart';
+
+const _linkPrefix = 'https://link.mini-mail.invalid/';
+
+AttachmentInfo _attachment(
+  int index,
+  String name, {
+  bool inline = false,
+  bool dangerous = false,
+  bool openBlocked = false,
+}) => AttachmentInfo(
+  index: index,
+  filename: name,
+  safeName: name,
+  mimeType: 'application/octet-stream',
+  size: 2048,
+  inline: inline,
+  dangerous: dangerous,
+  openBlocked: openBlocked,
+);
+
+FakeRepository _repoWithHtml() {
+  final repo = FakeRepository(
+    accounts: [makeAccount(1, 'lilei@qq.com')],
+    folders: {
+      1: [makeFolder(10, 1, '收件箱', role: FolderRoleKind.inbox)],
+    },
+    messages: {
+      10: [makeMessage(100, 10, '本周新闻')],
+    },
+  );
+  repo.bodies[100] = BodyInfo(
+    text: '本周新闻（纯文本）',
+    html: '<p>本周新闻</p>',
+    attachments: [
+      _attachment(0, 'logo.png', inline: true),
+      _attachment(1, '报价单.docm', dangerous: true),
+      _attachment(2, '更新.apk', dangerous: true, openBlocked: true),
+    ],
+  );
+  repo.htmlBodies[100] = const HtmlBody(
+    html: '<p>本周新闻</p>',
+    linkPrefix: _linkPrefix,
+    links: [
+      BodyLink(href: 'https://evil.example/login', text: 'www.bank.com'),
+      BodyLink(href: 'mailto:hr@example.com', text: '写信给我们'),
+      BodyLink(href: 'javascript:alert(1)', text: '点我'),
+    ],
+    remoteImages: 3,
+    remoteAllowed: false,
+    senderEmail: 'news@example.com',
+    senderTrusted: false,
+    senderTrustedUnverified: false,
+    inlineOmitted: 0,
+  );
+  return repo;
+}
+
+Future<void> _openNews(WidgetTester tester) async {
+  await tester.tap(find.text('lilei'));
+  await tester.pumpAndSettle();
+  await tester.tap(find.text('收件箱'));
+  await tester.pumpAndSettle();
+  await tester.tap(find.text('本周新闻'));
+  await tester.pumpAndSettle();
+}
+
+/// 点正文里的链接，等确认框弹出并过了防双击的 400ms
+Future<void> _tapLink(WidgetTester tester, String text) async {
+  await tester.tap(find.text('链接：$text'));
+  await tester.pumpAndSettle();
+  await tester.pump(const Duration(milliseconds: 500));
+}
+
+void main() {
+  testWidgets('HTML 正文：远程图片默认拦截，可以只对本封显示', (tester) async {
+    final repo = _repoWithHtml();
+    await pumpApp(tester, repo);
+    await _openNews(tester);
+
+    expect(repo.calls, contains('getHtmlBody(100, allowRemote=false)'));
+    expect(find.text('HTML 正文'), findsOneWidget);
+    expect(find.text('本周新闻（纯文本）'), findsNothing, reason: '有 HTML 时不显示纯文本');
+    expect(find.text('已拦截 3 个远程图片，保护你的隐私'), findsOneWidget);
+
+    await tester.tap(find.text('显示远程图片'));
+    await tester.pumpAndSettle();
+    expect(repo.calls.last, 'getHtmlBody(100, allowRemote=true)');
+    expect(find.text('HTML 正文（显示远程图片）'), findsOneWidget);
+    expect(find.textContaining('已拦截'), findsNothing);
+    expect(repo.trustedSenders, isEmpty, reason: '只对本封生效，不写信任列表');
+  });
+
+  testWidgets('始终信任该发件人：写入信任列表并显示本封，可以取消信任', (tester) async {
+    final repo = _repoWithHtml();
+    await pumpApp(tester, repo);
+    await _openNews(tester);
+
+    await tester.tap(find.text('始终信任该发件人'));
+    await tester.pumpAndSettle();
+    expect(repo.calls, contains('setSenderTrusted(news@example.com, true)'));
+    expect(find.text('已信任 news@example.com，今后将自动显示其远程图片'), findsOneWidget);
+    expect(find.text('已按信任列表自动显示来自 news@example.com 的远程图片'), findsOneWidget);
+
+    await tester.tap(find.text('取消信任'));
+    await tester.pumpAndSettle();
+    expect(repo.calls, contains('setSenderTrusted(news@example.com, false)'));
+    expect(find.text('已拦截 3 个远程图片，保护你的隐私'), findsOneWidget);
+  });
+
+  testWidgets('点正文链接：先弹确认框显示真实地址与钓鱼警告，确认后才打开', (tester) async {
+    final repo = _repoWithHtml();
+    final services = await pumpApp(tester, repo);
+    await _openNews(tester);
+
+    await tester.tap(find.text('链接：www.bank.com'));
+    await tester.pump();
+    await tester.pump();
+    expect(
+      repo.calls,
+      contains('inspectLink(https://evil.example/login, www.bank.com)'),
+    );
+    expect(find.text('打开外部链接？'), findsOneWidget);
+    expect(find.text('https://evil.example/login'), findsOneWidget);
+    expect(find.textContaining('可能存在钓鱼风险'), findsOneWidget);
+    // 弹出后 400ms 内的确认被忽略（防双击误点）
+    await tester.tap(find.text('打开链接'));
+    await tester.pump();
+    expect(find.text('打开外部链接？'), findsOneWidget);
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(find.text('打开外部链接？'), findsNothing);
+    expect(services.openedUrls, isEmpty);
+
+    await _tapLink(tester, 'www.bank.com');
+    await tester.tap(find.text('打开链接'));
+    await tester.pumpAndSettle();
+    expect(services.openedUrls, ['https://evil.example/login']);
+  });
+
+  testWidgets('mailto 链接确认后打开写信页并带上收件人；不支持的协议直接提示', (tester) async {
+    final repo = _repoWithHtml();
+    final services = await pumpApp(tester, repo);
+    await _openNews(tester);
+
+    await _tapLink(tester, '点我');
+    expect(find.text('不支持打开 javascript: 协议链接'), findsOneWidget);
+    expect(find.text('打开外部链接？'), findsNothing);
+
+    await _tapLink(tester, '写信给我们');
+    expect(find.text('给这个地址写邮件？'), findsOneWidget);
+    await tester.tap(find.text('写邮件'));
+    await tester.pumpAndSettle();
+    final to = tester.widget<TextField>(find.widgetWithText(TextField, '收件人'));
+    expect(to.controller!.text, 'hr@example.com');
+    expect(services.openedUrls, isEmpty);
+  });
+
+  testWidgets('附件：危险类型打开前警告，确认后写到缓存目录再用系统方式打开', (tester) async {
+    final repo = _repoWithHtml();
+    final services = await pumpApp(tester, repo);
+    await _openNews(tester);
+
+    expect(find.text('logo.png'), findsNothing, reason: 'cid 内嵌图片不列为附件');
+    await tester.ensureVisible(find.text('报价单.docm'));
+    await tester.tap(find.text('报价单.docm'));
+    await tester.pumpAndSettle();
+    expect(find.text('打开附件？'), findsOneWidget);
+    expect(find.text('此类文件可能包含宏、脚本或可执行内容，请仅在确认发件人可信时打开。'), findsOneWidget);
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.tap(find.text('打开附件'));
+    await tester.pumpAndSettle();
+    expect(
+      repo.calls,
+      contains('exportAttachment(100, 1, /cache/attachments)'),
+    );
+    expect(services.openedFiles, ['/cache/attachments/msg-100-1/报价单.docm']);
+
+    // 安装包：不弹确认，直接拒绝
+    await tester.ensureVisible(find.text('更新.apk'));
+    await tester.tap(find.text('更新.apk'));
+    await tester.pumpAndSettle();
+    expect(find.text('打开附件？'), findsNothing);
+    expect(find.text('出于安全考虑，不允许直接打开安装包「更新.apk」'), findsOneWidget);
+    expect(services.openedFiles, hasLength(1));
+  });
+
+  testWidgets('可以切换成纯文本显示', (tester) async {
+    final repo = _repoWithHtml();
+    await pumpApp(tester, repo);
+    await _openNews(tester);
+
+    await tester.tap(find.byTooltip('更多'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('显示纯文本'));
+    await tester.pumpAndSettle();
+    expect(find.text('本周新闻（纯文本）'), findsOneWidget);
+    expect(find.text('HTML 正文'), findsNothing);
+  });
+}

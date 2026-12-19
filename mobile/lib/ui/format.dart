@@ -38,3 +38,10 @@ String fullAddress(AddressInfo addr) {
 
 String subjectOrPlaceholder(String subject) =>
     subject.trim().isEmpty ? '（无主题）' : subject;
+
+/// 文件大小，如 `512 B`、`1.5 KB`、`2.3 MB`
+String sizeText(int bytes) {
+  if (bytes < 1024) return '$bytes B';
+  if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+  return '${(bytes / 1024 / 1024).toStringAsFixed(1)} MB';
+}

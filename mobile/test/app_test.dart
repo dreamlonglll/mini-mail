@@ -2,23 +2,10 @@
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:mini_mail/app.dart';
 import 'package:mini_mail/data/repository.dart';
 
 import 'support/fake_repository.dart';
-
-/// 按手机屏幕（360×800 逻辑像素）测试
-void usePhoneScreen(WidgetTester tester) {
-  tester.view.physicalSize = const Size(1080, 2400);
-  tester.view.devicePixelRatio = 3;
-  addTearDown(tester.view.reset);
-}
-
-Future<void> pumpApp(WidgetTester tester, FakeRepository repo) async {
-  usePhoneScreen(tester);
-  await tester.pumpWidget(MiniMailApp(repository: repo));
-  await tester.pumpAndSettle();
-}
+import 'support/harness.dart';
 
 FakeRepository _repoWithMail() {
   final repo = FakeRepository(

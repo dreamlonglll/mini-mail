@@ -98,8 +98,17 @@ class FakeRepository implements MailRepository {
   /// 记录调用，测试断言用
   final List<String> calls = [];
 
-  /// 下一次 addDirectAccount 的连接测试结果（null = 通过）
+  /// 下一次 addDirectAccount / addManualAccount 的连接测试结果（null = 通过）
   ProbeOutcome? failingProbe;
+
+  /// addManualAccount 收到的请求
+  final List<ManualAccountRequest> manualRequests = [];
+
+  /// 邮件 id → HTML 正文（`remoteAllowed` 按调用参数与信任列表改写）
+  final Map<int, HtmlBody> htmlBodies = {};
+
+  /// 远程图片信任列表（小写）
+  final Set<String> trustedSenders = {};
 
   void emit(MailEvent event) => _events.add(event);
 
@@ -117,7 +126,11 @@ class FakeRepository implements MailRepository {
           secretLabel: '授权码',
           secretHint: '在 QQ 邮箱网页端开启 IMAP/SMTP 服务',
           imapHost: 'imap.qq.com',
+          imapPort: 993,
+          imapSecurity: ServerSecurity.tls,
           smtpHost: 'smtp.qq.com',
+          smtpPort: 465,
+          smtpSecurity: ServerSecurity.tls,
         )
       : null;
 
@@ -142,6 +155,26 @@ class FakeRepository implements MailRepository {
         role: FolderRoleKind.inbox,
       ),
     ];
+    return AddAccountOutcome(account: account);
+  }
+
+  @override
+  Future<AddAccountOutcome> addManualAccount(
+    ManualAccountRequest request, {
+    bool skipProbe = false,
+  }) async {
+    calls.add('addManualAccount(${request.email}, skipProbe=$skipProbe)');
+    manualRequests.add(request);
+    // 只模拟 Rust 侧的两条校验，其余见 mobile/rust 的测试
+    if (request.imap.host.trim().isEmpty) throw '请填写 IMAP 服务器主机名';
+    if (request.smtp.port <= 0 || request.smtp.port > 65535) {
+      throw 'SMTP 端口需为 1–65535 之间的整数';
+    }
+    if (!skipProbe && failingProbe != null) {
+      return AddAccountOutcome(probe: failingProbe);
+    }
+    final account = makeAccount(accounts.length + 1, request.email.trim());
+    accounts.add(account);
     return AddAccountOutcome(account: account);
   }
 
@@ -211,6 +244,85 @@ class FakeRepository implements MailRepository {
 
   @override
   Future<BodyInfo?> getBody(int messageId) async => bodies[messageId];
+
+  @override
+  Future<HtmlBody?> getHtmlBody(
+    int messageId, {
+    bool allowRemote = false,
+  }) async {
+    calls.add('getHtmlBody($messageId, allowRemote=$allowRemote)');
+    final html = htmlBodies[messageId];
+    if (html == null) return null;
+    final trusted =
+        html.senderEmail != null &&
+        trustedSenders.contains(html.senderEmail!.toLowerCase());
+    return HtmlBody(
+      html: html.html,
+      linkPrefix: html.linkPrefix,
+      links: html.links,
+      remoteImages: html.remoteImages,
+      remoteAllowed: allowRemote || trusted,
+      senderEmail: html.senderEmail,
+      senderTrusted: trusted,
+      senderTrustedUnverified: false,
+      inlineOmitted: html.inlineOmitted,
+    );
+  }
+
+  @override
+  Future<void> setSenderTrusted(String email, bool trusted) async {
+    calls.add('setSenderTrusted($email, $trusted)');
+    if (trusted) {
+      trustedSenders.add(email.toLowerCase());
+    } else {
+      trustedSenders.remove(email.toLowerCase());
+    }
+  }
+
+  /// 简化版的 mail-core `inspect_link`：只放行 http / https / mailto，链接文字像域名但与真实主机不符时警告
+  @override
+  Future<LinkCheck> inspectLink(String href, String? text) async {
+    calls.add('inspectLink($href, $text)');
+    final uri = Uri.parse(href);
+    if (uri.scheme == 'mailto') {
+      return LinkCheck(url: href, isMailto: true, mailtoAddress: uri.path);
+    }
+    if (uri.scheme != 'http' && uri.scheme != 'https') {
+      throw '不支持打开 ${uri.scheme}: 协议链接';
+    }
+    final shown = text?.trim();
+    final deceptive =
+        shown != null &&
+        RegExp(r'^[\w.-]+\.[a-z]{2,}$').hasMatch(shown) &&
+        shown.replaceFirst('www.', '') != uri.host.replaceFirst('www.', '');
+    return LinkCheck(
+      url: href,
+      host: uri.host,
+      isMailto: false,
+      warning: deceptive
+          ? '链接文字显示为「$shown」，但实际将打开域名「${uri.host}」，可能存在钓鱼风险。'
+          : null,
+    );
+  }
+
+  @override
+  Future<ExportedAttachment> exportAttachment(
+    int messageId,
+    int index,
+    String dir,
+  ) async {
+    calls.add('exportAttachment($messageId, $index, $dir)');
+    final att = bodies[messageId]!.attachments.firstWhere(
+      (a) => a.index == index,
+    );
+    return ExportedAttachment(
+      path: '$dir/msg-$messageId-$index/${att.safeName}',
+      safeName: att.safeName,
+      mimeType: att.mimeType,
+      size: att.size,
+      dangerous: att.dangerous,
+    );
+  }
 
   @override
   Future<void> setSeen(int messageId, bool seen) async {
