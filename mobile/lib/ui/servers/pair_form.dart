@@ -21,6 +21,7 @@ class PairForm extends StatefulWidget {
     required this.onSubmit,
     required this.onPaired,
     this.initialBaseUrl,
+    this.initialPin,
   });
 
   /// 表单上方的说明
@@ -38,6 +39,10 @@ class PairForm extends StatefulWidget {
   /// 分别填写时预填的服务器地址（重新配对时是这台服务器的地址）
   final String? initialBaseUrl;
 
+  /// 分别填写时预填的证书指纹（重新配对时是这台服务器已记下的指纹）。不预填的话，自签名证书的服务器
+  /// 只填新配对码会被判为「服务器证书不受信任」；服务器换了证书时用户可以改掉它
+  final String? initialPin;
+
   @override
   State<PairForm> createState() => _PairFormState();
 }
@@ -46,7 +51,7 @@ class _PairFormState extends State<PairForm> {
   final _link = TextEditingController();
   late final _baseUrl = TextEditingController(text: widget.initialBaseUrl);
   final _code = TextEditingController();
-  final _pin = TextEditingController();
+  late final _pin = TextEditingController(text: widget.initialPin);
 
   /// 分别填写服务器地址和配对码（否则粘贴配对链接）
   bool _manual = false;

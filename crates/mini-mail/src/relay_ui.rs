@@ -24,11 +24,14 @@ pub(crate) struct PairForm {
 }
 
 impl PairForm {
-    /// 重新配对某台服务器：预填它的地址，改为分别填写。
-    pub(crate) fn for_server(base_url: &str) -> PairForm {
+    /// 重新配对某台服务器：预填它的地址和已记下的证书指纹，改为分别填写，用户只需填新的配对码。
+    /// 不预填指纹的话，自签名证书的服务器只填配对码会被判为「服务器证书不受信任」；
+    /// 服务器换了证书时，用户可以改掉预填的指纹，或改为粘贴新的配对链接。
+    pub(crate) fn for_server(server: &MailServer) -> PairForm {
         let mut form = PairForm::default();
         form.manual = true;
-        form.server_url = base_url.to_owned();
+        form.server_url = server.base_url.clone();
+        form.pin = server.tls_pin.clone().unwrap_or_default();
         form
     }
 
@@ -446,7 +449,9 @@ mod tests {
         assert_eq!(link.base_url, "https://1.2.3.4:8443");
         assert_eq!(link.code, "AB-12");
 
-        let mut manual = PairForm::for_server("https://relay.example.test");
+        let mut manual = PairForm::for_server(&server(1, "relay"));
+        assert_eq!(manual.server_url, "https://relay.example.test");
+        assert!(manual.pin.is_empty(), "公共 CA 证书的服务器不预填指纹");
         assert!(manual.build().unwrap_err().contains("配对码为空"));
         manual.code = "XY-99".into();
         manual.pin = "sha256:zz".into();
@@ -455,6 +460,22 @@ mod tests {
         let link = manual.build().unwrap();
         assert_eq!(link.base_url, "https://relay.example.test");
         assert!(link.pin.is_some());
+    }
+
+    /// 重新配对自签名证书的服务器时预填已记下的指纹：只填新配对码就能配对，不会被判为证书不受信任。
+    #[test]
+    fn repair_form_prefills_known_pin() {
+        let pin = format!("sha256:{}", "cd".repeat(32));
+        let mut known = server(2, "self-signed");
+        known.tls_pin = Some(pin.clone());
+        let mut form = PairForm::for_server(&known);
+        assert!(form.manual);
+        assert_eq!(form.pin, pin);
+        form.code = "NEW1-CODE".into();
+        let link = form.build().unwrap();
+        assert_eq!(link.base_url, "https://self-signed.example.test");
+        assert_eq!(link.code, "NEW1-CODE");
+        assert_eq!(link.pin.map(|p| p.to_string()), Some(pin));
     }
 
     #[test]

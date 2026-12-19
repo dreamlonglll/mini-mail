@@ -106,11 +106,11 @@ impl AccountWizard {
         self.start_relay_flow();
     }
 
-    /// 打开向导重新配对某台服务器：预填它的地址，改为分别填写。
+    /// 打开向导重新配对某台服务器：预填它的地址和已记下的证书指纹，改为分别填写。
     pub fn open_relay_repair(&mut self, ui: &mut Ui<'_>, server: &MailServer) {
         self.open(ui);
         self.start_relay_flow();
-        self.relay.form = PairForm::for_server(&server.base_url);
+        self.relay.form = PairForm::for_server(server);
         self.relay.repair = Some(RepairTarget {
             name: server.name.clone(),
             base_url: server.base_url.clone(),
