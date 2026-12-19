@@ -612,6 +612,7 @@ mod tests {
             note: String::new(),
             group_id: None,
             sort_order: 0,
+            source: mail_core::model::AccountSource::Direct,
         };
         let mut harness = ReauthHarness {
             dialog: ReauthDialog::default(),

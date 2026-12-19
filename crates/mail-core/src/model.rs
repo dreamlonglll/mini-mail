@@ -13,6 +13,8 @@ pub type AccountGroupId = i64;
 pub type FolderId = i64;
 /// 本地数据库里邮件的主键（不是 IMAP UID，也不是 RFC 5322 的 Message-ID）。
 pub type MessageId = i64;
+/// 本地数据库里邮件中转服务器（mail-server）的主键。
+pub type MailServerId = i64;
 
 /// 侧栏邮箱账户分组（仅本地组织与展示，不影响邮件服务器）。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +67,60 @@ pub enum AuthMethod {
     OAuth2(OAuthProvider),
 }
 
+/// 账户的收发来源：客户端自己连 IMAP / SMTP，或经某台邮件中转服务器（mail-server）。
+///
+/// 同一客户端上同一邮箱只能有一个来源（`accounts.email` 保持 UNIQUE）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum AccountSource {
+    /// 直连：客户端自己连 IMAP / SMTP（现有方式）。
+    #[default]
+    Direct,
+    /// 经服务器：通过某台 mail-server 收发。账户的 `imap` / `smtp` 只是服务器返回的展示值，不用于连接。
+    Relay {
+        /// 本地 `mail_servers` 表里的服务器 id。
+        server_id: MailServerId,
+        /// 该账户在服务器上的账户 id。
+        remote_account_id: i64,
+    },
+}
+
+impl AccountSource {
+    /// 是否为直连账户。
+    pub fn is_direct(self) -> bool {
+        matches!(self, AccountSource::Direct)
+    }
+
+    /// 经服务器的账户所属服务器 id；直连账户为 `None`。
+    pub fn server_id(self) -> Option<MailServerId> {
+        match self {
+            AccountSource::Direct => None,
+            AccountSource::Relay { server_id, .. } => Some(server_id),
+        }
+    }
+}
+
+/// 一台已配对的邮件中转服务器（mail-server）。设备令牌不在这里，存在加密凭据文件里。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailServer {
+    pub id: MailServerId,
+    /// 界面上显示的服务器名称。
+    pub name: String,
+    /// 服务器地址，形如 `https://host:port`（本地唯一）。
+    pub base_url: String,
+    /// 自签名证书的 SHA-256 指纹；`None` 表示按公共 CA 校验。
+    pub tls_pin: Option<String>,
+    /// 服务器分配给本设备的 id。
+    pub device_id: String,
+    /// 服务器安装时生成的随机 id，变化即需要对该服务器的账户全量重同步。
+    pub server_epoch: String,
+    /// 变更流游标：已处理到的最大变更序号。
+    pub change_cursor: i64,
+    /// 展示排序序号，数值越小越靠前；同序号按 id 升序。
+    pub sort_order: i64,
+    /// 添加时间，Unix 秒（UTC）。
+    pub created_at: i64,
+}
+
 /// 一个邮箱账户的配置。秘密（密码、token）不在这里，存在加密凭据文件里。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Account {
@@ -90,6 +146,9 @@ pub struct Account {
     /// 侧栏展示排序序号，数值越小越靠前；同序号按 id 升序。
     #[serde(default)]
     pub sort_order: i64,
+    /// 收发来源：直连或经某台邮件中转服务器。旧数据与旧导出文件没有该字段时按直连处理。
+    #[serde(default)]
+    pub source: AccountSource,
 }
 
 /// 规整用户输入的账户备注：去除控制字符与换行并收敛多余首尾空白。
@@ -561,7 +620,38 @@ mod tests {
             note: note.into(),
             group_id: None,
             sort_order: 0,
+            source: AccountSource::Direct,
         }
+    }
+
+    #[test]
+    fn account_source_defaults_to_direct_for_legacy_json() {
+        // 旧版本导出的账户 JSON 没有 `source` 字段，应按直连处理。
+        let legacy = r#"{
+            "id": 7,
+            "display_name": "老用户",
+            "email": "old@ex.com",
+            "login": "old@ex.com",
+            "imap": {"host": "imap.ex.com", "port": 993, "security": "Tls"},
+            "smtp": {"host": "smtp.ex.com", "port": 465, "security": "Tls"},
+            "auth": "Password"
+        }"#;
+        let account: Account = serde_json::from_str(legacy).unwrap();
+        assert_eq!(account.source, AccountSource::Direct);
+        assert!(account.source.is_direct());
+        assert_eq!(account.source.server_id(), None);
+
+        // 经服务器的账户序列化往返不丢来源信息。
+        let mut relay = account_with_note("李雷", "lilei@gmail.com", "");
+        relay.source = AccountSource::Relay {
+            server_id: 3,
+            remote_account_id: 42,
+        };
+        let json = serde_json::to_string(&relay).unwrap();
+        let back: Account = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, relay);
+        assert!(!back.source.is_direct());
+        assert_eq!(back.source.server_id(), Some(3));
     }
 
     #[test]

@@ -2005,7 +2005,7 @@ fn tab_body_height(window_height: f32, theme: &Theme) -> f32 {
 mod tests {
     use super::*;
     use cpui::{App, Context, Offscreen};
-    use mail_core::model::{Security, ServerConfig};
+    use mail_core::model::{AccountSource, Security, ServerConfig};
 
     struct TestHarness {
         dialog: SettingsDialog,
@@ -2058,6 +2058,7 @@ mod tests {
                 note: "工作邮箱".into(),
                 group_id: None,
                 sort_order: 0,
+                source: AccountSource::Direct,
             },
             Account {
                 id: 2,
@@ -2071,6 +2072,7 @@ mod tests {
                 note: String::new(),
                 group_id: None,
                 sort_order: 0,
+                source: AccountSource::Direct,
             },
         ]
     }

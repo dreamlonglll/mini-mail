@@ -1454,7 +1454,7 @@ fn add_account_wizard_ignores_mask_click_and_blocks_main_shortcuts() {
 
 #[test]
 fn partition_accounts_by_group_handles_grouped_ungrouped_and_orphans() {
-    use mail_core::model::{AccountGroup, AuthMethod, Security, ServerConfig};
+    use mail_core::model::{AccountGroup, AccountSource, AuthMethod, Security, ServerConfig};
 
     let make_acc = |id: AccountId, group_id: Option<AccountGroupId>| Account {
         id,
@@ -1476,6 +1476,7 @@ fn partition_accounts_by_group_handles_grouped_ungrouped_and_orphans() {
         note: String::new(),
         group_id,
         sort_order: 0,
+        source: AccountSource::Direct,
     };
 
     let groups = vec![
@@ -1874,7 +1875,7 @@ fn dragging_account_to_group_shows_preview_and_moves_account() {
 
 #[test]
 fn compute_reordered_account_ids_handles_same_group_cross_group_and_noops() {
-    use mail_core::model::{AuthMethod, Security, ServerConfig};
+    use mail_core::model::{AccountSource, AuthMethod, Security, ServerConfig};
 
     let make = |id: AccountId, group_id: Option<AccountGroupId>| Account {
         id,
@@ -1896,6 +1897,7 @@ fn compute_reordered_account_ids_handles_same_group_cross_group_and_noops() {
         note: String::new(),
         group_id,
         sort_order: id,
+        source: AccountSource::Direct,
     };
 
     // 全局顺序 [1(g2), 2(g1), 3(g2), 4(g1), 5(g1)]：g1 组内可见顺序为 [2, 4, 5]。
