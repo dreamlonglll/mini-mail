@@ -337,6 +337,10 @@ impl Store {
     /// - [`RelayPageKind::Older`]：同样对齐 UIDVALIDITY，只增补不清理；
     /// - [`RelayPageKind::Search`]：已同步文件夹只收 UIDVALIDITY 一致的命中，不改文件夹状态。
     ///
+    /// `uidvalidity` 是这一页所在文件夹在服务器上的 UIDVALIDITY；`/v1/folders/older` 用 0 表示服务器
+    /// 还不知道（还没能同步这个文件夹）。未知（`None` 或 0）时 Latest / Older 页什么都不写：既不能把 0
+    /// 记成文件夹的 UIDVALIDITY，也不能据此清掉本地邮件。
+    ///
     /// `notify_new` 为真且文件夹是已同步过的收件箱时，刷新最新一页新出现的未读邮件计入 `new_mail`。
     pub fn apply_relay_page(
         &mut self,
@@ -346,6 +350,12 @@ impl Store {
         messages: &[MessageSnapshot],
         notify_new: bool,
     ) -> Result<RelayPageApplied> {
+        let uidvalidity = uidvalidity.filter(|uv| *uv != 0);
+        if matches!(kind, RelayPageKind::Latest { .. } | RelayPageKind::Older)
+            && uidvalidity.is_none()
+        {
+            return Ok(RelayPageApplied::default());
+        }
         let tx = self.write_tx()?;
         let Some((account_id, mut folder)) = folder_by_id_tx(&tx, folder_id)? else {
             return Err(anyhow!("本地未找到文件夹 id={folder_id}"));
@@ -1379,6 +1389,49 @@ mod tests {
         assert_eq!(applied.removed, 2);
         assert!(applied.new_mail.is_empty());
         assert_eq!(uids(&fx), vec![13]);
+    }
+
+    /// 服务器还不知道文件夹的 UIDVALIDITY（`/v1/folders/older` 回 0）：这一页什么都不写，
+    /// 已同步的文件夹不被清空、不记 0；没同步过的文件夹也不因此变成「已同步」。
+    #[test]
+    fn page_with_unknown_uidvalidity_changes_nothing() {
+        let mut fx = synced_fixture();
+        let inbox = fx.folder("INBOX");
+        let sent = fx.folder("[Gmail]/Sent Mail");
+        let state = |fx: &Fixture, folder: FolderId| {
+            let rows: Vec<u32> = fx
+                .store
+                .list_messages(folder, "")
+                .unwrap()
+                .into_iter()
+                .map(|m| m.uid)
+                .collect();
+            let uv = fx
+                .store
+                .folder_sync_state(folder)
+                .unwrap()
+                .unwrap()
+                .uidvalidity;
+            (uv, rows.len())
+        };
+        let before = (state(&fx, inbox.id), state(&fx, sent.id));
+        assert_eq!(before, ((Some(3), 3), (None, 0)));
+
+        let stray = vec![msg_snap("INBOX", 0, 99, "m99@x", false)];
+        for (folder, kind) in [
+            (inbox.id, RelayPageKind::Latest { has_more: false }),
+            (inbox.id, RelayPageKind::Older),
+            (sent.id, RelayPageKind::Latest { has_more: false }),
+        ] {
+            for uidvalidity in [Some(0), None] {
+                let applied = fx
+                    .store
+                    .apply_relay_page(folder, kind, uidvalidity, &stray, true)
+                    .unwrap();
+                assert!(!applied.changed() && applied.new_mail.is_empty());
+            }
+        }
+        assert_eq!((state(&fx, inbox.id), state(&fx, sent.id)), before);
     }
 
     #[test]

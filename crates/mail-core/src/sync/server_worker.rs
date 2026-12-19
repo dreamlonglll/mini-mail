@@ -56,6 +56,8 @@ const MISSING_UIDVALIDITY: &str = "本地缺少这封邮件的 UIDVALIDITY，无
 
 /// 全量重同步时，除收件箱外最多刷新多少个已同步过的文件夹。
 const MAX_RESYNC_FOLDERS: usize = 20;
+/// `/v1/folders/older` 的 `uidvalidity` 为 0：服务器还不知道这个文件夹的 UIDVALIDITY（还没能同步它）。
+const UNKNOWN_UIDVALIDITY: u32 = 0;
 /// 服务器端搜索最多取回的命中数（与直连一致）。
 const SEARCH_LIMIT: u32 = 50;
 /// 服务器限流（429）没给 `Retry-After` 时的等待。
@@ -1248,6 +1250,16 @@ impl ServerWorker {
                 return Ok(None);
             }
         };
+        if response.uidvalidity == UNKNOWN_UIDVALIDITY {
+            // 服务器还没能同步这个文件夹（等同步超时、服务器上这个邮箱登录不了等），UIDVALIDITY 未知：
+            // 这一页不能用来对齐本地——既不能把 0 记成 UIDVALIDITY，也不能据此清掉本地邮件。
+            // 服务器同步好以后会下发这个文件夹的变化，到时再刷新。
+            log::info!(
+                "服务器还没同步好文件夹「{}」（UIDVALIDITY 未知），稍后再刷新",
+                folder.path
+            );
+            return Ok(None);
+        }
         let folder_id = folder.id;
         let has_more = response.has_more;
         let applied = self
@@ -1519,6 +1531,8 @@ impl ServerWorker {
             limit: page,
         };
         let (added, has_more) = match client.older(&request).await {
+            // 服务器还不知道这个文件夹的 UIDVALIDITY（还没能同步它）：这一页不可用，留给界面稍后再翻。
+            Ok(response) if response.uidvalidity == UNKNOWN_UIDVALIDITY => (0, response.has_more),
             Ok(response) => {
                 let kind = if older {
                     RelayPageKind::Older
