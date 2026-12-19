@@ -382,17 +382,73 @@ async fn auth_failures_are_rate_limited_per_ip() {
     assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(limited.error_code(), "rate_limited");
     assert!(limited.headers.contains_key(RETRY_AFTER));
-
-    // 被限流后，就算猜中正确令牌也先被拒绝。
-    let guessed = h
-        .send(Method::GET, "/v1/info", attacker(phone.token.expose()))
+    // 格式不对的令牌同样算失败，同样被限流。
+    let malformed = h
+        .send(Method::GET, "/v1/info", attacker("not-a-token"))
         .await;
-    assert_eq!(guessed.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(malformed.status, StatusCode::TOO_MANY_REQUESTS);
 
     // 其他来源不受影响。
     assert_eq!(
         h.get("/v1/info", phone.token.expose()).await.status,
         StatusCode::OK
+    );
+}
+
+/// 回归（低危 7）：限流只针对令牌错误的请求。同一个出口 IP（CGNAT、公司网络）后面有人反复拿错
+/// 令牌、把这个 IP 限流了，持有效令牌的设备照常访问；错误令牌继续收到 429，没带令牌的仍是 401。
+#[tokio::test]
+async fn valid_tokens_pass_while_shared_ip_is_rate_limited() {
+    let h = Harness::new();
+    let phone = h.pair(&[Scope::Read], None).await;
+    let phone_token = phone.token.expose();
+    let wrong = mail_server::secret::issue_device_token().unwrap();
+    let wrong_token = wrong.token.expose();
+    fn from_shared_ip(token: Option<&str>) -> Call<'_> {
+        Call {
+            ip: Some(ATTACKER_IP),
+            token,
+            ..Call::default()
+        }
+    }
+
+    for _ in 0..8 {
+        h.send(Method::GET, "/v1/info", from_shared_ip(Some(wrong_token)))
+            .await;
+    }
+    let limited = h
+        .send(Method::GET, "/v1/info", from_shared_ip(Some(wrong_token)))
+        .await;
+    assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
+
+    // 同一个 IP 上持有效令牌的设备：不受影响，连续请求也不会被拦。
+    for _ in 0..3 {
+        let reply = h
+            .send(Method::GET, "/v1/info", from_shared_ip(Some(phone_token)))
+            .await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let reply = h
+            .send(
+                Method::GET,
+                "/v1/accounts",
+                from_shared_ip(Some(phone_token)),
+            )
+            .await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    }
+    // 没带令牌：不是猜测，照常提示缺少令牌。
+    assert_eq!(
+        h.send(Method::GET, "/v1/info", from_shared_ip(None))
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    // 错误令牌仍被限流，有效请求没有替它解除限流。
+    assert_eq!(
+        h.send(Method::GET, "/v1/info", from_shared_ip(Some(wrong_token)))
+            .await
+            .status,
+        StatusCode::TOO_MANY_REQUESTS
     );
 }
 

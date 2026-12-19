@@ -160,7 +160,7 @@ pub struct AppInner {
     pub pair_limiter: FailureLimiter,
     /// 配对失败的全局预算（不分来源），见 [`PAIR_FAILURE_BUDGET`]。
     pub pair_budget: FailureBudget,
-    /// 设备令牌错误的限流。
+    /// 设备令牌错误的限流（按来源 IP，只计令牌错误的请求，有效令牌不受影响）。
     pub auth_limiter: FailureLimiter,
     pub options: ServiceOptions,
     /// 邮件数据 `mail.db` 的连接池。
