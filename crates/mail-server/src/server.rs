@@ -65,8 +65,26 @@ pub struct ServeOptions {
     pub service: ServiceOptions,
 }
 
-/// 运行服务直到收到退出信号。
-pub fn serve(paths: &ServerPaths, options: ServeOptions) -> Result<()> {
+/// 启动前准备好的服务：共享状态、TLS 配置与客户端访问信息。还没有监听端口，也没有启动同步引擎。
+pub struct PreparedService {
+    pub state: AppState,
+    /// HTTPS 的服务端配置；`--plain-http` 时为 `None`。
+    pub tls: Option<Arc<ServerConfig>>,
+    /// 自签名证书的指纹（写进配对链接）；自带证书或明文 HTTP 时为 `None`。
+    pub pin: Option<CertPin>,
+    /// 记在 `server.db` 里的客户端访问地址（这次给的，或以前记下的）。
+    pub public_url: Option<String>,
+    pub server_name: String,
+    pub epoch: String,
+}
+
+/// `serve` 的准备阶段：数据目录、`server.db`、TLS 证书、对外地址与服务器名称，最后构造共享状态。
+///
+/// - `mail.db` 还不存在（首次启动，或邮件数据被删掉重建）时轮换 `server_epoch`；
+/// - 自签名证书已存在时原样沿用，指纹不变，已配对的客户端不受影响。
+///
+/// 与 [`serve`] 分开，集成测试可以在进程内按同样的规则启动、重启服务。
+pub fn prepare(paths: &ServerPaths, options: &ServeOptions) -> Result<PreparedService> {
     if options.tls == TlsMode::PlainHttp && !is_loopback(options.listen.ip()) {
         bail!(
             "--plain-http 只能监听回环地址（如 127.0.0.1:8080），用于放在 Caddy / Nginx 后面；\
@@ -83,9 +101,9 @@ pub fn serve(paths: &ServerPaths, options: ServeOptions) -> Result<()> {
 
     let public_url = match &options.public_url {
         Some(url) => Some(normalize_public_url(url)?),
-        None => derive_public_url(&options),
+        None => derive_public_url(options),
     };
-    let (tls_config, pin) = prepare_tls(paths, &options, public_url.as_deref())?;
+    let (tls_config, pin) = prepare_tls(paths, options, public_url.as_deref())?;
 
     // 记下来给 `pair` 命令拼链接。
     if let Some(url) = &public_url {
@@ -113,17 +131,33 @@ pub fn serve(paths: &ServerPaths, options: ServeOptions) -> Result<()> {
         db,
         options.service.clone(),
     )?;
+    Ok(PreparedService {
+        state,
+        tls: tls_config,
+        pin,
+        public_url: stored_url,
+        server_name,
+        epoch,
+    })
+}
+
+/// 运行服务直到收到退出信号。
+pub fn serve(paths: &ServerPaths, options: ServeOptions) -> Result<()> {
+    let PreparedService {
+        state,
+        tls,
+        pin,
+        public_url,
+        server_name,
+        epoch,
+    } = prepare(paths, &options)?;
 
     log::info!("mail-server {} 启动", env!("CARGO_PKG_VERSION"));
     log::info!("数据目录：{}", paths.data_dir().display());
     log::info!("服务器名称：{server_name}；epoch：{epoch}");
-    let scheme = if tls_config.is_some() {
-        "https"
-    } else {
-        "http"
-    };
+    let scheme = if tls.is_some() { "https" } else { "http" };
     log::info!("监听：{scheme}://{}", options.listen);
-    match &stored_url {
+    match &public_url {
         Some(url) => log::info!("客户端访问地址：{url}"),
         None => log::warn!(
             "还不知道客户端访问地址：配对前请加 --public-url 重启，或在 pair 时加 --public-url"
@@ -143,7 +177,7 @@ pub fn serve(paths: &ServerPaths, options: ServeOptions) -> Result<()> {
             .await
             .with_context(|| format!("监听 {} 失败", options.listen))?;
         state.start_engine()?;
-        run_on(tcp, state, tls_config, shutdown_signal()).await
+        run_on(tcp, state, tls, shutdown_signal()).await
     })
 }
 
