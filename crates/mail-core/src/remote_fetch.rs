@@ -9,11 +9,12 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use rustls::pki_types::ServerName;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::runtime::Runtime;
 use tokio::sync::Semaphore;
 
+use crate::http_client::{MAX_CHUNK_LINE_BYTES, MAX_HEADER_BYTES, read_line_limited};
 use crate::proxy::{HttpProxy, detect_http_proxy, establish_connect_tunnel};
 use crate::relay::client::RelayClient;
 use crate::tls::tls_connector;
@@ -108,8 +109,44 @@ impl RemoteImageLoader {
 }
 
 /// 下载一个 `http://` 或 `https://` 远程公网资源（拒绝本机/私网/链路本地/云元数据地址，禁止 HTTPS 降级 HTTP）。
+///
+/// 桌面端、手机端（用户本机）用：按 [`Policy::Desktop`] 走系统代理，放行代理软件的 Fake-IP。
 pub async fn fetch_url(url: &str, timeout: Duration, max_bytes: usize) -> Result<Vec<u8>> {
-    fetch_url_with_policy(url, timeout, max_bytes, false).await
+    fetch_url_with_policy(url, timeout, max_bytes, Policy::Desktop).await
+}
+
+/// 目标地址的安全策略。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Policy {
+    /// 桌面端、手机端（用户本机）：按环境变量 / 系统代理走代理（用户本机的代理软件）；经代理时只做一次
+    /// DNS 预检，本机解析不了时交给代理解析；DNS 解析结果里代理软件 Fake-IP 用的 `198.18.0.0/15` 放行。
+    Desktop,
+    /// 服务器端（mail-server 的图片代理）：不走任何代理，只直连解析并校验过的地址；不豁免
+    /// `198.18.0.0/15`；另外拦截能借道访问内网的 IPv6 网段（见 [`is_forbidden_ip_strict`]）；
+    /// 解析失败或解析不出地址一律拒绝。
+    Strict,
+    /// 集成测试：允许本机和内网地址，不走代理。
+    AllowPrivateNetForTests,
+}
+
+impl Policy {
+    fn allows_private_net(self) -> bool {
+        self == Policy::AllowPrivateNetForTests
+    }
+
+    /// 是否按系统代理设置走代理。
+    fn uses_system_proxy(self) -> bool {
+        self == Policy::Desktop
+    }
+
+    /// 这个地址是否被策略拒绝（不含 Fake-IP 豁免，豁免另见 [`filter_safe_addrs`]）。
+    fn forbids(self, ip: IpAddr) -> bool {
+        match self {
+            Policy::Desktop => is_forbidden_ip(ip),
+            Policy::Strict => is_forbidden_ip_strict(ip),
+            Policy::AllowPrivateNetForTests => false,
+        }
+    }
 }
 
 /// 安全策略拒绝访问的目标：本机、内网、链路本地/云元数据地址，或 HTTPS 降级到 HTTP 的重定向。
@@ -133,26 +170,29 @@ pub struct FetchedResource {
     pub body: Vec<u8>,
 }
 
-/// 只做静态检查、不发起连接：URL 是否为 `http://`/`https://`，主机名或字面量 IP 是否被安全策略拒绝。
+/// 服务器端严格模式（[`Policy::Strict`]）的静态检查，不发起连接：URL 是否为 `http://`/`https://`，
+/// 主机名或字面量 IP 是否被拒绝。
 ///
 /// URL 本身无效时返回普通错误；主机被拒绝时返回 [`BlockedTarget`]。域名解析后的地址检查
-/// 在真正下载时进行（[`fetch_image`] / [`fetch_url`]）。
-pub fn check_remote_url(url: &str) -> Result<()> {
+/// 在真正下载时进行（[`fetch_image_strict`]）。
+pub fn check_remote_url_strict(url: &str) -> Result<()> {
     let parsed = ParsedUrl::parse(url)?;
-    validate_host_before_connect(&parsed.host, false)
+    validate_host_before_connect(&parsed.host, Policy::Strict)
 }
 
-/// 下载一张远程公网图片：安全策略与 [`fetch_url`] 相同（每一跳重定向都重新检查目标地址），
-/// 另外要求最终响应的 `Content-Type` 是 `image/*`，不是图片时在读取响应体之前就放弃。
-pub async fn fetch_image(
+/// 服务器端（mail-server 的图片代理）下载一张远程公网图片，按严格模式（[`Policy::Strict`]）：
+/// 不走系统代理，只直连解析并校验过的地址，不豁免 Fake-IP 网段，解析失败一律拒绝；
+/// 每一跳重定向都重新检查目标地址。另外要求最终响应的 `Content-Type` 是 `image/*`，
+/// 不是图片时在读取响应体之前就放弃。
+pub async fn fetch_image_strict(
     url: &str,
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<FetchedResource> {
-    fetch_resource_with_policy(url, timeout, max_bytes, false, true).await
+    fetch_resource_with_policy(url, timeout, max_bytes, Policy::Strict, true).await
 }
 
-/// 与 [`fetch_image`] 相同，但**允许访问本机和内网地址**。只给集成测试用本机模拟图床时使用，
+/// 与 [`fetch_image_strict`] 相同，但**允许访问本机和内网地址**。只给集成测试用本机模拟图床时使用，
 /// 正式代码不要调用。
 #[doc(hidden)]
 pub async fn fetch_image_allowing_private_net_for_tests(
@@ -160,16 +200,23 @@ pub async fn fetch_image_allowing_private_net_for_tests(
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<FetchedResource> {
-    fetch_resource_with_policy(url, timeout, max_bytes, true, true).await
+    fetch_resource_with_policy(
+        url,
+        timeout,
+        max_bytes,
+        Policy::AllowPrivateNetForTests,
+        true,
+    )
+    .await
 }
 
 async fn fetch_url_with_policy(
     url: &str,
     timeout: Duration,
     max_bytes: usize,
-    allow_private_net: bool,
+    policy: Policy,
 ) -> Result<Vec<u8>> {
-    fetch_resource_with_policy(url, timeout, max_bytes, allow_private_net, false)
+    fetch_resource_with_policy(url, timeout, max_bytes, policy, false)
         .await
         .map(|resource| resource.body)
 }
@@ -178,12 +225,12 @@ async fn fetch_resource_with_policy(
     url: &str,
     timeout: Duration,
     max_bytes: usize,
-    allow_private_net: bool,
+    policy: Policy,
     image_only: bool,
 ) -> Result<FetchedResource> {
     tokio::time::timeout(
         timeout,
-        fetch_with_redirects(url, max_bytes, allow_private_net, image_only),
+        fetch_with_redirects(url, max_bytes, policy, image_only),
     )
     .await
     .map_err(|_| anyhow!("下载远程资源超时"))?
@@ -192,7 +239,7 @@ async fn fetch_resource_with_policy(
 async fn fetch_with_redirects(
     start_url: &str,
     max_bytes: usize,
-    allow_private_net: bool,
+    policy: Policy,
     image_only: bool,
 ) -> Result<FetchedResource> {
     let mut current = start_url.trim().to_owned();
@@ -208,7 +255,7 @@ async fn fetch_with_redirects(
         if parsed.https {
             ever_https = true;
         }
-        let response = fetch_once(&parsed, max_bytes, allow_private_net, image_only).await?;
+        let response = fetch_once(&parsed, max_bytes, policy, image_only).await?;
         if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
             let Some(location) = response.location else {
                 bail!("服务器返回重定向（{}）但缺少 Location 头", response.status);
@@ -364,6 +411,40 @@ fn is_forbidden_ipv6(v6: Ipv6Addr) -> bool {
         || (segs[0] == 0x2001 && segs[1] == 0x0db8) // 文档段 2001:db8::/32
 }
 
+/// 服务器端严格模式（[`Policy::Strict`]）拒绝的地址：[`is_forbidden_ip`] 之外，再拦能借道访问内网、
+/// 或本不该出现在公网目标上的 IPv6 网段：
+/// - `::/96`：已废弃的 IPv4 兼容地址（如 `::127.0.0.1`、`::169.254.169.254`），一律拒绝；
+/// - NAT64 `64:ff9b::/96`、6to4 `2002::/16`：按内嵌的 IPv4 地址判断，内嵌的是内网、回环、云元数据等地址时拒绝；
+///   内嵌公网地址照常放行（只有 IPv6、靠 DNS64/NAT64 上网的 VPS 访问 IPv4 图床时就是这种地址）；
+/// - 本地用的 NAT64 前缀 `64:ff9b:1::/48`、丢弃前缀 `100::/64`、Teredo `2001::/32`、基准测试 `2001:2::/48`、
+///   ORCHID `2001:10::/28` 与 `2001:20::/28`、文档段 `3fff::/20`、SRv6 `5f00::/16`：一律拒绝。
+pub fn is_forbidden_ip_strict(ip: IpAddr) -> bool {
+    if is_forbidden_ip(ip) {
+        return true;
+    }
+    let IpAddr::V6(v6) = ip else {
+        return false;
+    };
+    let segs = v6.segments();
+    let embedded_ipv4 = |hi: u16, lo: u16| Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo));
+    if segs[..6].iter().all(|seg| *seg == 0) {
+        return true;
+    }
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6].iter().all(|seg| *seg == 0) {
+        return is_forbidden_ipv4(embedded_ipv4(segs[6], segs[7]));
+    }
+    if segs[0] == 0x2002 {
+        return is_forbidden_ipv4(embedded_ipv4(segs[1], segs[2]));
+    }
+    (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001) // 64:ff9b:1::/48
+        || (segs[0] == 0x0100 && segs[1..4].iter().all(|seg| *seg == 0)) // 100::/64
+        || (segs[0] == 0x2001 && segs[1] == 0x0000) // Teredo 2001::/32
+        || (segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000) // 2001:2::/48
+        || (segs[0] == 0x2001 && matches!(segs[1] & 0xfff0, 0x0010 | 0x0020)) // ORCHID
+        || (segs[0] == 0x3fff && segs[1] & 0xf000 == 0) // 文档段 3fff::/20
+        || segs[0] == 0x5f00 // SRv6 5f00::/16
+}
+
 /// FlClash / Clash / Mihomo / Sing-box / Surge 等常见 TUN 代理在 Fake-IP 模式下
 /// 会把所有外网域名解析到 RFC 2544 的 `198.18.0.0/15` 网段，并非本机或内网地址。
 fn is_tun_fake_ip(ip: IpAddr) -> bool {
@@ -456,15 +537,15 @@ fn parse_literal_ip(host: &str) -> Option<IpAddr> {
     trimmed.parse::<IpAddr>().ok()
 }
 
-fn validate_host_before_connect(host: &str, allow_private_net: bool) -> Result<()> {
-    if allow_private_net {
+fn validate_host_before_connect(host: &str, policy: Policy) -> Result<()> {
+    if policy.allows_private_net() {
         return Ok(());
     }
     if is_forbidden_hostname(host) {
         return Err(BlockedTarget(format!("安全策略拒绝远程图片访问本机地址：{host}")).into());
     }
     if let Some(ip) = parse_literal_ip(host)
-        && is_forbidden_ip(ip)
+        && policy.forbids(ip)
     {
         return Err(BlockedTarget(format!(
             "安全策略拒绝远程图片访问本机或内网地址：{host} ({ip})"
@@ -477,44 +558,60 @@ fn validate_host_before_connect(host: &str, allow_private_net: bool) -> Result<(
 fn filter_safe_addrs(
     host: &str,
     addrs: Vec<SocketAddr>,
-    allow_private_net: bool,
+    policy: Policy,
 ) -> Result<Vec<SocketAddr>> {
     if addrs.is_empty() {
         bail!("无法解析远程主机 {host}");
     }
-    let mut safe = if allow_private_net {
-        addrs
-    } else {
-        validate_host_before_connect(host, false)?;
-        let is_domain = parse_literal_ip(host).is_none();
-        let first_ip = addrs[0].ip();
-        // 若解析结果中直接出现回环、RFC1918 私网、云元数据或 IPv6 回环地址，一律整批拒绝，
-        // 防止攻击者把 198.18.x.x Fake-IP 或公网地址与内网地址混绑绕过。
-        if let Some(bad) = addrs
-            .iter()
-            .map(SocketAddr::ip)
-            .find(|&ip| is_forbidden_ip(ip) && !is_tun_fake_ip(ip) && !is_tun_ula_ipv6(ip))
-        {
-            return Err(BlockedTarget(format!(
-                "安全策略拒绝远程图片访问本机或内网地址：{host} ({bad})"
-            ))
-            .into());
+    let mut safe = match policy {
+        Policy::AllowPrivateNetForTests => addrs,
+        // 严格模式没有任何豁免：解析结果里只要有一个地址被拒绝就整批拒绝。
+        Policy::Strict => {
+            validate_host_before_connect(host, policy)?;
+            if let Some(bad) = addrs
+                .iter()
+                .map(SocketAddr::ip)
+                .find(|&ip| policy.forbids(ip))
+            {
+                return Err(BlockedTarget(format!(
+                    "安全策略拒绝远程图片访问本机或内网地址：{host} ({bad})"
+                ))
+                .into());
+            }
+            addrs
         }
-        let has_fake_ipv4 = is_domain && addrs.iter().any(|a| is_tun_fake_ip(a.ip()));
-        let kept: Vec<SocketAddr> = addrs
-            .into_iter()
-            .filter(|addr| {
-                let ip = addr.ip();
-                !is_forbidden_ip(ip) || (has_fake_ipv4 && is_tun_fake_ip(ip))
-            })
-            .collect();
-        if kept.is_empty() {
-            return Err(BlockedTarget(format!(
-                "安全策略拒绝远程图片访问本机或内网地址：{host} ({first_ip})"
-            ))
-            .into());
+        Policy::Desktop => {
+            validate_host_before_connect(host, policy)?;
+            let is_domain = parse_literal_ip(host).is_none();
+            let first_ip = addrs[0].ip();
+            // 若解析结果中直接出现回环、RFC1918 私网、云元数据或 IPv6 回环地址，一律整批拒绝，
+            // 防止攻击者把 198.18.x.x Fake-IP 或公网地址与内网地址混绑绕过。
+            if let Some(bad) = addrs
+                .iter()
+                .map(SocketAddr::ip)
+                .find(|&ip| is_forbidden_ip(ip) && !is_tun_fake_ip(ip) && !is_tun_ula_ipv6(ip))
+            {
+                return Err(BlockedTarget(format!(
+                    "安全策略拒绝远程图片访问本机或内网地址：{host} ({bad})"
+                ))
+                .into());
+            }
+            let has_fake_ipv4 = is_domain && addrs.iter().any(|a| is_tun_fake_ip(a.ip()));
+            let kept: Vec<SocketAddr> = addrs
+                .into_iter()
+                .filter(|addr| {
+                    let ip = addr.ip();
+                    !is_forbidden_ip(ip) || (has_fake_ipv4 && is_tun_fake_ip(ip))
+                })
+                .collect();
+            if kept.is_empty() {
+                return Err(BlockedTarget(format!(
+                    "安全策略拒绝远程图片访问本机或内网地址：{host} ({first_ip})"
+                ))
+                .into());
+            }
+            kept
         }
-        kept
     };
     // IPv4 优先，避免宽带或代理环境下失效 IPv6 路由卡死连接超时。
     safe.sort_by_key(|a| a.is_ipv6());
@@ -530,12 +627,13 @@ fn is_tun_ula_ipv6(ip: IpAddr) -> bool {
     }
 }
 
-/// 经 HTTP 代理发起请求前的 DNS 预检：
+/// 经 HTTP 代理发起请求前的 DNS 预检（只有桌面端走代理）：
 /// 若本机 DNS 能够解析目标域名且命中的是本机/内网/云元数据地址，立即拒绝；
 /// 若本机无直连 DNS（解析失败，由内网代理代解析），则依赖静态域名策略放行公网域名。
-async fn validate_proxy_target(host: &str, port: u16, allow_private_net: bool) -> Result<()> {
-    validate_host_before_connect(host, allow_private_net)?;
-    if allow_private_net || parse_literal_ip(host).is_some() {
+/// 这次预检与代理实际连接的地址可能不同（DNS rebinding），所以服务器端的严格模式从不走代理。
+async fn validate_proxy_target(host: &str, port: u16, policy: Policy) -> Result<()> {
+    validate_host_before_connect(host, policy)?;
+    if policy.allows_private_net() || parse_literal_ip(host).is_some() {
         return Ok(());
     }
     if let Ok(resolved) = tokio::time::timeout(
@@ -547,57 +645,50 @@ async fn validate_proxy_target(host: &str, port: u16, allow_private_net: bool) -
     {
         let addrs: Vec<SocketAddr> = iter.collect();
         if !addrs.is_empty() {
-            let _ = filter_safe_addrs(host, addrs, false)?;
+            let _ = filter_safe_addrs(host, addrs, policy)?;
         }
     }
     Ok(())
 }
 
-async fn resolve_safe_addrs(
-    host: &str,
-    port: u16,
-    allow_private_net: bool,
-) -> Result<Vec<SocketAddr>> {
-    validate_host_before_connect(host, allow_private_net)?;
+/// 解析域名并按策略过滤地址；解析失败或解析不出地址时报错（拒绝），之后只连接这里返回的地址。
+async fn resolve_safe_addrs(host: &str, port: u16, policy: Policy) -> Result<Vec<SocketAddr>> {
+    validate_host_before_connect(host, policy)?;
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
         .await
         .with_context(|| format!("解析远程主机 {host}:{port} 失败"))?
         .collect();
-    filter_safe_addrs(host, addrs, allow_private_net)
+    filter_safe_addrs(host, addrs, policy)
 }
 
 async fn fetch_once(
     url: &ParsedUrl,
     max_bytes: usize,
-    allow_private_net: bool,
+    policy: Policy,
     image_only: bool,
 ) -> Result<HttpResponse> {
-    validate_host_before_connect(&url.host, allow_private_net)?;
-    let proxy = if allow_private_net {
-        None
-    } else {
+    validate_host_before_connect(&url.host, policy)?;
+    let proxy = if policy.uses_system_proxy() {
         detect_http_proxy(&url.host, url.https)
+    } else {
+        None
     };
-    fetch_once_with_proxy(
-        url,
-        max_bytes,
-        allow_private_net,
-        image_only,
-        proxy.as_ref(),
-    )
-    .await
+    fetch_once_with_proxy(url, max_bytes, policy, image_only, proxy.as_ref()).await
 }
 
 async fn fetch_once_with_proxy(
     url: &ParsedUrl,
     max_bytes: usize,
-    allow_private_net: bool,
+    policy: Policy,
     image_only: bool,
     proxy: Option<&HttpProxy>,
 ) -> Result<HttpResponse> {
-    validate_host_before_connect(&url.host, allow_private_net)?;
+    validate_host_before_connect(&url.host, policy)?;
     if let Some(proxy) = proxy {
-        validate_proxy_target(&url.host, url.port, allow_private_net).await?;
+        if !policy.uses_system_proxy() {
+            return Err(BlockedTarget("安全策略不允许经代理访问远程资源".into()).into());
+        }
+        validate_proxy_target(&url.host, url.port, policy).await?;
         let mut tcp = TcpStream::connect((proxy.host.as_str(), proxy.port))
             .await
             .with_context(|| format!("连接 HTTP 代理 {}:{} 失败", proxy.host, proxy.port))?;
@@ -616,7 +707,7 @@ async fn fetch_once_with_proxy(
     }
 
     // 先解析并校验 DNS 结果，然后直接连接已校验的 SocketAddr，防止 DNS Rebinding 绕过。
-    let addrs = resolve_safe_addrs(&url.host, url.port, allow_private_net).await?;
+    let addrs = resolve_safe_addrs(&url.host, url.port, policy).await?;
     let multi = addrs.len() > 1;
     let mut last_err: Option<String> = None;
     let mut connected = None;
@@ -694,9 +785,11 @@ where
     stream.write_all(req.as_bytes()).await?;
     stream.flush().await?;
 
-    // 先逐行读出响应头（上限 64 KiB），自动跳过 1xx 临时响应（如 100 Continue）。
+    // 先逐行读出响应头（合计上限 64 KiB，含 1xx 临时响应），自动跳过 1xx 临时响应（如 100 Continue）。
+    // 每行都按剩余额度读：一行再长也只读到额度为止，不会为了找换行把整行读进内存。
     let mut reader = BufReader::new(stream);
     let mut header_bytes = 0usize;
+    let mut line_buf = Vec::new();
     let (status, location, content_type, content_length, chunked) = loop {
         let mut status: Option<u16> = None;
         let mut location = None;
@@ -705,15 +798,20 @@ where
         let mut chunked = false;
 
         loop {
-            let mut line = String::new();
-            let n = reader.read_line(&mut line).await?;
+            let Some(n) = read_line_limited(
+                &mut reader,
+                &mut line_buf,
+                MAX_HEADER_BYTES.saturating_sub(header_bytes),
+            )
+            .await?
+            else {
+                bail!("HTTP 响应头过大");
+            };
             if n == 0 {
                 bail!("服务器提前关闭连接");
             }
             header_bytes += n;
-            if header_bytes > 64 * 1024 {
-                bail!("HTTP 响应头过大");
-            }
+            let line = String::from_utf8_lossy(&line_buf);
             let trimmed = line.trim_end_matches(['\r', '\n']);
             if status.is_none() {
                 if trimmed.is_empty() {
@@ -780,20 +878,36 @@ where
     let body = if chunked {
         let mut out = Vec::new();
         loop {
-            let mut size_line = String::new();
-            let n = reader.read_line(&mut size_line).await?;
+            let Some(n) =
+                read_line_limited(&mut reader, &mut line_buf, MAX_CHUNK_LINE_BYTES).await?
+            else {
+                bail!("chunk 长度行过长");
+            };
             if n == 0 {
                 bail!("chunked 响应被截断");
             }
+            let size_line = String::from_utf8_lossy(&line_buf);
             let size_hex = size_line.split(';').next().unwrap_or("").trim();
             let size = usize::from_str_radix(size_hex, 16).context("chunk 十六进制长度无效")?;
             if size == 0 {
+                // 尾部字段与响应头共用同样的合计上限。
+                let mut trailer_bytes = 0usize;
                 loop {
-                    let mut trailer = String::new();
-                    match reader.read_line(&mut trailer).await {
-                        Ok(0) => break,
-                        Ok(_) if trailer.trim_end_matches(['\r', '\n']).is_empty() => break,
-                        Ok(_) => {}
+                    match read_line_limited(
+                        &mut reader,
+                        &mut line_buf,
+                        MAX_HEADER_BYTES.saturating_sub(trailer_bytes),
+                    )
+                    .await
+                    {
+                        Ok(None) => bail!("chunked 尾部字段过大"),
+                        Ok(Some(0)) => break,
+                        Ok(Some(n)) => {
+                            trailer_bytes += n;
+                            if line_buf.iter().all(|b| matches!(b, b'\r' | b'\n')) {
+                                break;
+                            }
+                        }
                         Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => break,
                         Err(err) => return Err(err.into()),
                     }
@@ -806,8 +920,13 @@ where
             let start = out.len();
             out.resize(start + size, 0);
             reader.read_exact(&mut out[start..]).await?;
-            let mut crlf = String::new();
-            let _ = reader.read_line(&mut crlf).await?;
+            // 数据块后面紧跟 CRLF（宽容只有 LF 的写法），不接受别的内容。
+            if read_line_limited(&mut reader, &mut line_buf, 2)
+                .await?
+                .is_none()
+            {
+                bail!("chunk 数据块后缺少换行");
+            }
         }
         out
     } else if let Some(len) = content_length {
@@ -884,7 +1003,7 @@ mod tests {
             &format!("http://127.0.0.1:{port}/old"),
             Duration::from_secs(5),
             1024,
-            true,
+            Policy::AllowPrivateNetForTests,
         )
         .await
         .unwrap();
@@ -894,7 +1013,7 @@ mod tests {
             &format!("http://127.0.0.1:{port}/huge"),
             Duration::from_secs(5),
             1024,
-            true,
+            Policy::AllowPrivateNetForTests,
         )
         .await
         .unwrap_err();
@@ -965,7 +1084,7 @@ mod tests {
             "[fc00::1234]:443".parse::<SocketAddr>().unwrap(),
             "198.18.0.42:443".parse::<SocketAddr>().unwrap(),
         ];
-        let safe = filter_safe_addrs("cdn.example.com", mixed, false).unwrap();
+        let safe = filter_safe_addrs("cdn.example.com", mixed, Policy::Desktop).unwrap();
         assert_eq!(safe, vec!["198.18.0.42:443".parse().unwrap()]);
 
         // 双栈公网地址按 IPv4 优先排序。
@@ -975,20 +1094,20 @@ mod tests {
                 .unwrap(),
             "93.184.216.34:443".parse::<SocketAddr>().unwrap(),
         ];
-        let ordered = filter_safe_addrs("example.com", dual, false).unwrap();
+        let ordered = filter_safe_addrs("example.com", dual, Policy::Desktop).unwrap();
         assert!(ordered[0].is_ipv4());
         assert!(ordered[1].is_ipv6());
 
         // 字面量 198.18.0.42 不按域名 Fake-IP 放行。
         let lit = vec!["198.18.0.42:443".parse::<SocketAddr>().unwrap()];
-        assert!(filter_safe_addrs("198.18.0.42", lit, false).is_err());
+        assert!(filter_safe_addrs("198.18.0.42", lit, Policy::Desktop).is_err());
 
         // 域名若全部解析到私网/回环仍被拒绝。
         let priv_only = vec![
             "127.0.0.1:443".parse::<SocketAddr>().unwrap(),
             "192.168.1.1:443".parse::<SocketAddr>().unwrap(),
         ];
-        assert!(filter_safe_addrs("evil.example", priv_only, false).is_err());
+        assert!(filter_safe_addrs("evil.example", priv_only, Policy::Desktop).is_err());
     }
 
     #[tokio::test]
@@ -1020,7 +1139,7 @@ mod tests {
             basic_auth: Some("dXNlcjpwYXNz".into()),
         };
         let target = ParsedUrl::parse("HTTP://img.example.com/pic.png?w=200#top").unwrap();
-        let resp = fetch_once_with_proxy(&target, 1024, false, false, Some(&proxy))
+        let resp = fetch_once_with_proxy(&target, 1024, Policy::Desktop, false, Some(&proxy))
             .await
             .unwrap();
         assert_eq!(resp.status, 200);
@@ -1039,7 +1158,7 @@ mod tests {
             "http://metadata.internal/token",
         ] {
             let ssrf = ParsedUrl::parse(blocked).unwrap();
-            let err = fetch_once_with_proxy(&ssrf, 1024, false, false, Some(&proxy))
+            let err = fetch_once_with_proxy(&ssrf, 1024, Policy::Desktop, false, Some(&proxy))
                 .await
                 .err()
                 .unwrap_or_else(|| panic!("走代理时必须拦截 SSRF 目标：{blocked}"));
@@ -1054,7 +1173,7 @@ mod tests {
             "127.0.0.1:443".parse::<SocketAddr>().unwrap(),
             "198.18.0.1:443".parse::<SocketAddr>().unwrap(),
         ];
-        assert!(filter_safe_addrs("evil.example", poisoned, false).is_err());
+        assert!(filter_safe_addrs("evil.example", poisoned, Policy::Desktop).is_err());
 
         proxy_server.await.unwrap();
     }
@@ -1089,7 +1208,7 @@ mod tests {
             &format!("{base}/a.png"),
             Duration::from_secs(5),
             1024,
-            true,
+            Policy::AllowPrivateNetForTests,
             true,
         )
         .await
@@ -1102,7 +1221,7 @@ mod tests {
                 &format!("{base}{path}"),
                 Duration::from_secs(5),
                 1024,
-                true,
+                Policy::AllowPrivateNetForTests,
                 true,
             )
             .await
@@ -1115,7 +1234,7 @@ mod tests {
             &format!("{base}/missing"),
             Duration::from_secs(5),
             1024,
-            true,
+            Policy::AllowPrivateNetForTests,
             true,
         )
         .await
@@ -1124,19 +1243,125 @@ mod tests {
         server.abort();
 
         // 不允许内网时，本机地址在连接前就以 BlockedTarget 拒绝。
-        let err = fetch_image(&format!("{base}/a.png"), Duration::from_secs(2), 1024)
+        let err = fetch_image_strict(&format!("{base}/a.png"), Duration::from_secs(2), 1024)
             .await
             .unwrap_err();
         assert!(is_blocked_target(&err), "{err:#}");
     }
 
+    fn addrs(list: &[&str]) -> Vec<SocketAddr> {
+        list.iter().map(|a| a.parse().unwrap()).collect()
+    }
+
+    /// 回归（低危 6）：服务器端严格模式不豁免代理软件的 Fake-IP 网段，解析结果里只要有一个被拒绝的地址
+    /// 就整批拒绝；桌面端照旧放行 Fake-IP。
+    #[test]
+    fn strict_policy_has_no_fake_ip_exemption() {
+        let fake = addrs(&["198.18.0.42:443"]);
+        assert_eq!(
+            filter_safe_addrs("cdn.example.com", fake.clone(), Policy::Desktop).unwrap(),
+            fake
+        );
+        let err = filter_safe_addrs("cdn.example.com", fake, Policy::Strict).unwrap_err();
+        assert!(is_blocked_target(&err), "{err:#}");
+        for poisoned in [
+            addrs(&["[fc00::1234]:443", "198.18.0.42:443"]),
+            addrs(&["93.184.216.34:443", "[64:ff9b::a9fe:a9fe]:443"]),
+            addrs(&["93.184.216.34:443", "[::a00:1]:443"]),
+        ] {
+            let err = filter_safe_addrs("evil.example", poisoned, Policy::Strict).unwrap_err();
+            assert!(is_blocked_target(&err), "{err:#}");
+        }
+        // 纯公网地址照常放行，IPv4 优先。
+        let ordered = filter_safe_addrs(
+            "example.com",
+            addrs(&[
+                "[2606:2800:220:1:248:1893:25c8:1946]:443",
+                "93.184.216.34:443",
+            ]),
+            Policy::Strict,
+        )
+        .unwrap();
+        assert!(ordered[0].is_ipv4() && ordered[1].is_ipv6());
+    }
+
+    /// 回归（低危 6）：严格模式补齐 IPv6 网段：IPv4 兼容地址、内嵌内网 IPv4 的 NAT64 / 6to4 地址、
+    /// 本地用 NAT64 前缀、Teredo 等一律拒绝；内嵌公网 IPv4 的 NAT64 / 6to4 地址照常放行。
+    #[test]
+    fn strict_policy_blocks_ipv6_ranges_that_reach_internal_hosts() {
+        for blocked in [
+            "::7f00:1",
+            "::a9fe:a9fe",
+            "::a00:1",
+            "::5db8:d822",
+            "64:ff9b::7f00:1",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b::c0a8:101",
+            "64:ff9b::c612:1",
+            "64:ff9b:1::5db8:d822",
+            "2002:7f00:1::1",
+            "2002:a9fe:a9fe::",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            "100::1",
+            "2001:2::1",
+            "2001:10::1",
+            "2001:20::1",
+            "3fff::1",
+            "5f00::1",
+            "::ffff:198.18.0.1",
+            "fd00::1",
+            "::1",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(is_forbidden_ip_strict(ip), "{blocked} 应被严格模式拒绝");
+            let err = check_remote_url_strict(&format!("http://[{blocked}]/a.png")).unwrap_err();
+            assert!(is_blocked_target(&err), "{blocked}：{err:#}");
+        }
+        for allowed in [
+            "64:ff9b::5db8:d822",
+            "2002:5db8:d822::1",
+            "2606:2800:220:1:248:1893:25c8:1946",
+            "93.184.216.34",
+        ] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(!is_forbidden_ip_strict(ip), "{allowed} 应放行");
+        }
+    }
+
+    /// 回归（低危 6）：严格模式从不经代理访问（经代理时只能做一次可被 DNS rebinding 绕过的预检）：
+    /// 给了代理也直接拒绝，代理收不到任何连接。
+    #[tokio::test]
+    async fn strict_policy_never_goes_through_a_proxy() {
+        assert!(!Policy::Strict.uses_system_proxy());
+        assert!(Policy::Desktop.uses_system_proxy());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = HttpProxy {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            basic_auth: None,
+        };
+        let target = ParsedUrl::parse("http://img.example.com/a.png").unwrap();
+        let err = fetch_once_with_proxy(&target, 1024, Policy::Strict, true, Some(&proxy))
+            .await
+            .err()
+            .expect("严格模式不应经代理访问");
+        assert!(is_blocked_target(&err), "{err:#}");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), listener.accept())
+                .await
+                .is_err(),
+            "代理不应收到连接"
+        );
+    }
+
     #[test]
     fn check_remote_url_separates_invalid_urls_from_blocked_hosts() {
-        assert!(check_remote_url("https://example.com/a.png").is_ok());
-        assert!(check_remote_url("http://93.184.216.34/a.png").is_ok());
+        assert!(check_remote_url_strict("https://example.com/a.png").is_ok());
+        assert!(check_remote_url_strict("http://93.184.216.34/a.png").is_ok());
 
         for invalid in ["ftp://example.com/a.png", "not a url", "file:///etc/passwd"] {
-            let err = check_remote_url(invalid).unwrap_err();
+            let err = check_remote_url_strict(invalid).unwrap_err();
             assert!(!is_blocked_target(&err), "{invalid} 应是无效 URL：{err:#}");
         }
         for blocked in [
@@ -1147,13 +1372,78 @@ mod tests {
             "http://10.1.2.3/x",
             "http://127.0.0.1.nip.io/x",
         ] {
-            let err = check_remote_url(blocked).unwrap_err();
+            let err = check_remote_url_strict(blocked).unwrap_err();
             assert!(is_blocked_target(&err), "{blocked} 应被拦截：{err:#}");
         }
         assert!(is_image_content_type(Some("image/webp")));
         assert!(!is_image_content_type(Some("image/")));
         assert!(!is_image_content_type(Some("text/plain")));
         assert!(!is_image_content_type(None));
+    }
+
+    /// 回归（中危 3）：上游发一行没有换行的超长响应头、超长 chunk 长度行或超长尾部字段时，
+    /// 在额度内就失败，不会把 48 MiB 读进内存。
+    #[tokio::test]
+    async fn endless_header_and_chunk_lines_fail_within_budget() {
+        use std::sync::atomic::Ordering;
+
+        use crate::http_client::test_io::EndlessResponse;
+
+        const ENDLESS: usize = 48 * 1024 * 1024;
+        let url = ParsedUrl::parse("http://img.example.com/a.png").unwrap();
+        let head =
+            b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let mut with_trailer = head.to_vec();
+        with_trailer.extend_from_slice(b"4\r\n\x89PNG\r\n0\r\nX-Trailer: ");
+        let cases: [(&[u8], u8, &str, usize); 4] = [
+            (
+                b"HTTP/1.1 200 OK\r\nX-Big: ",
+                b'a',
+                "响应头过大",
+                MAX_HEADER_BYTES,
+            ),
+            (
+                b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nX-Big: ",
+                b'a',
+                "响应头过大",
+                MAX_HEADER_BYTES,
+            ),
+            (head, b'f', "chunk 长度行过长", MAX_CHUNK_LINE_BYTES),
+            (&with_trailer, b'a', "尾部字段过大", MAX_HEADER_BYTES),
+        ];
+        for (prefix, filler, expected, budget) in cases {
+            let (mut stream, served) = EndlessResponse::new(prefix, filler, ENDLESS);
+            let err = exchange_http(&mut stream, &url, None, 1024 * 1024, true)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("应当失败：{expected}"));
+            assert!(format!("{err:#}").contains(expected), "{err:#}");
+            let read = served.load(Ordering::Relaxed);
+            assert!(
+                read <= prefix.len() + budget + 32 * 1024,
+                "{expected}：读了 {read} 字节"
+            );
+        }
+
+        // 数据块后面跟的不是换行：拒绝，不去读后面的内容。
+        let mut bad_crlf = head.to_vec();
+        bad_crlf.extend_from_slice(b"4\r\n\x89PNGxx");
+        let (mut stream, _) = EndlessResponse::new(&bad_crlf, b'x', ENDLESS);
+        let err = exchange_http(&mut stream, &url, None, 1024 * 1024, true)
+            .await
+            .err()
+            .expect("应当失败");
+        assert!(format!("{err:#}").contains("缺少换行"), "{err:#}");
+
+        // 额度内的正常 chunked 响应照常读完。
+        let mut ok = head.to_vec();
+        ok.extend_from_slice(b"4;ext=1\r\n\x89PNG\r\n0\r\nX-Trailer: 1\r\n\r\n");
+        let (mut stream, _) = EndlessResponse::new(&ok, b'z', 0);
+        let resp = exchange_http(&mut stream, &url, None, 1024, true)
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"\x89PNG");
     }
 
     #[test]

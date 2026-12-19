@@ -9,7 +9,14 @@
 //! - `nonce`: 12 字节随机 AES-GCM nonce
 //! - `ciphertext`: AES-256-GCM 密文 + 16 字节认证标签（AAD 绑定整个文件头，防止篡改）
 //!
-//! 每次写盘生成全新的 32 字节主密钥与 12 字节 nonce，并通过临时文件 + 原子重命名落盘。
+//! `vault.bin` 每次写盘都用全新的 12 字节随机 nonce，经临时文件 + 原子重命名落盘。主密钥：
+//! - Windows（DPAPI 模式）：每次写盘生成全新的 32 字节主密钥，经 DPAPI 保护后放在 `vault.bin` 文件头里，
+//!   随 `vault.bin` 一起原子替换；
+//! - 其他平台（独立密钥文件模式）：主密钥在同目录的 `vault.key`（`0600`）里，**只在不存在时生成一次**
+//!   （临时文件 + fsync + 重命名，中途崩溃不会留下半个密钥文件），之后每次写盘都复用。
+//!   不能每次写盘都重写 `vault.key`：那样先截断重写 `vault.key`、再替换 `vault.bin`，中途进程被杀或
+//!   磁盘写满就会让密钥和密文对不上，全部凭据丢失。随机 96 bit nonce 配同一把密钥，写盘次数远低于
+//!   安全上限（约 2^32 次）。已有 `vault.bin` 时绝不改动 `vault.key`，旧版本写的文件照常读取。
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -323,16 +330,13 @@ fn encrypt_vault(payload: &VaultPayload, vault_path: &Path) -> Result<Vec<u8>> {
 
 /// 把已序列化的凭据 JSON 加密成完整的 `vault.bin` 文件内容。
 fn encrypt_plaintext(plaintext: &[u8], vault_path: &Path) -> Result<Vec<u8>> {
-    let rng = SystemRandom::new();
-    let mut key_bytes = Zeroizing::new([0u8; KEY_LEN]);
-    rng.fill(&mut *key_bytes)
-        .map_err(|_| anyhow!("生成随机主密钥失败"))?;
+    let (mode, key_bytes, wrapped_key) = master_key_for_write(vault_path)?;
 
     let mut nonce_bytes = [0u8; NONCE_LEN];
-    rng.fill(&mut nonce_bytes)
+    SystemRandom::new()
+        .fill(&mut nonce_bytes)
         .map_err(|_| anyhow!("生成随机 nonce 失败"))?;
 
-    let (mode, wrapped_key) = protect_key(&key_bytes, vault_path)?;
     let wrapped_len = u32::try_from(wrapped_key.len()).context("受保护密钥长度溢出")?;
 
     let mut header = Vec::with_capacity(4 + 1 + 1 + 4 + wrapped_key.len());
@@ -405,7 +409,14 @@ fn decrypt_vault(raw: &[u8], vault_path: &Path) -> Result<VaultPayload> {
     serde_json::from_slice(plain).context("解析凭据内容失败")
 }
 
-fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+// 测试用：让当前线程的下一次 `atomic_write` 在重命名之前失败（模拟写到一半进程被杀、磁盘写满）。
+#[cfg(test)]
+thread_local! {
+    static FAIL_BEFORE_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 同目录下的随机临时文件名：`<原文件名>.<16 位十六进制>.tmp`。
+fn temp_sibling(path: &Path) -> PathBuf {
     let mut rand_bytes = [0u8; 8];
     let rng = SystemRandom::new();
     let _ = rng.fill(&mut rand_bytes);
@@ -415,23 +426,84 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     }
     let mut tmp_os = path.as_os_str().to_os_string();
     tmp_os.push(format!(".{suffix}.tmp"));
-    let tmp = PathBuf::from(tmp_os);
+    PathBuf::from(tmp_os)
+}
+
+/// 新建一个只有属主可读写的文件（Unix 下创建时就是 `0600`，不经过一段默认权限的窗口期）。
+fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
     {
-        let mut file = fs::File::create(&tmp)?;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// 先写同目录的临时文件并 fsync，再原子重命名到 `path`；Unix 下再 fsync 目录，重命名本身也落盘。
+/// 中途任何一步失败，`path` 保持原样。
+fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+    let tmp = temp_sibling(path);
+    let written = (|| -> std::io::Result<()> {
+        let mut file = create_private_file(&tmp)?;
         file.write_all(data)?;
-        file.sync_all()?;
+        file.sync_all()
+    })();
+    if let Err(err) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    #[cfg(test)]
+    if FAIL_BEFORE_RENAME.with(|fail| fail.replace(false)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(anyhow!("测试：模拟写到一半失败"));
     }
     if let Err(err) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(err.into());
     }
+    sync_parent_dir(path);
     Ok(())
 }
 
+/// fsync 文件所在目录，让刚做的重命名也落盘（失败只影响掉电时的持久性）。
+#[cfg(unix)]
+fn sync_parent_dir(path: &Path) {
+    let dir = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    if let Ok(dir) = fs::File::open(dir) {
+        let _ = dir.sync_all();
+    }
+}
+
+/// Windows 不支持也不需要 fsync 目录。
+#[cfg(not(unix))]
+fn sync_parent_dir(_path: &Path) {}
+
+/// 写盘用的主密钥：返回 (mode, 主密钥, 写进文件头的受保护密钥)。
+///
+/// Windows：每次写盘生成全新的主密钥，经 DPAPI 保护后放进 `vault.bin` 文件头，随 `vault.bin` 原子替换。
 #[cfg(windows)]
-fn protect_key(key: &[u8; KEY_LEN], _vault_path: &Path) -> Result<(u8, Vec<u8>)> {
-    let protected = dpapi::protect(key)?;
-    Ok((MODE_DPAPI, protected))
+fn master_key_for_write(_vault_path: &Path) -> Result<(u8, Zeroizing<[u8; KEY_LEN]>, Vec<u8>)> {
+    let mut key = Zeroizing::new([0u8; KEY_LEN]);
+    SystemRandom::new()
+        .fill(&mut *key)
+        .map_err(|_| anyhow!("生成随机主密钥失败"))?;
+    let protected = dpapi::protect(&key)?;
+    Ok((MODE_DPAPI, key, protected))
+}
+
+/// 写盘用的主密钥：返回 (mode, 主密钥, 写进文件头的受保护密钥)。
+///
+/// 非 Windows：复用 `vault.key` 里的主密钥，不存在时生成一次（见 [`file_key::load_or_create`]）；
+/// 文件头里不放密钥。
+#[cfg(not(windows))]
+fn master_key_for_write(vault_path: &Path) -> Result<(u8, Zeroizing<[u8; KEY_LEN]>, Vec<u8>)> {
+    let key = file_key::load_or_create(vault_path)?;
+    Ok((MODE_FILE_KEY, key, Vec::new()))
 }
 
 #[cfg(windows)]
@@ -445,29 +517,99 @@ fn unprotect_key(mode: u8, wrapped: &[u8], _vault_path: &Path) -> Result<Zeroizi
 }
 
 #[cfg(not(windows))]
-fn protect_key(key: &[u8; KEY_LEN], vault_path: &Path) -> Result<(u8, Vec<u8>)> {
-    use std::os::unix::fs::PermissionsExt;
-    let key_path = vault_path.with_extension("key");
-    let mut file = fs::File::create(&key_path)?;
-    file.write_all(key)?;
-    file.sync_all()?;
-    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600))?;
-    Ok((MODE_FILE_KEY, Vec::new()))
-}
-
-#[cfg(not(windows))]
 fn unprotect_key(mode: u8, _wrapped: &[u8], vault_path: &Path) -> Result<Zeroizing<[u8; KEY_LEN]>> {
     if mode != MODE_FILE_KEY {
         return Err(anyhow!("无法解开当前平台的凭据文件（mode={mode}）"));
     }
-    let key_path = vault_path.with_extension("key");
-    let raw = Zeroizing::new(fs::read(&key_path).context("读取主密钥文件失败")?);
-    if raw.len() != KEY_LEN {
-        return Err(anyhow!("主密钥文件长度异常"));
+    let raw = Zeroizing::new(fs::read(file_key::path(vault_path)).context("读取主密钥文件失败")?);
+    file_key::parse(&raw).ok_or_else(|| anyhow!("主密钥文件长度异常"))
+}
+
+/// 非 Windows 下的主密钥文件 `vault.key`（与 `vault.bin` 同目录）。
+#[cfg(not(windows))]
+mod file_key {
+    use std::fs;
+    use std::io::{ErrorKind, Write};
+    use std::path::{Path, PathBuf};
+
+    use anyhow::{Context, Result, anyhow, bail};
+    use ring::rand::{SecureRandom, SystemRandom};
+    use zeroize::Zeroizing;
+
+    use super::{KEY_LEN, create_private_file, sync_parent_dir, temp_sibling};
+
+    pub(super) fn path(vault_path: &Path) -> PathBuf {
+        vault_path.with_extension("key")
     }
-    let mut out = Zeroizing::new([0u8; KEY_LEN]);
-    out.copy_from_slice(&raw);
-    Ok(out)
+
+    /// 文件内容恰好是 32 字节时取出主密钥。
+    pub(super) fn parse(raw: &[u8]) -> Option<Zeroizing<[u8; KEY_LEN]>> {
+        let bytes: &[u8; KEY_LEN] = raw.try_into().ok()?;
+        Some(Zeroizing::new(*bytes))
+    }
+
+    /// 读出主密钥；`vault.key` 不存在时生成一个并原子落盘，之后每次写盘都复用它。
+    ///
+    /// 只有在还没有 `vault.bin`（没有任何密文依赖它）时才会新建或替换密钥文件；
+    /// 已有 `vault.bin` 却缺少或读不出密钥时报错，不动任何文件，免得把还能找回的凭据彻底弄丢。
+    pub(super) fn load_or_create(vault_path: &Path) -> Result<Zeroizing<[u8; KEY_LEN]>> {
+        let key_path = path(vault_path);
+        match fs::read(&key_path) {
+            Ok(raw) => {
+                let raw = Zeroizing::new(raw);
+                if let Some(key) = parse(&raw) {
+                    return Ok(key);
+                }
+                if vault_path.exists() {
+                    bail!(
+                        "主密钥文件 {} 长度异常，凭据文件无法解开；为免丢失凭据，不会自动替换它",
+                        key_path.display()
+                    );
+                }
+                log::warn!(
+                    "主密钥文件 {} 长度异常，且还没有凭据文件，重新生成",
+                    key_path.display()
+                );
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                if vault_path.exists() {
+                    bail!(
+                        "缺少主密钥文件 {}，凭据文件 {} 无法解开",
+                        key_path.display(),
+                        vault_path.display()
+                    );
+                }
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("读取主密钥文件失败：{}", key_path.display()));
+            }
+        }
+        let mut key = Zeroizing::new([0u8; KEY_LEN]);
+        SystemRandom::new()
+            .fill(&mut *key)
+            .map_err(|_| anyhow!("生成随机主密钥失败"))?;
+        write_atomically(&key_path, &key)
+            .with_context(|| format!("写入主密钥文件失败：{}", key_path.display()))?;
+        Ok(key)
+    }
+
+    /// 临时文件（`0600`）写好并 fsync 后原子重命名，再 fsync 目录：之后写的 `vault.bin` 一定配得上
+    /// 已经落盘的密钥，中途崩溃也不会留下半个密钥文件。
+    fn write_atomically(key_path: &Path, key: &[u8; KEY_LEN]) -> std::io::Result<()> {
+        let tmp = temp_sibling(key_path);
+        let written = (|| {
+            let mut file = create_private_file(&tmp)?;
+            file.write_all(key)?;
+            file.sync_all()
+        })();
+        if let Err(err) = written.and_then(|()| fs::rename(&tmp, key_path)) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        sync_parent_dir(key_path);
+        Ok(())
+    }
 }
 
 #[cfg(windows)]
@@ -754,6 +896,141 @@ mod tests {
         let reopened = Vault::open(&path).unwrap();
         assert!(reopened.has(1));
         assert_eq!(reopened.server_token(3), Some("new-token"));
+    }
+
+    fn password(secret: &str) -> Credential {
+        Credential::Password {
+            secret: secret.into(),
+        }
+    }
+
+    fn temp_files(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect()
+    }
+
+    /// 回归（中危 5）：写到一半失败（`vault.bin` 改名之前出错，相当于进程被杀或磁盘写满），
+    /// 磁盘上的旧凭据仍然能读，也不留临时文件；之后照常写入。
+    #[test]
+    fn failed_write_keeps_previous_credentials_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.bin");
+        let mut vault = Vault::open(&path).unwrap();
+        vault.set(1, password("old-secret")).unwrap();
+        vault.set_server_token(7, "token-7".into()).unwrap();
+
+        for attempt in 0..3 {
+            FAIL_BEFORE_RENAME.with(|fail| fail.set(true));
+            let err = vault
+                .set(2, password(&format!("new-{attempt}")))
+                .unwrap_err();
+            assert!(format!("{err:#}").contains("模拟写到一半失败"), "{err:#}");
+            let reopened = Vault::open(&path).expect("写失败后旧凭据应仍可读");
+            assert_eq!(reopened.get(1), Some(&password("old-secret")));
+            assert_eq!(reopened.server_token(7), Some("token-7"));
+            assert!(!reopened.has(2));
+        }
+        assert!(temp_files(dir.path()).is_empty());
+
+        vault.set(2, password("new-ok")).unwrap();
+        let reopened = Vault::open(&path).unwrap();
+        assert_eq!(reopened.get(1), Some(&password("old-secret")));
+        assert_eq!(reopened.get(2), Some(&password("new-ok")));
+    }
+
+    /// 回归（中危 5）：非 Windows 下 `vault.key` 只在第一次写盘时生成（`0600`），之后连续写入都复用它；
+    /// 每次写盘的 nonce 仍然不同。
+    #[cfg(not(windows))]
+    #[test]
+    fn file_key_is_generated_once_and_reused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.bin");
+        let key_path = dir.path().join("vault.key");
+        let mut vault = Vault::open(&path).unwrap();
+        assert!(!key_path.exists(), "只打开不写盘时不生成密钥");
+
+        vault.set(1, password("first")).unwrap();
+        let key = fs::read(&key_path).unwrap();
+        assert_eq!(key.len(), KEY_LEN);
+        assert_eq!(
+            fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let mut nonces = std::collections::HashSet::new();
+        for i in 0..5 {
+            vault.set(i + 2, password(&format!("secret-{i}"))).unwrap();
+            assert_eq!(
+                fs::read(&key_path).unwrap(),
+                key,
+                "第 {i} 次写入改动了 vault.key"
+            );
+            let raw = fs::read(&path).unwrap();
+            assert_eq!(raw[5], MODE_FILE_KEY);
+            assert!(
+                nonces.insert(raw[10..10 + NONCE_LEN].to_vec()),
+                "nonce 重复"
+            );
+        }
+        let reopened = Vault::open(&path).unwrap();
+        assert_eq!(reopened.get(1), Some(&password("first")));
+        assert_eq!(reopened.get(6), Some(&password("secret-4")));
+        assert!(temp_files(dir.path()).is_empty());
+    }
+
+    /// 旧版本写的 `vault.key` + `vault.bin` 照常读取，之后写盘沿用这把密钥。
+    #[cfg(not(windows))]
+    #[test]
+    fn legacy_file_key_vault_is_read_and_key_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.bin");
+        let key_path = dir.path().join("vault.key");
+        // 旧版本：先写好 32 字节的 vault.key，vault.bin 文件头里不放密钥。
+        let legacy_key = [0x5au8; KEY_LEN];
+        fs::write(&key_path, legacy_key).unwrap();
+        let legacy = br#"{"credentials":{"1":{"Password":{"secret":"legacy-pw"}}}}"#;
+        fs::write(&path, encrypt_plaintext(legacy, &path).unwrap()).unwrap();
+
+        let mut vault = Vault::open(&path).unwrap();
+        assert_eq!(vault.get(1), Some(&password("legacy-pw")));
+        vault.set(2, password("added")).unwrap();
+        assert_eq!(fs::read(&key_path).unwrap(), legacy_key);
+        let reopened = Vault::open(&path).unwrap();
+        assert_eq!(reopened.get(1), Some(&password("legacy-pw")));
+        assert_eq!(reopened.get(2), Some(&password("added")));
+    }
+
+    /// 已有 `vault.bin` 时，缺少或损坏的 `vault.key` 绝不被自动替换（替换了就再也解不开）；
+    /// 还没有 `vault.bin` 时，损坏的 `vault.key` 可以换成新的。
+    #[cfg(not(windows))]
+    #[test]
+    fn key_file_is_never_replaced_while_vault_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.bin");
+        let key_path = dir.path().join("vault.key");
+
+        fs::write(&key_path, b"short").unwrap();
+        let mut vault = Vault::open(&path).unwrap();
+        vault.set(1, password("pw")).unwrap();
+        assert_eq!(fs::read(&key_path).unwrap().len(), KEY_LEN);
+
+        let vault_bytes = fs::read(&path).unwrap();
+        fs::write(&key_path, b"short").unwrap();
+        assert!(Vault::open(&path).is_err());
+        assert!(vault.set(2, password("pw2")).is_err());
+        assert_eq!(fs::read(&key_path).unwrap(), b"short");
+        assert_eq!(fs::read(&path).unwrap(), vault_bytes);
+
+        fs::remove_file(&key_path).unwrap();
+        assert!(vault.set(2, password("pw2")).is_err());
+        assert!(!key_path.exists(), "缺少密钥时不能另生成一把");
+        assert_eq!(fs::read(&path).unwrap(), vault_bytes);
     }
 
     #[test]

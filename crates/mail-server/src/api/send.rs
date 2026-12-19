@@ -10,13 +10,18 @@
 //! - 正文结束标记已发出却没拿到确认：邮件**可能已经发出**，保留占位（同一个键再发返回 409），
 //!   返回 502 并提示先去「已发送」确认，避免重复发送；
 //! - 发出后与桌面端一致：在服务器本地「已发送」里记一份（含密送），排一条 `AppendSent`
-//!   回写任务，由同步引擎按服务商规则（`provider_auto_saves_sent`）决定是否追加到 IMAP「已发送」。
+//!   回写任务，由同步引擎按服务商规则（`provider_auto_saves_sent`）决定是否追加到 IMAP「已发送」；
+//! - 「登记幂等键 → 投递 → 记结果 → 记已发送 → 回写」整个流程在独立任务里执行
+//!   （[`AppState::spawn_detached`]），handler 只等它的结果：客户端中途断开、handler 被丢弃时
+//!   流程照样做完，不会留下「处理中」的占位却没发信，也不会发出了却没记结果、没进「已发送」；
+//! - 每台设备、全服务器同时进行的发信有上限（`limits`）：读请求体之前先占名额，占不到返回
+//!   429 + `Retry-After`；名额跟着上面的独立任务走，发信流程做完才归还。
 
 use std::borrow::Cow;
 use std::collections::HashSet;
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{FromRequest, Request, State};
 use axum::http::HeaderMap;
 use mail_core::account_auth::{load_fresh_credential, smtp_auth};
 use mail_core::mime;
@@ -24,10 +29,10 @@ use mail_core::model::Address;
 use mail_core::relay::proto::{IDEMPOTENCY_KEY_HEADER, SendRequest, SendResponse};
 use mail_core::smtp::{self, OutgoingAttachment, OutgoingMessage};
 use mail_core::store::Store;
+use ring::digest;
 
 use super::{ApiError, ApiJson, ApiResult, AppState, Authed, SendScope};
 use crate::db::IdempotencyState;
-use crate::secret;
 
 /// 幂等键的长度上限。
 const MAX_KEY_LEN: usize = 200;
@@ -37,10 +42,12 @@ const MAX_RECIPIENTS: usize = 500;
 pub(super) async fn send(
     State(state): State<AppState>,
     auth: Authed<SendScope>,
-    headers: HeaderMap,
-    ApiJson(request): ApiJson<SendRequest>,
+    http_request: Request,
 ) -> ApiResult<Json<SendResponse>> {
-    let key = idempotency_key(&headers)?;
+    let key = idempotency_key(http_request.headers())?;
+    // 先占发信名额再读请求体：请求体最大 64 MiB，同时读进内存的份数要有上限（见 `limits`）。
+    let permit = state.limits.send.try_acquire(&auth.device.id)?;
+    let ApiJson(request) = ApiJson::<SendRequest>::from_request(http_request, &state).await?;
     auth.require_account(request.account)?;
     if request.envelope_from.trim().is_empty() {
         return Err(ApiError::bad_request("缺少发件人地址（envelope_from）"));
@@ -57,7 +64,22 @@ pub(super) async fn send(
         return Err(ApiError::bad_request("邮件内容为空"));
     }
 
-    let device_id = auth.device.id.clone();
+    let work = send_task(state.clone(), auth.device.id, key, request);
+    let task = state.spawn_detached(async move {
+        // 名额跟着任务走：客户端中途断开，也要等发信流程做完才归还。
+        let _permit = permit;
+        work.await
+    });
+    task.await.map_err(ApiError::internal)?
+}
+
+/// 发信的完整流程（在独立任务里执行，见模块说明）。
+async fn send_task(
+    state: AppState,
+    device_id: String,
+    key: String,
+    request: SendRequest,
+) -> ApiResult<Json<SendResponse>> {
     let record_key = format!("send:{key}");
     let request_hash = request_hash(&request);
     let (device, k) = (device_id.clone(), record_key.clone());
@@ -207,19 +229,24 @@ fn idempotency_key(headers: &HeaderMap) -> ApiResult<String> {
 }
 
 /// 请求内容的哈希：账户、信封、原文，任何一处不同都算另一封邮件。
+///
+/// 逐段喂给 SHA-256，不再把最大 64 MiB 的原文复制一份拼起来再算；喂进去的字节序列与原先拼接的
+/// 完全相同，升级前记下的幂等记录照样对得上。
 fn request_hash(request: &SendRequest) -> [u8; 32] {
-    let mut data = Vec::with_capacity(request.raw.len() + 256);
-    data.extend_from_slice(request.account.to_string().as_bytes());
-    data.push(0);
-    data.extend_from_slice(request.envelope_from.trim().as_bytes());
-    data.push(0);
+    let mut hasher = digest::Context::new(&digest::SHA256);
+    hasher.update(request.account.to_string().as_bytes());
+    hasher.update(&[0]);
+    hasher.update(request.envelope_from.trim().as_bytes());
+    hasher.update(&[0]);
     for recipient in &request.recipients {
-        data.extend_from_slice(recipient.trim().as_bytes());
-        data.push(0);
+        hasher.update(recipient.trim().as_bytes());
+        hasher.update(&[0]);
     }
-    data.push(0);
-    data.extend_from_slice(&request.raw);
-    secret::sha256(&data)
+    hasher.update(&[0]);
+    hasher.update(&request.raw);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(hasher.finish().as_ref());
+    out
 }
 
 /// 删掉原文头部的顶层 `Bcc` 字段（含折行）；没有时原样返回。
@@ -358,6 +385,44 @@ mod tests {
         assert!(matches!(strip_bcc_header(plain), Cow::Borrowed(_)));
         assert!(is_field(b"BCC : x\r\n", b"bcc"));
         assert!(!is_field(b"Bcc-Note: x\r\n", b"bcc"));
+    }
+
+    /// 回归（低危 8）：请求哈希改为逐段计算后，结果与原先「拼成一整块再算」完全一致，
+    /// 升级前记下的幂等记录照样对得上；任何一处不同都得到不同的哈希。
+    #[test]
+    fn streamed_request_hash_matches_concatenated_layout() {
+        fn concatenated(request: &SendRequest) -> [u8; 32] {
+            let mut data = Vec::new();
+            data.extend_from_slice(request.account.to_string().as_bytes());
+            data.push(0);
+            data.extend_from_slice(request.envelope_from.trim().as_bytes());
+            data.push(0);
+            for recipient in &request.recipients {
+                data.extend_from_slice(recipient.trim().as_bytes());
+                data.push(0);
+            }
+            data.push(0);
+            data.extend_from_slice(&request.raw);
+            crate::secret::sha256(&data)
+        }
+
+        let request = SendRequest {
+            account: 42,
+            envelope_from: " me@x.com ".into(),
+            recipients: vec!["a@x.com".into(), " b@x.com".into()],
+            raw: b"Subject: hi\r\n\r\nbody\r\n".repeat(1000),
+        };
+        assert_eq!(request_hash(&request), concatenated(&request));
+
+        let mut other = request.clone();
+        other.recipients.push("c@x.com".into());
+        assert_ne!(request_hash(&other), request_hash(&request));
+        let mut other = request.clone();
+        other.raw.push(b'!');
+        assert_ne!(request_hash(&other), request_hash(&request));
+        let mut other = request;
+        other.account = 43;
+        assert_eq!(request_hash(&other), concatenated(&other));
     }
 
     #[test]

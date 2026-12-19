@@ -2,7 +2,8 @@
 //!
 //! handler 的参数里写 `auth: Authed<ReadScope>`（或 `WriteScope` / `SendScope` / `AdminScope`）即完成：
 //! 解析 `Authorization: Bearer <令牌>` → 按哈希找未吊销的设备 → 更新 `last_seen_at` → 检查权限。
-//! 令牌错误按来源 IP 计入失败限流；账户级的访问控制用 [`Authed::require_account`]。
+//! 只有令牌错误才按来源 IP 计入失败限流（有效令牌不受限流影响）；账户级的访问控制用
+//! [`Authed::require_account`]。
 
 use std::convert::Infallible;
 use std::marker::PhantomData;
@@ -159,19 +160,20 @@ impl<S: RequiredScope> FromRequestParts<AppState> for Authed<S> {
 }
 
 /// 校验 `Authorization: Bearer <令牌>`，返回对应的设备。
+///
+/// 先校验令牌，只有令牌不对才计入来源 IP 的失败限流，有效令牌一律放行：同一个出口 IP
+/// （运营商 CGNAT、公司或学校网络）后面的正常设备，不会因为别人拿错令牌而被连带锁住。
+/// 令牌是 256 bit 随机数，猜中不现实，这里的限流是让反复拿错令牌的客户端退避（429 + `Retry-After`），
+/// 也免得日志刷屏。
 async fn authenticate(parts: &Parts, state: &AppState) -> ApiResult<DeviceInfo> {
     let ip = client_ip(parts, state.trust_forwarded);
-    if let Some(wait) = state.auth_limiter.check(ip) {
-        return Err(ApiError::rate_limited(wait));
-    }
     let Some(token) = bearer_token(&parts.headers) else {
         return Err(ApiError::unauthorized(
             "缺少设备令牌（Authorization: Bearer …）",
         ));
     };
     let Some(token_hash) = secret::hash_device_token(token) else {
-        state.auth_limiter.record_failure(ip);
-        return Err(ApiError::unauthorized(INVALID_TOKEN_MESSAGE));
+        return Err(reject_invalid_token(state, ip));
     };
     let now = crate::now_unix();
     match state
@@ -179,10 +181,34 @@ async fn authenticate(parts: &Parts, state: &AppState) -> ApiResult<DeviceInfo> 
         .await?
     {
         Some(device) => Ok(device),
+        None => Err(reject_invalid_token(state, ip)),
+    }
+}
+
+/// 重新核对设备还没被吊销（会查库）：鉴权只在请求开始时做一次，挂得久的请求（长轮询）
+/// 在下发内容之前用它再确认一次。已吊销或已删除时回 401，与令牌失效相同。
+pub(super) async fn ensure_not_revoked(state: &AppState, device_id: &str) -> ApiResult<()> {
+    let id = device_id.to_owned();
+    let active = state
+        .with_db(move |db| Ok(db.device(&id)?.is_some_and(|d| d.revoked_at.is_none())))
+        .await?;
+    if active {
+        return Ok(());
+    }
+    log::info!("设备 {device_id} 已被吊销，结束它挂着的请求");
+    Err(ApiError::unauthorized(INVALID_TOKEN_MESSAGE))
+}
+
+/// 令牌无效：给来源记一次失败。窗口内的失败此前已经用满时回 429，否则回 401。
+fn reject_invalid_token(state: &AppState, ip: IpAddr) -> ApiError {
+    match state.auth_limiter.record_failure(ip) {
+        Some(wait) => {
+            log::debug!("来自 {ip} 的无效设备令牌过多，回复 429");
+            ApiError::rate_limited(wait)
+        }
         None => {
-            state.auth_limiter.record_failure(ip);
             log::info!("拒绝来自 {ip} 的无效设备令牌");
-            Err(ApiError::unauthorized(INVALID_TOKEN_MESSAGE))
+            ApiError::unauthorized(INVALID_TOKEN_MESSAGE)
         }
     }
 }

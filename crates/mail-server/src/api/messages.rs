@@ -5,7 +5,8 @@
 //! - `Store` 不存原文，所以服务器有自己的磁盘缓存（见 `raw_cache`）：命中直接返回，
 //!   未命中经每账户一条的 IMAP 连接（见 `imap_pool`）`BODY.PEEK[]` 拉取后写入缓存；
 //! - 响应体是原始邮件，`Content-Type: message/rfc822`；客户端声明 `Accept-Encoding: gzip`
-//!   且邮件不太小时 gzip 压缩（`Content-Encoding: gzip`）。
+//!   且邮件不太小时 gzip 压缩（`Content-Encoding: gzip`）；
+//! - 每台设备、全服务器同时下载的数量有上限（`limits`），超出返回 429 + `Retry-After`。
 
 use axum::body::Body;
 use axum::extract::State;
@@ -35,6 +36,8 @@ pub(super) async fn raw(
     headers: HeaderMap,
     ApiJson(request): ApiJson<RawMessageRequest>,
 ) -> ApiResult<Response> {
+    // 原文整封读进内存：每台设备、全服务器同时下载的数量有上限（见 `limits`）。
+    let _permit = state.limits.raw_download.try_acquire(&auth.device.id)?;
     let locator = request.message;
     auth.require_account(locator.account)?;
 

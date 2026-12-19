@@ -289,30 +289,48 @@ fn pair(paths: &ServerPaths, args: PairArgs) -> Result<()> {
         );
         println!();
     }
-    println!(
+    print!("{}", pairing_summary(&issued)?);
+    Ok(())
+}
+
+/// `pair` 的输出：配对码（12 位，4 位一组）、授予的内容、配对链接和二维码。
+///
+/// 配对链接单独占一行、原样输出（`scripts/e2e/wsl-up.sh` 按 `minimail://pair?` 抓取）。
+fn pairing_summary(issued: &IssuedPairing) -> Result<String> {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    writeln!(
+        out,
         "已为「{}」生成配对码（{} 前有效，只能使用一次）：",
         issued.grant.device_name,
         format_time(issued.expires_at)
-    );
-    println!();
-    println!("    {}", issued.code.expose());
-    println!();
-    println!("权限：{}", Scope::join_list(&issued.grant.scopes));
-    println!(
+    )?;
+    writeln!(out)?;
+    writeln!(out, "    {}", issued.code.expose())?;
+    writeln!(out)?;
+    writeln!(
+        out,
+        "手动输入时不区分大小写，连字符可省略。服务器上配对码输错太多次时会作废全部未使用的配对码，届时请重新生成。"
+    )?;
+    writeln!(out)?;
+    writeln!(out, "权限：{}", Scope::join_list(&issued.grant.scopes))?;
+    writeln!(
+        out,
         "账户：{}",
         describe_accounts(issued.grant.allowed_accounts.as_deref())
-    );
-    println!("服务器：{}", issued.public_url);
+    )?;
+    writeln!(out, "服务器：{}", issued.public_url)?;
     match &issued.pin {
-        Some(pin) => println!("证书指纹：{pin}"),
-        None => println!("证书：按公共 CA 校验"),
+        Some(pin) => writeln!(out, "证书指纹：{pin}")?,
+        None => writeln!(out, "证书：按公共 CA 校验")?,
     }
-    println!();
-    println!("配对链接（桌面端粘贴，或手机扫下方二维码）：");
-    println!("{}", issued.link);
-    println!();
-    println!("{}", pairing::render_qr(&issued.link)?);
-    Ok(())
+    writeln!(out)?;
+    writeln!(out, "配对链接（桌面端粘贴，或手机扫下方二维码）：")?;
+    writeln!(out, "{}", issued.link)?;
+    writeln!(out)?;
+    writeln!(out, "{}", pairing::render_qr(&issued.link)?)?;
+    Ok(out)
 }
 
 /// 指定了 mail.db 里没有的账户时提醒一下（允许先配对、后导入账户）。
@@ -691,6 +709,36 @@ mod tests {
         let issued = issue_pairing(&paths, pair_args(&[])).unwrap();
         assert_eq!(issued.pin, None);
         assert_eq!(PairLink::parse(&issued.link).unwrap().pin, None);
+    }
+
+    /// `pair` 的输出：12 位配对码按 4 位一组单独占一行；配对链接原样单独占一行（e2e 脚本按前缀抓取），
+    /// 客户端解析出的配对码与显示的一致。
+    #[test]
+    fn pair_output_shows_grouped_code_and_link_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ServerPaths::new(dir.path().join("data"));
+        let issued = issue_pairing(
+            &paths,
+            pair_args(&["--public-url", "https://127.0.0.1:8443"]),
+        )
+        .unwrap();
+        let code = issued.code.expose().to_owned();
+        let groups: Vec<&str> = code.split('-').collect();
+        assert_eq!(groups.len(), 3, "{code}");
+        assert!(groups.iter().all(|group| group.len() == 4), "{code}");
+
+        let text = pairing_summary(&issued).unwrap();
+        assert!(
+            text.lines().any(|line| line == format!("    {code}")),
+            "{text}"
+        );
+        assert!(text.contains("不区分大小写"));
+        let link_lines: Vec<&str> = text
+            .lines()
+            .filter(|line| line.starts_with("minimail://pair?"))
+            .collect();
+        assert_eq!(link_lines, vec![issued.link.as_str()]);
+        assert_eq!(PairLink::parse(link_lines[0]).unwrap().code, code);
     }
 
     #[test]

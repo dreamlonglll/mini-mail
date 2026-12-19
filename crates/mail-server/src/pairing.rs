@@ -201,7 +201,7 @@ mod tests {
     fn qr_renders_link() {
         let link = pairing_link(
             "https://1.2.3.4:8443",
-            &Secret::new("7K3M-9XQ2"),
+            &Secret::new("7K3M-9XQ2-HV4D"),
             Some(CertPin::of_der(b"x")),
         )
         .unwrap();

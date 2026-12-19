@@ -1,8 +1,10 @@
 //! 设备令牌、配对码、设备 id 的生成与哈希。
 //!
 //! - 设备令牌：32 字节随机数，base64url（无填充）编码；库里只存原始字节的 SHA-256；
-//! - 配对码：8 位 Crockford Base32（去掉 I、L、O、U），显示为 `XXXX-XXXX`，输入时不区分大小写、
-//!   可省略连字符，`O` 当 `0`、`I` / `L` 当 `1`；库里只存规整后的 SHA-256；
+//! - 配对码：12 位 Crockford Base32（去掉 I、L、O、U，共 60 bit），显示为 `XXXX-XXXX-XXXX`，
+//!   输入时不区分大小写、连字符和空白可有可无也可换个位置，`O` 当 `0`、`I` / `L` 当 `1`；
+//!   库里只存规整后的 SHA-256。12 位配合按来源和全局的失败限流（见 `rate_limit`），
+//!   在配对码有效期内（最长 24 小时）被猜中的概率可以忽略；
 //! - 哈希比较一律用恒定时间比较（[`ct_eq`]）。
 
 use anyhow::{Result, anyhow};
@@ -16,8 +18,10 @@ use zeroize::Zeroizing;
 
 /// 设备令牌的随机字节数。
 pub const DEVICE_TOKEN_BYTES: usize = 32;
-/// 配对码的有效字符数（不含连字符）。
-pub const PAIRING_CODE_LEN: usize = 8;
+/// 配对码的有效字符数（不含连字符）：12 位 × 5 bit = 60 bit。
+pub const PAIRING_CODE_LEN: usize = 12;
+/// 显示配对码时每组几个字符（组间用连字符隔开）。
+const PAIRING_CODE_GROUP: usize = 4;
 /// 设备 id 的长度。
 pub const DEVICE_ID_LEN: usize = 12;
 
@@ -87,15 +91,26 @@ pub fn new_device_id() -> Result<String> {
     random_string(DEVICE_ID_LEN, DEVICE_ID_ALPHABET)
 }
 
-/// 生成配对码，形如 `7K3M-9XQ2`。
+/// 生成配对码，形如 `7K3M-9XQ2-HV4D`。
 pub fn new_pairing_code() -> Result<Secret> {
     let raw = Zeroizing::new(random_string(PAIRING_CODE_LEN, PAIRING_ALPHABET)?);
-    let half = PAIRING_CODE_LEN / 2;
-    Ok(Secret::new(format!("{}-{}", &raw[..half], &raw[half..])))
+    Ok(Secret::new(group_pairing_code(&raw)))
 }
 
-/// 规整用户输入的配对码：去掉空白和连字符、转大写，`O`→`0`，`I` / `L`→`1`。
-/// 长度或字符不对时返回 `None`。
+/// 按每组 4 个字符用连字符分组显示。
+fn group_pairing_code(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + raw.len() / PAIRING_CODE_GROUP);
+    for (index, ch) in raw.chars().enumerate() {
+        if index > 0 && index % PAIRING_CODE_GROUP == 0 {
+            out.push('-');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// 规整用户输入的配对码：去掉空白和连字符（位置不限）、转大写，`O`→`0`，`I` / `L`→`1`。
+/// 长度或字符不对时返回 `None`（旧版本签发的 8 位配对码也不再接受）。
 pub fn normalize_pairing_code(input: &str) -> Option<Zeroizing<String>> {
     let mut out = Zeroizing::new(String::with_capacity(PAIRING_CODE_LEN));
     for ch in input.chars() {
@@ -108,6 +123,10 @@ pub fn normalize_pairing_code(input: &str) -> Option<Zeroizing<String>> {
             other => other,
         };
         if !ch.is_ascii() || !PAIRING_ALPHABET.contains(&(ch as u8)) {
+            return None;
+        }
+        // 超长的输入不必读完：长度已经不对。
+        if out.len() == PAIRING_CODE_LEN {
             return None;
         }
         out.push(ch);
@@ -153,27 +172,38 @@ mod tests {
         assert_eq!(hash_device_token(&URL_SAFE_NO_PAD.encode([7u8; 31])), None);
     }
 
+    /// 回归：配对码 12 位（60 bit），按 4 位一组显示；输入时连字符、空白、大小写都不讲究。
     #[test]
     fn pairing_code_is_readable_and_forgiving() {
         let code = new_pairing_code().unwrap();
         let text = code.expose();
-        assert_eq!(text.len(), 9);
+        assert_eq!(text.len(), 14, "{text}");
         assert_eq!(&text[4..5], "-");
+        assert_eq!(&text[9..10], "-");
+        assert_eq!(text.chars().filter(|c| *c != '-').count(), PAIRING_CODE_LEN);
         assert!(
             text.chars()
                 .all(|c| c == '-' || PAIRING_ALPHABET.contains(&(c as u8)))
         );
+        assert!(hash_pairing_code(text).is_some());
+        assert_ne!(new_pairing_code().unwrap(), code);
 
-        let canonical = hash_pairing_code("7K3M-9XQ0").unwrap();
-        assert_eq!(hash_pairing_code("7k3m9xq0"), Some(canonical));
-        assert_eq!(hash_pairing_code(" 7k3m - 9xqo "), Some(canonical));
+        let canonical = hash_pairing_code("7K3M-9XQ0-HV4D").unwrap();
+        assert_eq!(hash_pairing_code("7k3m9xq0hv4d"), Some(canonical));
+        assert_eq!(hash_pairing_code(" 7k3m - 9xqo - hv4d "), Some(canonical));
+        // 连字符换了位置（例如按 6 位一组抄写）也认。
+        assert_eq!(hash_pairing_code("7K3M9X-Q0HV4D"), Some(canonical));
         assert_eq!(
-            hash_pairing_code("1111-1111"),
-            hash_pairing_code("IiLl-1111")
+            hash_pairing_code("1111-1111-1111"),
+            hash_pairing_code("IiLl-1111-11l1")
         );
-        assert_eq!(hash_pairing_code("7K3M-9XQ"), None);
-        assert_eq!(hash_pairing_code("7K3M-9XQUU"), None);
-        assert_eq!(hash_pairing_code("7K3M-9XQ中"), None);
+        // 旧版本的 8 位配对码、少一位、多一位、非字母表字符都不认。
+        assert_eq!(hash_pairing_code("7K3M-9XQ2"), None);
+        assert_eq!(hash_pairing_code("7K3M-9XQ0-HV4"), None);
+        assert_eq!(hash_pairing_code("7K3M-9XQ0-HV4DD"), None);
+        assert_eq!(hash_pairing_code("7K3M-9XQ0-HV4U"), None);
+        assert_eq!(hash_pairing_code("7K3M-9XQ0-HV4中"), None);
+        assert_eq!(hash_pairing_code(&"7".repeat(10_000)), None);
     }
 
     #[test]

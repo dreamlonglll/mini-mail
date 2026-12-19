@@ -326,6 +326,13 @@ impl ServerDb {
             .execute("DELETE FROM pairing_codes WHERE expires_at <= ?1", [now])?)
     }
 
+    /// 作废全部还没用掉的配对码（疑似有人暴力猜测时调用），返回作废的条数。
+    pub fn revoke_unused_pairing_codes(&self) -> Result<usize> {
+        self.conn
+            .execute("DELETE FROM pairing_codes", [])
+            .context("作废未使用的配对码失败")
+    }
+
     // -----------------------------------------------------------------------
     // 设备
     // -----------------------------------------------------------------------

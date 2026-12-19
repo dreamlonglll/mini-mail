@@ -104,6 +104,20 @@ impl ApiError {
         }
     }
 
+    /// 429：同时进行的请求太多（并发上限），带 `Retry-After`。错误码与失败限流相同，
+    /// 客户端照样按 `Retry-After` 等一会儿再试。
+    pub fn busy(message: impl Into<String>, retry_after: Duration) -> ApiError {
+        let secs = retry_after.as_secs().max(1);
+        ApiError {
+            retry_after: Some(secs),
+            ..ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                error_code::RATE_LIMITED,
+                format!("{}，请 {secs} 秒后再试", message.into()),
+            )
+        }
+    }
+
     /// 500：内部错误。详情只写日志，不回给客户端。
     pub fn internal(err: impl fmt::Display) -> ApiError {
         log::error!("内部错误：{err:#}");
