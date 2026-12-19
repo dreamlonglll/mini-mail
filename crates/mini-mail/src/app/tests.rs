@@ -4885,6 +4885,20 @@ fn relay_settings_manage_server_rename_push_and_remove_with_confirm() {
         assert!(ax.has(Role::Button, "重新检查权限 家里的服务器"));
     }
 
+    // 有 admin 权限但只能访问部分账户：服务器不让它用管理接口，也不能推送。
+    let mut scoped_admin = info(Scope::ALL.to_vec());
+    scoped_admin.allowed_accounts = Some(vec![101]);
+    app.relay_jobs.inject(RelayJobResult::Info {
+        server_id: server.id,
+        result: Ok(scoped_admin),
+    });
+    ax.frames(&mut app, 5);
+    assert!(
+        ax.is_disabled(Role::Button, push),
+        "只能访问部分账户的设备不能推送"
+    );
+    assert!(ax.has_text("或只能访问部分账户"));
+
     app.relay_jobs.inject(RelayJobResult::Info {
         server_id: server.id,
         result: Ok(info(vec![Scope::Read, Scope::Write, Scope::Send])),

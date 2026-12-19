@@ -1262,7 +1262,7 @@ impl SettingsDialog {
             ),
             Some(ServerInfoState::Ready { admin: false, .. }) => (
                 false,
-                Some("这台设备没有管理权限（admin），不能推送账户。需要时请在服务器上执行 mail-server pair --scopes read,write,send,admin 生成新的配对码，再用「重新配对」更新。".to_owned()),
+                Some("这台设备没有管理权限（admin），或只能访问部分账户，不能推送账户。需要时请在服务器上执行 mail-server pair --scopes read,write,send,admin（不带 --accounts）生成新的配对码，再用「重新配对」更新。".to_owned()),
                 false,
             ),
             Some(ServerInfoState::Ready { admin: true, .. }) if direct.is_empty() => (

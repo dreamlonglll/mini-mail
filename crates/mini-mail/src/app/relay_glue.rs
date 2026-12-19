@@ -368,7 +368,9 @@ impl MailApp {
             RelayJobResult::Info { server_id, result } => {
                 let state = match result {
                     Ok(info) => ServerInfoState::Ready {
-                        admin: info.scopes.contains(&Scope::Admin),
+                        // 只能访问部分账户的 admin 设备也不能用管理接口（服务器回 403）。
+                        admin: info.scopes.contains(&Scope::Admin)
+                            && info.allowed_accounts.is_none(),
                         version: info.server_version,
                     },
                     Err(err) => ServerInfoState::Failed(err),
