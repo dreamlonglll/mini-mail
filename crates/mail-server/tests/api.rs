@@ -16,11 +16,12 @@ use mail_core::relay::proto::{
 };
 use mail_core::store::Store;
 use mail_server::api::{self, AppConfig, AppState, PeerAddr};
-use mail_server::db::{PairingGrant, ServerDb};
+use mail_server::db::{NewDevice, PairingGrant, ServerDb};
 use mail_server::paths::ServerPaths;
 use mail_server::{now_unix, pairing};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::task::JoinSet;
 use tower::ServiceExt;
 
 const PHONE_IP: &str = "198.51.100.10";
@@ -400,11 +401,11 @@ async fn pairing_failures_are_rate_limited_per_ip() {
     let h = Harness::new();
     let valid = h.issue(&[Scope::Read], None);
     for guess in [
-        "AAAA-AAAA",
-        "BBBB-BBBB",
-        "CCCC-CCCC",
+        "AAAA-AAAA-AAAA",
+        "BBBB-BBBB-BBBB",
+        "CCCC-CCCC-CCCC",
         "not a code",
-        "DDDD-DDDD",
+        "DDDD-DDDD-DDDD",
     ] {
         let reply = h.redeem(&Secret::new(guess), ATTACKER_IP).await;
         assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{guess}");
@@ -763,4 +764,136 @@ async fn admin_can_list_and_revoke_devices() {
         .find(|d| d.id == phone.device_id)
         .unwrap();
     assert!(revoked.revoked_at.is_some());
+}
+
+// ---------------------------------------------------------------------------
+// 安全审查回归
+// ---------------------------------------------------------------------------
+
+/// 格式正确（12 位 Crockford Base32）但不存在的配对码，每个 `seed` 不同。
+fn wrong_code(seed: usize) -> String {
+    let digits = format!("{seed:012}");
+    format!("{}-{}-{}", &digits[..4], &digits[4..8], &digits[8..])
+}
+
+/// 新设备的占位信息（直接改库时用）。
+fn new_device<'a>(id: &'a str, token_hash: &'a [u8; 32]) -> NewDevice<'a> {
+    NewDevice {
+        id,
+        requested_name: "",
+        platform: "",
+        token_hash,
+    }
+}
+
+/// 同一来源同时发出 `count` 个错误的配对码，返回各请求的状态码。
+async fn concurrent_wrong_codes(h: &Harness, ip: &str, count: usize) -> Vec<StatusCode> {
+    let ip: IpAddr = ip.parse().unwrap();
+    let mut tasks = JoinSet::new();
+    for seed in 0..count {
+        let app = h.app.clone();
+        let body = json!({
+            "code": wrong_code(seed),
+            "device_name": "猜码",
+            "platform": "test"
+        })
+        .to_string();
+        tasks.spawn(async move {
+            let mut request = Request::builder()
+                .method(Method::POST)
+                .uri("/v1/pair")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(PeerAddr(SocketAddr::new(ip, 50_000))));
+            app.oneshot(request).await.unwrap().status()
+        });
+    }
+    let mut statuses = Vec::with_capacity(count);
+    while let Some(status) = tasks.join_next().await {
+        statuses.push(status.unwrap());
+    }
+    statuses
+}
+
+/// 回归（中危 2）：同一来源并发发出大量格式正确的错误配对码，名额先预占再查库，
+/// 真正去比对的正好是每分钟 5 次，其余直接 429；被拒绝的请求不消耗配对码。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_pairing_guesses_cannot_bypass_rate_limit() {
+    let h = Harness::new();
+    let valid = h.issue(&[Scope::Read], None);
+
+    let statuses = concurrent_wrong_codes(&h, ATTACKER_IP, 300).await;
+    let compared = statuses
+        .iter()
+        .filter(|s| **s == StatusCode::UNAUTHORIZED)
+        .count();
+    let limited = statuses
+        .iter()
+        .filter(|s| **s == StatusCode::TOO_MANY_REQUESTS)
+        .count();
+    assert_eq!(compared + limited, 300, "{statuses:?}");
+    assert_eq!(
+        compared, 5,
+        "并发请求绕过了限流：{compared} 个进了数据库比对"
+    );
+
+    // 这个来源已被限流，拿着正确的配对码也先被拒绝；配对码没有被消耗，其他来源照常配对。
+    assert_eq!(
+        h.redeem(&valid, ATTACKER_IP).await.status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(h.redeem(&valid, PHONE_IP).await.status, StatusCode::OK);
+}
+
+/// 回归（中危 2）：不分来源的配对失败预算用满后，作废全部未使用的配对码并暂停配对，
+/// 换着 IP 猜也绕不过；暂停期间的请求不消耗新签发的配对码。
+#[tokio::test]
+async fn pairing_failure_budget_revokes_unused_codes_and_pauses_pairing() {
+    let h = Harness::new();
+    let early = h.issue(&[Scope::Read], None);
+
+    // 每个来源都只错 5 次（不触发按来源的限流），多换几个来源凑满全局预算。
+    let mut failures = 0;
+    'sources: for source in 0.. {
+        let ip = format!("203.0.113.{}", 100 + source);
+        for _ in 0..mail_server::rate_limit::DEFAULT_MAX_FAILURES {
+            if failures == api::PAIR_FAILURE_BUDGET {
+                break 'sources;
+            }
+            let reply = h.redeem(&Secret::new(wrong_code(failures)), &ip).await;
+            assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "第 {failures} 次");
+            failures += 1;
+        }
+    }
+
+    // 暂停配对：新来源、新签发的正确配对码也被拒绝，Retry-After 指向最早的失败滑出窗口。
+    let fresh = h.issue(&[Scope::Read], None);
+    let paused = h.redeem(&fresh, PHONE_IP).await;
+    assert_eq!(paused.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(paused.error_code(), "rate_limited");
+    let retry_after: u64 = paused.headers[RETRY_AFTER]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(retry_after > 3000, "Retry-After = {retry_after}");
+
+    let mut db = h.state.lock_db();
+    let early_hash = mail_server::secret::hash_pairing_code(early.expose()).unwrap();
+    assert!(
+        db.redeem_pairing_code(&early_hash, &new_device("d1", &[1u8; 32]), now_unix())
+            .unwrap()
+            .is_none(),
+        "预算用满时应作废早先签发、还没用掉的配对码"
+    );
+    let fresh_hash = mail_server::secret::hash_pairing_code(fresh.expose()).unwrap();
+    assert!(
+        db.redeem_pairing_code(&fresh_hash, &new_device("d2", &[2u8; 32]), now_unix())
+            .unwrap()
+            .is_some(),
+        "暂停期间被拒绝的请求不应消耗新签发的配对码"
+    );
 }

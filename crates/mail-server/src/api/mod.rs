@@ -44,7 +44,7 @@ use crate::imap_pool::ImapPool;
 use crate::maildb::MailDb;
 use crate::ops_tracker::OpsTracker;
 use crate::paths::ServerPaths;
-use crate::rate_limit::FailureLimiter;
+use crate::rate_limit::{FailureBudget, FailureLimiter};
 use crate::raw_cache::{RawCache, RawKey};
 
 mod accounts;
@@ -138,6 +138,12 @@ impl Default for ServiceOptions {
 /// 图片代理同时下载的上限。
 const MAX_CONCURRENT_PROXY_FETCHES: usize = 8;
 
+/// 全服务器（不分来源）每个窗口最多允许的配对失败次数。用满后作废全部未使用的配对码、在日志里告警，
+/// 并暂停配对直到最早的失败滑出窗口：换着 IP（例如一整段 IPv6）猜也只有这么多次机会。
+pub const PAIR_FAILURE_BUDGET: usize = 20;
+/// 配对失败预算的统计窗口。
+pub const PAIR_FAILURE_WINDOW: Duration = Duration::from_secs(60 * 60);
+
 /// 各 handler 共享的状态。
 #[derive(Clone)]
 pub struct AppState(Arc<AppInner>);
@@ -149,8 +155,10 @@ pub struct AppInner {
     pub server_name: String,
     pub server_epoch: String,
     pub trust_forwarded: bool,
-    /// 配对码错误的限流。
+    /// 配对码错误的限流（按来源 IP）。
     pub pair_limiter: FailureLimiter,
+    /// 配对失败的全局预算（不分来源），见 [`PAIR_FAILURE_BUDGET`]。
+    pub pair_budget: FailureBudget,
     /// 设备令牌错误的限流。
     pub auth_limiter: FailureLimiter,
     pub options: ServiceOptions,
@@ -217,6 +225,7 @@ impl AppState {
             server_epoch,
             trust_forwarded: config.trust_forwarded,
             pair_limiter: FailureLimiter::default(),
+            pair_budget: FailureBudget::new(PAIR_FAILURE_BUDGET, PAIR_FAILURE_WINDOW),
             auth_limiter: FailureLimiter::default(),
             options,
             db: Mutex::new(db),
