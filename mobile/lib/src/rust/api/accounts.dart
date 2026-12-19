@@ -31,6 +31,19 @@ Future<AddAccountOutcome> addDirectAccount({
   skipProbe: skipProbe,
 );
 
+/// 添加手动填写服务器的直连账户（邮箱没有预设，或用户选了「手动设置服务器」）：
+/// IMAP / SMTP 的主机、端口（1–65535）、加密方式（SSL/TLS、STARTTLS、不加密），登录名为空时用邮箱地址。
+///
+/// 参数不合法时返回错误提示（不联网）；之后与 [`add_direct_account`] 相同：`skip_probe = false` 先做连接测试，
+/// 没通过就不保存、返回测试详情，用户确认后可以 `skip_probe = true` 再调一次直接保存。
+Future<AddAccountOutcome> addManualAccount({
+  required ManualAccountRequest request,
+  required bool skipProbe,
+}) => RustLib.instance.api.crateApiAccountsAddManualAccount(
+  request: request,
+  skipProbe: skipProbe,
+);
+
 /// 删除账户及其本地缓存的文件夹、邮件、待回写操作与凭据（不影响服务器上的邮件）。
 Future<void> removeAccount({required PlatformInt64 accountId}) =>
     RustLib.instance.api.crateApiAccountsRemoveAccount(accountId: accountId);

@@ -21,6 +21,8 @@ flutter_rust_bridge = "=2.13.0"
 # 邮件内核：同步引擎、本地库、凭据、IMAP / SMTP、MIME 全在这里，桥接层只做类型转换与线程切换
 mail-core = { path = "../../crates/mail-core" }
 log = "0.4"
+# HTML 正文里的 `cid:` 内嵌图片转成 data: URI。与 mail-core 同一个版本，锁文件里已有
+base64 = "0.23"
 # 只给冒烟诊断（api/diagnostics.rs）用：与 mail-core 同一个版本，锁文件里已有
 tokio = { version = "1", features = ["rt", "net", "io-util", "time"] }
 rustls-pki-types = "1"

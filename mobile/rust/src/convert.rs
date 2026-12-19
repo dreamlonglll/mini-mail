@@ -3,16 +3,24 @@
 use mail_core::content::Document;
 use mail_core::model::{
     Account, AccountSource, Address, Attachment, Folder, FolderRole, MessageBody, MessageSummary,
+    Security,
 };
 use mail_core::preset::ProviderPreset;
 use mail_core::probe::ProbeReport;
+use mail_core::security::{
+    InspectedLink, is_dangerous_attachment_ext, sanitize_attachment_filename,
+};
 use mail_core::sync::{AccountSyncState, SyncEvent};
 
 use crate::api::models::{
     AccountInfo, AccountSourceKind, AccountStatus, AddressInfo, AttachmentInfo, BodyInfo,
-    FolderInfo, FolderRoleKind, MailEvent, MailEventKind, MessageItem, ProbeOutcome, ProviderInfo,
-    SyncStateKind,
+    FolderInfo, FolderRoleKind, LinkCheck, MailEvent, MailEventKind, MessageItem, ProbeOutcome,
+    ProviderInfo, ServerSecurity, SyncStateKind,
 };
+
+/// 不允许直接打开的安装包类扩展名。桌面端拒绝直接运行 `.exe` 等可执行文件（`platform::is_safe_to_open_directly`），
+/// 手机上对应的是安装包：打开就是调起系统安装器。
+const OPEN_BLOCKED_EXTENSIONS: &[&str] = &["apk", "apks", "apkm", "xapk"];
 
 pub(crate) fn account_status(state: &AccountSyncState) -> AccountStatus {
     let (kind, detail) = match state {
@@ -49,6 +57,22 @@ pub(crate) fn account_info(account: &Account, status: AccountStatus) -> AccountI
     }
 }
 
+pub(crate) fn server_security(security: Security) -> ServerSecurity {
+    match security {
+        Security::Tls => ServerSecurity::Tls,
+        Security::StartTls => ServerSecurity::StartTls,
+        Security::None => ServerSecurity::None,
+    }
+}
+
+pub(crate) fn core_security(security: ServerSecurity) -> Security {
+    match security {
+        ServerSecurity::Tls => Security::Tls,
+        ServerSecurity::StartTls => Security::StartTls,
+        ServerSecurity::None => Security::None,
+    }
+}
+
 pub(crate) fn provider_info(preset: &ProviderPreset) -> ProviderInfo {
     ProviderInfo {
         name: preset.name.to_owned(),
@@ -56,7 +80,11 @@ pub(crate) fn provider_info(preset: &ProviderPreset) -> ProviderInfo {
         secret_hint: preset.secret_hint.to_owned(),
         guide_url: preset.secret_guide.map(|g| g.url.to_owned()),
         imap_host: preset.imap_host.to_owned(),
+        imap_port: u32::from(preset.imap_port),
+        imap_security: server_security(preset.imap_security),
         smtp_host: preset.smtp_host.to_owned(),
+        smtp_port: u32::from(preset.smtp_port),
+        smtp_security: server_security(preset.smtp_security),
     }
 }
 
@@ -125,13 +153,45 @@ pub(crate) fn message_item(msg: &MessageSummary) -> MessageItem {
     }
 }
 
+/// 安装包类附件不允许直接打开（按消毒后的文件名判断）。
+pub(crate) fn is_open_blocked(safe_name: &str) -> bool {
+    safe_name.rsplit_once('.').is_some_and(|(_, ext)| {
+        OPEN_BLOCKED_EXTENSIONS.contains(&ext.trim().to_ascii_lowercase().as_str())
+    })
+}
+
 fn attachment_info(att: &Attachment) -> AttachmentInfo {
+    let safe_name = sanitize_attachment_filename(&att.filename);
     AttachmentInfo {
         index: u32::try_from(att.index).unwrap_or(u32::MAX),
         filename: att.filename.clone(),
+        dangerous: is_dangerous_attachment_ext(&safe_name),
+        open_blocked: is_open_blocked(&safe_name),
+        safe_name,
         mime_type: att.mime_type.clone(),
         size: i64::try_from(att.size).unwrap_or(i64::MAX),
-        inline: att.inline,
+        // 与桌面端附件栏一致：只有带 Content-ID 的内嵌资源算正文的一部分，没有 Content-ID 的 inline 部分照样列为附件
+        inline: att.inline && att.content_id.is_some(),
+    }
+}
+
+/// 链接检查结果 → Dart。`mailto:` 的收件人取 `?` 之前的部分（与桌面端 `open_confirmed_target` 一致）。
+pub(crate) fn link_check(link: &InspectedLink) -> LinkCheck {
+    let mailto_address = link.is_mailto.then(|| {
+        let address = link
+            .normalized_url
+            .strip_prefix("mailto:")
+            .unwrap_or_default();
+        let address = address.split('?').next().unwrap_or_default();
+        // 百分号编码（`%40` 等）还原成文字，无效的序列原样保留
+        crate::body_html::percent_decode(address)
+    });
+    LinkCheck {
+        url: link.normalized_url.clone(),
+        host: link.host.clone(),
+        is_mailto: link.is_mailto,
+        mailto_address,
+        warning: link.warning_reason(),
     }
 }
 
@@ -277,6 +337,83 @@ mod tests {
             })
             .is_none()
         );
+    }
+
+    #[test]
+    fn attachment_names_are_sanitized_and_flagged() {
+        let body = MessageBody {
+            text: Some("正文".into()),
+            html: None,
+            attachments: vec![
+                Attachment {
+                    index: 0,
+                    filename: "../../invoice\u{202E}fdp.exe".into(),
+                    mime_type: "application/octet-stream".into(),
+                    size: 10,
+                    content_id: None,
+                    inline: false,
+                },
+                Attachment {
+                    index: 1,
+                    filename: "报价单.docm".into(),
+                    mime_type: "application/octet-stream".into(),
+                    size: 10,
+                    content_id: None,
+                    inline: false,
+                },
+                Attachment {
+                    index: 2,
+                    filename: "更新.APK".into(),
+                    mime_type: "application/vnd.android.package-archive".into(),
+                    size: 10,
+                    content_id: None,
+                    inline: false,
+                },
+                Attachment {
+                    index: 3,
+                    filename: "logo.png".into(),
+                    mime_type: "image/png".into(),
+                    size: 10,
+                    content_id: Some("logo@x".into()),
+                    inline: true,
+                },
+                Attachment {
+                    index: 4,
+                    filename: "photo.jpg".into(),
+                    mime_type: "image/jpeg".into(),
+                    size: 10,
+                    content_id: None,
+                    inline: true,
+                },
+            ],
+        };
+        let atts = body_info(&body).attachments;
+        // 路径前缀与 RLO 控制字符去掉，伪装成 PDF 的可执行文件现出原形
+        assert_eq!(atts[0].safe_name, "invoicefdp.exe");
+        assert!(atts[0].dangerous);
+        assert!(atts[1].dangerous, "含宏文档");
+        assert!(!atts[1].open_blocked);
+        assert!(atts[2].open_blocked, "安装包不允许直接打开");
+        assert!(atts[3].inline);
+        assert!(!atts[4].inline, "没有 Content-ID 的 inline 部分照样算附件");
+        assert!(!atts[4].dangerous);
+    }
+
+    #[test]
+    fn link_check_extracts_mailto_address() {
+        let link = mail_core::security::inspect_link("mailto:zhang%40example.com?subject=hi", None)
+            .unwrap();
+        let check = link_check(&link);
+        assert!(check.is_mailto);
+        assert_eq!(check.mailto_address.as_deref(), Some("zhang@example.com"));
+        assert!(check.warning.is_none());
+
+        let link =
+            mail_core::security::inspect_link("https://evil.example/login", Some("www.bank.com"))
+                .unwrap();
+        let check = link_check(&link);
+        assert_eq!(check.host.as_deref(), Some("evil.example"));
+        assert!(check.warning.unwrap().contains("www.bank.com"));
     }
 
     #[test]

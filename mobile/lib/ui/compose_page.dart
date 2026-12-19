@@ -8,9 +8,12 @@ import '../data/repository.dart';
 import '../state/app_state.dart';
 
 class ComposePage extends StatefulWidget {
-  const ComposePage({super.key, this.initialAccountId});
+  const ComposePage({super.key, this.initialAccountId, this.initialTo});
 
   final int? initialAccountId;
+
+  /// 预填的收件人（正文里点了 `mailto:` 链接并确认）
+  final String? initialTo;
 
   @override
   State<ComposePage> createState() => _ComposePageState();
@@ -34,6 +37,7 @@ class _ComposePageState extends State<ComposePage> {
     _accountId =
         widget.initialAccountId ??
         (accounts.isEmpty ? null : accounts.first.id);
+    _to.text = widget.initialTo ?? '';
   }
 
   @override

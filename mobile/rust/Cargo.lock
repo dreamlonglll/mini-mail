@@ -810,6 +810,7 @@ name = "mini_mail_mobile"
 version = "0.1.0"
 dependencies = [
  "android_logger",
+ "base64",
  "flutter_rust_bridge",
  "log",
  "mail-core",

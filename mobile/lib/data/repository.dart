@@ -32,6 +32,12 @@ abstract class MailRepository {
     bool skipProbe = false,
   });
 
+  /// 添加手动填写服务器的直连账户。参数由 Rust 侧校验（不合法时抛出提示文字），之后与 [addDirectAccount] 相同
+  Future<AddAccountOutcome> addManualAccount(
+    ManualAccountRequest request, {
+    bool skipProbe = false,
+  });
+
   Future<void> removeAccount(int accountId);
 
   // ---- 文件夹与邮件 ----
@@ -54,6 +60,25 @@ abstract class MailRepository {
   Future<void> fetchBody(int messageId);
 
   Future<BodyInfo?> getBody(int messageId);
+
+  // ---- 阅读页：HTML 正文、远程图片、链接、附件 ----
+
+  /// 交给 WebView 的 HTML 正文（已注入 CSP、内嵌 `cid:` 图片、改写链接）；正文没下载或没有 HTML 时为 `null`。
+  /// `allowRemote`：用户对这封邮件选了「显示远程图片」
+  Future<HtmlBody?> getHtmlBody(int messageId, {bool allowRemote = false});
+
+  /// 把发件人加入 / 移出远程图片信任列表（与桌面端共用）
+  Future<void> setSenderTrusted(String email, bool trusted);
+
+  /// 打开链接前的检查：真实地址、钓鱼警告；不支持的协议抛出提示文字
+  Future<LinkCheck> inspectLink(String href, String? text);
+
+  /// 把附件写到 `dir`（App 缓存目录下的绝对路径）里，文件名由 Rust 侧消毒
+  Future<ExportedAttachment> exportAttachment(
+    int messageId,
+    int index,
+    String dir,
+  );
 
   Future<void> setSeen(int messageId, bool seen);
 

@@ -3,8 +3,10 @@
 
 import '../src/rust/api/accounts.dart' as rust_accounts;
 import '../src/rust/api/app.dart' as rust_app;
+import '../src/rust/api/attachments.dart' as rust_attachments;
 import '../src/rust/api/compose.dart' as rust_compose;
 import '../src/rust/api/mailbox.dart' as rust_mailbox;
+import '../src/rust/api/reader.dart' as rust_reader;
 import 'repository.dart';
 
 class RustMailRepository implements MailRepository {
@@ -32,6 +34,12 @@ class RustMailRepository implements MailRepository {
     displayName: displayName,
     skipProbe: skipProbe,
   );
+
+  @override
+  Future<AddAccountOutcome> addManualAccount(
+    ManualAccountRequest request, {
+    bool skipProbe = false,
+  }) => rust_accounts.addManualAccount(request: request, skipProbe: skipProbe);
 
   @override
   Future<void> removeAccount(int accountId) =>
@@ -67,6 +75,29 @@ class RustMailRepository implements MailRepository {
   @override
   Future<BodyInfo?> getBody(int messageId) =>
       rust_mailbox.getBody(messageId: messageId);
+
+  @override
+  Future<HtmlBody?> getHtmlBody(int messageId, {bool allowRemote = false}) =>
+      rust_reader.getHtmlBody(messageId: messageId, allowRemote: allowRemote);
+
+  @override
+  Future<void> setSenderTrusted(String email, bool trusted) =>
+      rust_reader.setSenderTrusted(email: email, trusted: trusted);
+
+  @override
+  Future<LinkCheck> inspectLink(String href, String? text) =>
+      rust_reader.inspectLink(href: href, text: text);
+
+  @override
+  Future<ExportedAttachment> exportAttachment(
+    int messageId,
+    int index,
+    String dir,
+  ) => rust_attachments.exportAttachment(
+    messageId: messageId,
+    index: index,
+    dir: dir,
+  );
 
   @override
   Future<void> setSeen(int messageId, bool seen) =>

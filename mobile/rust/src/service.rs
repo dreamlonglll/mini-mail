@@ -18,10 +18,14 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use mail_core::model::{
-    Account, AccountId, AccountSource, Address, AuthMethod, FolderId, FolderRole, MessageId,
+    Account, AccountId, AccountSource, Address, AuthMethod, FolderId, FolderRole, MessageBody,
+    MessageId, ServerConfig,
 };
-use mail_core::preset::{detect_preset_by_email, normalize_secret_for_provider};
+use mail_core::preset::{ProviderId, detect_preset_by_email, normalize_secret_for_provider};
 use mail_core::probe::{ProbeConfig, probe_account_blocking};
+use mail_core::security::{
+    inspect_link, is_dangerous_attachment_ext, sanitize_attachment_filename,
+};
 use mail_core::smtp::{
     OutgoingMessage, SmtpAuth, parse_recipient_input, send_mail_blocking_with_auth,
 };
@@ -30,9 +34,11 @@ use mail_core::sync::{SyncConfig, SyncEngine};
 use mail_core::vault::{Credential, Vault};
 
 use crate::api::models::{
-    AccountInfo, AccountStatus, AddAccountOutcome, BodyInfo, FolderInfo, MailEvent, MailEventKind,
-    MessageDetail, MessagePage, OpenedMessage, ProviderInfo, SendRequest, SentInfo,
+    AccountInfo, AccountStatus, AddAccountOutcome, BodyInfo, BodyLink, ExportedAttachment,
+    FolderInfo, HtmlBody, LinkCheck, MailEvent, MailEventKind, ManualAccountRequest, MessageDetail,
+    MessagePage, OpenedMessage, ProviderInfo, SendRequest, SentInfo, ServerSettings,
 };
+use crate::body_html::{self, InlineImage};
 use crate::convert;
 
 /// 连接测试超时（与桌面端添加账户向导一致）。
@@ -203,6 +209,7 @@ impl MailService {
     /// 添加直连账户：按邮箱后缀套用预设的服务器配置 → 连接测试（`skip_probe` 时跳过）→ 保存账户与凭据。
     ///
     /// 与桌面端向导一致：测试没通过时不保存，但允许用户确认后跳过测试直接保存。
+    /// 没有预设的邮箱改用 [`MailService::add_manual_account`] 手动填写服务器。
     pub(crate) fn add_direct_account(
         &self,
         email: &str,
@@ -214,45 +221,65 @@ impl MailService {
         validate_email(email)?;
         let Some(preset) = detect_preset_by_email(email) else {
             let domain = email.rsplit_once('@').map_or("", |(_, d)| d);
-            // TODO(手动配置)：自定义邮箱手动填写 IMAP / SMTP 服务器留给后续任务。
             return Err(format!(
-                "暂不支持自动配置「{domain}」的邮箱，目前可添加 QQ、163、126、Gmail、Outlook 邮箱"
+                "没有「{domain}」的预设配置，请选择「手动设置服务器」填写 IMAP / SMTP 服务器"
             ));
         };
         let secret = normalize_secret_for_provider(preset.id, secret);
         if secret.is_empty() {
             return Err(format!("请输入{}", preset.secret_label));
         }
+        let account = new_direct_account(
+            email,
+            None,
+            display_name,
+            preset.imap_config(),
+            preset.smtp_config(),
+        );
+        self.probe_and_save(account, secret, skip_probe)
+    }
+
+    /// 添加手动填写服务器的直连账户（桌面端向导「服务器高级设置」/ 自定义邮箱）：校验 → 连接测试 → 保存。
+    pub(crate) fn add_manual_account(
+        &self,
+        req: &ManualAccountRequest,
+        skip_probe: bool,
+    ) -> Result<AddAccountOutcome, String> {
+        let email = req.email.trim();
+        validate_email(email)?;
+        // 与桌面端自定义邮箱一致：普通密码可能含空格，原样保存，只拒绝空的
+        let secret = normalize_secret_for_provider(ProviderId::Custom, &req.secret);
+        if secret.is_empty() {
+            return Err("请输入密码 / 授权码".into());
+        }
+        let imap = server_config("IMAP", &req.imap)?;
+        let smtp = server_config("SMTP", &req.smtp)?;
+        let account = new_direct_account(
+            email,
+            req.login.as_deref(),
+            req.display_name.as_deref(),
+            imap,
+            smtp,
+        );
+        self.probe_and_save(account, secret, skip_probe)
+    }
+
+    /// 查重 → 连接测试（`skip_probe` 时跳过；没通过就不保存，返回测试详情）→ 保存账户与凭据。
+    fn probe_and_save(
+        &self,
+        account: Account,
+        secret: String,
+        skip_probe: bool,
+    ) -> Result<AddAccountOutcome, String> {
         let duplicate = self
             .store()
             .list_accounts()
             .map_err(text)?
             .iter()
-            .any(|a| a.email.eq_ignore_ascii_case(email));
+            .any(|a| a.email.eq_ignore_ascii_case(&account.email));
         if duplicate {
-            return Err(format!("邮箱账户 {email} 已存在"));
+            return Err(format!("邮箱账户 {} 已存在", account.email));
         }
-
-        let display_name = display_name
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| email.split('@').next().unwrap_or("新账户").to_owned());
-        let account = Account {
-            id: 0,
-            display_name,
-            email: email.to_owned(),
-            login: email.to_owned(),
-            imap: preset.imap_config(),
-            smtp: preset.smtp_config(),
-            // 手机端第一期只支持密码 / 授权码（Gmail、Outlook 用应用专用密码），OAuth2 浏览器授权留给后续任务
-            auth: AuthMethod::Password,
-            signature: String::new(),
-            note: String::new(),
-            group_id: None,
-            sort_order: 0,
-            source: AccountSource::Direct,
-        };
 
         let probe = if skip_probe {
             None
@@ -430,6 +457,120 @@ impl MailService {
         self.engine()
             .fetch_body(msg.account_id, msg.folder_id, msg.id, msg.uid);
         Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // HTML 正文、远程图片信任、附件
+    // ------------------------------------------------------------------
+
+    /// 交给 WebView 的 HTML 正文；没有下载正文或正文没有 HTML 时为 `None`（界面显示纯文本）。
+    ///
+    /// 远程图片放行规则与桌面端阅读区一致：本封邮件用户选了「显示远程图片」（`allow_remote`），
+    /// 或发件人在信任列表里且本封邮件通过 DMARC / DKIM 对齐认证（防 From 伪造）。
+    pub(crate) fn html_body(
+        &self,
+        id: MessageId,
+        allow_remote: bool,
+    ) -> Result<Option<HtmlBody>, String> {
+        let (msg, body, sender_trusted, inline) = {
+            let store = self.store();
+            let Some(msg) = store.message(id).map_err(text)? else {
+                return Ok(None);
+            };
+            let Some(body) = store.body(id).map_err(text)? else {
+                return Ok(None);
+            };
+            if body.html.as_deref().is_none_or(|h| h.trim().is_empty()) {
+                return Ok(None);
+            }
+            let sender = msg.from.as_ref().map(|a| a.email.trim()).unwrap_or("");
+            let sender_trusted =
+                !sender.is_empty() && store.is_sender_trusted(sender).map_err(text)?;
+            let inline = if body.html.as_deref().is_some_and(body_html::mentions_cid) {
+                inline_images(&store, id, &body)?
+            } else {
+                Vec::new()
+            };
+            (msg, body, sender_trusted, inline)
+        };
+        let html = body.html.as_deref().unwrap_or_default();
+        let remote_allowed = allow_remote || (sender_trusted && msg.sender_auth_aligned);
+        let prepared = body_html::prepare(html, &inline, remote_allowed);
+        let sender_email = msg
+            .from
+            .as_ref()
+            .map(|a| a.email.trim().to_owned())
+            .filter(|e| !e.is_empty());
+        Ok(Some(HtmlBody {
+            html: prepared.html,
+            link_prefix: body_html::LINK_PREFIX.to_owned(),
+            links: prepared
+                .links
+                .into_iter()
+                .map(|l| BodyLink {
+                    href: l.href,
+                    text: Some(l.text).filter(|t| !t.is_empty()),
+                })
+                .collect(),
+            remote_images: u32::try_from(prepared.remote_images).unwrap_or(u32::MAX),
+            remote_allowed,
+            sender_email,
+            sender_trusted,
+            sender_trusted_unverified: sender_trusted && !msg.sender_auth_aligned,
+            inline_omitted: u32::try_from(prepared.inline_omitted).unwrap_or(u32::MAX),
+        }))
+    }
+
+    /// 把发件人加入或移出远程图片信任列表（与桌面端共用 `trusted_senders`，不区分大小写）。
+    pub(crate) fn set_sender_trusted(&self, email: &str, trusted: bool) -> Result<(), String> {
+        let email = email.trim();
+        if email.is_empty() {
+            return Err("没有发件人地址".into());
+        }
+        self.store()
+            .set_sender_trusted(email, trusted)
+            .map_err(|e| format!("保存信任发件人失败：{e:#}"))
+    }
+
+    /// 打开链接前的检查（只放行 `http`、`https`、`mailto`；链接文字与真实域名不一致等钓鱼特征给出警告）。
+    pub(crate) fn inspect_link(href: &str, text: Option<&str>) -> Result<LinkCheck, String> {
+        let link = inspect_link(href, text.filter(|t| !t.trim().is_empty()))?;
+        Ok(convert::link_check(&link))
+    }
+
+    /// 把附件写到 `dir`（Dart 传 App 缓存目录下的子目录）里：`dir/msg-<邮件>-<序号>/<消毒后的文件名>`，
+    /// 与桌面端打开附件时的临时路径同一结构。同名文件直接覆盖（同一个附件内容相同）。
+    pub(crate) fn export_attachment(
+        &self,
+        message_id: MessageId,
+        index: u32,
+        dir: &str,
+    ) -> Result<ExportedAttachment, String> {
+        let dir = Path::new(dir.trim());
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            return Err("附件缓存目录无效".into());
+        }
+        let data = self
+            .store()
+            .attachment_data(message_id, index as usize)
+            .map_err(|e| format!("读取附件失败：{e:#}"))?
+            .ok_or_else(|| "本地没有这个附件的数据，请重新下载正文后再试".to_owned())?;
+        let safe_name = sanitize_attachment_filename(&data.filename);
+        let target_dir = dir.join(format!("msg-{message_id}-{index}"));
+        let target = target_dir.join(&safe_name);
+        // 消毒后的文件名只有一段；再确认一次落点就在目标目录里
+        if target.parent() != Some(target_dir.as_path()) {
+            return Err(format!("附件文件名无效：{safe_name}"));
+        }
+        std::fs::create_dir_all(&target_dir).map_err(|e| format!("创建附件缓存目录失败：{e}"))?;
+        std::fs::write(&target, &data.data).map_err(|e| format!("写出附件失败：{e}"))?;
+        Ok(ExportedAttachment {
+            path: target.display().to_string(),
+            dangerous: is_dangerous_attachment_ext(&safe_name),
+            safe_name,
+            mime_type: data.mime_type,
+            size: i64::try_from(data.data.len()).unwrap_or(i64::MAX),
+        })
     }
 
     // ------------------------------------------------------------------
@@ -632,6 +773,99 @@ fn validate_email(email: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// 新建一个直连账户（还没保存）：登录名为空时用邮箱，显示名为空时取邮箱 `@` 前的部分（桌面端 `build_account`）。
+fn new_direct_account(
+    email: &str,
+    login: Option<&str>,
+    display_name: Option<&str>,
+    imap: ServerConfig,
+    smtp: ServerConfig,
+) -> Account {
+    let display_name = display_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| email.split('@').next().unwrap_or("新账户").to_owned());
+    let login = login
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(email)
+        .to_owned();
+    Account {
+        id: 0,
+        display_name,
+        email: email.to_owned(),
+        login,
+        imap,
+        smtp,
+        // 手机端第一期只支持密码 / 授权码（Gmail、Outlook 用应用专用密码），OAuth2 浏览器授权留给后续任务
+        auth: AuthMethod::Password,
+        signature: String::new(),
+        note: String::new(),
+        group_id: None,
+        sort_order: 0,
+        source: AccountSource::Direct,
+    }
+}
+
+/// 校验手动填写的服务器（提示与桌面端向导 `validate` 一致，另外拒绝带协议前缀、空白或路径的主机名）。
+fn server_config(label: &str, settings: &ServerSettings) -> Result<ServerConfig, String> {
+    let host = settings.host.trim();
+    if host.is_empty() {
+        return Err(format!("请填写 {label} 服务器主机名"));
+    }
+    if host.contains("://") {
+        return Err(format!(
+            "{label} 服务器只填主机名（例如 {}.example.com），不要带 imaps:// 等前缀",
+            label.to_ascii_lowercase()
+        ));
+    }
+    if host
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | '@' | '?' | '#'))
+    {
+        return Err(format!("{label} 服务器主机名格式不正确：{host}"));
+    }
+    let port = u16::try_from(settings.port)
+        .ok()
+        .filter(|p| *p > 0)
+        .ok_or_else(|| format!("{label} 端口需为 1–65535 之间的整数"))?;
+    Ok(ServerConfig {
+        host: host.to_owned(),
+        port,
+        security: convert::core_security(settings.security),
+    })
+}
+
+/// 正文里 `cid:` 引用的内嵌资源，带上附件列表里的 MIME 类型。
+fn inline_images(
+    store: &Store,
+    id: MessageId,
+    body: &MessageBody,
+) -> Result<Vec<InlineImage>, String> {
+    let resources = store.inline_resources(id).map_err(text)?;
+    Ok(resources
+        .into_iter()
+        .map(|(content_id, data)| {
+            let mime_type = body
+                .attachments
+                .iter()
+                .find(|a| {
+                    a.content_id
+                        .as_deref()
+                        .is_some_and(|c| c.eq_ignore_ascii_case(&content_id))
+                })
+                .map(|a| a.mime_type.clone())
+                .unwrap_or_default();
+            InlineImage {
+                content_id,
+                mime_type,
+                data,
+            }
+        })
+        .collect())
+}
+
 /// 纯文本写信 → 待发邮件（桌面端 `ComposeState::build_outgoing` 的纯文本、无引用分支）。
 fn build_plain_outgoing(account: &Account, req: &SendRequest) -> Result<OutgoingMessage, String> {
     let to = parse_recipient_input(&req.to).map_err(|e| format!("收件人格式有误：{e}"))?;
@@ -661,10 +895,10 @@ mod tests {
     use std::sync::mpsc::Sender;
     use std::time::Instant;
 
-    use mail_core::model::{Flags, MessageSummary, Security, ServerConfig};
+    use mail_core::model::{AttachmentData, Flags, MessageSummary, Security};
 
     use super::*;
-    use crate::api::models::SyncStateKind;
+    use crate::api::models::{ServerSecurity, SyncStateKind};
 
     /// 一个当前没有进程监听的本机端口：引擎连过去立刻被拒绝，不会碰到任何真实邮箱。
     fn closed_port() -> u16 {
@@ -917,6 +1151,7 @@ mod tests {
             .add_direct_account("me@unknown-example.org", "x", None, false)
             .unwrap_err();
         assert!(err.contains("unknown-example.org"));
+        assert!(err.contains("手动设置服务器"));
         let err = service
             .add_direct_account("me@qq.com", "   ", None, false)
             .unwrap_err();
@@ -924,6 +1159,371 @@ mod tests {
         assert_eq!(
             MailService::detect_provider("someone@163.com").map(|p| p.imap_host),
             Some("imap.163.com".to_owned())
+        );
+    }
+
+    fn manual_request(
+        email: &str,
+        imap: ServerSettings,
+        smtp: ServerSettings,
+    ) -> ManualAccountRequest {
+        ManualAccountRequest {
+            email: email.into(),
+            login: None,
+            secret: " my pass ".into(),
+            display_name: None,
+            imap,
+            smtp,
+        }
+    }
+
+    fn settings(host: &str, port: u32, security: ServerSecurity) -> ServerSettings {
+        ServerSettings {
+            host: host.into(),
+            port,
+            security,
+        }
+    }
+
+    #[test]
+    fn manual_account_validates_parameters() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = MailService::open(dir.path()).unwrap();
+        let ok_imap = settings("imap.example.org", 993, ServerSecurity::Tls);
+        let ok_smtp = settings("smtp.example.org", 465, ServerSecurity::Tls);
+        let err_of =
+            |req: ManualAccountRequest| service.add_manual_account(&req, false).unwrap_err();
+
+        assert_eq!(
+            err_of(manual_request("abc", ok_imap.clone(), ok_smtp.clone())),
+            "请输入正确的邮箱地址（包含 @）"
+        );
+        let mut empty_secret = manual_request("me@example.org", ok_imap.clone(), ok_smtp.clone());
+        empty_secret.secret = String::new();
+        assert_eq!(err_of(empty_secret), "请输入密码 / 授权码");
+        assert_eq!(
+            err_of(manual_request(
+                "me@example.org",
+                settings("  ", 993, ServerSecurity::Tls),
+                ok_smtp.clone()
+            )),
+            "请填写 IMAP 服务器主机名"
+        );
+        assert!(
+            err_of(manual_request(
+                "me@example.org",
+                settings("imaps://imap.example.org", 993, ServerSecurity::Tls),
+                ok_smtp.clone()
+            ))
+            .contains("不要带 imaps://")
+        );
+        assert_eq!(
+            err_of(manual_request(
+                "me@example.org",
+                ok_imap.clone(),
+                settings("smtp example.org", 465, ServerSecurity::Tls)
+            )),
+            "SMTP 服务器主机名格式不正确：smtp example.org"
+        );
+        assert_eq!(
+            err_of(manual_request(
+                "me@example.org",
+                settings("imap.example.org", 0, ServerSecurity::Tls),
+                ok_smtp.clone()
+            )),
+            "IMAP 端口需为 1–65535 之间的整数"
+        );
+        assert_eq!(
+            err_of(manual_request(
+                "me@example.org",
+                ok_imap.clone(),
+                settings("smtp.example.org", 70_000, ServerSecurity::StartTls)
+            )),
+            "SMTP 端口需为 1–65535 之间的整数"
+        );
+        // 校验没通过时什么也没保存
+        assert!(service.list_accounts().unwrap().is_empty());
+    }
+
+    #[test]
+    fn manual_account_probes_then_saves_on_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = MailService::open(dir.path()).unwrap();
+        let imap = settings(
+            " 127.0.0.1 ",
+            u32::from(closed_port()),
+            ServerSecurity::None,
+        );
+        let smtp = settings(
+            "127.0.0.1",
+            u32::from(closed_port()),
+            ServerSecurity::StartTls,
+        );
+
+        // 连接测试没通过：不保存，返回详情
+        let outcome = service
+            .add_manual_account(
+                &manual_request("me@example.org", imap.clone(), smtp.clone()),
+                false,
+            )
+            .unwrap();
+        assert!(outcome.account.is_none());
+        let probe = outcome.probe.unwrap();
+        assert!(!probe.imap_ok && !probe.smtp_ok);
+        assert!(service.list_accounts().unwrap().is_empty());
+
+        // 「仍然保存」：跳过测试直接保存，主机名去掉首尾空白，登录名默认邮箱，密码原样保存
+        let mut req = manual_request("me@example.org", imap, smtp);
+        req.display_name = Some("  ".into());
+        let outcome = service.add_manual_account(&req, true).unwrap();
+        let info = outcome.account.unwrap();
+        assert!(outcome.probe.is_none());
+        assert_eq!(info.imap_host, "127.0.0.1");
+        assert_eq!(info.display_name, "me");
+        let saved = service.store().account(info.id).unwrap().unwrap();
+        assert_eq!(saved.login, "me@example.org");
+        assert_eq!(saved.imap.security, Security::None);
+        assert_eq!(saved.smtp.security, Security::StartTls);
+        assert_eq!(saved.smtp.port, req.smtp.port as u16);
+        let vault = Vault::open(vault_path(dir.path())).unwrap();
+        assert!(matches!(
+            vault.get(info.id),
+            Some(Credential::Password { secret }) if secret == " my pass "
+        ));
+
+        // 同一个邮箱不能重复添加
+        assert!(
+            service
+                .add_manual_account(&req, true)
+                .unwrap_err()
+                .contains("已存在")
+        );
+    }
+
+    #[test]
+    fn provider_info_carries_ports_and_security() {
+        let qq = MailService::detect_provider("a@qq.com").unwrap();
+        assert_eq!((qq.imap_port, qq.imap_security), (993, ServerSecurity::Tls));
+        assert_eq!(qq.smtp_port, 465);
+    }
+
+    /// 在收件箱放一封带 HTML 正文、`cid:` 内嵌图片与两个附件的邮件；返回邮件 id。
+    fn seed_html_message(service: &MailService, aligned: bool) -> MessageId {
+        let (account, inbox, ..) = seed_messages(service, 0);
+        let mut store = service.store();
+        let summary = MessageSummary {
+            id: 0,
+            account_id: account.id,
+            folder_id: inbox,
+            uid: 500,
+            message_id: Some("html@example.com".into()),
+            subject: "周报".into(),
+            from: Some(Address::new("新闻", "News@Example.com")),
+            reply_to: Vec::new(),
+            to: vec![Address::new("", "seed@example.com")],
+            cc: Vec::new(),
+            date: 1_700_000_000,
+            preview: String::new(),
+            flags: Flags::default(),
+            has_attachments: true,
+            size: 2048,
+            in_reply_to: None,
+            references: None,
+            sender_auth_aligned: aligned,
+            sender_auth_failed: false,
+        };
+        let id = store.upsert_message(&summary, Some(7)).unwrap();
+        let body = MessageBody {
+            text: None,
+            html: Some(
+                r#"<p>你好</p><img src="cid:logo@x"><img src="https://t.example/p.gif">
+                   <a href="https://evil.example/">www.bank.com</a>"#
+                    .into(),
+            ),
+            attachments: vec![
+                mail_core::model::Attachment {
+                    index: 0,
+                    filename: "logo.png".into(),
+                    mime_type: "image/png".into(),
+                    size: 8,
+                    content_id: Some("logo@x".into()),
+                    inline: true,
+                },
+                mail_core::model::Attachment {
+                    index: 1,
+                    filename: "../../报告\u{202E}fdp.docm".into(),
+                    mime_type: "application/octet-stream".into(),
+                    size: 5,
+                    content_id: None,
+                    inline: false,
+                },
+            ],
+        };
+        store.save_body(id, &body).unwrap();
+        store
+            .save_attachments(
+                id,
+                &[
+                    AttachmentData {
+                        index: 0,
+                        filename: "logo.png".into(),
+                        mime_type: "image/png".into(),
+                        content_id: Some("logo@x".into()),
+                        inline: true,
+                        data: b"\x89PNG\r\n\x1a\n".to_vec(),
+                    },
+                    AttachmentData {
+                        index: 1,
+                        filename: "../../报告\u{202E}fdp.docm".into(),
+                        mime_type: "application/octet-stream".into(),
+                        content_id: None,
+                        inline: false,
+                        data: b"MACRO".to_vec(),
+                    },
+                ],
+            )
+            .unwrap();
+        id
+    }
+
+    #[test]
+    fn html_body_blocks_remote_and_inlines_cid() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = MailService::open(dir.path()).unwrap();
+        let id = seed_html_message(&service, true);
+
+        let body = service.html_body(id, false).unwrap().unwrap();
+        assert!(!body.remote_allowed);
+        assert_eq!(body.remote_images, 1);
+        assert!(body.html.contains("img-src data: cid:;"));
+        assert!(body.html.contains("data:image/png;base64,"));
+        assert!(!body.html.contains("cid:logo@x"));
+        assert_eq!(body.links.len(), 1);
+        assert_eq!(body.links[0].href, "https://evil.example/");
+        assert_eq!(body.links[0].text.as_deref(), Some("www.bank.com"));
+        assert!(body.html.contains(&format!("{}0", body.link_prefix)));
+        assert_eq!(body.sender_email.as_deref(), Some("News@Example.com"));
+        assert!(!body.sender_trusted);
+
+        // 本封放行
+        let body = service.html_body(id, true).unwrap().unwrap();
+        assert!(body.remote_allowed);
+        assert!(body.html.contains("img-src data: cid: http: https:;"));
+
+        // 信任发件人（不区分大小写）且本封通过认证：不传 allow_remote 也放行；取消信任后恢复拦截
+        service
+            .set_sender_trusted("news@example.com", true)
+            .unwrap();
+        let body = service.html_body(id, false).unwrap().unwrap();
+        assert!(body.sender_trusted && body.remote_allowed);
+        assert!(!body.sender_trusted_unverified);
+        service
+            .set_sender_trusted("NEWS@example.com", false)
+            .unwrap();
+        assert!(
+            !service
+                .html_body(id, false)
+                .unwrap()
+                .unwrap()
+                .remote_allowed
+        );
+
+        // 不存在的邮件、还没下载正文、只有纯文本正文：都没有 HTML 正文
+        assert!(service.html_body(999_999, false).unwrap().is_none());
+        let mut summary = service.store().message(id).unwrap().unwrap();
+        summary.id = 0;
+        summary.uid = 501;
+        summary.message_id = Some("plain@example.com".into());
+        let plain = service.store().upsert_message(&summary, Some(7)).unwrap();
+        assert!(service.html_body(plain, false).unwrap().is_none());
+        service
+            .store()
+            .save_body(
+                plain,
+                &MessageBody {
+                    text: Some("纯文本".into()),
+                    html: None,
+                    attachments: Vec::new(),
+                },
+            )
+            .unwrap();
+        assert!(service.html_body(plain, false).unwrap().is_none());
+    }
+
+    #[test]
+    fn trusted_sender_without_auth_is_not_auto_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = MailService::open(dir.path()).unwrap();
+        let id = seed_html_message(&service, false);
+        service
+            .set_sender_trusted("news@example.com", true)
+            .unwrap();
+        let body = service.html_body(id, false).unwrap().unwrap();
+        assert!(body.sender_trusted);
+        assert!(body.sender_trusted_unverified);
+        assert!(
+            !body.remote_allowed,
+            "没通过 DMARC / DKIM 认证的邮件不自动放行（防 From 伪造）"
+        );
+        assert!(service.set_sender_trusted("  ", true).is_err());
+    }
+
+    #[test]
+    fn exports_attachment_with_sanitized_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = MailService::open(dir.path().join("data")).unwrap();
+        let id = seed_html_message(&service, true);
+        let cache = dir.path().join("cache").join("attachments");
+        let cache_str = cache.display().to_string();
+
+        let exported = service.export_attachment(id, 1, &cache_str).unwrap();
+        assert_eq!(exported.safe_name, "报告fdp.docm");
+        assert!(exported.dangerous);
+        assert_eq!(exported.size, 5);
+        let expected = cache.join(format!("msg-{id}-1")).join("报告fdp.docm");
+        assert_eq!(exported.path, expected.display().to_string());
+        assert_eq!(std::fs::read(&expected).unwrap(), b"MACRO");
+        // 再写一次覆盖同一个文件
+        service.export_attachment(id, 1, &cache_str).unwrap();
+
+        // 正文里列出的附件带消毒后的文件名与标记
+        let body = service.body(id).unwrap().unwrap();
+        assert_eq!(body.attachments[1].safe_name, "报告fdp.docm");
+        assert!(body.attachments[0].inline);
+
+        assert_eq!(
+            service
+                .export_attachment(id, 1, "relative/dir")
+                .unwrap_err(),
+            "附件缓存目录无效"
+        );
+        assert!(
+            service
+                .export_attachment(id, 9, &cache_str)
+                .unwrap_err()
+                .contains("本地没有这个附件")
+        );
+    }
+
+    #[test]
+    fn inspects_links_like_desktop() {
+        let check =
+            MailService::inspect_link("https://evil.example/x", Some("paypal.com")).unwrap();
+        assert!(check.warning.unwrap().contains("paypal.com"));
+        let check =
+            MailService::inspect_link("https://www.paypal.com/x", Some("paypal.com")).unwrap();
+        assert!(check.warning.is_none());
+        // 空白文字当作没有文字
+        assert!(
+            MailService::inspect_link("https://a.example/", Some("  "))
+                .unwrap()
+                .warning
+                .is_none()
+        );
+        assert!(
+            MailService::inspect_link("javascript:alert(1)", None)
+                .unwrap_err()
+                .contains("javascript")
         );
     }
 }

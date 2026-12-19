@@ -23,6 +23,18 @@ dependencies:
   flutter_rust_bridge: 2.13.0
   path_provider: ^2.1.6
   provider: ^6.1.5+1
+  # HTML 正文（禁用 JS、拦截全部导航、CSP 拦截远程资源）。精确钉版本：正文的安全边界依赖插件的导航拦截细节
+  # （主框架导航同步返回 true 再交给 Dart 决定、新窗口也走同一个回调），升级时要重新核对
+  webview_flutter: 4.14.1
+  # 取原生 WebView 的标识（量正文高度，见 android/app/src/main/kotlin/.../WebViewMetricsPlugin.kt）、
+  # 用 Hybrid Composition 显示（正文按内容高度整页展开，纹理方式放不下很高的视图）。与 webview_flutter 同步升级
+  webview_flutter_android: 4.14.1
+  # 正文链接经二次确认后用系统浏览器打开
+  url_launcher: ^6.3.3
+  # 附件：写到缓存目录后经系统分享面板交给其它应用打开。精确钉版本：插件自带 FileProvider（只开放它自己的缓存子目录），
+  # 升级时要核对。没用 open_filex：它把 compileSdk 写死成 34（本机 SDK 只有 30 / 31 / 35 / 36，装新平台要管理员权限），
+  # 清单还带存储 / 媒体读取权限和开放整个文件系统的 FileProvider
+  share_plus: 13.3.1
 
 dev_dependencies:
   flutter_test:
