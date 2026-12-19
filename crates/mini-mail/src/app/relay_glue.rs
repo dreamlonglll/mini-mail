@@ -491,6 +491,45 @@ impl MailApp {
             .collect()
     }
 
+    /// 测试与快照：在内存库里加一台已配对的服务器（带设备令牌）和经它收发的账户，
+    /// 就像配对、添加账户的后台任务已经写完库一样。服务器上的账户 id 从 101 起编号。
+    #[cfg(test)]
+    pub(crate) fn add_relay_server_for_test(
+        &mut self,
+        name: &str,
+        base_url: &str,
+        tls_pin: Option<&str>,
+        emails: &[&str],
+    ) -> (MailServer, Vec<Account>) {
+        let server = self
+            .store
+            .add_mail_server(&MailServer {
+                id: 0,
+                name: name.into(),
+                base_url: base_url.into(),
+                tls_pin: tls_pin.map(str::to_owned),
+                device_id: "device-test".into(),
+                server_epoch: "epoch-test".into(),
+                change_cursor: 0,
+                sort_order: 0,
+                created_at: 0,
+            })
+            .expect("添加测试用邮件服务器失败");
+        self.vault
+            .set_server_token(server.id, "test-device-token".into())
+            .expect("保存测试用设备令牌失败");
+        let infos: Vec<_> = emails
+            .iter()
+            .enumerate()
+            .map(|(i, email)| crate::relay_ui::remote_info_for_test(101 + i as AccountId, email))
+            .collect();
+        let accounts =
+            mail_core::relay::setup::add_relay_accounts(&mut self.store, server.id, &infos)
+                .expect("添加测试用经服务器账户失败");
+        self.refresh_accounts_and_folders();
+        (server, accounts)
+    }
+
     /// 设置页「账户与签名」打开期间，检查各服务器的信息（判断本设备有没有 admin 权限）。
     pub(super) fn request_server_info(&mut self) {
         let ids: Vec<MailServerId> = self

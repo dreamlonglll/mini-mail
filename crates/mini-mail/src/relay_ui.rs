@@ -387,11 +387,34 @@ pub(crate) fn is_remote_mailbox_auth_error(message: &str) -> bool {
 /// 服务器上邮箱授权失效时的处理说明：本机没有这个邮箱的凭据，重新配对也解决不了。
 pub(crate) const REMOTE_AUTH_HINT: &str = "这个邮箱的密码或授权保存在服务器上，本机没有它的凭据。请在一台直连这个邮箱的设备上重新授权，再在「设置 → 账户与签名 → 邮件服务器」里用「推送直连账户」更新服务器上的凭据。";
 
+/// 测试与快照：服务器上的一个账户（不含凭据）。
+#[cfg(test)]
+pub(crate) fn remote_info_for_test(
+    id: AccountId,
+    email: &str,
+) -> mail_core::relay::proto::AccountInfo {
+    use mail_core::model::{AuthMethod, Security, ServerConfig};
+    let config = |host: &str, port: u16| ServerConfig {
+        host: host.into(),
+        port,
+        security: Security::Tls,
+    };
+    mail_core::relay::proto::AccountInfo {
+        id,
+        email: email.into(),
+        display_name: String::new(),
+        signature: String::new(),
+        login: email.into(),
+        imap: config("imap.example.test", 993),
+        smtp: config("smtp.example.test", 465),
+        auth: AuthMethod::Password,
+        sync: AccountSyncStatus::Idle,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mail_core::model::{AuthMethod, Security, ServerConfig};
-    use mail_core::relay::proto::AccountInfo;
 
     fn server(id: MailServerId, name: &str) -> MailServer {
         MailServer {
@@ -408,23 +431,8 @@ mod tests {
     }
 
     fn remote(id: AccountId, email: &str, state: RemoteAccountState) -> RemoteAccount {
-        let cfg = ServerConfig {
-            host: "imap.example.test".into(),
-            port: 993,
-            security: Security::Tls,
-        };
         RemoteAccount {
-            info: AccountInfo {
-                id,
-                email: email.into(),
-                display_name: String::new(),
-                signature: String::new(),
-                login: String::new(),
-                imap: cfg.clone(),
-                smtp: cfg,
-                auth: AuthMethod::Password,
-                sync: AccountSyncStatus::Idle,
-            },
+            info: remote_info_for_test(id, email),
             state,
         }
     }

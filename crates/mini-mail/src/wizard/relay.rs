@@ -558,58 +558,33 @@ impl AccountWizard {
                         }
                     }
                 });
-                for row in &picker.rows {
-                    let id = row.account.info.id;
-                    let can_add = row.can_add();
-                    // 已添加的行显示为已勾选（锁定），其余不能添加的行不勾选。
-                    let mut checked = if can_add {
-                        picker.selected.contains(&id)
-                    } else {
-                        matches!(
-                            row.account.state,
-                            mail_core::relay::setup::RemoteAccountState::Added { .. }
-                        )
-                    };
-                    ui.key(("relay-pick", id), |ui| {
-                        ui.column()
-                            .w_fill()
-                            .px(10)
-                            .py(8)
-                            .gap(3)
-                            .rounded_md()
-                            .border(1, t.border)
-                            .children(|ui| {
-                                ui.row().w_fill().gap(8).items_center().children(|ui| {
-                                    let res = ui
-                                        .checkbox(&mut checked, row.email())
-                                        .aria_label(format!("选择账户 {}", row.email()))
-                                        .disabled(!can_add || adding)
-                                        .response();
-                                    if can_add {
-                                        focus.track(res);
-                                    }
-                                    ui.spacer();
-                                    let name = row.account.info.display_name.trim();
-                                    if !name.is_empty() {
-                                        ui.text(name).text_sm().muted().truncate();
-                                    }
-                                });
-                                if let Some(note) = &row.note {
-                                    ui.text(note).text_sm().muted().w_fill();
-                                }
-                                if let Some(problem) = &row.remote_problem {
-                                    ui.text(problem).text_sm().text_color(t.warning).w_fill();
-                                }
-                            });
-                    });
-                    if can_add {
-                        if checked {
-                            picker.selected.insert(id);
+                // 账户多或窗口矮时列表自己滚动，底部的「添加所选账户」始终看得见。
+                let list_max = (ui.window_size().1 - 360.0).max(150.0);
+                ui.scroll().w_fill().max_h(list_max).gap(10).children(|ui| {
+                    for row in &picker.rows {
+                        let id = row.account.info.id;
+                        let can_add = row.can_add();
+                        // 已添加的行显示为已勾选（锁定），其余不能添加的行不勾选。
+                        let mut checked = if can_add {
+                            picker.selected.contains(&id)
                         } else {
-                            picker.selected.remove(&id);
+                            matches!(
+                                row.account.state,
+                                mail_core::relay::setup::RemoteAccountState::Added { .. }
+                            )
+                        };
+                        ui.key(("relay-pick", id), |ui| {
+                            picker_row(ui, row, &mut checked, adding, focus);
+                        });
+                        if can_add {
+                            if checked {
+                                picker.selected.insert(id);
+                            } else {
+                                picker.selected.remove(&id);
+                            }
                         }
                     }
-                }
+                });
             }
         }
 
@@ -706,6 +681,70 @@ impl AccountWizard {
             .map(AccountPicker::chosen_ids)
             .unwrap_or_default()
     }
+
+    /// 快照用：在配对页显示一条配对失败。
+    #[cfg(test)]
+    pub(crate) fn relay_show_failure_for_test(&mut self, failure: PairFailure) {
+        self.relay.set_failure(failure);
+    }
+
+    /// 快照用：直接进入选择账户这一步，并勾选 `selected`（服务器上的账户 id）。
+    #[cfg(test)]
+    pub(crate) fn relay_show_accounts_for_test(
+        &mut self,
+        server: MailServer,
+        accounts: Vec<RemoteAccount>,
+        servers: &[MailServer],
+        selected: &[AccountId],
+    ) {
+        let mut picker = AccountPicker::new(accounts, servers);
+        picker.selected.extend(selected.iter().copied());
+        self.relay.step = 1;
+        self.relay.server = Some(server);
+        self.relay.picker = Some(picker);
+    }
+}
+
+/// 选择账户列表里的一行：复选框（邮箱）、服务器上的显示名，以及不能勾选的原因或同步问题。
+fn picker_row(
+    ui: &mut Ui<'_>,
+    row: &crate::relay_ui::PickerRow,
+    checked: &mut bool,
+    adding: bool,
+    focus: &mut FocusRing,
+) {
+    let t = ui.theme();
+    let can_add = row.can_add();
+    ui.column()
+        .w_fill()
+        .px(10)
+        .py(8)
+        .gap(3)
+        .rounded_md()
+        .border(1, t.border)
+        .children(|ui| {
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                let res = ui
+                    .checkbox(checked, row.email())
+                    .aria_label(format!("选择账户 {}", row.email()))
+                    .disabled(!can_add || adding)
+                    .response();
+                if can_add {
+                    focus.track(res);
+                }
+                ui.spacer();
+                let name = row.account.info.display_name.trim();
+                if !name.is_empty() {
+                    ui.text(name).text_sm().muted().truncate();
+                }
+            });
+            if let Some(note) = &row.note {
+                ui.text(note).text_sm().muted().w_fill();
+            }
+            if let Some(problem) = &row.remote_problem {
+                ui.text(problem).text_sm().text_color(t.warning).w_fill();
+            }
+        });
 }
 
 /// 第一步里的「连接邮件服务器」卡片：与服务商卡片同一套视觉，右侧是箭头。

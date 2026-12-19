@@ -201,6 +201,19 @@ impl SettingsDialog {
         self.tab = tab;
     }
 
+    /// 快照用：选中要编辑的账户。
+    #[cfg(test)]
+    pub(crate) fn select_account_for_test(&mut self, accounts: &[Account], id: AccountId) {
+        self.selected_account = Some(id);
+        self.sync_selected_account(accounts, true);
+    }
+
+    /// 快照用：展开某台服务器的移除确认。
+    #[cfg(test)]
+    pub(crate) fn confirm_remove_server_for_test(&mut self, server_id: MailServerId) {
+        self.confirm_remove_server = Some(server_id);
+    }
+
     /// 是否停在「账户与签名」分页（主应用据此检查各服务器的权限）。
     pub fn on_accounts_tab(&self) -> bool {
         self.tab == SettingsTab::Accounts
@@ -913,7 +926,9 @@ impl SettingsDialog {
         if accounts.len() > 1 {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 ui.text("选择账户").text_sm().muted();
-                ui.select(&mut active_id, &options).w_fill();
+                ui.select(&mut active_id, &options)
+                    .aria_label("选择要编辑的账户")
+                    .w_fill();
             });
         }
         if active_id != prev_id {

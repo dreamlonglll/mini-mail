@@ -4346,3 +4346,757 @@ fn list_header_mark_all_seen_visible_for_paginated_and_unsynced_unread() {
         "未读清零后列表头「全部标为已读」按钮应隐藏"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 经邮件服务器收发：向导配对与选择账户、设置页服务器管理、侧栏重新配对、发信与图片走向
+// ---------------------------------------------------------------------------
+
+/// 用无障碍动作驱动离屏界面，与 e2e 的 UIA 一样只点按钮 / 菜单项 / 复选框、填文本框，不靠坐标。
+struct AxDriver {
+    ctx: cpui::Context,
+    target: cpui::Offscreen,
+    now: Instant,
+}
+
+impl AxDriver {
+    fn new(width: f32, height: f32) -> AxDriver {
+        let target = cpui::Offscreen::new(width, height, 1.0).expect("创建离屏画布失败");
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        ctx.set_keymap(keymap());
+        AxDriver {
+            ctx,
+            target,
+            now: Instant::now(),
+        }
+    }
+
+    fn frames(&mut self, app: &mut impl App, n: usize) {
+        for _ in 0..n {
+            self.now += Duration::from_millis(16);
+            self.ctx.input.time = Some(self.now);
+            self.ctx.frame(&mut self.target, app);
+        }
+    }
+
+    fn node(
+        &self,
+        role: Role,
+        label: &str,
+    ) -> Option<(cpui::accesskit::NodeId, cpui::accesskit::Node)> {
+        self.ctx
+            .accessibility()
+            .nodes
+            .into_iter()
+            .find(|(_, n)| n.role() == role && n.label() == Some(label))
+    }
+
+    fn has(&self, role: Role, label: &str) -> bool {
+        self.node(role, label).is_some()
+    }
+
+    fn expect_node(&self, role: Role, label: &str) -> cpui::accesskit::Node {
+        self.node(role, label)
+            .unwrap_or_else(|| panic!("无障碍树里没有 {role:?}「{label}」"))
+            .1
+    }
+
+    fn is_disabled(&self, role: Role, label: &str) -> bool {
+        self.expect_node(role, label).is_disabled()
+    }
+
+    fn is_checked(&self, label: &str) -> bool {
+        self.expect_node(Role::CheckBox, label).toggled() == Some(cpui::accesskit::Toggled::True)
+    }
+
+    fn value(&self, role: Role, label: &str) -> String {
+        self.expect_node(role, label)
+            .value()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// 任一节点的名称、值或描述里含有这段文字。
+    fn has_text(&self, needle: &str) -> bool {
+        self.ctx.accessibility().nodes.iter().any(|(_, n)| {
+            [n.label(), n.value(), n.description()]
+                .into_iter()
+                .flatten()
+                .any(|s| s.contains(needle))
+        })
+    }
+
+    /// 发一个无障碍动作，返回控件是否接受（禁用的控件不接受）。
+    fn try_act(
+        &mut self,
+        role: Role,
+        label: &str,
+        action: cpui::accesskit::Action,
+        value: Option<&str>,
+    ) -> bool {
+        let (id, _) = self
+            .node(role, label)
+            .unwrap_or_else(|| panic!("无障碍树里没有 {role:?}「{label}」"));
+        self.ctx
+            .accessibility_action(cpui::accesskit::ActionRequest {
+                action,
+                target_tree: cpui::accesskit::TreeId::ROOT,
+                target_node: id,
+                data: value.map(|v| cpui::accesskit::ActionData::Value(v.into())),
+            })
+    }
+
+    fn click(&mut self, app: &mut impl App, role: Role, label: &str) {
+        assert!(
+            self.try_act(role, label, cpui::accesskit::Action::Click, None),
+            "{role:?}「{label}」不接受点击（可能已禁用）"
+        );
+        self.frames(app, 20);
+    }
+
+    fn button(&mut self, app: &mut impl App, label: &str) {
+        self.click(app, Role::Button, label);
+    }
+
+    fn set_text(&mut self, app: &mut impl App, label: &str, value: &str) {
+        assert!(
+            self.try_act(
+                Role::TextInput,
+                label,
+                cpui::accesskit::Action::SetValue,
+                Some(value)
+            ),
+            "文本框「{label}」不接受填写"
+        );
+        self.frames(app, 3);
+    }
+}
+
+/// 模拟后台配对线程已把服务器写进库、令牌存进凭据文件。
+fn store_paired_server(app: &mut MailApp, name: &str, base_url: &str) -> MailServer {
+    let server = app
+        .store
+        .add_mail_server(&MailServer {
+            id: 0,
+            name: name.into(),
+            base_url: base_url.into(),
+            tls_pin: Some(format!("sha256:{}", "ab".repeat(32))),
+            device_id: "device-test".into(),
+            server_epoch: "epoch-test".into(),
+            change_cursor: 0,
+            sort_order: 0,
+            created_at: 0,
+        })
+        .unwrap();
+    app.vault
+        .set_server_token(server.id, "test-device-token".into())
+        .unwrap();
+    server
+}
+
+fn open_relay_wizard(ax: &mut AxDriver, app: &mut MailApp) {
+    ax.frames(app, 3);
+    ax.button(app, "添加账户");
+    assert!(app.wizard.is_open(), "点击侧栏「添加账户」应打开向导");
+    ax.button(app, "连接邮件服务器");
+    assert_eq!(
+        app.wizard.relay_step_for_test(),
+        Some(0),
+        "点击「连接邮件服务器」应进入配对页"
+    );
+}
+
+#[test]
+fn relay_wizard_pairs_lists_accounts_and_adds_checked_ones() {
+    use super::relay_glue::{PairedServer, RelayJob, RelayJobResult};
+    use crate::relay_ui::remote_info_for_test;
+    use mail_core::relay::setup::{add_relay_accounts, annotate_remote_accounts};
+
+    let mut app = MailApp::new(None, false, true);
+    app.reduced_motion = true;
+    let direct_email = app.accounts[0].email.clone();
+    let mut ax = AxDriver::new(1240.0, 780.0);
+    open_relay_wizard(&mut ax, &mut app);
+    assert!(ax.has(Role::TextInput, "配对链接"));
+
+    ax.set_text(
+        &mut app,
+        "配对链接",
+        "minimail://pair?url=https://relay.example.test:8443&code=ABCD-1234",
+    );
+    ax.button(&mut app, "开始配对");
+    let request = match app.relay_jobs.requested.as_slice() {
+        [
+            RelayJob::Pair {
+                request,
+                link,
+                device_name,
+            },
+        ] => {
+            assert_eq!(link.base_url, "https://relay.example.test:8443");
+            assert_eq!(link.code, "ABCD-1234");
+            assert_eq!(*device_name, crate::platform::device_name());
+            *request
+        }
+        other => panic!("应发出一个配对请求：{other:?}"),
+    };
+    assert!(
+        ax.has(Role::Button, "正在配对…"),
+        "配对进行中按钮应显示进度"
+    );
+
+    // 后台线程完成配对，接着读回服务器上的账户：两个可添加，一个与本机直连账户同邮箱。
+    let server = store_paired_server(&mut app, "家里的服务器", "https://relay.example.test:8443");
+    let remote = annotate_remote_accounts(
+        &app.store,
+        server.id,
+        vec![
+            remote_info_for_test(101, "alice@example.test"),
+            remote_info_for_test(102, "bob@example.test"),
+            remote_info_for_test(103, &direct_email),
+        ],
+    )
+    .unwrap();
+    app.relay_jobs.inject(RelayJobResult::Paired {
+        request,
+        result: Ok(PairedServer {
+            server: server.clone(),
+            accounts: Ok(remote),
+        }),
+    });
+    ax.frames(&mut app, 20);
+
+    assert_eq!(
+        app.wizard.relay_step_for_test(),
+        Some(1),
+        "配对成功应进入选择账户"
+    );
+    assert!(
+        app.mail_servers.iter().any(|s| s.id == server.id),
+        "配对成功后应刷新服务器列表"
+    );
+    assert!(ax.has_text("家里的服务器"));
+    assert!(ax.has(Role::CheckBox, "选择账户 alice@example.test"));
+    assert!(!ax.is_checked("选择账户 alice@example.test"), "默认不勾选");
+    let locked = format!("选择账户 {direct_email}");
+    assert!(
+        ax.is_disabled(Role::CheckBox, &locked),
+        "同邮箱已作为直连账户的行不能勾选"
+    );
+    assert!(ax.has_text("本机已有同一邮箱的直连账户"));
+    assert!(ax.has(Role::Button, "全选"));
+    assert!(
+        ax.is_disabled(Role::Button, "添加所选账户"),
+        "没有勾选时不能添加"
+    );
+    assert!(
+        !ax.try_act(
+            Role::CheckBox,
+            &locked,
+            cpui::accesskit::Action::Click,
+            None
+        ),
+        "锁定的行不接受勾选"
+    );
+
+    ax.click(&mut app, Role::CheckBox, "选择账户 alice@example.test");
+    assert!(ax.is_checked("选择账户 alice@example.test"));
+    assert_eq!(app.wizard.relay_selected_for_test(), vec![101]);
+    assert!(ax.has_text("已选 1 个"));
+
+    ax.button(&mut app, "添加所选账户");
+    let request = match app.relay_jobs.requested.last() {
+        Some(RelayJob::AddAccounts {
+            request,
+            server_id,
+            remote_ids,
+        }) => {
+            assert_eq!(*server_id, server.id);
+            assert_eq!(remote_ids, &vec![101]);
+            *request
+        }
+        other => panic!("应发出添加账户请求：{other:?}"),
+    };
+    assert!(ax.has(Role::Button, "正在添加…"));
+
+    let added = add_relay_accounts(
+        &mut app.store,
+        server.id,
+        &[remote_info_for_test(101, "alice@example.test")],
+    )
+    .unwrap();
+    app.relay_jobs.inject(RelayJobResult::Added {
+        request,
+        result: Ok(added),
+    });
+    ax.frames(&mut app, 30);
+
+    assert!(!app.wizard.is_open(), "添加成功后应关闭向导");
+    let alice = app
+        .accounts
+        .iter()
+        .find(|a| a.email == "alice@example.test")
+        .expect("添加后账户列表里应有 alice");
+    assert_eq!(alice.source.server_id(), Some(server.id));
+    assert_eq!(app.sidebar_account, Some(alice.id), "应切到新添加的账户");
+    assert!(
+        ax.has_text("经服务器 家里的服务器 收发"),
+        "侧栏应标出账户经哪台服务器收发"
+    );
+}
+
+#[test]
+fn relay_wizard_explains_pairing_failures_and_list_errors() {
+    use super::relay_glue::{PairedServer, RelayJob, RelayJobResult};
+    use crate::relay_ui::{PairFailure, PairFailureKind};
+    use mail_core::relay::setup::{PairingError, PairingErrorKind};
+    use mail_core::relay::transport::RelayError;
+
+    let mut app = MailApp::new(None, false, true);
+    app.reduced_motion = true;
+    let mut ax = AxDriver::new(1240.0, 780.0);
+    open_relay_wizard(&mut ax, &mut app);
+
+    // 没填就点：不发请求，直接说明。
+    ax.button(&mut app, "开始配对");
+    assert!(app.relay_jobs.requested.is_empty());
+    assert!(ax.has(Role::Alert, "请检查填写的内容"));
+    assert!(ax.has_text("配对链接为空"));
+
+    let rejected = |kind, message: &str| {
+        PairFailure::from_error(&anyhow::Error::new(PairingError {
+            kind,
+            message: message.into(),
+        }))
+    };
+    let cases = [
+        (
+            rejected(PairingErrorKind::InvalidCode, "配对码无效、已使用或已过期"),
+            PairFailureKind::InvalidCode,
+            "配对码无效",
+            "只能用一次",
+        ),
+        (
+            rejected(
+                PairingErrorKind::CertPinMismatch,
+                "服务器证书与配对链接里的指纹不一致",
+            ),
+            PairFailureKind::PinMismatch,
+            "证书指纹不符",
+            "确认无误前不要继续",
+        ),
+        (
+            PairFailure::from_error(
+                &anyhow::Error::new(RelayError::Network("连接被拒绝".into())).context("配对失败"),
+            ),
+            PairFailureKind::Unreachable,
+            "连不上服务器",
+            "防火墙已放行",
+        ),
+    ];
+    for (failure, kind, title, hint) in cases {
+        assert_eq!(failure.kind, kind);
+        ax.set_text(
+            &mut app,
+            "配对链接",
+            "minimail://pair?url=https://relay.example.test&code=ABCD-1234",
+        );
+        ax.button(&mut app, "开始配对");
+        let Some(RelayJob::Pair { request, .. }) = app.relay_jobs.requested.pop() else {
+            panic!("应发出配对请求");
+        };
+        app.relay_jobs.inject(RelayJobResult::Paired {
+            request,
+            result: Err(failure),
+        });
+        ax.frames(&mut app, 20);
+        assert_eq!(
+            app.wizard.relay_failure_for_test().map(|f| f.kind),
+            Some(kind)
+        );
+        assert!(ax.has(Role::Alert, title), "应显示「{title}」");
+        assert!(ax.has_text(hint), "「{title}」应附处理建议");
+        assert_eq!(
+            app.wizard.relay_step_for_test(),
+            Some(0),
+            "失败应留在配对页"
+        );
+        assert!(ax.has(Role::Button, "开始配对"), "失败后可以重试");
+    }
+
+    // 向导没有在等的结果（过期请求）一律忽略。
+    app.relay_jobs.inject(RelayJobResult::Paired {
+        request: u64::MAX,
+        result: Err(PairFailure::input("这是过期的结果")),
+    });
+    ax.frames(&mut app, 5);
+    assert!(!ax.has_text("这是过期的结果"));
+
+    // 改为分别填写：指纹格式不对时不发请求。
+    ax.button(&mut app, "分别填写服务器地址和配对码");
+    for label in ["服务器地址", "配对码", "证书指纹"] {
+        assert!(ax.has(Role::TextInput, label), "应有文本框「{label}」");
+    }
+    ax.set_text(&mut app, "服务器地址", "https://relay.example.test:8443/");
+    ax.set_text(&mut app, "配对码", "WXYZ-5678");
+    ax.set_text(&mut app, "证书指纹", "sha256:zz");
+    ax.button(&mut app, "开始配对");
+    assert!(
+        app.relay_jobs.requested.is_empty(),
+        "指纹无效时不应发出请求"
+    );
+    assert_eq!(
+        app.wizard.relay_failure_for_test().map(|f| f.kind),
+        Some(PairFailureKind::Input)
+    );
+    ax.set_text(&mut app, "证书指纹", "");
+    ax.button(&mut app, "开始配对");
+    let request = match app.relay_jobs.requested.pop() {
+        Some(RelayJob::Pair { request, link, .. }) => {
+            assert_eq!(link.base_url, "https://relay.example.test:8443");
+            assert_eq!(link.code, "WXYZ-5678");
+            assert!(link.pin.is_none());
+            request
+        }
+        other => panic!("应发出配对请求：{other:?}"),
+    };
+
+    // 配对成功但读取账户失败：进入选择账户页显示原因，可以重新读取。
+    let server = store_paired_server(&mut app, "实验室", "https://relay.example.test:8443");
+    app.relay_jobs.inject(RelayJobResult::Paired {
+        request,
+        result: Ok(PairedServer {
+            server: server.clone(),
+            accounts: Err("读取服务器上的账户失败：连接邮件服务器超时".into()),
+        }),
+    });
+    ax.frames(&mut app, 20);
+    assert_eq!(app.wizard.relay_step_for_test(), Some(1));
+    assert!(ax.has(Role::Alert, "读取服务器上的账户失败"));
+    ax.button(&mut app, "重新读取账户列表");
+    match app.relay_jobs.requested.pop() {
+        Some(RelayJob::ListAccounts { server_id, .. }) => assert_eq!(server_id, server.id),
+        other => panic!("应重新发出读取账户请求：{other:?}"),
+    }
+    assert!(ax.has_text("正在读取服务器上的账户…"));
+}
+
+#[test]
+fn relay_settings_manage_server_rename_push_and_remove_with_confirm() {
+    use super::relay_glue::{RelayJob, RelayJobResult};
+    use crate::relay_ui::remote_info_for_test;
+    use mail_core::relay::proto::{AccountImportResponse, ImportedAccount, Info, Scope};
+
+    let mut app = MailApp::new(None, false, true);
+    app.reduced_motion = true;
+    let direct_email = app.accounts[0].email.clone();
+    let pin = format!("sha256:{}", "ab".repeat(32));
+    let (server, _) = app.add_relay_server_for_test(
+        "家里的服务器",
+        "https://relay.example.test:8443",
+        Some(&pin),
+        &["alice@example.test", "bob@example.test"],
+    );
+    let info = |scopes: Vec<Scope>| Info {
+        server_name: "家里的服务器".into(),
+        server_version: "0.3.1".into(),
+        server_epoch: "epoch-test".into(),
+        api_version: 1,
+        device_id: "device-test".into(),
+        scopes,
+        allowed_accounts: None,
+    };
+
+    let mut ax = AxDriver::new(1240.0, 780.0);
+    ax.frames(&mut app, 3);
+    ax.button(&mut app, "设置");
+    ax.button(&mut app, "账户与签名");
+    assert!(ax.has_text("地址：https://relay.example.test:8443"));
+    assert!(ax.has_text("证书：sha256:abababab…abababab"));
+    assert!(ax.has_text("名下账户：2 个"));
+    for label in [
+        "改名 家里的服务器",
+        "重新配对 家里的服务器",
+        "从 家里的服务器 添加账户",
+        "移除服务器 家里的服务器",
+    ] {
+        assert!(ax.has(Role::Button, label), "应有按钮「{label}」");
+    }
+
+    // 打开「账户与签名」就检查本设备在服务器上的权限，检查完之前不能推送。
+    assert!(
+        app.relay_jobs
+            .requested
+            .iter()
+            .any(|j| matches!(j, RelayJob::Info { server_id } if *server_id == server.id)),
+        "应检查服务器信息"
+    );
+    let push = "推送直连账户到 家里的服务器";
+    assert!(ax.is_disabled(Role::Button, push));
+    assert!(ax.has_text("正在检查这台设备在服务器上的权限"));
+
+    app.relay_jobs.inject(RelayJobResult::Info {
+        server_id: server.id,
+        result: Ok(info(vec![Scope::Read, Scope::Write, Scope::Send])),
+    });
+    ax.frames(&mut app, 5);
+    assert!(
+        ax.is_disabled(Role::Button, push),
+        "没有 admin 权限不能推送"
+    );
+    assert!(ax.has_text("这台设备没有管理权限（admin）"));
+
+    app.relay_jobs.inject(RelayJobResult::Info {
+        server_id: server.id,
+        result: Ok(info(Scope::ALL.to_vec())),
+    });
+    ax.frames(&mut app, 5);
+    assert!(!ax.is_disabled(Role::Button, push), "有 admin 权限可以推送");
+    ax.button(&mut app, push);
+    let push_box = format!("推送 {direct_email}");
+    assert!(ax.has(Role::CheckBox, &push_box));
+    assert!(
+        !ax.has(Role::CheckBox, "推送 alice@example.test"),
+        "经服务器的账户不在推送列表里"
+    );
+    assert!(ax.is_disabled(Role::Button, "推送到服务器"));
+    ax.click(&mut app, Role::CheckBox, &push_box);
+    ax.button(&mut app, "推送到服务器");
+    let request = match app.relay_jobs.requested.last() {
+        Some(RelayJob::Push {
+            request,
+            server_id,
+            account_ids,
+        }) => {
+            assert_eq!(*server_id, server.id);
+            assert_eq!(account_ids, &vec![app.accounts[0].id]);
+            *request
+        }
+        other => panic!("应发出推送请求：{other:?}"),
+    };
+    assert!(ax.has_text("正在推送账户到服务器…"));
+    app.relay_jobs.inject(RelayJobResult::Pushed {
+        request,
+        server_id: server.id,
+        result: Ok(AccountImportResponse {
+            imported: vec![ImportedAccount {
+                account: remote_info_for_test(201, &direct_email),
+                replaced: false,
+            }],
+        }),
+    });
+    ax.frames(&mut app, 10);
+    assert!(ax.has_text("已推送到「家里的服务器」"));
+    assert!(
+        !ax.has(Role::Button, "推送到服务器"),
+        "推送成功后收起推送面板"
+    );
+
+    // 改名。
+    ax.button(&mut app, "改名 家里的服务器");
+    ax.set_text(&mut app, "服务器名称", "办公室服务器");
+    ax.button(&mut app, "保存名称");
+    assert_eq!(
+        app.store.mail_server(server.id).unwrap().unwrap().name,
+        "办公室服务器"
+    );
+    assert!(ax.has(Role::Button, "移除服务器 办公室服务器"));
+
+    // 移除要二次确认：先取消一次。
+    ax.button(&mut app, "移除服务器 办公室服务器");
+    assert!(ax.has_text("移除「办公室服务器」？"));
+    assert!(ax.has_text("会删除名下 2 个账户在本机的文件夹"));
+    ax.button(&mut app, "取消移除");
+    assert!(!ax.has(Role::Button, "确认移除 办公室服务器"));
+    assert!(app.store.mail_server(server.id).unwrap().is_some());
+
+    ax.button(&mut app, "移除服务器 办公室服务器");
+    ax.button(&mut app, "确认移除 办公室服务器");
+    assert!(app.store.mail_server(server.id).unwrap().is_none());
+    assert!(
+        app.accounts.iter().all(|a| a.source.is_direct()),
+        "名下账户应一并移除"
+    );
+    assert!(
+        app.vault.server_token(server.id).is_none(),
+        "设备令牌应清除"
+    );
+    assert!(ax.has_text("还没有连接邮件服务器"));
+}
+
+#[test]
+fn relay_account_settings_are_read_only_and_menu_reopens_pairing() {
+    use super::relay_glue::RelayJob;
+    use crate::relay_ui::PairFailureKind;
+
+    let mut app = MailApp::new(None, false, true);
+    app.reduced_motion = true;
+    let (server, _) = app.add_relay_server_for_test(
+        "家里的服务器",
+        "https://relay.example.test:8443",
+        None,
+        &["alice@example.test"],
+    );
+    let mut ax = AxDriver::new(1240.0, 780.0);
+    ax.frames(&mut app, 3);
+
+    // 设置里选中经服务器的账户：IMAP / SMTP 只读，并注明经哪台服务器收发。
+    ax.button(&mut app, "设置");
+    ax.button(&mut app, "账户与签名");
+    ax.click(&mut app, Role::ComboBox, "选择要编辑的账户");
+    ax.click(&mut app, Role::ListBoxOption, "alice@example.test");
+    assert!(ax.has_text("经服务器 家里的服务器 收发"));
+    for label in [
+        "登录用户名（只读）",
+        "IMAP 收信服务器（只读）",
+        "SMTP 发信服务器（只读）",
+    ] {
+        assert!(
+            ax.expect_node(Role::TextInput, label).is_read_only(),
+            "「{label}」应只读"
+        );
+    }
+    assert_eq!(
+        ax.value(Role::TextInput, "IMAP 收信服务器（只读）"),
+        "imap.example.test:993（SSL/TLS）"
+    );
+    assert!(
+        !ax.has(Role::Button, "服务器设置"),
+        "经服务器的账户没有可编辑的服务器设置"
+    );
+    ax.button(&mut app, "完成");
+    assert!(!ax.has(Role::Button, "账户与签名"), "设置应已关闭");
+    // 「账户与签名」打开期间检查过服务器权限，这里只关心之后的配对请求。
+    app.relay_jobs.requested.clear();
+
+    // 侧栏账户菜单：「重新配对服务器…」打开预填地址的配对页。
+    ax.button(&mut app, "账户操作 alice@example.test");
+    ax.click(&mut app, Role::MenuItem, "重新配对服务器…");
+    assert_eq!(app.wizard.relay_step_for_test(), Some(0));
+    assert_eq!(
+        ax.value(Role::TextInput, "服务器地址"),
+        "https://relay.example.test:8443"
+    );
+    assert!(app.wizard.relay_form_for_test().manual);
+    assert!(ax.has_text("重新配对「家里的服务器」"));
+    assert!(!ax.has(Role::Button, "上一步"), "重新配对没有上一步");
+
+    // 换成另一台服务器的地址：拒绝并说明。
+    ax.set_text(&mut app, "服务器地址", "https://other.example.test");
+    ax.set_text(&mut app, "配对码", "NEW-CODE");
+    ax.button(&mut app, "重新配对");
+    assert!(app.relay_jobs.requested.is_empty());
+    assert_eq!(
+        app.wizard.relay_failure_for_test().map(|f| f.kind),
+        Some(PairFailureKind::Input)
+    );
+    assert!(ax.has_text("不一致"));
+
+    ax.set_text(&mut app, "服务器地址", "https://relay.example.test:8443");
+    ax.button(&mut app, "重新配对");
+    match app.relay_jobs.requested.pop() {
+        Some(RelayJob::Pair { link, .. }) => {
+            assert_eq!(link.base_url, server.base_url);
+            assert_eq!(link.code, "NEW-CODE");
+        }
+        other => panic!("应发出重新配对请求：{other:?}"),
+    }
+}
+
+#[test]
+fn relay_token_failure_banner_offers_repair() {
+    let mut app = MailApp::new(None, false, true);
+    app.reduced_motion = true;
+    let (_, accounts) = app.add_relay_server_for_test(
+        "家里的服务器",
+        "https://relay.example.test:8443",
+        None,
+        &["alice@example.test"],
+    );
+    app.demo_mode = false;
+    app.account_states.insert(
+        accounts[0].id,
+        AccountSyncState::AuthFailed("服务器令牌已失效，请重新配对".into()),
+    );
+    let mut ax = AxDriver::new(1240.0, 780.0);
+    ax.frames(&mut app, 5);
+    assert!(
+        !ax.has(Role::Button, "重新授权"),
+        "经服务器的账户不提示重新授权"
+    );
+    ax.button(&mut app, "重新配对");
+    assert_eq!(app.wizard.relay_step_for_test(), Some(0));
+    assert_eq!(
+        ax.value(Role::TextInput, "服务器地址"),
+        "https://relay.example.test:8443"
+    );
+}
+
+#[test]
+fn relay_send_skips_local_append_sent_and_images_use_server_proxy() {
+    use mail_core::store::PendingOpKind;
+
+    let mut app = MailApp::new(None, false, true);
+    let direct = app.accounts[0].clone();
+    let (server, accounts) = app.add_relay_server_for_test(
+        "家里的服务器",
+        "https://relay.example.test:8443",
+        None,
+        &["alice@example.test"],
+    );
+    let relay = accounts[0].clone();
+
+    // 发信成功后：经服务器发出的不排 AppendSent（服务器负责追加到已发送），直连的照旧排。
+    let outcome = |via_server: bool, subject: &str| SendOutcome {
+        account_id: direct.id,
+        outgoing: OutgoingMessage {
+            from: Address::new("李雷", &direct.email),
+            to: vec![Address::new("韩梅梅", "hanmeimei@example.com")],
+            subject: subject.into(),
+            body_text: "正文".into(),
+            ..OutgoingMessage::default()
+        },
+        message_id_hdr: format!("<{subject}@mini-mail>"),
+        raw_rfc5322: b"Subject: test\r\n\r\nbody".to_vec(),
+        draft_id: None,
+        reply_to_message: None,
+        via_server,
+    };
+    let append_ops = |app: &MailApp| {
+        app.store
+            .list_pending_ops(direct.id)
+            .unwrap()
+            .into_iter()
+            .filter(|op| matches!(op.kind, PendingOpKind::AppendSent { .. }))
+            .count()
+    };
+    let before = append_ops(&app);
+    app.finish_sent_mail(outcome(true, "relay-sent"), false, false);
+    assert_eq!(
+        append_ops(&app),
+        before,
+        "经服务器发出的邮件不应排 AppendSent"
+    );
+    app.finish_sent_mail(outcome(false, "direct-sent"), false, false);
+    assert_eq!(
+        append_ops(&app),
+        before + 1,
+        "直连发出的邮件仍要排 AppendSent"
+    );
+
+    // 远程图片：经服务器的账户走服务器的图片代理，直连账户直接下载；令牌没了如实报错。
+    assert_eq!(reader::remote_image_server(Some(&relay)), Some(server.id));
+    assert_eq!(reader::remote_image_server(Some(&direct)), None);
+    assert!(matches!(
+        app.remote_image_source(relay.id),
+        Some(RemoteImageSource::Relay { .. })
+    ));
+    assert!(matches!(
+        app.remote_image_source(direct.id),
+        Some(RemoteImageSource::Direct(_))
+    ));
+    app.vault.remove_server_token(server.id).unwrap();
+    assert!(matches!(
+        app.remote_image_source(relay.id),
+        Some(RemoteImageSource::Unavailable(_))
+    ));
+}
