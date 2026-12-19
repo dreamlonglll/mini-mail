@@ -1,4 +1,4 @@
-//! 客户端中途断开连接的回归测试（安全审查中危 4）。
+//! 客户端中途断开连接的回归测试（安全审查中危 4），以及卡在服务器上的发信占用并发名额（低危 8）。
 //!
 //! axum 0.8 / hyper 1 下，客户端断开后 handler 的 future 会被丢弃。发信、写操作做到一半被丢弃，会留下
 //! 「处理中」的幂等占位却没发信，或者邮件发出了却没记结果、没进「已发送」、没触发回写。
@@ -20,7 +20,7 @@ use mail_core::relay::proto::{
 };
 use mail_core::relay::transport::{RelayError, RelayTransport};
 use mail_core::smtp::{OutgoingMessage, build_mime_message};
-use mail_server::api::{AppConfig, AppState};
+use mail_server::api::{AppConfig, AppState, ConcurrencyCaps};
 use mail_server::db::{IdempotencyState, ServerDb};
 use mail_server::paths::ServerPaths;
 use mail_server::{now_unix, secret};
@@ -40,6 +40,8 @@ enum Gate {
     Greeting,
     /// 收完正文、正文结束标记之后先不回 250（邮件已经交给服务商）。
     AfterData,
+    /// 不卡。
+    Open,
 }
 
 struct GatedSmtp {
@@ -152,6 +154,30 @@ async fn start_request(
     stream
 }
 
+/// 只发请求头、不发请求体的发信请求（`Content-Length` 照常声明），返回响应的状态码。
+/// 5 秒内没有响应算失败：服务器在等请求体。
+async fn send_without_body(addr: SocketAddr, auth: &str, key: &str, content_length: usize) -> u16 {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "POST {} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
+         Content-Length: {content_length}\r\nAuthorization: {auth}\r\n{IDEMPOTENCY_KEY_HEADER}: {key}\r\n\r\n",
+        endpoint::SEND
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut status_line))
+        .await
+        .expect("服务器应不等请求体就回复")
+        .unwrap();
+    status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or_else(|| panic!("响应状态行不对：{status_line:?}"))
+}
+
 /// 等到账户进入 IDLE 监听（首次同步完成）。
 async fn wait_listening(client: &RelayTransport, account: AccountId) {
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -260,7 +286,7 @@ async fn send_survives_client_disconnect_and_retry_gets_stored_result() {
         let probe = Arc::clone(&smtp);
         let stuck = wait_until(Duration::from_secs(15), move || match gate {
             Gate::Greeting => probe.connections.load(Ordering::SeqCst) > connections,
-            Gate::AfterData => probe.deliveries() > deliveries,
+            Gate::AfterData | Gate::Open => probe.deliveries() > deliveries,
         })
         .await;
         assert!(stuck, "第 {round} 轮：请求没有走到 SMTP 卡住的地方");
@@ -395,4 +421,129 @@ async fn stop_waits_for_detached_tasks() {
     tokio::time::timeout(Duration::from_secs(5), state.stop_engine())
         .await
         .unwrap();
+}
+
+/// 回归（低危 8）：发信名额在读请求体之前就判断，并跟着发信任务走。
+/// - 客户端断开后，发信任务没做完之前这台设备再发信仍是 429；
+/// - 名额占满时请求体还没传（这里一个字节也不传）就立即回 429，服务器不收这份请求体；
+/// - 全服务器的名额被别的设备占满时同样 429；任务做完后名额归还，可以照常发信。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn send_cap_is_checked_before_body_and_held_until_task_finishes() {
+    let mut options = test_options();
+    options.smtp_timeout = Duration::from_secs(20);
+    options.send_caps = ConcurrencyCaps {
+        per_device: 1,
+        total: 2,
+    };
+    let relay = Relay::start(MockImap::new(1), options).await;
+    let smtp = GatedSmtp::new();
+    let smtp_port = spawn_gated_smtp(Arc::clone(&smtp)).await;
+
+    let admin = relay.client(&[Scope::Admin, Scope::Read], None).await;
+    let mut bundle = relay.bundle("alice@mock.local");
+    bundle.accounts[0].smtp.port = smtp_port;
+    let imported: AccountImportResponse = admin
+        .post_json(endpoint::ADMIN_ACCOUNTS, &bundle, TIMEOUT)
+        .await
+        .unwrap();
+    let account = imported.imported[0].account.id;
+    let phone = relay.client(&[Scope::Read, Scope::Send], None).await;
+    let laptop = relay.client(&[Scope::Read, Scope::Send], None).await;
+    let tablet = relay.client(&[Scope::Read, Scope::Send], None).await;
+    wait_listening(&phone, account).await;
+    let phone_id = phone
+        .get_json::<Info>(endpoint::INFO, &[], TIMEOUT)
+        .await
+        .unwrap()
+        .device_id;
+    let bearer = |client: &RelayTransport| format!("Bearer {}", client.token().unwrap());
+    let limit = &relay.state.limits.send;
+
+    // 手机发一封，卡在 SMTP 欢迎语之前；客户端随即断开。
+    let request = mail_request(account, 1);
+    let stream = start_request(
+        relay.addr,
+        endpoint::SEND,
+        &[
+            ("Authorization", &bearer(&phone)),
+            (IDEMPOTENCY_KEY_HEADER, "cap-1"),
+        ],
+        &serde_json::to_vec(&request).unwrap(),
+    )
+    .await;
+    let probe = Arc::clone(&smtp);
+    assert!(
+        wait_until(Duration::from_secs(15), move || {
+            probe.connections.load(Ordering::SeqCst) == 1
+        })
+        .await,
+        "发信没有走到 SMTP"
+    );
+    drop(stream);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        limit.in_use_by(&phone_id),
+        1,
+        "客户端断开后，发信任务仍占着名额"
+    );
+
+    // 手机再发：声明 50 MB 的请求体但一个字节也不传，服务器不等请求体就回 429。
+    assert_eq!(
+        send_without_body(relay.addr, &bearer(&phone), "cap-2", 50 * 1024 * 1024).await,
+        429
+    );
+
+    // 笔记本发一封：占用全服务器的第 2 个名额，同样卡在 SMTP。
+    let laptop_request = mail_request(account, 2);
+    let laptop_stream = start_request(
+        relay.addr,
+        endpoint::SEND,
+        &[
+            ("Authorization", &bearer(&laptop)),
+            (IDEMPOTENCY_KEY_HEADER, "cap-3"),
+        ],
+        &serde_json::to_vec(&laptop_request).unwrap(),
+    )
+    .await;
+    let probe = Arc::clone(&smtp);
+    assert!(
+        wait_until(Duration::from_secs(15), move || {
+            probe.connections.load(Ordering::SeqCst) == 2
+        })
+        .await,
+        "笔记本的发信没有走到 SMTP"
+    );
+    // 平板：自己一封都没发，但全服务器满了。
+    assert_eq!(
+        send_without_body(relay.addr, &bearer(&tablet), "cap-4", 1024).await,
+        429
+    );
+
+    // 放行 SMTP（之后的连接不再卡住）：两封都发出，名额归还。
+    *smtp.gate.lock().unwrap() = Gate::Open;
+    let probe = Arc::clone(&smtp);
+    assert!(
+        wait_until(Duration::from_secs(15), move || {
+            probe.release.notify_waiters();
+            probe.deliveries() == 2
+        })
+        .await,
+        "放行后两封都应发出"
+    );
+    let state = relay.state.clone();
+    assert!(
+        wait_until(Duration::from_secs(15), move || state.limits.send.in_use()
+            == 0)
+        .await,
+        "发信做完后应归还名额"
+    );
+    drop(laptop_stream);
+
+    // 断开的那封：同一个键重试拿到当时的结果；名额空出后可以照常发新邮件。
+    let replay = retry_send(&phone, "cap-1", &request).await;
+    assert!(replay.duplicate);
+    let fresh = retry_send(&phone, "cap-5", &mail_request(account, 3)).await;
+    assert!(!fresh.duplicate);
+    assert_eq!(smtp.deliveries(), 3, "每封只发一次");
+    relay.shutdown().await;
 }

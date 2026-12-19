@@ -3,6 +3,7 @@
 //! 来源 IP 通过在请求里放 `ConnectInfo<PeerAddr>` 模拟。
 
 use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -11,11 +12,11 @@ use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use mail_core::model::{AccountId, AuthMethod};
 use mail_core::relay::proto::{
-    API_VERSION, AccountList, ChangeBatch, DeviceList, Info, MAX_OPS_PER_REQUEST, OpStatus,
-    OpsResponse, PairResponse, Scope, Secret,
+    API_VERSION, AccountList, ChangeBatch, DeviceList, IDEMPOTENCY_KEY_HEADER, Info,
+    MAX_OPS_PER_REQUEST, OpStatus, OpsResponse, PairResponse, Scope, Secret,
 };
 use mail_core::store::Store;
-use mail_server::api::{self, AppConfig, AppState, PeerAddr};
+use mail_server::api::{self, AppConfig, AppState, ConcurrencyCaps, PeerAddr, ServiceOptions};
 use mail_server::db::{NewDevice, PairingGrant, ServerDb};
 use mail_server::paths::ServerPaths;
 use mail_server::{now_unix, pairing};
@@ -57,22 +58,27 @@ struct Call<'a> {
 
 impl Harness {
     fn new() -> Harness {
-        Harness::build(false)
+        Harness::build(false, ServiceOptions::default())
     }
 
     fn behind_proxy() -> Harness {
-        Harness::build(true)
+        Harness::build(true, ServiceOptions::default())
     }
 
-    fn build(trust_forwarded: bool) -> Harness {
+    fn with_options(options: ServiceOptions) -> Harness {
+        Harness::build(false, options)
+    }
+
+    fn build(trust_forwarded: bool, options: ServiceOptions) -> Harness {
         let dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(
+        let state = AppState::with_options(
             AppConfig {
                 paths: ServerPaths::new(dir.path()),
                 server_name: "测试服务器".into(),
                 trust_forwarded,
             },
             ServerDb::open_in_memory().unwrap(),
+            options,
         )
         .unwrap();
         Harness {
@@ -1038,4 +1044,184 @@ async fn image_proxy_uses_strict_policy_with_generic_errors() {
             );
         }
     }
+}
+
+/// 发出一个最多挂 30 秒的长轮询，不等它返回；中止返回的任务就相当于客户端断开。
+fn spawn_long_poll(h: &Harness, token: &str, since: i64) -> tokio::task::JoinHandle<StatusCode> {
+    let app = h.app.clone();
+    let mut request = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/v1/changes?since={since}&wait=30"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let ip: IpAddr = PHONE_IP.parse().unwrap();
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(PeerAddr(SocketAddr::new(ip, 50_000))));
+    tokio::spawn(async move { app.oneshot(request).await.unwrap().status() })
+}
+
+/// 等到 `check` 成立，最多等 5 秒；返回最后是否成立。
+async fn eventually(mut check: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !check() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    true
+}
+
+/// 回归（低危 8）：同一台设备、全服务器同时挂着的长轮询都有上限。超出时立即回 429 + Retry-After，
+/// 不排队；客户端断开（长轮询被丢弃）后名额归还。
+#[tokio::test]
+async fn long_polls_are_capped_per_device_and_server_wide() {
+    let h = Harness::with_options(ServiceOptions {
+        long_poll_caps: ConcurrencyCaps {
+            per_device: 2,
+            total: 3,
+        },
+        ..ServiceOptions::default()
+    });
+    let phone = h.pair(&[Scope::Read], None).await;
+    let laptop = h.pair(&[Scope::Read], None).await;
+    let tablet = h.pair(&[Scope::Read], None).await;
+    let first = h
+        .get("/v1/changes?since=0&wait=0", phone.token.expose())
+        .await;
+    let head = serde_json::from_value::<ChangeBatch>(first.body)
+        .unwrap()
+        .next;
+    let limit = &h.state.limits.long_poll;
+
+    let phone_first = spawn_long_poll(&h, phone.token.expose(), head);
+    let phone_second = spawn_long_poll(&h, phone.token.expose(), head);
+    assert!(
+        eventually(|| limit.in_use_by(&phone.device_id) == 2).await,
+        "两个长轮询应挂在服务器上"
+    );
+
+    // 同一台设备的第 3 个：立即 429，带 Retry-After。
+    let waiting = format!("/v1/changes?since={head}&wait=30");
+    let third = tokio::time::timeout(
+        Duration::from_secs(5),
+        h.get(&waiting, phone.token.expose()),
+    )
+    .await
+    .expect("超过上限应立即回复，不排队");
+    assert_eq!(
+        third.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        third.body
+    );
+    assert_eq!(third.error_code(), "rate_limited");
+    assert!(third.headers.contains_key(RETRY_AFTER));
+
+    // 别的设备不受这台设备的上限影响，但全服务器最多 3 个。
+    let laptop_poll = spawn_long_poll(&h, laptop.token.expose(), head);
+    assert!(eventually(|| limit.in_use() == 3).await);
+    let quick = format!("/v1/changes?since={head}&wait=0");
+    let full = h.get(&quick, tablet.token.expose()).await;
+    assert_eq!(full.status, StatusCode::TOO_MANY_REQUESTS, "{}", full.body);
+    assert!(full.headers.contains_key(RETRY_AFTER));
+
+    // 客户端断开：长轮询被丢弃，名额归还，其它设备和这台设备都能继续。
+    phone_first.abort();
+    assert!(
+        eventually(|| limit.in_use() == 2).await,
+        "断开的长轮询应归还名额"
+    );
+    assert_eq!(
+        h.get(&quick, tablet.token.expose()).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        h.get(&quick, phone.token.expose()).await.status,
+        StatusCode::OK
+    );
+
+    phone_second.abort();
+    laptop_poll.abort();
+    assert!(eventually(|| limit.in_use() == 0).await);
+}
+
+/// 回归（低危 8）：下载原文、发信同样有每台设备与全服务器的上限，超出回 429 + Retry-After。
+/// 发信在读请求体之前就判断：名额占满时连请求体都不解析。
+#[tokio::test]
+async fn raw_downloads_and_sends_are_capped() {
+    let one_per_device = ConcurrencyCaps {
+        per_device: 1,
+        total: 2,
+    };
+    let h = Harness::with_options(ServiceOptions {
+        raw_download_caps: one_per_device,
+        send_caps: one_per_device,
+        ..ServiceOptions::default()
+    });
+    let phone = h.pair(&[Scope::Read, Scope::Send], None).await;
+    let laptop = h.pair(&[Scope::Read, Scope::Send], None).await;
+    let (phone_token, laptop_token) = (phone.token.expose(), laptop.token.expose());
+    let locator = json!({"account": 1, "folder": "INBOX", "uidvalidity": 3, "uid": 5});
+    let raw = |token| h.post("/v1/messages/raw", token, locator.clone());
+
+    // 名额空着：照常处理（这里没有这个账户，404）。
+    assert_eq!(raw(phone_token).await.status, StatusCode::NOT_FOUND);
+    // 这台设备已有一个下载在进行：429；另一台设备不受影响。
+    let phone_download = h
+        .state
+        .limits
+        .raw_download
+        .try_acquire(&phone.device_id)
+        .unwrap();
+    let busy = raw(phone_token).await;
+    assert_eq!(busy.status, StatusCode::TOO_MANY_REQUESTS, "{}", busy.body);
+    assert!(busy.headers.contains_key(RETRY_AFTER));
+    assert_eq!(raw(laptop_token).await.status, StatusCode::NOT_FOUND);
+    // 全服务器满了：另一台设备也 429。
+    let other_download = h
+        .state
+        .limits
+        .raw_download
+        .try_acquire("another-device")
+        .unwrap();
+    assert_eq!(
+        raw(laptop_token).await.status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    drop((phone_download, other_download));
+    assert_eq!(raw(phone_token).await.status, StatusCode::NOT_FOUND);
+
+    // 发信：请求体故意缺字段。名额空着时解析请求体、回 422；名额占满时不读请求体，直接 429。
+    let send = |token| {
+        h.send(
+            Method::POST,
+            "/v1/send",
+            Call {
+                token: Some(token),
+                body: Some(json!({"account": 1})),
+                headers: vec![(IDEMPOTENCY_KEY_HEADER, "cap-test")],
+                ..Call::default()
+            },
+        )
+    };
+    assert_eq!(
+        send(phone_token).await.status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let phone_send = h.state.limits.send.try_acquire(&phone.device_id).unwrap();
+    let busy = send(phone_token).await;
+    assert_eq!(busy.status, StatusCode::TOO_MANY_REQUESTS, "{}", busy.body);
+    assert!(busy.headers.contains_key(RETRY_AFTER));
+    assert_eq!(
+        send(laptop_token).await.status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    drop(phone_send);
+    assert_eq!(
+        send(phone_token).await.status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
 }

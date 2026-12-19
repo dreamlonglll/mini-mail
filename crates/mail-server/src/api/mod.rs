@@ -55,6 +55,7 @@ mod changes;
 pub mod error;
 mod folders;
 mod info;
+pub mod limits;
 mod locate;
 mod messages;
 mod ops;
@@ -65,6 +66,7 @@ mod send;
 
 pub use auth::{AdminScope, Authed, ClientIp, PeerAddr, ReadScope, SendScope, WriteScope};
 pub use error::{ApiError, ApiJson, ApiPath, ApiQuery, ApiResult};
+pub use limits::{ConcurrencyCaps, Limits};
 
 /// `POST /v1/send` 的请求体上限：原始邮件 Base64 后放在 JSON 里，按 25 MB 附件留足余量。
 pub const MAX_SEND_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -113,6 +115,12 @@ pub struct ServiceOptions {
     /// 图片代理允许访问本机和内网地址。**只给集成测试用**，正式运行必须为 `false`。
     #[doc(hidden)]
     pub image_proxy_allow_private_net: bool,
+    /// 变更流长轮询同时进行的上限（每台设备 / 全服务器），见 [`limits`]。
+    pub long_poll_caps: ConcurrencyCaps,
+    /// 发信同时进行的上限。
+    pub send_caps: ConcurrencyCaps,
+    /// 下载原文同时进行的上限。
+    pub raw_download_caps: ConcurrencyCaps,
 }
 
 impl Default for ServiceOptions {
@@ -132,6 +140,9 @@ impl Default for ServiceOptions {
             image_proxy_timeout: Duration::from_secs(15),
             image_proxy_max_bytes: 10 * 1024 * 1024,
             image_proxy_allow_private_net: false,
+            long_poll_caps: ConcurrencyCaps::LONG_POLL,
+            send_caps: ConcurrencyCaps::SEND,
+            raw_download_caps: ConcurrencyCaps::RAW_DOWNLOAD,
         }
     }
 }
@@ -175,6 +186,8 @@ pub struct AppInner {
     pub ops: OpsTracker,
     /// 图片代理的并发上限。
     pub proxy_permits: Semaphore,
+    /// 长轮询、发信、下载原文的并发上限（每台设备 / 全服务器）。
+    pub limits: Limits,
     /// 正在运行的「不随请求取消」的任务数，见 [`AppState::spawn_detached`]。
     detached: Arc<watch::Sender<usize>>,
     event_loop_started: AtomicBool,
@@ -224,6 +237,7 @@ impl AppState {
     ) -> anyhow::Result<AppState> {
         let server_epoch = db.server_epoch()?;
         let paths = config.paths;
+        let limits = Limits::new(&options);
         Ok(AppState(Arc::new(AppInner {
             mail: MailDb::new(paths.mail_db()),
             raw: RawCache::new(paths.raw_cache_dir(), options.raw_cache_bytes),
@@ -235,6 +249,7 @@ impl AppState {
             hub: EngineHub::new(),
             ops: OpsTracker::new(),
             proxy_permits: Semaphore::new(MAX_CONCURRENT_PROXY_FETCHES),
+            limits,
             detached: Arc::new(watch::channel(0).0),
             event_loop_started: AtomicBool::new(false),
             paths,

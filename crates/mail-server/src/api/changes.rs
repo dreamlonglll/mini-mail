@@ -3,7 +3,8 @@
 //! - 读服务器 `mail.db` 变更日志里 `since` 之后的记录（同一对象已合并为最新状态），转成
 //!   文件夹 / 信头快照；删除只带定位。只下发该设备可访问账户的内容。
 //! - 没有可下发的内容时挂住最多 `wait` 秒（上限 60），同步引擎写库后立即唤醒；另外每 5 秒自查一次，
-//!   兜住命令行等其它进程写库时没有通知的情况。
+//!   兜住命令行等其它进程写库时没有通知的情况。每台设备、全服务器同时挂着的长轮询有上限
+//!   （`limits`），超出返回 429 + `Retry-After`。
 //! - 以下情况照常返回 200 并置 `reset = true`（不用 410）：`since` 为 0、早于日志保留下限
 //!   （游标过期）、大于服务器当前日志头（游标来自别的库）、或请求带的 `epoch` 与服务器不一致。
 //!   reset 批次的 `folders` 是全部可见文件夹的完整快照，`messages`、`events` 为空，
@@ -65,6 +66,8 @@ pub(super) async fn changes(
     auth: Authed<ReadScope>,
     ApiQuery(params): ApiQuery<ChangesParams>,
 ) -> ApiResult<Json<ChangeBatch>> {
+    // 每台设备、全服务器同时挂着的长轮询都有上限（见 `limits`），名额到返回时归还。
+    let _permit = state.limits.long_poll.try_acquire(&auth.device.id)?;
     let query = ChangesQuery {
         since: params.since,
         wait: params.wait,
