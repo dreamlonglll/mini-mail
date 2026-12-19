@@ -397,6 +397,43 @@ impl ServerDb {
         self.device(id)
     }
 
+    /// 邮件数据 `mail.db` 重建后，账户按重新导入的顺序重新编号，按旧 id 记的账户白名单不能再生效：
+    /// 吊销所有限定了账户（`allowed_accounts` 不是「全部」）的设备，删掉限定了账户的配对码，
+    /// 返回这次被吊销的设备。
+    ///
+    /// 不限账户的设备本来就能访问全部账户，保留；它们手里按旧 id 记的账户由客户端核对邮箱后自行停用。
+    pub fn revoke_account_scoped_grants(&self, now: i64) -> Result<Vec<DeviceInfo>> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+            .context("开启吊销事务失败")?;
+        let ids = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM devices
+                  WHERE revoked_at IS NULL AND allowed_accounts_json IS NOT NULL",
+            )?;
+            stmt.query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        tx.execute(
+            "UPDATE devices SET revoked_at = ?1
+              WHERE revoked_at IS NULL AND allowed_accounts_json IS NOT NULL",
+            [now],
+        )
+        .context("吊销限定账户的设备失败")?;
+        tx.execute(
+            "DELETE FROM pairing_codes WHERE allowed_accounts_json IS NOT NULL",
+            [],
+        )
+        .context("删除限定账户的配对码失败")?;
+        tx.commit().context("提交吊销事务失败")?;
+        let mut revoked = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(device) = self.device(&id)? {
+                revoked.push(device);
+            }
+        }
+        Ok(revoked)
+    }
+
     // -----------------------------------------------------------------------
     // 幂等记录
     // -----------------------------------------------------------------------

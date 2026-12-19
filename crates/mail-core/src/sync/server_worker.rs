@@ -12,10 +12,14 @@
 //! - **按需请求**：下载正文（与直连共用解析入库流程）、加载更早邮件、服务器端搜索、同步单个文件夹；
 //! - **状态与错误**：长轮询时为 Listening，同步时为 Syncing；令牌失效、证书变化标为 AuthFailed 并停止重试，
 //!   直到 ReloadAccounts 或 Reconnect；可重试的错误按 SyncConfig 的退避参数加抖动重试，429 按 Retry-After 等待；
-//!   离线期间写操作一直留在 `pending_ops` 里，绝不丢弃。
+//!   离线期间写操作一直留在 `pending_ops` 里，绝不丢弃；
+//! - **账户核对**：每次连上先取 `/v1/accounts`，按 id **和邮箱**对照本地账户。服务器重建 `mail.db` 后账户
+//!   可能被重新编号，同一 id 换成了别的邮箱的账户标为「服务器上的账户已变化」，不写入它的变更、不提交它的写操作、
+//!   不为它请求正文和搜索，直到 id 与邮箱重新对上。
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -57,6 +61,8 @@ fn read_forbidden(server_name: &str) -> String {
 const WRITE_FORBIDDEN: &str =
     "这台设备没有修改邮件的权限（write），请在服务器上重新配对并授予 write 权限";
 const ACCOUNT_MISSING: &str = "服务器上已没有这个账户，或这台设备无权访问它";
+/// 服务器上同一 id 的账户已换成别的邮箱：服务器重建后重新导入的顺序变了，账户 id 被重新分配。
+const ACCOUNT_CHANGED: &str = "服务器上的账户已变化（服务器可能重建过），为免收发错邮箱已停止同步这个账户，请移除后重新添加。";
 const MISSING_UIDVALIDITY: &str = "本地缺少这封邮件的 UIDVALIDITY，无法提交到服务器，已恢复原状";
 
 /// 全量重同步时，除收件箱外最多刷新多少个已同步过的文件夹。
@@ -219,9 +225,18 @@ struct ServerContext {
     server: MailServer,
     token: Secret,
     accounts: Vec<Account>,
+    /// 服务器上同一 id 的账户已换成别的邮箱（服务器重建后账户 id 被重新分配）的本地账户。
+    /// 与 [`ServerWorker::mismatched`] 共用；核对账户列表时更新，立即生效：这些账户的变更不写进本地、
+    /// 写操作不提交、正文与搜索不请求。
+    mismatched: Arc<Mutex<HashSet<AccountId>>>,
 }
 
 impl ServerContext {
+    /// 服务器上这个 id 的账户已经不是本机记下的邮箱。
+    fn is_mismatched(&self, account_id: AccountId) -> bool {
+        lock_set(&self.mismatched).contains(&account_id)
+    }
+
     /// 访问这台服务器出错结束会话：文案写明服务器名称。
     fn fail(&self, err: RelayError) -> Failure {
         Failure::relay(err, &self.server.name)
@@ -232,32 +247,31 @@ impl ServerContext {
         relay_error_text(err, &self.server.name, RetryHint::Manual).message
     }
 
+    /// 本地账户与服务器账户的对照（不含 [`Self::is_mismatched`] 的账户）。
     fn links(&self) -> Vec<RelayAccountRef> {
+        let mismatched = lock_set(&self.mismatched);
         self.accounts
             .iter()
-            .filter_map(|a| match a.source {
-                AccountSource::Relay {
-                    remote_account_id, ..
-                } => Some(RelayAccountRef {
+            .filter(|a| !mismatched.contains(&a.id))
+            .filter_map(|a| {
+                relay_remote_id(a).map(|remote| RelayAccountRef {
                     local: a.id,
-                    remote: remote_account_id,
-                }),
-                AccountSource::Direct => None,
+                    remote,
+                })
             })
             .collect()
     }
 
+    /// 名下可以收发的账户（服务器上邮箱对不上的不算）。
     fn account(&self, account_id: AccountId) -> Option<&Account> {
+        if self.is_mismatched(account_id) {
+            return None;
+        }
         self.accounts.iter().find(|a| a.id == account_id)
     }
 
     fn remote_id(&self, account_id: AccountId) -> Option<AccountId> {
-        match self.account(account_id)?.source {
-            AccountSource::Relay {
-                remote_account_id, ..
-            } => Some(remote_account_id),
-            AccountSource::Direct => None,
-        }
+        relay_remote_id(self.account(account_id)?)
     }
 
     /// 连接参数、令牌与名下账户都没变时不必重连（游标、epoch、名称、签名等的变化不影响收发）。
@@ -271,6 +285,24 @@ impl ServerContext {
             && self.token == other.token
             && key(self) == key(other)
     }
+}
+
+fn relay_remote_id(account: &Account) -> Option<AccountId> {
+    match account.source {
+        AccountSource::Relay {
+            remote_account_id, ..
+        } => Some(remote_account_id),
+        AccountSource::Direct => None,
+    }
+}
+
+fn lock_set(set: &Mutex<HashSet<AccountId>>) -> MutexGuard<'_, HashSet<AccountId>> {
+    set.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// 服务器上的账户与本机记下的是不是同一个邮箱（不分大小写）。
+fn same_mailbox(local: &str, remote: &str) -> bool {
+    local.trim().eq_ignore_ascii_case(remote.trim())
 }
 
 /// 已被服务器受理的移动 / 删除：本地占位行和它的原位置。服务器之后回写 IMAP 失败时据此放回原处。
@@ -426,6 +458,7 @@ pub(super) async fn server_worker(
         states: HashMap::new(),
         remote_status: HashMap::new(),
         missing: HashSet::new(),
+        mismatched: Arc::default(),
         relocations: HashMap::new(),
         refresh_folders: false,
         poll_now: false,
@@ -546,6 +579,8 @@ struct ServerWorker {
     remote_status: HashMap<AccountId, AccountSyncStatus>,
     /// 服务器上已经没有、或本设备无权访问的账户。
     missing: HashSet<AccountId>,
+    /// 服务器上同一 id 的账户已换成别的邮箱的账户（与会话的 [`ServerContext::mismatched`] 共用）。
+    mismatched: Arc<Mutex<HashSet<AccountId>>>,
     /// 已被服务器受理的移动 / 删除：`op_id` → 占位行与原位置。
     relocations: HashMap<String, Relocation>,
     /// 下一轮按服务器的文件夹快照对齐本地文件夹（文件夹操作被拒绝后）。
@@ -595,6 +630,9 @@ impl ServerWorker {
         if !healthy {
             return self.connection.clone();
         }
+        if lock_set(&self.mismatched).contains(&account_id) {
+            return AccountSyncState::Error(ACCOUNT_CHANGED.to_owned());
+        }
         if self.missing.contains(&account_id) {
             return AccountSyncState::Error(ACCOUNT_MISSING.to_owned());
         }
@@ -616,20 +654,39 @@ impl ServerWorker {
         self.states.retain(|id, _| ids.contains(id));
         self.remote_status.retain(|id, _| ids.contains(id));
         self.missing.retain(|id| ids.contains(id));
+        lock_set(&self.mismatched).retain(|id| ids.contains(id));
         self.accounts = ids;
     }
 
+    /// 按服务器上的账户列表更新各账户的状态。账户按 id 对照，**还要核对邮箱**：服务器重建 `mail.db` 后
+    /// 账户按导入顺序重新编号，同一个 id 可能已是别人的邮箱，这样的账户标为「账户已变化」，
+    /// 之后不写入它的变更、不提交它的写操作，直到服务器上的 id 与邮箱重新对上（或用户移除后重新添加）。
     fn update_remote_accounts(&mut self, ctx: &ServerContext, remote: &[AccountInfo]) {
         for account in &ctx.accounts {
-            let Some(remote_id) = ctx.remote_id(account.id) else {
+            let Some(remote_id) = relay_remote_id(account) else {
                 continue;
             };
+            let mut mismatched = lock_set(&self.mismatched);
             match remote.iter().find(|r| r.id == remote_id) {
+                Some(info) if !same_mailbox(&account.email, &info.email) => {
+                    if mismatched.insert(account.id) {
+                        log::warn!(
+                            "邮件服务器「{}」上 id={remote_id} 的账户是 {}，与本机的 {} 对不上（服务器可能重建过），停止同步这个账户",
+                            ctx.server.name,
+                            info.email,
+                            account.email
+                        );
+                    }
+                    self.missing.remove(&account.id);
+                    self.remote_status.remove(&account.id);
+                }
                 Some(info) => {
+                    mismatched.remove(&account.id);
                     self.missing.remove(&account.id);
                     self.remote_status.insert(account.id, info.sync.clone());
                 }
                 None => {
+                    mismatched.remove(&account.id);
                     self.missing.insert(account.id);
                     self.remote_status.remove(&account.id);
                 }
@@ -694,6 +751,7 @@ impl ServerWorker {
             server,
             token: Secret::new(token),
             accounts,
+            mismatched: Arc::clone(&self.mismatched),
         }))
     }
 
@@ -707,17 +765,20 @@ impl ServerWorker {
             RelayClient::for_server(&ctx.server, ctx.token.expose()).map_err(|e| ctx.fail(e))?;
         self.ops_retry_at = None;
 
-        // 1. 用户的写操作优先：离线期间排下的 pending_ops 先提交。
+        // 1. 先核对服务器上的账户（id 与邮箱，设计文档 6.2）：服务器重建后 id 可能错位，
+        //    邮箱对不上的账户不能提交写操作，也不能写入它的变更。
+        self.refresh_remote_accounts(ctx, &client).await?;
+        // 账户列表是刚取的：开始长轮询之前的全量重同步不必再取一次。
+        let mut accounts_fresh = true;
+
+        // 2. 用户的写操作优先：离线期间排下的 pending_ops 先提交。
         if let Some(end) = self.absorb(ctx, cmd_rx).await? {
             return Ok(end);
         }
         self.flush_ops(ctx, &client).await?;
 
-        // 2. 服务器信息（epoch）与账户状态（设计文档 6.2）。
+        // 3. 服务器信息（epoch）。
         let info = client.info().await.map_err(|e| ctx.fail(e))?;
-        self.refresh_remote_accounts(ctx, &client).await?;
-        // 账户列表是刚取的：开始长轮询之前的全量重同步不必再取一次。
-        let mut accounts_fresh = true;
 
         let mut cursor = ctx.server.change_cursor;
         let mut epoch = ctx.server.server_epoch.trim().to_owned();
@@ -728,7 +789,7 @@ impl ServerWorker {
         let mut resets_in_row = 0u32;
 
         loop {
-            // 3. 吸收新指令、提交写操作、执行排队的指令。
+            // 4. 吸收新指令、提交写操作、执行排队的指令。
             if let Some(end) = self.absorb(ctx, cmd_rx).await? {
                 return Ok(end);
             }
@@ -743,7 +804,7 @@ impl ServerWorker {
                 self.flush_ops(ctx, &client).await?;
             }
 
-            // 4. 初始同步 / 全量重同步；文件夹操作被拒绝后只对齐文件夹。
+            // 5. 初始同步 / 全量重同步；文件夹操作被拒绝后只对齐文件夹。
             if need_reset {
                 let batch = client
                     .changes(ChangesQuery {
@@ -765,7 +826,7 @@ impl ServerWorker {
                 continue;
             }
 
-            // 5. 服务器的变更日志还是空的（新装、账户还没同步完）：`since=0` 总会置 reset，
+            // 6. 服务器的变更日志还是空的（新装、账户还没同步完）：`since=0` 总会置 reset，
             //    不能拿它长轮询，隔一个轮询周期（或收到「立即同步」时）再全量核对一次。
             if cursor <= 0 {
                 if !self.poll_now {
@@ -791,7 +852,7 @@ impl ServerWorker {
                 continue;
             }
 
-            // 6. 长轮询：等变更或界面的指令，谁先到先处理。
+            // 7. 长轮询：等变更或界面的指令，谁先到先处理。
             accounts_fresh = false;
             let wait = if self.poll_now {
                 0
@@ -1072,7 +1133,7 @@ impl ServerWorker {
             .accounts
             .iter()
             .map(|a| a.id)
-            .filter(|id| !self.missing.contains(id))
+            .filter(|id| !self.missing.contains(id) && !ctx.is_mismatched(*id))
             .collect();
         self.store
             .run(move |s| {
@@ -1129,7 +1190,7 @@ impl ServerWorker {
 
         self.set_connection(AccountSyncState::Syncing("正在同步收件箱…".into()));
         for account in &ctx.accounts {
-            if self.missing.contains(&account.id) {
+            if self.missing.contains(&account.id) || ctx.is_mismatched(account.id) {
                 continue;
             }
             let account_id = account.id;
@@ -1485,6 +1546,9 @@ impl ServerWorker {
         let Some(uidvalidity) = target.uidvalidity else {
             return BodyFetch::Failed("这封邮件还在等服务器确认新的位置，请稍后再打开".into());
         };
+        if ctx.is_mismatched(target.account_id) {
+            return BodyFetch::Failed(ACCOUNT_CHANGED.into());
+        }
         let (Some(account), Some(remote)) = (
             ctx.account(target.account_id),
             ctx.remote_id(target.account_id),
@@ -1731,7 +1795,12 @@ impl ServerWorker {
                 error,
             };
         let Some(remote) = ctx.remote_id(account_id) else {
-            self.emit(done(Vec::new(), Some("该账户不在这台邮件服务器上".into())));
+            let reason = if ctx.is_mismatched(account_id) {
+                ACCOUNT_CHANGED
+            } else {
+                "该账户不在这台邮件服务器上"
+            };
+            self.emit(done(Vec::new(), Some(reason.into())));
             return Ok(());
         };
         let request = SearchRequest {
