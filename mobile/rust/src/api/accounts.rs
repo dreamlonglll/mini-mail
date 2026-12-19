@@ -1,0 +1,34 @@
+//! 账户：列表、按邮箱匹配服务商、添加直连账户、删除。
+//!
+//! 经 mail-server 的账户（配对、多服务器）由后续任务在这里加入，界面的「添加账户」页面已留好入口。
+
+use crate::api::models::{AccountInfo, AddAccountOutcome, ProviderInfo};
+use crate::service::MailService;
+use crate::state;
+
+pub fn list_accounts() -> Result<Vec<AccountInfo>, String> {
+    state::service()?.list_accounts()
+}
+
+/// 按邮箱后缀匹配服务商预设（QQ、163、126、Gmail、Outlook）；不认识的域名返回空。
+pub fn detect_provider(email: String) -> Option<ProviderInfo> {
+    MailService::detect_provider(&email)
+}
+
+/// 添加直连账户：邮箱 + 密码 / 授权码，自动套用预设的 IMAP / SMTP 配置。
+///
+/// `skip_probe = false` 时先做连接测试（IMAP 登录 + SMTP 握手，约 10 秒超时），没通过就不保存、返回测试详情；
+/// 用户确认后可以 `skip_probe = true` 再调一次直接保存（与桌面端向导「保存账户」一致）。
+pub fn add_direct_account(
+    email: String,
+    secret: String,
+    display_name: Option<String>,
+    skip_probe: bool,
+) -> Result<AddAccountOutcome, String> {
+    state::service()?.add_direct_account(&email, &secret, display_name.as_deref(), skip_probe)
+}
+
+/// 删除账户及其本地缓存的文件夹、邮件、待回写操作与凭据（不影响服务器上的邮件）。
+pub fn remove_account(account_id: i64) -> Result<(), String> {
+    state::service()?.remove_account(account_id)
+}
