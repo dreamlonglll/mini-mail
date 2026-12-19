@@ -332,6 +332,19 @@ pub struct DeviceInfo {
     pub revoked_at: Option<i64>,
 }
 
+impl DeviceInfo {
+    pub fn has_scope(&self, scope: Scope) -> bool {
+        self.scopes.contains(&scope)
+    }
+
+    /// 能否访问服务器上的某个账户。
+    pub fn can_access_account(&self, account: AccountId) -> bool {
+        self.allowed_accounts
+            .as_ref()
+            .is_none_or(|ids| ids.contains(&account))
+    }
+}
+
 /// `GET /v1/admin/devices` 响应。
 #[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DeviceList {
@@ -385,6 +398,23 @@ pub struct AccountInfo {
     pub auth: AuthMethod,
     #[serde(default)]
     pub sync: AccountSyncStatus,
+}
+
+impl AccountInfo {
+    /// 由服务器本地库里的账户生成（不含任何凭据）。
+    pub fn from_account(account: &Account, sync: AccountSyncStatus) -> AccountInfo {
+        AccountInfo {
+            id: account.id,
+            email: account.email.clone(),
+            display_name: account.display_name.clone(),
+            signature: account.signature.clone(),
+            login: account.login.clone(),
+            imap: account.imap.clone(),
+            smtp: account.smtp.clone(),
+            auth: account.auth,
+            sync,
+        }
+    }
 }
 
 /// `GET /v1/accounts` 响应。

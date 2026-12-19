@@ -1,0 +1,43 @@
+[package]
+name = "mail-server"
+description = "mini-mail 邮件中转服务：常驻收信，经 HTTPS 给桌面端和手机端提供接口"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "mail_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mail-server"
+path = "src/main.rs"
+
+[dependencies]
+mail-core.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+log.workspace = true
+env_logger.workspace = true
+rusqlite.workspace = true
+ring.workspace = true
+zeroize.workspace = true
+base64.workspace = true
+url.workspace = true
+# 优雅退出要监听 Ctrl+C 与 systemd 的 SIGTERM。
+tokio = { workspace = true, features = ["signal"] }
+rustls.workspace = true
+tokio-rustls.workspace = true
+rustls-pki-types.workspace = true
+axum.workspace = true
+rcgen.workspace = true
+clap.workspace = true
+qrcode.workspace = true
+subtle.workspace = true
+
+[dev-dependencies]
+tower.workspace = true
+tempfile.workspace = true

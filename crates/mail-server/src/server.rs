@@ -1,0 +1,380 @@
+//! `serve`：准备数据目录、`server.db`、TLS，然后监听并处理请求，收到 Ctrl+C / SIGTERM 时优雅退出。
+//!
+//! 三种 TLS 方式：
+//! - 默认：自签名证书（数据目录 `tls/` 下，首次启动生成），配对链接带证书指纹；
+//! - `--tls-cert` / `--tls-key`：自带公共 CA 证书，配对链接不带指纹；
+//! - `--plain-http`：明文 HTTP，只能监听回环地址，放在 Caddy / Nginx 后面由它们提供 HTTPS。
+
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use rustls::ServerConfig;
+use tokio::net::TcpListener;
+
+use crate::api::{self, AppConfig, AppState, PeerAddr};
+use crate::db::{ServerDb, meta_key};
+use crate::paths::ServerPaths;
+use crate::tls::{self, TlsListener};
+
+/// 幂等记录保留 7 天。
+pub const IDEMPOTENCY_RETENTION_SECS: i64 = 7 * 24 * 60 * 60;
+/// 后台清理（过期配对码、幂等记录、限流计数）的间隔。
+const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// TLS 方式。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TlsMode {
+    /// 自签名证书，客户端固定指纹。
+    SelfSigned,
+    /// 自带证书（PEM），按公共 CA 校验。
+    Provided { cert: PathBuf, key: PathBuf },
+    /// 明文 HTTP，只用于反向代理后面。
+    PlainHttp,
+}
+
+/// `serve` 的参数。
+#[derive(Clone, Debug)]
+pub struct ServeOptions {
+    pub listen: SocketAddr,
+    /// 客户端访问的地址；不给时按监听地址推断（监听 0.0.0.0 时推断不出）。
+    pub public_url: Option<String>,
+    pub tls: TlsMode,
+    /// 服务器名称；不给时沿用上次的，再没有就用主机名。
+    pub server_name: Option<String>,
+}
+
+/// 运行服务直到收到退出信号。
+pub fn serve(paths: &ServerPaths, options: ServeOptions) -> Result<()> {
+    if options.tls == TlsMode::PlainHttp && !is_loopback(options.listen.ip()) {
+        bail!(
+            "--plain-http 只能监听回环地址（如 127.0.0.1:8080），用于放在 Caddy / Nginx 后面；\
+             直接对外请去掉 --plain-http 使用 HTTPS"
+        );
+    }
+    paths.ensure_data_dir()?;
+    let db = ServerDb::open(&paths.server_db())?;
+
+    let public_url = match &options.public_url {
+        Some(url) => Some(normalize_public_url(url)?),
+        None => derive_public_url(&options),
+    };
+    let (tls_config, pin) = prepare_tls(paths, &options, public_url.as_deref())?;
+
+    // 记下来给 `pair` 命令拼链接。
+    if let Some(url) = &public_url {
+        db.set_meta(meta_key::PUBLIC_URL, Some(url))?;
+    }
+    db.set_meta(meta_key::TLS_PIN, pin.as_deref())?;
+    let server_name = match options.server_name.as_deref().map(str::trim) {
+        Some(name) if !name.is_empty() => {
+            db.set_meta(meta_key::SERVER_NAME, Some(name))?;
+            name.to_owned()
+        }
+        _ => db
+            .meta(meta_key::SERVER_NAME)?
+            .unwrap_or_else(default_server_name),
+    };
+    let stored_url = db.meta(meta_key::PUBLIC_URL)?;
+    let epoch = db.server_epoch()?;
+
+    let state = AppState::new(
+        AppConfig {
+            paths: paths.clone(),
+            server_name: server_name.clone(),
+            trust_forwarded: options.tls == TlsMode::PlainHttp,
+        },
+        db,
+    )?;
+
+    log::info!("mail-server {} 启动", env!("CARGO_PKG_VERSION"));
+    log::info!("数据目录：{}", paths.data_dir().display());
+    log::info!("服务器名称：{server_name}；epoch：{epoch}");
+    let scheme = if tls_config.is_some() {
+        "https"
+    } else {
+        "http"
+    };
+    log::info!("监听：{scheme}://{}", options.listen);
+    match &stored_url {
+        Some(url) => log::info!("客户端访问地址：{url}"),
+        None => log::warn!(
+            "还不知道客户端访问地址：配对前请加 --public-url 重启，或在 pair 时加 --public-url"
+        ),
+    }
+    if let Some(pin) = &pin {
+        log::info!("自签名证书指纹：{pin}");
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_name("mail-server")
+        .build()
+        .context("启动异步运行时失败")?;
+    runtime.block_on(async move {
+        let tcp = TcpListener::bind(options.listen)
+            .await
+            .with_context(|| format!("监听 {} 失败", options.listen))?;
+        run_on(tcp, state, tls_config, shutdown_signal()).await
+    })
+}
+
+/// 在已绑定的端口上提供服务，`shutdown` 完成后不再接新连接，等进行中的请求处理完再返回。
+pub async fn run_on(
+    tcp: TcpListener,
+    state: AppState,
+    tls: Option<Arc<ServerConfig>>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<()> {
+    let maintenance = tokio::spawn(maintenance(state.clone()));
+    let app = api::router(state).into_make_service_with_connect_info::<PeerAddr>();
+    let result = match tls {
+        Some(config) => {
+            axum::serve(TlsListener::new(tcp, config)?, app)
+                .with_graceful_shutdown(shutdown)
+                .await
+        }
+        None => axum::serve(tcp, app).with_graceful_shutdown(shutdown).await,
+    };
+    maintenance.abort();
+    result.context("HTTP 服务异常退出")
+}
+
+fn prepare_tls(
+    paths: &ServerPaths,
+    options: &ServeOptions,
+    public_url: Option<&str>,
+) -> Result<(Option<Arc<ServerConfig>>, Option<String>)> {
+    match &options.tls {
+        TlsMode::PlainHttp => Ok((None, None)),
+        TlsMode::Provided { cert, key } => {
+            let (chain, key) = tls::load_pem_files(cert, key)?;
+            Ok((Some(tls::server_config(chain, key)?), None))
+        }
+        TlsMode::SelfSigned => {
+            let cert_path = paths.self_signed_cert();
+            let key_path = paths.self_signed_key();
+            let names = certificate_names(options.listen, public_url);
+            let (pin, created) = tls::ensure_self_signed(&cert_path, &key_path, &names)?;
+            if created {
+                log::info!(
+                    "已生成自签名证书：{}（名称：{}）",
+                    cert_path.display(),
+                    names.join("、")
+                );
+            }
+            let (chain, key) = tls::load_pem_files(&cert_path, &key_path)?;
+            Ok((Some(tls::server_config(chain, key)?), Some(pin)))
+        }
+    }
+}
+
+/// 自签名证书里写的名称：本机名称、监听地址、对外地址的主机名。
+/// 客户端靠指纹校验，不靠名称；写上只是方便浏览器等工具排查。
+fn certificate_names(listen: SocketAddr, public_url: Option<&str>) -> Vec<String> {
+    let mut names = vec![
+        "localhost".to_owned(),
+        "127.0.0.1".to_owned(),
+        "::1".to_owned(),
+    ];
+    if !listen.ip().is_unspecified() {
+        names.push(listen.ip().to_string());
+    }
+    if let Some(host) = public_url
+        .and_then(|url| url::Url::parse(url).ok())
+        .and_then(|url| {
+            url.host_str()
+                .map(|h| h.trim_matches(['[', ']']).to_owned())
+        })
+    {
+        names.push(host);
+    }
+    let mut seen = std::collections::HashSet::new();
+    names.retain(|name| seen.insert(name.clone()));
+    names
+}
+
+/// 规整 `--public-url`：必须是 `https://主机[:端口]`，去掉末尾的 `/`。
+pub fn normalize_public_url(raw: &str) -> Result<String> {
+    let url =
+        url::Url::parse(raw.trim()).with_context(|| format!("--public-url 不是有效地址：{raw}"))?;
+    if url.scheme() != "https" {
+        bail!("--public-url 必须以 https:// 开头：{raw}");
+    }
+    if url.host_str().is_none_or(str::is_empty) {
+        bail!("--public-url 缺少主机名：{raw}");
+    }
+    if !matches!(url.path(), "" | "/") || url.query().is_some() || url.fragment().is_some() {
+        bail!("--public-url 只能是 https://主机[:端口]，不能带路径或参数：{raw}");
+    }
+    Ok(url.origin().ascii_serialization())
+}
+
+/// 没给 `--public-url` 时按监听地址推断；监听 0.0.0.0 / :: 或明文 HTTP 时推断不出。
+fn derive_public_url(options: &ServeOptions) -> Option<String> {
+    if options.tls == TlsMode::PlainHttp || options.listen.ip().is_unspecified() {
+        return None;
+    }
+    Some(format!("https://{}", options.listen))
+}
+
+/// 默认服务器名称：主机名，取不到时用 `mail-server`。
+fn default_server_name() -> String {
+    let from_env = ["HOSTNAME", "COMPUTERNAME"]
+        .iter()
+        .find_map(|key| std::env::var(key).ok());
+    let from_file = || {
+        std::fs::read_to_string("/etc/hostname")
+            .ok()
+            .map(|s| s.trim().to_owned())
+    };
+    from_env
+        .or_else(from_file)
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "mail-server".to_owned())
+}
+
+/// 等 Ctrl+C 或 SIGTERM（systemd 停止服务时发送）。
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            log::warn!("监听 Ctrl+C 失败：{err}");
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                sigterm.recv().await;
+            }
+            Err(err) => {
+                log::warn!("监听 SIGTERM 失败：{err}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
+    log::info!("收到退出信号，等进行中的请求处理完后退出");
+}
+
+/// 定期清理过期配对码、旧幂等记录和限流计数。
+async fn maintenance(state: AppState) {
+    let mut ticker = tokio::time::interval(MAINTENANCE_INTERVAL);
+    loop {
+        ticker.tick().await;
+        let now = crate::now_unix();
+        let purged = state
+            .with_db(move |db| {
+                let codes = db.purge_expired_pairing_codes(now)?;
+                let records = db.purge_idempotency(now - IDEMPOTENCY_RETENTION_SECS)?;
+                Ok((codes, records))
+            })
+            .await;
+        // 出错时 ApiError::internal 已写过日志。
+        if let Ok((codes, records)) = purged
+            && codes + records > 0
+        {
+            log::debug!("已清理 {codes} 个过期配对码、{records} 条旧幂等记录");
+        }
+        state.pair_limiter.prune();
+        state.auth_limiter.prune();
+    }
+}
+
+/// 监听地址是否只对本机开放（`--plain-http` 用）。
+pub fn is_loopback(ip: IpAddr) -> bool {
+    ip.to_canonical().is_loopback()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_url_must_be_bare_https_origin() {
+        assert_eq!(
+            normalize_public_url("https://1.2.3.4:8443/").unwrap(),
+            "https://1.2.3.4:8443"
+        );
+        assert_eq!(
+            normalize_public_url(" https://Mail.Example.com ").unwrap(),
+            "https://mail.example.com"
+        );
+        assert_eq!(
+            normalize_public_url("https://[2001:db8::1]:8443").unwrap(),
+            "https://[2001:db8::1]:8443"
+        );
+        assert!(normalize_public_url("http://1.2.3.4:8443").is_err());
+        assert!(normalize_public_url("https://host/path").is_err());
+        assert!(normalize_public_url("https://host/?a=1").is_err());
+        assert!(normalize_public_url("1.2.3.4:8443").is_err());
+    }
+
+    #[test]
+    fn public_url_is_derived_only_from_specific_listen_address() {
+        let mut options = ServeOptions {
+            listen: "0.0.0.0:8443".parse().unwrap(),
+            public_url: None,
+            tls: TlsMode::SelfSigned,
+            server_name: None,
+        };
+        assert_eq!(derive_public_url(&options), None);
+        options.listen = "198.51.100.3:8443".parse().unwrap();
+        assert_eq!(
+            derive_public_url(&options).as_deref(),
+            Some("https://198.51.100.3:8443")
+        );
+        options.tls = TlsMode::PlainHttp;
+        assert_eq!(derive_public_url(&options), None);
+    }
+
+    #[test]
+    fn certificate_names_cover_listen_and_public_host() {
+        let names = certificate_names(
+            "198.51.100.3:8443".parse().unwrap(),
+            Some("https://[2001:db8::1]:8443"),
+        );
+        assert_eq!(
+            names,
+            [
+                "localhost",
+                "127.0.0.1",
+                "::1",
+                "198.51.100.3",
+                "2001:db8::1"
+            ]
+        );
+        let names = certificate_names("127.0.0.1:8443".parse().unwrap(), None);
+        assert_eq!(names, ["localhost", "127.0.0.1", "::1"]);
+    }
+
+    #[test]
+    fn plain_http_refuses_public_listen_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ServerPaths::new(dir.path());
+        let err = serve(
+            &paths,
+            ServeOptions {
+                listen: "0.0.0.0:8080".parse().unwrap(),
+                public_url: None,
+                tls: TlsMode::PlainHttp,
+                server_name: None,
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("回环地址"));
+        assert!(is_loopback("::ffff:127.0.0.1".parse().unwrap()));
+    }
+}
