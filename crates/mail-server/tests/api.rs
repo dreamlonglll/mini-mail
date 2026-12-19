@@ -897,3 +897,39 @@ async fn pairing_failure_budget_revokes_unused_codes_and_pauses_pairing() {
         "暂停期间被拒绝的请求不应消耗新签发的配对码"
     );
 }
+
+/// 回归（低危 6）：图片代理按服务器端严格模式拦截：Fake-IP 网段、IPv4 兼容地址、内嵌内网地址的
+/// NAT64 / 6to4 都在连接前 403；403 只给笼统原因，不透出主机或地址。
+#[tokio::test]
+async fn image_proxy_uses_strict_policy_with_generic_errors() {
+    let h = Harness::new();
+    let reader = h.pair(&[Scope::Read], None).await;
+    let token = reader.token.expose();
+    for target in [
+        "http://198.18.0.1/a.png",
+        "http://[::a9fe:a9fe]/latest/meta-data/",
+        "http://[64:ff9b::a9fe:a9fe]/latest/meta-data/",
+        "http://[64:ff9b::a00:1]/a.png",
+        "http://[2002:a00:1::1]/a.png",
+        "http://10.0.0.1/a.png",
+    ] {
+        let encoded: String = url::form_urlencoded::byte_serialize(target.as_bytes()).collect();
+        let reply = h
+            .get(&format!("/v1/proxy/image?url={encoded}"), token)
+            .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::FORBIDDEN,
+            "{target}：{}",
+            reply.body
+        );
+        assert_eq!(reply.error_code(), "forbidden");
+        let message = reply.body["error"]["message"].as_str().unwrap();
+        for detail in ["198.18", "a9fe", "a00", "10.0.0.1", "64:ff9b", "2002:"] {
+            assert!(
+                !message.contains(detail),
+                "{target}：403 透出了细节：{message}"
+            );
+        }
+    }
+}

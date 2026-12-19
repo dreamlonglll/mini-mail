@@ -1310,15 +1310,25 @@ async fn image_proxy_blocks_internal_targets_and_forwards_images() {
     assert_eq!(response.header("x-content-type-options"), Some("nosniff"));
     assert_eq!(response.body, PNG_BYTES);
 
-    let not_image = reader
-        .get_bytes(
-            endpoint::PROXY_IMAGE,
-            &[("url", format!("http://127.0.0.1:{host}/page").as_str())],
-            TIMEOUT,
-            MAX_RAW,
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(server_code(&not_image), (502, "upstream_failed".into()));
+    // 上游失败：502 只给笼统原因，不透出上游的状态码和 Content-Type（低危 6，防止拿代理当内网探针）。
+    for (path, detail) in [("/page", "text/html"), ("/missing", "404")] {
+        let failed = reader
+            .get_bytes(
+                endpoint::PROXY_IMAGE,
+                &[("url", format!("http://127.0.0.1:{host}{path}").as_str())],
+                TIMEOUT,
+                MAX_RAW,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(server_code(&failed), (502, "upstream_failed".into()));
+        let RelayError::Server { message, .. } = &failed else {
+            unreachable!()
+        };
+        assert!(
+            !message.contains(detail) && !message.contains("Content-Type"),
+            "{path}：502 不应透出上游细节：{message}"
+        );
+    }
     relay.shutdown().await;
 }
