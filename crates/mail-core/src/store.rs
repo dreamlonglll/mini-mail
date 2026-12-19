@@ -32,6 +32,13 @@ mod change_log;
 
 pub use change_log::{ChangeEntry, ChangeOp, ChangePage, ChangeTarget};
 
+// 经服务器（mail-server）收发的账户：变更流与信头页写库（同步引擎的 server_worker 用）。
+mod relay_apply;
+pub use relay_apply::{
+    QueuedRelayFolderOp, RelayAccountRef, RelayApplied, RelayApplyOptions, RelayFolderOp,
+    RelayMessageTarget, RelayNewMail, RelayOpFailure, RelayPageApplied, RelayPageKind,
+};
+
 const SCHEMA_VERSION: i32 = 14;
 /// 账户查询的列清单，列序号与 [`map_account`] 一一对应，改动时两处要一起改。
 const ACCOUNT_COLUMNS: &str = "id, display_name, email, login,
