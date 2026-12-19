@@ -2168,6 +2168,13 @@ mod tests {
             Failure::Auth(ref m) if m == TOKEN_INVALID
         ));
         assert!(matches!(
+            Failure::from_relay(RelayError::CertPinMismatch {
+                expected: crate::tls::CertPin::from_sha256([1; 32]),
+                actual: crate::tls::CertPin::from_sha256([2; 32]),
+            }),
+            Failure::Auth(ref m) if m == CERT_CHANGED
+        ));
+        assert!(matches!(
             Failure::from_relay(RelayError::Timeout),
             Failure::Retry { after: None, .. }
         ));
