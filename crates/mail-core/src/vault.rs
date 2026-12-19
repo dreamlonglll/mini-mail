@@ -41,7 +41,9 @@ fn process_vault_lock() -> &'static Mutex<()> {
 }
 
 /// 账户的敏感凭据（密码 / 授权码，或 M5 的 OAuth2 token）。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `Debug` 手写并打码：凭据会随账户导入包、日志与错误信息流转，绝不能把明文输出到调试文本里。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Credential {
     /// 密码、授权码或应用专用密码。
     Password { secret: String },
@@ -85,6 +87,38 @@ impl Drop for Credential {
                     s.zeroize();
                 }
             }
+        }
+    }
+}
+
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const REDACTED: &str = "<已打码>";
+        let redact_opt = |v: &Option<String>| v.as_ref().map(|_| REDACTED);
+        match self {
+            Credential::Password { .. } => f
+                .debug_struct("Password")
+                .field("secret", &REDACTED)
+                .finish(),
+            Credential::OAuth2 {
+                provider,
+                client_id,
+                client_secret,
+                expires_at,
+                graph_access_token,
+                graph_expires_at,
+                ..
+            } => f
+                .debug_struct("OAuth2")
+                .field("provider", provider)
+                .field("client_id", client_id)
+                .field("client_secret", &redact_opt(client_secret))
+                .field("access_token", &REDACTED)
+                .field("refresh_token", &REDACTED)
+                .field("expires_at", expires_at)
+                .field("graph_access_token", &redact_opt(graph_access_token))
+                .field("graph_expires_at", graph_expires_at)
+                .finish(),
         }
     }
 }
@@ -535,6 +569,27 @@ mod dpapi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credential_debug_never_prints_secrets() {
+        let pw = Credential::Password {
+            secret: "pw-SECRET-1".into(),
+        };
+        let oauth = Credential::OAuth2 {
+            provider: OAuthProvider::Google,
+            client_id: "client-id-visible".into(),
+            client_secret: Some("cs-SECRET-2".into()),
+            access_token: "at-SECRET-3".into(),
+            refresh_token: "rt-SECRET-4".into(),
+            expires_at: Some(42),
+            graph_access_token: Some("gt-SECRET-5".into()),
+            graph_expires_at: None,
+        };
+        let text = format!("{pw:?} {oauth:?} {:#?}", oauth);
+        assert!(!text.contains("SECRET"), "Debug 输出泄露了凭据：{text}");
+        assert!(text.contains("client-id-visible"));
+        assert!(text.contains("<已打码>"));
+    }
 
     #[test]
     fn vault_roundtrip_password_and_oauth() {

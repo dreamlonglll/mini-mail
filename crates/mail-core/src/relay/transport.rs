@@ -38,7 +38,8 @@ pub enum RelayError {
     /// 404：接口或对象在服务器上不存在。
     #[error("请求的内容在服务器上不存在")]
     NotFound,
-    /// 410：资源已失效（例如变更流游标已过期），需要重新全量同步。
+    /// 410：资源已失效。注意变更流游标过期、epoch 不一致**不走 410**，而是 200 + `ChangeBatch.reset = true`；
+    /// mail-server 当前不返回 410，这里只为兼容将来的接口保留。
     #[error("服务器上的数据已失效，需要重新同步")]
     Gone,
     /// 429：请求过于频繁；`retry_after` 取自 `Retry-After` 响应头（秒数形式）。
@@ -78,7 +79,7 @@ impl RelayError {
     /// 是否值得退避后自动重试。
     ///
     /// 网络错误、超时、限流和 5xx（以及 408）可以重试；令牌失效、权限不足、证书问题、
-    /// 数据失效、解析失败等重试也不会好，同步引擎应停下来提示用户或走专门的恢复流程（如 410 全量重同步）。
+    /// 数据失效、解析失败等重试也不会好，同步引擎应停下来提示用户或走专门的恢复流程。
     pub fn is_retryable(&self) -> bool {
         match self {
             Self::Network(_) | Self::Timeout | Self::RateLimited { .. } => true,
