@@ -477,6 +477,24 @@ async fn older_pages_fill_from_imap_and_search_merges_remote_hits() {
     assert!(end.messages.is_empty() && !end.has_more);
     assert!(MockImap::count_commands(&imap, "UID SEARCH UID 1:") >= 1);
 
+    // 首次同步进行到一半（引擎已记下 UIDVALIDITY、还没写进信头）时来取最新一页：
+    // 不能答成「空文件夹、没有更多」，要等同步完再回答。
+    relay
+        .state
+        .with_mail_blocking(move |s| {
+            let folder = s
+                .folder_by_path(account, "归档")?
+                .expect("文件夹列表应已同步");
+            s.update_folder_sync_state(folder.id, Some(1005), Some(4))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let half = older(&reader, account, "归档", None, 10).await.unwrap();
+    assert_eq!(half.uidvalidity, 1005);
+    assert_eq!(uids(&half), vec![3, 2, 1]);
+    assert!(!half.has_more);
+
     // 从没同步过的文件夹：先同步再返回。
     let project = older(&reader, account, "工作/项目A", None, 10)
         .await
