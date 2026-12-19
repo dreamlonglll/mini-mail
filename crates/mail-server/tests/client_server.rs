@@ -39,8 +39,8 @@ use mail_core::sync::{AccountSyncState, SyncConfig, SyncEngine, SyncEvent};
 use mail_core::tls::CertPin;
 use mail_core::vault::{Credential, Vault};
 use mail_server::api::{AppState, ServiceOptions};
-use mail_server::cli::Cli;
-use mail_server::db::PairingGrant;
+use mail_server::cli::{Cli, Command};
+use mail_server::db::{PairingGrant, ServerDb};
 use mail_server::paths::ServerPaths;
 use mail_server::server::{self, ServeOptions, TlsMode};
 use mail_server::{cli, now_unix, pairing};
@@ -234,10 +234,13 @@ struct Server {
     older_wait: Duration,
     paths: ServerPaths,
     addr: SocketAddr,
+    /// 还没启动过的服务器先占住端口，第一次启动时用。
+    reserved: Option<std::net::TcpListener>,
     running: Option<Running>,
     /// 测试用的管理端设备令牌（导入账户）。
     admin_token: Option<String>,
-    _dir: tempfile::TempDir,
+    /// 数据目录的上级（临时目录），命令行的导入包放这里。
+    dir: tempfile::TempDir,
 }
 
 struct Running {
@@ -251,21 +254,27 @@ struct Running {
 
 impl Server {
     fn start(name: &'static str, older_wait: Duration) -> Server {
-        let dir = tempfile::tempdir().expect("创建服务器数据目录失败");
-        let paths = ServerPaths::new(dir.path());
+        let mut server = Server::fresh(name, older_wait);
+        server.launch();
+        server
+    }
+
+    /// 还没 `serve` 过的服务器：数据目录还不存在，端口先占住（运维先导入账户、生成配对码，再启动服务）。
+    fn fresh(name: &'static str, older_wait: Duration) -> Server {
+        let dir = tempfile::tempdir().expect("创建服务器临时目录失败");
+        let paths = ServerPaths::new(dir.path().join("data"));
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("绑定端口失败");
         let addr = listener.local_addr().unwrap();
-        let mut server = Server {
+        Server {
             name,
             older_wait,
             paths,
             addr,
+            reserved: Some(listener),
             running: None,
             admin_token: None,
-            _dir: dir,
-        };
-        server.launch(Some(listener));
-        server
+            dir,
+        }
     }
 
     fn service_options(&self) -> ServiceOptions {
@@ -286,8 +295,9 @@ impl Server {
     }
 
     /// 按 `serve` 的规则准备并启动（同一数据目录、同一端口）。
-    fn launch(&mut self, listener: Option<std::net::TcpListener>) {
+    fn launch(&mut self) {
         assert!(self.running.is_none(), "服务 {} 已在运行", self.name);
+        let listener = self.reserved.take();
         let options = ServeOptions {
             listen: self.addr,
             public_url: None,
@@ -444,17 +454,34 @@ impl Server {
         response.imported.iter().map(|i| i.account.id).collect()
     }
 
-    /// 运行 `mail-server` 命令行（与运维在服务器上执行相同）。
-    fn cli(&self, args: &[&str]) {
+    /// 解析 `mail-server` 命令行（与运维在服务器上执行的相同，带上这台服务器的数据目录）。
+    fn parse_cli(&self, args: &[&str]) -> Cli {
         let mut argv: Vec<OsString> = vec![
             "mail-server".into(),
             "--data-dir".into(),
             self.paths.data_dir().as_os_str().to_owned(),
         ];
         argv.extend(args.iter().map(OsString::from));
-        cli::run(Cli::parse_from(argv)).unwrap_or_else(|err| {
+        Cli::parse_from(argv)
+    }
+
+    /// 运行 `mail-server` 命令行。
+    fn cli(&self, args: &[&str]) {
+        cli::run(self.parse_cli(args)).unwrap_or_else(|err| {
             panic!("命令行 {args:?} 执行失败：{err:#}");
         });
+    }
+
+    /// 用命令行 `mail-server pair` 签发配对码（服务运行与否都可以），返回配对链接。
+    fn pair_via_cli(&self, args: &[&str]) -> String {
+        let mut full = vec!["pair"];
+        full.extend_from_slice(args);
+        let Command::Pair(pair) = self.parse_cli(&full).command else {
+            unreachable!("应解析为 pair");
+        };
+        cli::issue_pairing(&self.paths, pair)
+            .unwrap_or_else(|err| panic!("命令行 pair {args:?} 执行失败：{err:#}"))
+            .link
     }
 
     /// 用命令行 `accounts import` 导入账户（服务运行与否都可以）。
@@ -465,7 +492,7 @@ impl Server {
                 .map(|(email, password)| provider.bundled(email, password))
                 .collect(),
         );
-        let file = self.paths.data_dir().join("import-bundle.json");
+        let file = self.dir.path().join("import-bundle.json");
         std::fs::write(&file, bundle.to_json().unwrap().as_bytes()).unwrap();
         self.cli(&["accounts", "import", file.to_str().unwrap()]);
         std::fs::remove_file(&file).unwrap();
@@ -1797,7 +1824,7 @@ fn server_outage_restart_and_rebuild() {
     // 2. B 用同一数据目录重启：epoch 不变，客户端自动重连，增量补上停机期间的变化。
     let cursor_before = w.client.server_record(&w.server_b).change_cursor;
     let mark = w.client.mark();
-    w.b.launch(None);
+    w.b.launch();
     assert_eq!(w.b.epoch(), epoch, "同一数据目录重启 epoch 不应变");
     let event = w.client.wait_event(
         "B 重启后补上停机期间的来信",
@@ -1838,7 +1865,7 @@ fn server_outage_restart_and_rebuild() {
         )
         .unwrap();
     let mark = w.client.mark();
-    w.b.launch(None);
+    w.b.launch();
     let epoch2 = w.b.epoch();
     assert_ne!(epoch2, epoch, "删掉邮件数据重建后 epoch 应改变");
     let server_b = w.server_b.clone();
@@ -1887,7 +1914,7 @@ fn server_outage_restart_and_rebuild() {
         )
         .unwrap();
     let mark = w.client.mark();
-    w.b.launch(None);
+    w.b.launch();
     let epoch3 = w.b.epoch();
     assert_ne!(epoch3, epoch2, "命令行导入新建邮件数据后 epoch 应改变");
     w.client.wait_until(
@@ -2096,4 +2123,100 @@ fn cursor_expiry_and_device_revocation() {
         None,
         "客户端不应反复拿失效的令牌请求服务器"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 场景四：首次 serve 之前先导入账户、生成配对码
+// ---------------------------------------------------------------------------
+
+/// 正常的部署流程：在全新的数据目录上先用命令行导入账户、生成配对码，再启动服务。
+/// 服务接着用命令行建好的数据（epoch 不变，证书与配对链接里的指纹一致），客户端用这个配对码
+/// 配对、添加账户、完成首次同步并收到新邮件。
+#[test]
+fn import_and_pair_before_first_serve() {
+    let provider = Provider::start();
+    let mut c = Server::fresh("中转 C", Duration::from_secs(15));
+    assert!(!c.paths.data_dir().exists());
+
+    // 1. 先导入账户：数据目录、server.db、mail.db 按 serve 的规则建好；其它管理命令也能用。
+    c.import_via_cli(&provider, &[(CAROL, PASSWORD)]);
+    assert!(c.paths.mail_db().exists());
+    c.cli(&["accounts", "list"]);
+    c.cli(&["devices", "list"]);
+
+    // 2. 再生成配对码：还没有证书，按 serve 的规则先生成自签名证书，链接带它的指纹。
+    let public_url = format!("https://{}", c.addr);
+    let link = c.pair_via_cli(&[
+        "--name",
+        "集成测试桌面端",
+        "--scopes",
+        "read,write,send",
+        "--public-url",
+        &public_url,
+    ]);
+    let link = PairLink::parse(&link).expect("解析配对链接失败");
+    assert_eq!(link.base_url, public_url);
+    assert!(link.pin.is_some(), "自签名证书的配对链接应带指纹");
+    let epoch = ServerDb::open(&c.paths.server_db())
+        .unwrap()
+        .server_epoch()
+        .unwrap();
+
+    // 3. 启动服务：沿用命令行建好的邮件数据和证书。
+    c.launch();
+    assert_eq!(
+        c.epoch(),
+        epoch,
+        "serve 应接着用导入时建好的 mail.db，不再换 epoch"
+    );
+    assert_eq!(c.running().pin, link.pin, "serve 应沿用 pair 生成的证书");
+
+    // 4. 客户端用首次 serve 之前签发的配对码配对，添加 carol，首次同步后收新邮件。
+    let mut client = Client::new();
+    let mut vault = client.vault();
+    let server = pair_server_blocking(
+        &mut client.store,
+        &mut vault,
+        &link,
+        "集成测试桌面端",
+        "windows",
+    )
+    .expect("用首次 serve 之前签发的配对码配对失败");
+    assert_eq!(server.server_epoch, epoch);
+    let carol = client.add_relay(&server, &[CAROL]).remove(0).id;
+    client.start_engine();
+    client.wait_until(
+        "carol 的收件箱与服务商一致（首次同步）",
+        WAIT,
+        |cl| {
+            cl.store
+                .folder_by_path(carol, "INBOX")
+                .unwrap()
+                .is_some_and(|f| cl.folder_uidvalidity(f.id).is_some())
+                && folder_diff(cl, &provider, carol, CAROL, "INBOX", false).is_empty()
+        },
+        |cl| {
+            format!(
+                "{:#?}",
+                folder_diff(cl, &provider, carol, CAROL, "INBOX", false)
+            )
+        },
+    );
+
+    let mid = "after-first-serve@relay-it.test";
+    let mark = client.mark();
+    let started = Instant::now();
+    let uid = provider
+        .deliver(CAROL, plain_mail(mid, CAROL, "首次启动后的来信", "你好"))
+        .unwrap();
+    client.wait_event(
+        "carol 的新邮件提醒",
+        mark,
+        NEW_MAIL_WITHIN,
+        |ev| matches!(ev, SyncEvent::NewMail { account_id, .. } if *account_id == carol),
+    );
+    assert!(started.elapsed() <= NEW_MAIL_WITHIN);
+    let inbox = client.folder(carol, "INBOX");
+    assert_eq!(client.real_row(inbox.id, mid).map(|r| r.uid), Some(uid));
+    assert_eq!(client.errors_since(0, &[carol]), Vec::new());
 }
