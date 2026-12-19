@@ -3,7 +3,12 @@
 //! 读操作只读本地库；写操作先改本地库并持久化到 `pending_ops`，再由同步引擎回写服务器（离线也不会丢），
 //! 服务器拒绝时本地回滚并经事件流发 `OperationFailed`。
 
-use crate::api::models::{BodyInfo, FolderInfo, MessageDetail, MessagePage, OpenedMessage};
+use std::time::Duration;
+
+use crate::api::models::{
+    BodyInfo, FolderInfo, MessageDetail, MessagePage, NewMailNotice, OpenedMessage, SyncRoundReport,
+};
+use crate::background::RoundTiming;
 use crate::state;
 
 /// 账户下的文件夹，按侧栏顺序（收件箱在前）。
@@ -68,4 +73,18 @@ pub fn sync_folder(folder_id: i64) -> Result<(), String> {
 /// 从服务器回填更早的邮件（最多 `limit` 封），完成后事件流发 `OlderLoaded`。
 pub fn load_older(folder_id: i64, limit: u32) -> Result<(), String> {
     state::service()?.load_older(folder_id, limit)
+}
+
+/// 立即同步全部账户并等这一轮结束（各账户都同步完且安静几秒，或到 `timeout_secs`）。
+///
+/// 后台收信任务把活交给界面时由界面调用：新邮件照常经事件流（`NewMail`）通知，这里只是等到这一轮结束，
+/// 后台任务随后才结束（进程在那之后可能被系统冻结）。
+pub fn sync_round(timeout_secs: u32) -> Result<SyncRoundReport, String> {
+    let timing = RoundTiming::with_timeout(Duration::from_secs(u64::from(timeout_secs.max(1))));
+    Ok(state::service()?.sync_round(timing, true))
+}
+
+/// 新邮件通知的内容：`NewMail` 事件里的邮件 → 账户、发件人、主题。去重，只留还在收件箱里、仍未读的。
+pub fn new_mail_notices(message_ids: Vec<i64>) -> Result<Vec<NewMailNotice>, String> {
+    state::service()?.new_mail_notices(&message_ids)
 }

@@ -4,6 +4,7 @@
 //! 这里只做这几件事：
 //! - [`api`]：暴露给 Dart 的函数与类型（flutter_rust_bridge 扫描它生成 `mobile/lib/src/rust/`）
 //! - `service`：门面实现，调用顺序照搬桌面端（`crates/mini-mail/src/app/*`），不依赖 flutter_rust_bridge，可单独测试
+//! - `servers`：邮件服务器（mail-server）的配对与管理；`background`：一轮同步与新邮件通知（后台收信）
 //! - `state`：进程级门面单例
 //! - `convert`：mail-core 模型与同步事件 → Dart 侧数据类型
 //! - `body_html`：HTML 正文整理成交给 WebView 的文档（CSP、`cid:` 内嵌图片、链接改写）
@@ -12,8 +13,12 @@
 //! 网络收发由 mail-core 的同步引擎在它自己的 tokio 运行时里完成，事件经 `StreamSink` 推给 Dart。
 
 pub mod api;
+mod background;
 mod body_html;
 mod convert;
 mod frb_generated;
+#[cfg(test)]
+mod relay_tests;
+mod servers;
 mod service;
 mod state;

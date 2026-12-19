@@ -5,10 +5,7 @@
 //! - 时间是 Unix 秒（UTC）；
 //! - 带数据的变体在 Dart 侧会变成 freezed 类，这里一律拆成「普通枚举 + 可空字段」的结构体，Dart 不需要 freezed。
 
-/// 账户的收发来源。
-///
-/// 本阶段只有直连（客户端自己连 IMAP / SMTP）。经 mail-server 收发的账户由后续任务接入：
-/// mail-core 合并 `Account::source` 之后，在 `crate::convert::account_info` 里按来源填这两个字段。
+/// 账户的收发来源（mail-core `AccountSource`）。经服务器的账户 `imap_host` / `smtp_host` 只是服务器报的展示值。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AccountSourceKind {
     /// 直连 IMAP / SMTP（QQ、163 等国内邮箱）
@@ -259,6 +256,15 @@ pub struct HtmlBody {
     pub sender_trusted_unverified: bool,
     /// 因超过大小上限没有显示的 `cid:` 内嵌图片数
     pub inline_omitted: u32,
+    /// 经服务器收发的账户：远程图片只经服务器的图片代理加载（下载后内嵌成 data: URI），WebView 从不直连图床
+    pub remote_via_server: bool,
+    /// 放行了远程图片、但这次没有经服务器代理加载（调用时 `load_proxied = false`）：界面先显示正文，
+    /// 再带 `load_proxied = true` 取一次已内嵌图片的版本
+    pub proxy_pending: bool,
+    /// 经服务器代理加载成功的远程图片数
+    pub remote_loaded: u32,
+    /// 经服务器代理加载失败（或超过数量、大小上限）的远程图片数
+    pub remote_failed: u32,
 }
 
 /// 正文里的一个链接：真实地址与链接文字（反钓鱼比对用）。
@@ -313,6 +319,8 @@ pub struct SendRequest {
     pub bcc: String,
     pub subject: String,
     pub body: String,
+    /// 回复的原邮件（本地 id）：带上 In-Reply-To / References，发出后把原邮件标为已回复并回写
+    pub reply_to_message_id: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -321,6 +329,178 @@ pub struct SentInfo {
     pub message_id_header: String,
     /// 写进本地「已发送」的邮件 id；写入失败时为空（邮件已经发出去了）
     pub local_message_id: Option<i64>,
+}
+
+/// 发信结果（`compose::send_message`）：成功时 `sent` 非空；失败时 `error` 是面向用户的提示。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SendOutcome {
+    pub sent: Option<SentInfo>,
+    pub error: Option<String>,
+    /// 经服务器发信失败且要重新配对（设备令牌缺失、失效或证书变化）：所属服务器的本地 id，界面给出「重新配对」入口
+    pub repair_server_id: Option<i64>,
+}
+
+// ---------------------------------------------------------------------------
+// 邮件服务器（mail-server）
+// ---------------------------------------------------------------------------
+
+/// 解析出的配对信息（`servers::parse_pair_link`），界面用它回填「地址、配对码、指纹」三个输入框。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairLinkInfo {
+    /// 规范化后的服务器地址（`https://主机[:端口]`）
+    pub base_url: String,
+    pub code: String,
+    /// 自签名证书的指纹（`sha256:` 加 64 位十六进制）；按公共 CA 校验时为空
+    pub pin: Option<String>,
+}
+
+/// 配对参数：配对链接，或者分别填写的服务器地址 + 配对码 + 可选的证书指纹。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairInput {
+    /// `minimail://pair?...` 配对链接；非空时只用它，忽略下面三项
+    pub link: Option<String>,
+    /// 服务器地址，没写协议时按 `https://` 补全。重新配对时为空表示沿用这台服务器的地址
+    pub base_url: String,
+    pub code: String,
+    /// 证书指纹（`sha256:` 加 64 位十六进制，可用冒号分隔）；为空表示按公共 CA 校验
+    pub pin: Option<String>,
+}
+
+/// 配对失败的类别（与桌面端 `relay_ui::PairFailureKind` 一致），界面按类别显示标题与处理建议。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairFailureKind {
+    /// 填写的内容不对（链接格式、地址、配对码、指纹），还没有发出请求
+    Input,
+    /// 配对码无效、已使用或已过期
+    InvalidCode,
+    /// 服务器证书与配对链接里的指纹不一致
+    PinMismatch,
+    /// 连不上服务器：网络不通、地址或端口不对、超时
+    Unreachable,
+    /// 服务器证书不受信任（自签名证书却没有给指纹）
+    Untrusted,
+    /// 服务器拒绝了这次配对（权限或限流）
+    Rejected,
+    /// 其余错误（接口版本不兼容、本地保存失败、重新配对时地址不一致等）
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairFailure {
+    pub kind: PairFailureKind,
+    /// 错误卡片的标题，例如「配对码无效」
+    pub title: String,
+    /// 内核返回的中文错误
+    pub message: String,
+    /// 处理建议
+    pub hint: Option<String>,
+}
+
+/// 配对 / 重新配对的结果：成功时 `server` 非空，失败时 `failure` 说明原因。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairOutcome {
+    pub server: Option<MailServerInfo>,
+    pub failure: Option<PairFailure>,
+}
+
+/// 一台已配对的邮件服务器的汇总状态（与桌面端设置页的服务器列表一致）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServerHealthKind {
+    /// 名下还没有账户
+    NoAccounts,
+    /// 至少一个账户在长轮询（实时接收）
+    Connected,
+    Syncing,
+    /// 都空闲或还没开始同步
+    Idle,
+    /// 设备令牌失效、证书变化或本机没有令牌：要重新配对
+    NeedsRepair,
+    /// 连接或同步出错
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MailServerInfo {
+    pub id: i64,
+    pub name: String,
+    pub base_url: String,
+    /// 固定的证书指纹；按公共 CA 校验时为空
+    pub tls_pin: Option<String>,
+    /// 名下账户数
+    pub account_count: u32,
+    /// 名下账户的邮箱
+    pub account_emails: Vec<String>,
+    pub health: ServerHealthKind,
+    /// 汇总状态的说明文字（「已连接」「需要重新配对」…）
+    pub health_label: String,
+    /// 要重新配对或出错时的详情
+    pub health_detail: Option<String>,
+    /// 添加时间，Unix 秒（UTC）
+    pub created_at: i64,
+}
+
+/// 服务器上的一个账户在本机的状态（mail-core `RemoteAccountState`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteAccountStateKind {
+    /// 还没添加，可以添加
+    NotAdded,
+    /// 已经经这台服务器添加到本机
+    Added,
+    /// 本机已有同一邮箱的直连账户（同一邮箱只能有一个来源）
+    DirectExists,
+    /// 本机已有同一邮箱、经另一台服务器收发的账户
+    OtherServer,
+}
+
+/// 服务器上本设备可见的一个账户（`servers::list_remote_accounts`）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteAccountItem {
+    /// 服务器上的账户 id（添加时传回）
+    pub remote_id: i64,
+    pub email: String,
+    pub display_name: String,
+    pub state: RemoteAccountStateKind,
+    /// 能否勾选添加
+    pub can_add: bool,
+    /// 不能勾选（或已添加）的原因
+    pub note: Option<String>,
+    /// 本机对应的账户（已添加、同邮箱的直连账户或经别的服务器的账户）
+    pub local_account_id: Option<i64>,
+    /// 服务器上这个邮箱的同步问题（授权失效、出错）；正常时为空
+    pub remote_problem: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// 新邮件通知、后台收信
+// ---------------------------------------------------------------------------
+
+/// 通知里的一封新邮件（`mailbox::new_mail_notices`、后台收信的结果）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewMailNotice {
+    pub message_id: i64,
+    pub account_id: i64,
+    /// 账户的短名称（`AccountInfo::label`）
+    pub account_label: String,
+    pub folder_id: i64,
+    /// 发件人显示名；没有时为空，界面改用邮箱
+    pub from_name: Option<String>,
+    pub from_email: Option<String>,
+    pub subject: String,
+    /// 发信时间，Unix 秒（UTC）
+    pub date: i64,
+}
+
+/// 一轮同步的结果（后台收信，或界面替后台任务做的那一轮）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncRoundReport {
+    /// 这一轮收到的新邮件（收件箱里仍未读的），按账户、时间排序
+    pub new_mail: Vec<NewMailNotice>,
+    /// 到了时限还没同步完
+    pub timed_out: bool,
+    /// 参与同步的账户数（0 表示还没有账户，什么也没做）
+    pub account_count: u32,
+    /// 这一轮是否打开了邮件内核（界面不在、由后台任务自己打开；结束时已关闭）
+    pub opened_engine: bool,
 }
 
 /// 同步事件的种类（对应 mail-core `SyncEvent`）。

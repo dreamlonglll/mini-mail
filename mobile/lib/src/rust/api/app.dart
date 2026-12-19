@@ -19,6 +19,20 @@ Future<InitInfo> init({required String dataDir}) =>
 /// 再次调用时新的 Stream 替换旧的（热重启后旧 isolate 的 Stream 已失效）。
 Stream<MailEvent> mailEvents() => RustLib.instance.api.crateApiAppMailEvents();
 
+/// 后台收信（界面不在时由 WorkManager 的后台 isolate 调用）：进程里还没打开邮件内核时打开它、启动同步引擎，
+/// 等一轮同步（各账户都同步完且安静几秒，或到 `timeout_secs`），返回收到的新邮件，再关闭内核；
+/// 已经打开（界面开过、进程还在）时复用、立即同步一轮，不关闭。
+///
+/// 同一进程里的界面 isolate 与后台 isolate 共用一个内核，不会出现两个同步引擎；后台任务不要订阅 [`mail_events`]
+/// （那会抢走界面的事件流）。界面在等待期间启动的话会接管内核，这里就不再关闭。
+Future<SyncRoundReport> runBackgroundSync({
+  required String dataDir,
+  required int timeoutSecs,
+}) => RustLib.instance.api.crateApiAppRunBackgroundSync(
+  dataDir: dataDir,
+  timeoutSecs: timeoutSecs,
+);
+
 class InitInfo {
   /// 实际使用的数据目录
   final String dataDir;

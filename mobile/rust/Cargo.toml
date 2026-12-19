@@ -26,6 +26,8 @@ base64 = "0.23"
 # 只给冒烟诊断（api/diagnostics.rs）用：与 mail-core 同一个版本，锁文件里已有
 tokio = { version = "1", features = ["rt", "net", "io-util", "time"] }
 rustls-pki-types = "1"
+# 配对错误按类别归类（`downcast_ref::<PairingError>()` / `RelayError`）。与 mail-core 同一个版本，锁文件里已有
+anyhow = "1"
 
 [target.'cfg(target_os = "android")'.dependencies]
 # mail-core 与桥接层的 log 输出到 logcat（tag mini-mail）
@@ -33,6 +35,8 @@ android_logger = "0.15"
 
 [dev-dependencies]
 tempfile = "3"
+# 测试里的本机回环假邮件服务器（mail-server v1 接口）序列化应答。与 mail-core 同一个版本，锁文件里已有
+serde_json = "1"
 
 [profile.release]
 # 移动端优先压缩 .so 体积（保留默认 unwind，确保 flutter_rust_bridge 仍能把意外 panic 转为 Dart 异常而非直接闪退）

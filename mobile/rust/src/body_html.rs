@@ -74,16 +74,46 @@ pub(crate) fn content_security_policy(allow_remote: bool) -> String {
     )
 }
 
-/// 把邮件的 HTML 正文整理成交给 WebView 的完整文档。
+/// 远程图片的处理方式。
+#[derive(Clone, Copy)]
+pub(crate) enum RemoteImages<'a> {
+    /// CSP 不放行远程图片
+    Blocked,
+    /// CSP 放行 `http:` / `https:`，由 WebView 直接从图床加载（直连账户放行后）
+    Direct,
+    /// 经服务器图片代理取到的图片（原地址 → data: URI）：改写这些图片的地址；CSP 仍不放行远程图片，
+    /// 没取到的照样拦截，WebView 从不直连图床（经服务器收发的账户）
+    Proxied(&'a HashMap<String, String>),
+}
+
+/// 把邮件的 HTML 正文整理成交给 WebView 的完整文档。`allow_remote` 时远程图片由 WebView 直接加载。
 pub(crate) fn prepare(raw_html: &str, inline: &[InlineImage], allow_remote: bool) -> PreparedHtml {
+    let remote = if allow_remote {
+        RemoteImages::Direct
+    } else {
+        RemoteImages::Blocked
+    };
+    prepare_with(raw_html, inline, remote)
+}
+
+/// [`prepare`]，可以指定远程图片经服务器代理（[`RemoteImages::Proxied`]）。
+pub(crate) fn prepare_with(
+    raw_html: &str,
+    inline: &[InlineImage],
+    remote: RemoteImages<'_>,
+) -> PreparedHtml {
     let (with_images, inline_omitted) = inline_cid_images(
         raw_html,
         inline,
         MAX_INLINE_ITEM_BYTES,
         MAX_INLINE_TOTAL_BYTES,
     );
-    let rewritten = Rewriter::run(&with_images);
-    let csp = content_security_policy(allow_remote);
+    let proxied = match remote {
+        RemoteImages::Proxied(map) => Some(map),
+        RemoteImages::Blocked | RemoteImages::Direct => None,
+    };
+    let rewritten = Rewriter::run_with(&with_images, proxied);
+    let csp = content_security_policy(matches!(remote, RemoteImages::Direct));
     let mut html = String::with_capacity(rewritten.html.len() + 768);
     // CSP 必须是第一个元素：在它之前出现的资源引用不受约束。正文整体放进 body，
     // 正文自己的 <html> / <head> / <body> 标签按 HTML 解析规则合并进这里的元素（属性保留），不会跑到 CSP 前面
@@ -149,7 +179,7 @@ fn is_cid_terminator(b: u8) -> bool {
 
 /// data: URI 里的 MIME 类型：只认 `image/*`；声明成通用二进制的按文件头识别常见图片格式；其它类型不内嵌。
 /// 只放行 `[a-z0-9.+-]`，类型会原样写进（可能不带引号的）属性值里。
-fn image_mime(declared: &str, data: &[u8]) -> Option<String> {
+pub(crate) fn image_mime(declared: &str, data: &[u8]) -> Option<String> {
     let declared = declared.trim().to_ascii_lowercase();
     let valid = |s: &str| {
         !s.is_empty()
@@ -180,6 +210,28 @@ fn image_mime(declared: &str, data: &[u8]) -> Option<String> {
 /// 正文里有没有 `cid:` 引用（没有就不必从本地库读内嵌资源）。
 pub(crate) fn mentions_cid(html: &str) -> bool {
     find_ci(html, 0, "cid:").is_some()
+}
+
+/// 正文引用的远程图片地址（`<img>` 的 `src` / `srcset`、`background` / `poster` 属性、CSS `url()`），
+/// 去重后按出现顺序。地址是属性值解码字符引用、去掉首尾空白后的原文，[`RemoteImages::Proxied`] 按它查找。
+pub(crate) fn remote_image_urls(raw_html: &str) -> Vec<String> {
+    let mut rewriter = Rewriter::new(raw_html, None);
+    rewriter.scan();
+    let mut seen = HashSet::new();
+    rewriter
+        .collected
+        .into_iter()
+        .filter(|url| seen.insert(url.clone()))
+        .collect()
+}
+
+/// 图片数据 → data: URI；认不出是图片时为 `None`。
+pub(crate) fn image_data_uri(data: &[u8]) -> Option<String> {
+    let mime = image_mime("", data)?;
+    Some(format!(
+        "data:{mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(data)
+    ))
 }
 
 /// 把正文里引用到的 `cid:` 换成 data: URI。返回（新正文，因超限没有内嵌的图片数）。
@@ -476,6 +528,51 @@ fn count_css_remote(css: &str) -> usize {
     count
 }
 
+/// CSS 里 `url(...)` 引用的地址：（地址在 `css` 里的字节范围，地址原文），引号不算在内。
+fn css_urls(css: &str) -> Vec<(std::ops::Range<usize>, &str)> {
+    let b = css.as_bytes();
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(pos) = find_ci(css, from, "url(") {
+        let mut start = pos + 4;
+        while start < b.len() && b[start].is_ascii_whitespace() {
+            start += 1;
+        }
+        let end = match b.get(start) {
+            Some(&quote @ (b'"' | b'\'')) => {
+                start += 1;
+                css[start..]
+                    .find(quote as char)
+                    .map_or(b.len(), |e| start + e)
+            }
+            _ => {
+                let mut end = start;
+                while end < b.len() && b[end] != b')' && !b[end].is_ascii_whitespace() {
+                    end += 1;
+                }
+                end
+            }
+        };
+        out.push((start..end, &css[start..end]));
+        from = end.max(pos + 4);
+    }
+    out
+}
+
+/// 属性值写回 HTML 时转义 `&` 与 `"`（值放在双引号里）。
+fn escape_attr(value: &str) -> String {
+    value.replace('&', "&amp;").replace('"', "&quot;")
+}
+
+/// `srcset` 的一个候选：（地址，其余的描述符）。
+fn split_srcset_candidate(candidate: &str) -> (&str, &str) {
+    let candidate = candidate.trim();
+    match candidate.find(char::is_whitespace) {
+        Some(at) => (&candidate[..at], candidate[at..].trim()),
+        None => (candidate, ""),
+    }
+}
+
 /// 压缩空白、截断后的链接文字。
 fn tidy_link_text(text: &str) -> String {
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -495,17 +592,32 @@ struct Rewriter<'a> {
     remote_images: usize,
     /// 正在收集文字的 `<a>`（`links` 的下标）
     open_link: Option<usize>,
+    /// 经服务器代理取到的远程图片（原地址 → data: URI），按它改写图片地址
+    proxied: Option<&'a HashMap<String, String>>,
+    /// 扫描到的远程图片地址（[`remote_image_urls`] 用，可能重复）
+    collected: Vec<String>,
 }
 
 impl<'a> Rewriter<'a> {
-    fn run(input: &'a str) -> Rewritten {
-        let mut w = Rewriter {
+    fn new(input: &'a str, proxied: Option<&'a HashMap<String, String>>) -> Rewriter<'a> {
+        Rewriter {
             input,
             out: String::with_capacity(input.len() + 256),
             links: Vec::new(),
             remote_images: 0,
             open_link: None,
-        };
+            proxied,
+            collected: Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn run(input: &'a str) -> Rewritten {
+        Self::run_with(input, None)
+    }
+
+    fn run_with(input: &'a str, proxied: Option<&'a HashMap<String, String>>) -> Rewritten {
+        let mut w = Rewriter::new(input, proxied);
         w.scan();
         w.close_link();
         Rewritten {
@@ -582,8 +694,13 @@ impl<'a> Rewriter<'a> {
             "meta" | "base" => tag.end,
             "style" => {
                 let (content_end, close_end) = raw_text_end(input, tag.end, "style");
-                self.remote_images += count_css_remote(&input[tag.end..content_end]);
-                self.out.push_str(&input[lt..close_end]);
+                let css = &input[tag.end..content_end];
+                self.remote_images += count_css_remote(css);
+                self.collect_css(css);
+                self.out.push_str(&input[lt..tag.end]);
+                let css = self.rewrite_css(css);
+                self.out.push_str(&css);
+                self.out.push_str(&input[content_end..close_end]);
                 close_end
             }
             // 内容不按标签解析的元素：原样拷贝到结束标签
@@ -597,47 +714,146 @@ impl<'a> Rewriter<'a> {
                 input.len()
             }
             "a" | "area" => {
-                self.count_remote(tag);
-                self.link_tag(raw, tag);
+                let rewrites = self.scan_images(tag);
+                self.link_tag(raw, tag, &rewrites);
                 tag.end
             }
             _ => {
-                self.count_remote(tag);
-                self.out.push_str(raw);
+                let rewrites = self.scan_images(tag);
+                if rewrites.is_empty() {
+                    self.out.push_str(raw);
+                } else {
+                    self.out.push('<');
+                    self.out.push_str(&tag.name);
+                    for (index, attr) in tag.attrs.iter().enumerate() {
+                        self.push_attr(index, attr, &rewrites);
+                    }
+                    self.out.push('>');
+                }
                 tag.end
             }
         }
     }
 
+    /// 写出一个属性：有改写（经服务器代理取到的图片）时写新值，否则原样拷贝。
+    fn push_attr(&mut self, index: usize, attr: &Attr, rewrites: &[(usize, String)]) {
+        self.out.push(' ');
+        match rewrites.iter().find(|(i, _)| *i == index) {
+            Some((_, value)) => {
+                self.out.push_str(&attr.name);
+                self.out.push_str("=\"");
+                self.out.push_str(&escape_attr(value));
+                self.out.push('"');
+            }
+            None => self.out.push_str(&self.input[attr.raw.clone()]),
+        }
+    }
+
+    /// 经服务器代理取到的图片的 data: URI。
+    fn proxied_uri(&self, url: &str) -> Option<String> {
+        self.proxied.and_then(|map| map.get(url.trim()).cloned())
+    }
+
+    fn collect(&mut self, url: &str) {
+        self.collected.push(url.trim().to_owned());
+    }
+
+    fn collect_css(&mut self, css: &str) {
+        for (_, url) in css_urls(css) {
+            if is_remote_url(url) {
+                self.collected.push(url.trim().to_owned());
+            }
+        }
+    }
+
+    /// 把 CSS 里经服务器代理取到的 `url()` 换成 data: URI；没有代理图片时原样返回。
+    fn rewrite_css(&self, css: &str) -> String {
+        if self.proxied.is_none() {
+            return css.to_owned();
+        }
+        let mut out = String::with_capacity(css.len());
+        let mut copied = 0;
+        for (range, url) in css_urls(css) {
+            if let Some(uri) = self.proxied_uri(url) {
+                out.push_str(&css[copied..range.start]);
+                out.push_str(&uri);
+                copied = range.end;
+            }
+        }
+        out.push_str(&css[copied..]);
+        out
+    }
+
     /// 标签上引用的远程图片：`<img>` / `<input type=image>` 的 `src`、`srcset`，任意元素的 `background`、`poster`，
-    /// 以及 `style` 属性里的 CSS `url()`。
-    fn count_remote(&mut self, tag: &Tag) {
+    /// 以及 `style` 属性里的 CSS `url()`。计数、收集地址，并返回经服务器代理取到的图片要改写的属性（下标，新值）。
+    fn scan_images(&mut self, tag: &Tag) -> Vec<(usize, String)> {
         let mut remote = false;
-        for attr in &tag.attrs {
+        let mut rewrites = Vec::new();
+        for (index, attr) in tag.attrs.iter().enumerate() {
             let Some(value) = attr.value.as_deref() else {
                 continue;
             };
             match attr.name.as_str() {
                 "src" if matches!(tag.name.as_str(), "img" | "input" | "image") => {
-                    remote |= is_remote_url(value);
+                    if is_remote_url(value) {
+                        remote = true;
+                        self.collect(value);
+                        if let Some(uri) = self.proxied_uri(value) {
+                            rewrites.push((index, uri));
+                        }
+                    }
+                }
+                "background" | "poster" => {
+                    if is_remote_url(value) {
+                        remote = true;
+                        self.collect(value);
+                        if let Some(uri) = self.proxied_uri(value) {
+                            rewrites.push((index, uri));
+                        }
+                    }
                 }
                 "srcset" => {
-                    remote |= value
-                        .split(',')
-                        .any(|candidate| is_remote_url(candidate.trim()));
+                    let mut changed = false;
+                    let mut candidates = Vec::new();
+                    for candidate in value.split(',') {
+                        let (url, descriptor) = split_srcset_candidate(candidate);
+                        if url.is_empty() {
+                            continue;
+                        }
+                        if is_remote_url(url) {
+                            remote = true;
+                            self.collect(url);
+                            if let Some(uri) = self.proxied_uri(url) {
+                                changed = true;
+                                candidates.push(format!("{uri} {descriptor}").trim().to_owned());
+                                continue;
+                            }
+                        }
+                        candidates.push(candidate.trim().to_owned());
+                    }
+                    if changed {
+                        rewrites.push((index, candidates.join(", ")));
+                    }
                 }
-                "background" | "poster" => remote |= is_remote_url(value),
-                "style" => self.remote_images += count_css_remote(value),
+                "style" => {
+                    self.remote_images += count_css_remote(value);
+                    self.collect_css(value);
+                    let css = self.rewrite_css(value);
+                    if css != value {
+                        rewrites.push((index, css));
+                    }
+                }
                 _ => {}
             }
         }
         if remote {
             self.remote_images += 1;
         }
+        rewrites
     }
 
     /// `<a>` / `<area>`：地址换成 [`LINK_PREFIX`] + 序号，去掉 `target`、`ping`；页内锚点（`#...`）去掉地址，不当链接。
-    fn link_tag(&mut self, raw: &str, tag: &Tag) {
+    fn link_tag(&mut self, raw: &str, tag: &Tag, rewrites: &[(usize, String)]) {
         if tag.name == "a" {
             // `<a>` 不能嵌套：新的开始标签隐式结束上一个
             self.close_link();
@@ -648,20 +864,28 @@ impl<'a> Rewriter<'a> {
             .map(str::trim)
             .filter(|h| !h.is_empty());
         let Some(href) = href else {
-            self.out.push_str(raw);
+            if rewrites.is_empty() {
+                self.out.push_str(raw);
+            } else {
+                self.out.push('<');
+                self.out.push_str(&tag.name);
+                for (index, attr) in tag.attrs.iter().enumerate() {
+                    self.push_attr(index, attr, rewrites);
+                }
+                self.out.push('>');
+            }
             return;
         };
         self.out.push('<');
         self.out.push_str(&tag.name);
-        for attr in &tag.attrs {
+        for (index, attr) in tag.attrs.iter().enumerate() {
             if matches!(
                 attr.name.as_str(),
                 "href" | "xlink:href" | "target" | "ping"
             ) {
                 continue;
             }
-            self.out.push(' ');
-            self.out.push_str(&self.input[attr.raw.clone()]);
+            self.push_attr(index, attr, rewrites);
         }
         if !href.starts_with('#') {
             let index = self.links.len();
@@ -931,5 +1155,82 @@ mod tests {
         assert!(prepared.html.contains("img-src data: cid:;"));
         let allowed = prepare("<p>x</p>", &[], true);
         assert!(allowed.html.contains("img-src data: cid: http: https:;"));
+    }
+
+    const PROXY_SAMPLE: &str = concat!(
+        r#"<img src=" https://t.example/a.png?x=1&amp;y=2 " alt=a>"#,
+        r#"<img srcset="https://t.example/b.png 2x, local.png 1x, //cdn.example/c.png 3x">"#,
+        r#"<td background="http://t.example/bg.jpg" style="color:red;background:url('https://t.example/a.png?x=1&amp;y=2')">"#,
+        r#"<style>.h{background:url( "https://t.example/css.png" )}</style>"#,
+        r#"<a href="https://example.com/" style="background:url(https://t.example/b.png)">链接</a>"#,
+        r#"<img src="data:image/png;base64,AAAA"><img src="cid:x"><img src="https://t.example/missing.png">"#,
+    );
+
+    #[test]
+    fn collects_remote_image_urls_once_in_order() {
+        assert_eq!(
+            remote_image_urls(PROXY_SAMPLE),
+            vec![
+                "https://t.example/a.png?x=1&y=2",
+                "https://t.example/b.png",
+                "//cdn.example/c.png",
+                "http://t.example/bg.jpg",
+                "https://t.example/css.png",
+                "https://t.example/missing.png",
+            ]
+        );
+        assert!(remote_image_urls("<p>没有图片</p><img src=cid:x>").is_empty());
+    }
+
+    #[test]
+    fn proxied_images_are_inlined_and_csp_stays_closed() {
+        let map: HashMap<String, String> = [
+            (
+                "https://t.example/a.png?x=1&y=2",
+                "data:image/png;base64,QQ==",
+            ),
+            ("https://t.example/b.png", "data:image/gif;base64,Qg=="),
+            ("//cdn.example/c.png", "data:image/webp;base64,Qw=="),
+            ("http://t.example/bg.jpg", "data:image/jpeg;base64,RA=="),
+            ("https://t.example/css.png", "data:image/png;base64,RQ=="),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        let prepared = prepare_with(PROXY_SAMPLE, &[], RemoteImages::Proxied(&map));
+        let html = &prepared.html;
+        // 远程图片仍然不放行：取不到的那张照样被 CSP 拦截，WebView 不直连图床
+        assert!(html.contains("img-src data: cid:;"));
+        assert!(html.contains(r#"<img src="data:image/png;base64,QQ==" alt=a>"#));
+        assert!(html.contains(
+            r#"srcset="data:image/gif;base64,Qg== 2x, local.png 1x, data:image/webp;base64,Qw== 3x""#
+        ));
+        assert!(html.contains(r#"background="data:image/jpeg;base64,RA==""#));
+        // style 属性按解码后的值改写，再转义写回
+        assert!(html.contains(r#"style="color:red;background:url('data:image/png;base64,QQ==')""#));
+        assert_eq!(escape_attr(r#"a"b&c"#), "a&quot;b&amp;c");
+        assert!(html.contains(r#".h{background:url( "data:image/png;base64,RQ==" )}"#));
+        // 链接照样改写，链接上的背景图也换掉
+        assert!(html.contains(&format!(
+            r#"<a style="background:url(data:image/gif;base64,Qg==)" href="{LINK_PREFIX}0">"#
+        )));
+        assert!(html.contains(r#"src="https://t.example/missing.png""#));
+        assert!(!html.contains("t.example/a.png"));
+        assert!(!html.contains("cdn.example"));
+        assert_eq!(prepared.links.len(), 1);
+        // 计数与不代理时一致
+        assert_eq!(
+            prepared.remote_images,
+            prepare(PROXY_SAMPLE, &[], false).remote_images
+        );
+    }
+
+    #[test]
+    fn image_data_uri_only_for_images() {
+        assert_eq!(
+            image_data_uri(b"GIF89a").as_deref(),
+            Some("data:image/gif;base64,R0lGODlh")
+        );
+        assert!(image_data_uri(b"<html>").is_none());
     }
 }

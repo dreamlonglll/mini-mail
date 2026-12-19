@@ -2,6 +2,9 @@
     <!-- 收发邮件（IMAP / SMTP 由 Rust 的 tokio + rustls 直接连接）。debug / profile 清单里也有，
          但 release 构建只合并 main 清单，必须写在这里 -->
     <uses-permission android:name="android.permission.INTERNET"/>
+    <!-- 新邮件通知（flutter_local_notifications）：Android 13+ 发通知要用户授权（插件清单里也有，这里写明），
+         第一次打开「后台收信」或启动时已有账户时请求一次。后台收信用 WorkManager（插件自带所需的清单项） -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <!-- 显式关闭系统 Auto Backup / adb backup：私有目录里有本地邮件库与凭据（vault.bin + vault.key），不能被导出 -->
     <application
         android:label="Mini Mail"

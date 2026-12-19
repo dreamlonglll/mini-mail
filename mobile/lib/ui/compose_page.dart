@@ -1,11 +1,14 @@
 // 写信：发件账户、收件人、抄送 / 密送（可展开）、主题、纯文本正文，发送。
-// 发送在 Rust 侧阻塞到 SMTP 完成（不占界面线程），成功后写入本地「已发送」并排队保存到服务器的「已发送」。
+// 发送按账户来源选路（Rust 侧）：直连账户阻塞到 SMTP 完成（不占界面线程），成功后写入本地「已发送」并排队保存到服务器的
+// 「已发送」；经服务器的账户交给邮件服务器发出（服务器负责保存「已发送」）。经服务器发信因令牌失效、证书变化失败时，
+// 错误下方给出「重新配对」。
 
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
 import '../data/repository.dart';
 import '../state/app_state.dart';
+import 'servers/server_pages.dart';
 
 class ComposePage extends StatefulWidget {
   const ComposePage({super.key, this.initialAccountId, this.initialTo});
@@ -29,6 +32,9 @@ class _ComposePageState extends State<ComposePage> {
   bool _showCc = false;
   bool _sending = false;
   String? _error;
+
+  /// 发信失败且要重新配对的邮件服务器
+  int? _repairServerId;
 
   @override
   void initState() {
@@ -62,6 +68,7 @@ class _ComposePageState extends State<ComposePage> {
     setState(() {
       _sending = true;
       _error = null;
+      _repairServerId = null;
     });
     try {
       await repo.sendMessage(
@@ -76,6 +83,13 @@ class _ComposePageState extends State<ComposePage> {
       );
       messenger.showSnackBar(const SnackBar(content: Text('邮件已发送并保存到「已发送」')));
       navigator.pop();
+    } on SendFailure catch (e) {
+      if (mounted) {
+        setState(() {
+          _error = e.message;
+          _repairServerId = e.repairServerId;
+        });
+      }
     } catch (e) {
       if (mounted) setState(() => _error = errorText(e));
     } finally {
@@ -174,6 +188,15 @@ class _ComposePageState extends State<ComposePage> {
               _error!,
               style: TextStyle(color: Theme.of(context).colorScheme.error),
             ),
+            if (_repairServerId != null)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton.icon(
+                  onPressed: () => openRepairServer(context, _repairServerId!),
+                  icon: const Icon(Icons.link),
+                  label: const Text('重新配对'),
+                ),
+              ),
           ],
         ],
       ),

@@ -98,7 +98,12 @@ class _FoldersPageState extends State<FoldersPage> {
                     ListTile(
                       dense: true,
                       title: Text(account.email),
-                      subtitle: Text(statusText(account.status)),
+                      subtitle: Text(
+                        statusText(
+                          account.status,
+                          relay: account.source == AccountSourceKind.relay,
+                        ),
+                      ),
                     ),
                   if (_error != null)
                     ListTile(

@@ -50,4 +50,13 @@ class FakeDeviceServices implements DeviceServices {
 
   @override
   Future<String> attachmentCacheDir() async => '/cache/attachments';
+
+  /// 剪贴板里的文字（「从剪贴板读取」用）
+  String? clipboard;
+
+  @override
+  Future<String> deviceName() async => 'Test Phone';
+
+  @override
+  Future<String?> readClipboardText() async => clipboard;
 }

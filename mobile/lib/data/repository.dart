@@ -6,8 +6,8 @@
 // - id 都是本地库的主键；时间是 Unix 秒（UTC）
 // - 读操作只读本地库；写操作先改本地库再由同步引擎回写服务器，结果经 [MailRepository.events] 通知
 //
-// 以后加「经服务器」账户：在这里加配对、服务器列表等方法，[RustMailRepository] 转发到 `rust/src/api/` 新增的模块，
-// 界面的入口在 `ui/add_account_page.dart`（「连接邮件服务器」）。
+// 经服务器（mail-server）收发的账户：配对、服务器列表、服务器上的账户等转发到 `rust/src/api/servers.rs`。配对失败不抛异常，
+// 结果里带类别、标题与处理建议（与桌面端一致）；发信失败抛 [SendFailure]，经服务器发信要重新配对时带上服务器 id。
 
 import '../src/rust/api/models.dart';
 
@@ -65,7 +65,13 @@ abstract class MailRepository {
 
   /// 交给 WebView 的 HTML 正文（已注入 CSP、内嵌 `cid:` 图片、改写链接）；正文没下载或没有 HTML 时为 `null`。
   /// `allowRemote`：用户对这封邮件选了「显示远程图片」
-  Future<HtmlBody?> getHtmlBody(int messageId, {bool allowRemote = false});
+  /// 经服务器收发的账户放行远程图片后，`loadProxied = false` 时先返回拦截着图片的正文（[HtmlBody.proxyPending]），
+  /// 界面再带 `loadProxied: true` 取一次：经服务器的图片代理下载并内嵌（可能要几十秒）
+  Future<HtmlBody?> getHtmlBody(
+    int messageId, {
+    bool allowRemote = false,
+    bool loadProxied = false,
+  });
 
   /// 把发件人加入 / 移出远程图片信任列表（与桌面端共用）
   Future<void> setSenderTrusted(String email, bool trusted);
@@ -99,9 +105,62 @@ abstract class MailRepository {
   /// 从服务器回填更早的邮件
   Future<void> loadOlder(int folderId, {int limit = 100});
 
+  /// 立即同步全部账户并等这一轮结束（后台收信任务交给界面时用）；新邮件照常经 [events] 通知
+  Future<SyncRoundReport> syncRound({
+    Duration timeout = const Duration(seconds: 60),
+  });
+
+  /// 新邮件通知的内容（账户、发件人、主题）；只留还在收件箱里、仍未读的
+  Future<List<NewMailNotice>> newMailNotices(List<int> messageIds);
+
   // ---- 发信 ----
 
+  /// 按账户来源选路发信（直连 SMTP / 经服务器）。失败时抛 [SendFailure]
   Future<SentInfo> sendMessage(SendRequest request);
+
+  // ---- 邮件服务器（mail-server） ----
+
+  /// 解析配对链接（「从剪贴板读取」后回填表单），不联网；格式不对时抛出提示文字
+  Future<PairLinkInfo> parsePairLink(String link);
+
+  /// 配对：`deviceName` 是登记到服务器上的设备名（Android 设备型号）
+  Future<PairOutcome> pairServer(PairInput input, {required String deviceName});
+
+  /// 重新配对：配对信息里的地址必须就是这台服务器，地址留空时沿用它的地址
+  Future<PairOutcome> repairServer(
+    int serverId,
+    PairInput input, {
+    required String deviceName,
+  });
+
+  Future<List<MailServerInfo>> listServers();
+
+  Future<MailServerInfo> getServer(int serverId);
+
+  /// 服务器上本设备可见的账户，标注能否添加及原因（联网）
+  Future<List<RemoteAccountItem>> listRemoteAccounts(int serverId);
+
+  /// 添加服务器上勾选的账户（服务器上的账户 id），返回本机账户
+  Future<List<AccountInfo>> addRemoteAccounts(
+    int serverId,
+    List<int> remoteIds,
+  );
+
+  Future<MailServerInfo> renameServer(int serverId, String name);
+
+  /// 移除服务器：名下账户及其本地缓存一并删除
+  Future<void> removeServer(int serverId);
+}
+
+/// 发信失败。经服务器发信因令牌失效、证书变化或本机没有令牌失败时，[repairServerId] 是要重新配对的服务器
+class SendFailure implements Exception {
+  const SendFailure(this.message, {this.repairServerId});
+
+  final String message;
+  final int? repairServerId;
+
+  @override
+  String toString() => message;
 }
 
 /// 异常 → 提示文字（Rust 侧的 `Err(String)` 在 Dart 里就是字符串本身）
