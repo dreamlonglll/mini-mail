@@ -263,7 +263,7 @@ pub mod error_code {
 /// `POST /v1/pair` 请求。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairRequest {
-    /// 一次性配对码（`XXXX-XXXX`，大小写与连字符不敏感）。
+    /// 一次性配对码（12 位，显示为 `XXXX-XXXX-XXXX`，大小写与连字符不敏感）。
     pub code: Secret,
     /// 客户端自报的设备名。服务器优先使用 `mail-server pair --name` 指定的名字。
     #[serde(default)]
