@@ -1,0 +1,11 @@
+# deploy/Dockerfile 专用的忽略规则（BuildKit 按「Dockerfile 名.dockerignore」识别）。
+# 构建上下文是仓库根目录，只需要 Cargo 工作区的源码。
+.git
+.github
+.claude
+.scratch
+target
+dist
+resources
+scripts
+docs

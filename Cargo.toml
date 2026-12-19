@@ -2,8 +2,10 @@
 #
 #   crates/mail-core  无界面的邮件内核：模型、本地缓存、凭据、IMAP/SMTP、MIME、HTML 转富文本
 #   crates/mini-mail  CPUI 桌面界面（二进制）
+#   crates/mail-server  邮件中转服务（无界面常驻服务，二进制 mail-server）
 #
 # 依赖方向铁律：mail-core 绝不依赖 cpui；界面只通过 mail-core 的公开接口取数据。
+# mail-core 也不依赖任何 HTTP 服务框架，axum 等只出现在 mail-server。
 [workspace]
 resolver = "3"
 members = ["crates/*"]
@@ -42,8 +44,18 @@ base64 = "0.23"
 url = "2.5"
 socket2 = "0.6"
 pulldown-cmark = { version = "0.13", default-features = false }
-# 测试里现场生成自签名证书（只作 dev-dependency；用 ring 后端，避免 aws-lc-rs 的 C 构建依赖）
-rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+# 自签名证书：mail-core 测试里现场生成（只作 dev-dependency），mail-server 首次启动时生成并输出 PEM。
+# 用 ring 后端，避免 aws-lc-rs 的 C 构建依赖。
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+
+# mail-server（邮件中转服务）专用：HTTP 框架只开 HTTP/1、JSON、查询参数；
+# 二维码关掉 image 等默认特性，只用终端字符渲染。
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+clap = { version = "4.6", features = ["derive", "env"] }
+qrcode = { version = "0.15", default-features = false, features = ["std"] }
+subtle = "2.6"
+tempfile = "3"
 
 mail-core = { path = "crates/mail-core" }
 mail-html = { path = "crates/mail-html" }
