@@ -492,7 +492,8 @@ impl ChangesQuery {
 ///
 /// - 同一对象的多次变更已合并为最新状态；
 /// - `reset = true`（或 `epoch` 与本地记录不一致）时，客户端对这台服务器的账户全量重同步。
-///   此时 `folders` 带全部可见文件夹的完整快照，`next` 是当前日志头，客户端从这里继续；
+///   此时 `folders` 带全部可见文件夹的完整快照，`next` 是当前日志头，客户端从这里继续。
+///   `since` 为 0、早于日志保留下限（游标过期）时，服务器同样返回 200 并置 `reset`，不用 410；
 /// - `has_more = true` 表示还有变更没装下（超过 `limit`），客户端应立即用 `next` 再拉一次。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangeBatch {
@@ -1051,110 +1052,6 @@ pub struct SendResponse {
     /// 同一个幂等键之前已发送过，本次返回的是当时的结果。
     #[serde(default)]
     pub duplicate: bool,
-}
-
-// ---------------------------------------------------------------------------
-// 配对链接
-// ---------------------------------------------------------------------------
-
-/// 配对链接的前缀：`minimail://pair?url=…&code=…&pin=sha256:…`。
-pub const PAIRING_LINK_PREFIX: &str = "minimail://pair";
-/// TLS 证书指纹的前缀。指纹是证书 DER 的 SHA-256，小写十六进制。
-pub const TLS_PIN_PREFIX: &str = "sha256:";
-
-/// 配对链接，`mail-server pair` 输出，桌面端粘贴或手机扫码读入。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PairingLink {
-    /// 服务器地址，如 `https://1.2.3.4:8443`。
-    pub url: String,
-    pub code: Secret,
-    /// 自签名证书的指纹（`sha256:<hex>`）；`None` 表示按公共 CA 校验。
-    pub pin: Option<String>,
-}
-
-/// 配对链接格式不对。
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("配对链接无效：{0}")]
-pub struct PairingLinkError(pub &'static str);
-
-impl PairingLink {
-    /// 生成链接文本（参数做 URL 编码）。
-    pub fn to_uri(&self) -> String {
-        let mut query = url::form_urlencoded::Serializer::new(String::new());
-        query.append_pair("url", &self.url);
-        query.append_pair("code", self.code.expose());
-        if let Some(pin) = &self.pin {
-            query.append_pair("pin", pin);
-        }
-        format!("{PAIRING_LINK_PREFIX}?{}", query.finish())
-    }
-
-    /// 解析链接文本；参数编码与否都接受。
-    pub fn parse(link: &str) -> Result<PairingLink, PairingLinkError> {
-        let parsed = url::Url::parse(link.trim()).map_err(|_| PairingLinkError("不是链接"))?;
-        if !parsed.scheme().eq_ignore_ascii_case("minimail") || parsed.host_str() != Some("pair") {
-            return Err(PairingLinkError("不是 minimail://pair 链接"));
-        }
-        let mut url = None;
-        let mut code = None;
-        let mut pin = None;
-        for (key, value) in parsed.query_pairs() {
-            match key.as_ref() {
-                "url" => url = Some(value.trim().to_owned()),
-                "code" => code = Some(Secret::new(value.trim())),
-                "pin" => pin = Some(value.trim().to_owned()),
-                _ => {}
-            }
-        }
-        let url = url
-            .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
-            .ok_or(PairingLinkError("缺少服务器地址或地址不是 http(s)"))?;
-        let code = code
-            .filter(|c| !c.is_empty())
-            .ok_or(PairingLinkError("缺少配对码"))?;
-        let pin = match pin.filter(|p| !p.is_empty()) {
-            Some(p) => Some(
-                parse_tls_pin(&p)
-                    .map(|digest| format_tls_pin(&digest))
-                    .ok_or(PairingLinkError("证书指纹格式不对"))?,
-            ),
-            None => None,
-        };
-        Ok(PairingLink { url, code, pin })
-    }
-}
-
-/// 把证书 DER 的 SHA-256 摘要格式化为 `sha256:<小写十六进制>`。
-pub fn format_tls_pin(sha256_digest: &[u8]) -> String {
-    let mut out = String::with_capacity(TLS_PIN_PREFIX.len() + sha256_digest.len() * 2);
-    out.push_str(TLS_PIN_PREFIX);
-    for byte in sha256_digest {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
-}
-
-/// 解析 `sha256:<hex>` 指纹（十六进制大小写均可，可带 `:` 分隔），得到 32 字节摘要。
-pub fn parse_tls_pin(pin: &str) -> Option<[u8; 32]> {
-    let pin = pin.trim();
-    let prefix = pin.get(..TLS_PIN_PREFIX.len())?;
-    if !prefix.eq_ignore_ascii_case(TLS_PIN_PREFIX) {
-        return None;
-    }
-    let hex: Vec<u8> = pin[TLS_PIN_PREFIX.len()..]
-        .bytes()
-        .filter(|b| *b != b':')
-        .collect();
-    if hex.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    let (pairs, _) = hex.as_chunks::<2>();
-    for (slot, pair) in out.iter_mut().zip(pairs) {
-        let text = std::str::from_utf8(pair).ok()?;
-        *slot = u8::from_str_radix(text, 16).ok()?;
-    }
-    Some(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -2033,39 +1930,6 @@ mod tests {
             "credential": {"Password": {"secret": 12345678}}}]}"#;
         let err = AccountBundle::from_json(leaked).unwrap_err();
         assert!(!err.to_string().contains("12345678"), "{err}");
-    }
-
-    #[test]
-    fn pairing_link_roundtrips_and_reads_unencoded_form() {
-        let pin = format_tls_pin(&[0xab; 32]);
-        let link = PairingLink {
-            url: "https://1.2.3.4:8443".into(),
-            code: Secret::new("ABCD-EFGH"),
-            pin: Some(pin.clone()),
-        };
-        let text = link.to_uri();
-        assert!(
-            text.starts_with("minimail://pair?url=https%3A%2F%2F1.2.3.4%3A8443&code=ABCD-EFGH")
-        );
-        assert_eq!(PairingLink::parse(&text).unwrap(), link);
-
-        // 设计文档里的未编码写法、大写指纹也能读。
-        let upper = format!("sha256:{}", "AB".repeat(32));
-        let manual = format!("minimail://pair?url=https://1.2.3.4:8443&code=ABCD-EFGH&pin={upper}");
-        assert_eq!(PairingLink::parse(&manual).unwrap(), link);
-
-        let no_pin = PairingLink {
-            url: "https://mail.example.com".into(),
-            code: Secret::new("WXYZ-2345"),
-            pin: None,
-        };
-        assert_eq!(PairingLink::parse(&no_pin.to_uri()).unwrap(), no_pin);
-
-        assert!(PairingLink::parse("https://example.com/?code=x").is_err());
-        assert!(PairingLink::parse("minimail://pair?url=ftp://x&code=x").is_err());
-        assert!(PairingLink::parse("minimail://pair?url=https://x&code=x&pin=sha256:12").is_err());
-        assert_eq!(parse_tls_pin(&pin), Some([0xab; 32]));
-        assert_eq!(parse_tls_pin("md5:ab"), None);
     }
 
     #[test]

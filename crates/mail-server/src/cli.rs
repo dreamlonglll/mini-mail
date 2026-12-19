@@ -9,6 +9,7 @@ use clap::{Args, Parser, Subcommand};
 use mail_core::model::{AccountId, AuthMethod};
 use mail_core::relay::proto::{DeviceInfo, Scope};
 use mail_core::store::Store;
+use mail_core::tls::CertPin;
 
 use crate::db::{PairingGrant, ServerDb, meta_key};
 use crate::pairing;
@@ -186,7 +187,11 @@ fn pair(paths: &ServerPaths, args: PairArgs) -> Result<()> {
             "还不知道客户端访问地址：请加 --public-url，或用 serve --public-url 启动一次",
         )?,
     };
-    let pin = db.meta(meta_key::TLS_PIN)?;
+    let pin = db
+        .meta(meta_key::TLS_PIN)?
+        .map(|text| CertPin::parse(&text))
+        .transpose()
+        .context("server.db 里记的证书指纹无效，请重启一次 serve")?;
 
     let mut scopes = args.scopes;
     scopes.sort();
@@ -205,7 +210,7 @@ fn pair(paths: &ServerPaths, args: PairArgs) -> Result<()> {
         allowed_accounts,
     };
     let issued = pairing::issue_code(&db, &grant, args.ttl, crate::now_unix())?;
-    let link = pairing::pairing_link(&public_url, &issued.code, pin.as_deref());
+    let link = pairing::pairing_link(&public_url, &issued.code, pin)?;
 
     println!(
         "已为「{}」生成配对码（{} 前有效，只能使用一次）：",

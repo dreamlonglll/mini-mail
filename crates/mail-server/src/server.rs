@@ -12,6 +12,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use mail_core::relay::pair_link::normalize_base_url;
+use mail_core::tls::CertPin;
 use rustls::ServerConfig;
 use tokio::net::TcpListener;
 
@@ -68,7 +70,7 @@ pub fn serve(paths: &ServerPaths, options: ServeOptions) -> Result<()> {
     if let Some(url) = &public_url {
         db.set_meta(meta_key::PUBLIC_URL, Some(url))?;
     }
-    db.set_meta(meta_key::TLS_PIN, pin.as_deref())?;
+    db.set_meta(meta_key::TLS_PIN, pin.map(|pin| pin.to_string()).as_deref())?;
     let server_name = match options.server_name.as_deref().map(str::trim) {
         Some(name) if !name.is_empty() => {
             db.set_meta(meta_key::SERVER_NAME, Some(name))?;
@@ -147,7 +149,7 @@ fn prepare_tls(
     paths: &ServerPaths,
     options: &ServeOptions,
     public_url: Option<&str>,
-) -> Result<(Option<Arc<ServerConfig>>, Option<String>)> {
+) -> Result<(Option<Arc<ServerConfig>>, Option<CertPin>)> {
     match &options.tls {
         TlsMode::PlainHttp => Ok((None, None)),
         TlsMode::Provided { cert, key } => {
@@ -197,20 +199,10 @@ fn certificate_names(listen: SocketAddr, public_url: Option<&str>) -> Vec<String
     names
 }
 
-/// 规整 `--public-url`：必须是 `https://主机[:端口]`，去掉末尾的 `/`。
+/// 规整 `--public-url`：与客户端解析配对链接用同一套规则（`pair_link::normalize_base_url`），
+/// 服务器记下的地址写进链接后客户端一定认。
 pub fn normalize_public_url(raw: &str) -> Result<String> {
-    let url =
-        url::Url::parse(raw.trim()).with_context(|| format!("--public-url 不是有效地址：{raw}"))?;
-    if url.scheme() != "https" {
-        bail!("--public-url 必须以 https:// 开头：{raw}");
-    }
-    if url.host_str().is_none_or(str::is_empty) {
-        bail!("--public-url 缺少主机名：{raw}");
-    }
-    if !matches!(url.path(), "" | "/") || url.query().is_some() || url.fragment().is_some() {
-        bail!("--public-url 只能是 https://主机[:端口]，不能带路径或参数：{raw}");
-    }
-    Ok(url.origin().ascii_serialization())
+    normalize_base_url(raw).with_context(|| format!("--public-url 无效：{}", raw.trim()))
 }
 
 /// 没给 `--public-url` 时按监听地址推断；监听 0.0.0.0 / :: 或明文 HTTP 时推断不出。
@@ -302,8 +294,9 @@ pub fn is_loopback(ip: IpAddr) -> bool {
 mod tests {
     use super::*;
 
+    /// 规则与客户端解析配对链接一致：https（回环地址可 http），可带反向代理的路径前缀。
     #[test]
-    fn public_url_must_be_bare_https_origin() {
+    fn public_url_follows_client_rules() {
         assert_eq!(
             normalize_public_url("https://1.2.3.4:8443/").unwrap(),
             "https://1.2.3.4:8443"
@@ -316,10 +309,17 @@ mod tests {
             normalize_public_url("https://[2001:db8::1]:8443").unwrap(),
             "https://[2001:db8::1]:8443"
         );
+        assert_eq!(
+            normalize_public_url("1.2.3.4:8443").unwrap(),
+            "https://1.2.3.4:8443"
+        );
+        assert_eq!(
+            normalize_public_url("https://example.com/mail/").unwrap(),
+            "https://example.com/mail"
+        );
         assert!(normalize_public_url("http://1.2.3.4:8443").is_err());
-        assert!(normalize_public_url("https://host/path").is_err());
         assert!(normalize_public_url("https://host/?a=1").is_err());
-        assert!(normalize_public_url("1.2.3.4:8443").is_err());
+        assert!(normalize_public_url("ftp://host").is_err());
     }
 
     #[test]

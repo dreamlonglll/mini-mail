@@ -1,7 +1,8 @@
 //! TLS：自签名证书的生成与指纹、PEM 证书加载、rustls 服务端配置，以及给 `axum::serve` 用的 TLS 监听器。
 //!
 //! 没有域名时，mail-server 首次启动生成自签名证书（ECDSA P-256），客户端固定证书指纹
-//! （证书 DER 的 SHA-256，`sha256:<hex>`）；有域名时用户自带公共 CA 证书，或放在 Caddy / Nginx 后面。
+//! （mail-core 的 `CertPin`：证书 DER 的 SHA-256，`sha256:<hex>`）；有域名时用户自带公共 CA 证书，
+//! 或放在 Caddy / Nginx 后面。
 //!
 //! 只用 rustls 的 ring 后端，与 mail-core 的 TLS 客户端一致，不引入 aws-lc-rs。
 
@@ -13,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use mail_core::relay::proto::format_tls_pin;
+use mail_core::tls::CertPin;
 use rcgen::{CertificateParams, DnType, ExtendedKeyUsagePurpose, KeyPair};
 use rustls::ServerConfig;
 use rustls_pki_types::pem::PemObject;
@@ -25,7 +26,6 @@ use tokio_rustls::server::TlsStream;
 use zeroize::Zeroizing;
 
 use crate::paths::create_private_dir;
-use crate::secret;
 
 /// 自签名证书的通用名。
 const SELF_SIGNED_COMMON_NAME: &str = "mini-mail mail-server";
@@ -35,16 +35,6 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONCURRENT_HANDSHAKES: usize = 256;
 /// 握手完成、等 axum 取走的连接队列长度。
 const ACCEPTED_QUEUE: usize = 64;
-
-/// 证书 DER 的 SHA-256 指纹。
-pub fn cert_fingerprint(cert_der: &[u8]) -> [u8; 32] {
-    secret::sha256(cert_der)
-}
-
-/// 证书指纹的展示格式：`sha256:<小写十六进制>`，与配对链接里的 `pin` 一致。
-pub fn cert_pin(cert_der: &[u8]) -> String {
-    format_tls_pin(&cert_fingerprint(cert_der))
-}
 
 /// 新生成的自签名证书。
 pub struct SelfSignedCert {
@@ -70,17 +60,17 @@ pub fn generate_self_signed(names: &[String]) -> Result<SelfSignedCert> {
 }
 
 /// 确保自签名证书存在：已有则原样沿用（指纹不变，已配对的客户端不受影响），没有则生成。
-/// 返回证书指纹，以及这次是否新生成。
+/// 返回证书指纹（终端证书 DER 的 SHA-256），以及这次是否新生成。
 pub fn ensure_self_signed(
     cert_path: &Path,
     key_path: &Path,
     names: &[String],
-) -> Result<(String, bool)> {
+) -> Result<(CertPin, bool)> {
     match (cert_path.exists(), key_path.exists()) {
         (true, true) => {
             let (chain, _) = load_pem_files(cert_path, key_path)?;
             let leaf = chain.first().context("证书文件里没有证书")?;
-            return Ok((cert_pin(leaf), false));
+            return Ok((CertPin::of_der(leaf), false));
         }
         (false, false) => {}
         _ => bail!(
@@ -96,7 +86,7 @@ pub fn ensure_self_signed(
     write_private_file(key_path, generated.key_pem.as_bytes())?;
     fs::write(cert_path, generated.cert_pem.as_bytes())
         .with_context(|| format!("写入证书失败：{}", cert_path.display()))?;
-    Ok((cert_pin(&generated.cert_der), true))
+    Ok((CertPin::of_der(&generated.cert_der), true))
 }
 
 /// 读 PEM 格式的证书链与私钥。
@@ -250,32 +240,28 @@ fn is_connection_error(err: &io::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use mail_core::relay::proto::parse_tls_pin;
-
     use super::*;
+    use crate::secret;
 
     #[test]
     fn self_signed_cert_has_stable_fingerprint() {
         let generated =
             generate_self_signed(&["localhost".into(), "127.0.0.1".into(), "::1".into()]).unwrap();
-        let pin = cert_pin(&generated.cert_der);
-        assert!(pin.starts_with("sha256:"));
-        assert_eq!(pin.len(), "sha256:".len() + 64);
-        assert_eq!(
-            parse_tls_pin(&pin),
-            Some(cert_fingerprint(&generated.cert_der))
-        );
-        assert_eq!(
-            cert_fingerprint(&generated.cert_der),
-            secret::sha256(&generated.cert_der)
-        );
+        let pin = CertPin::of_der(&generated.cert_der);
+        // 指纹就是证书 DER 的 SHA-256，文本形式与客户端解析的一致。
+        assert_eq!(pin.as_bytes(), &secret::sha256(&generated.cert_der));
+        let text = pin.to_string();
+        assert!(text.starts_with("sha256:"));
+        assert_eq!(text.len(), "sha256:".len() + 64);
+        assert_eq!(CertPin::parse(&text).unwrap(), pin);
+        assert!(pin.matches_der(&generated.cert_der));
 
         // PEM 读回来的 DER 与生成时一致，指纹相同。
         let chain = CertificateDer::pem_slice_iter(generated.cert_pem.as_bytes())
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         assert_eq!(chain.len(), 1);
-        assert_eq!(cert_pin(&chain[0]), pin);
+        assert_eq!(CertPin::of_der(&chain[0]), pin);
         let key = PrivateKeyDer::from_pem_slice(generated.key_pem.as_bytes()).unwrap();
         server_config(chain, key).unwrap();
     }
@@ -294,7 +280,7 @@ mod tests {
         assert_eq!(again, pin);
 
         let (chain, key_der) = load_pem_files(&cert, &key).unwrap();
-        assert_eq!(cert_pin(&chain[0]), pin);
+        assert_eq!(CertPin::of_der(&chain[0]), pin);
         server_config(chain, key_der).unwrap();
 
         #[cfg(unix)]

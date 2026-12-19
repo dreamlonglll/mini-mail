@@ -1,0 +1,33 @@
+name: mini_mail
+description: "Mini Mail 手机版"
+# The following line prevents the package from being accidentally published to
+# pub.dev using `flutter pub publish`. This is preferred for private packages.
+publish_to: 'none' # Remove this line if you wish to publish to pub.dev
+
+# 只用于开发构建（flutter run / 直接 flutter build）。手机版的版本号文件与发版脚本以后再做
+version: 0.0.0+1
+
+environment:
+  sdk: ^3.14.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  # Flutter 3.50 起 Material 组件在这个包里（package:flutter/material.dart 已废弃）
+  material_ui: ^1.1.0
+
+  # Rust 桥接层（mobile/rust，经 rust_builder 里的 cargokit 在 gradle 构建时编译）
+  mini_mail_mobile:
+    path: rust_builder
+  # 版本必须与 mobile/rust/Cargo.toml 的 flutter_rust_bridge 以及 flutter_rust_bridge_codegen 完全一致
+  flutter_rust_bridge: 2.13.0
+  path_provider: ^2.1.6
+  provider: ^6.1.5+1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true

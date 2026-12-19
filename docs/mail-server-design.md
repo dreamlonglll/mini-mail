@@ -28,7 +28,7 @@
                  └──────────────────────────────────────┘
                                   ▲  HTTPS（长轮询 + JSON / RFC822）
              ┌────────────────────┴────────────────────┐
-      桌面端 mini-mail                           手机端（Flutter + mail-ffi）
+      桌面端 mini-mail                           手机端（Flutter + mobile/rust）
       ├ Gmail：经服务器 A                         ├ Gmail：经服务器 A
       ├ QQ 邮箱：直连 ──IMAP/SMTP──▶ QQ           ├ QQ 邮箱：直连 ──IMAP/SMTP──▶ QQ
       └ 公司邮箱：经服务器 B                       └ 公司邮箱：经服务器 B
@@ -40,9 +40,11 @@
 |---|---|---|
 | 桌面端 | `crates/mini-mail` | 现有 CPUI 程序 |
 | mail-server | `crates/mail-server`（新） | 无界面常驻服务，Linux / Docker |
-| 手机端 | `crates/mail-ffi`（新）+ `mobile/`（新，Flutter） | Android；Rust 内核经 flutter_rust_bridge 给 Flutter 调用 |
+| 手机端 | `mobile/`（新，Flutter）+ 桥接 crate `mobile/rust`（`mini_mail_mobile`） | Android；Rust 内核经 flutter_rust_bridge 给 Flutter 调用 |
 
-依赖方向：`mini-mail`、`mail-server`、`mail-ffi` → `mail-core`。`mail-core` 仍然不依赖任何界面库和 HTTP 服务框架。
+依赖方向：`mini-mail`、`mail-server`、`mini_mail_mobile` → `mail-core`。`mail-core` 仍然不依赖任何界面库和 HTTP 服务框架。
+
+桥接 crate 参照 mini-todo 手机端的做法，是独立的 Cargo 工程（自带 `Cargo.lock`、空 `[workspace]`），不进桌面端工作区，桌面端 CI 不用编 flutter_rust_bridge。
 
 ## 3. 关键设计决定
 
@@ -86,7 +88,9 @@ CREATE TABLE mail_servers (
 
 经服务器的账户，`imap_*` / `smtp_*` 列只填服务器返回的展示值，不用于连接。
 
-`Account` 模型新增 `source: AccountSource`（`Direct` / `Relay { server_id, remote_account_id }`），serde 默认 `Direct`，旧数据和旧导出文件都兼容。
+`Account` 模型新增 `source: AccountSource`（`Direct` / `Relay { server_id, remote_account_id }`），serde 默认 `Direct`，旧数据和旧导出文件都兼容。serde 用外部标签：`"Direct"`、`{"Relay": {"server_id": .., "remote_account_id": ..}}`。`MailServerId` 与 `AccountId` 一样是 `i64` 的类型别名。
+
+本地乐观更新产生的占位行（临时 UID 从 `LOCAL_UID_BASE` 起、`uidvalidity` 为 NULL）不进变更日志，也不会下发给客户端，避免与客户端自己的占位 UID 冲突。
 
 vault 新增服务器设备令牌条目，与现有的 CalDAV 密码一样按 id 单独存放。经服务器的账户在客户端 vault 里没有邮箱凭据。
 
@@ -237,13 +241,13 @@ CREATE TABLE change_log (
 
 ## 10. 手机端（Android，Flutter）
 
-- **mail-ffi**（新 Rust crate）：在 mail-core 上包一层给 Flutter 用的接口，用 flutter_rust_bridge 生成 Dart 绑定。对外提供：
+- **mobile/rust**（桥接 crate `mini_mail_mobile`）：在 mail-core 上包一层给 Flutter 用的接口，用 flutter_rust_bridge 生成 Dart 绑定（`lib/src/rust/`），由 cargokit（`mobile/rust_builder/`）在 Gradle 构建时按 ABI 编译。对外提供：
   - 打开数据目录；
   - 账户与服务器管理、配对；
   - 文件夹与邮件分页、正文与附件；
   - 写操作入队、发信、搜索；
   - 同步事件流。
-- **mobile/**（Flutter 工程）：只负责界面，所有数据和网络都经过 mail-ffi。
+- **mobile/**（Flutter 工程）：只负责界面，所有数据和网络都经过桥接 crate。界面与绑定之间隔一层 `MailRepository`，`flutter test` 用假实现，不需要 Rust 动态库。
 - **同步引擎**：直连账户（QQ、163 等）和经服务器的账户共用同一个同步引擎，行为与桌面端一致。
 - **正文显示**：用 WebView 显示 HTML，禁用 JS、默认拦截远程图片、外链打开前二次确认，与桌面端约束一致。`mail-html`（Blitz）只用于桌面端。
 - **凭据**：第一期 vault 用应用私有目录里的密钥文件；之后改用 Android Keystore 保护主密钥。
@@ -260,7 +264,7 @@ CREATE TABLE change_log (
 | P0 内核准备 | `Account` 来源字段、schema v14、vault 服务器令牌、可选变更日志、同步引擎按来源分派（直连逻辑原样保留）、TLS 指纹校验；验证 mail-core 能编译到 `aarch64-linux-android` | 现有测试全绿，桌面端行为不变 |
 | P1 mail-server 只读 | 配对、设备管理、账户导入、变更流、原始邮件、回填、搜索、图片代理、Docker | 集成测试走通 |
 | P2 桌面端经服务器（读写） | 「连接邮件服务器」向导、多服务器管理、`server_worker`、`/v1/ops`、`/v1/send`、把已有账户推送到服务器 | 桌面端同时挂 1 个直连账户和 2 台服务器上的账户，收发、标记、移动、删除都正常 |
-| P3 手机端 MVP | mail-ffi + Flutter：账户（直连 + 多服务器）、列表、阅读、写信、发信、搜索、前台同步 + WorkManager | Android 真机上 QQ 直连和 Gmail 经服务器同时可用 |
+| P3 手机端 MVP | 桥接 crate + Flutter：账户（直连 + 多服务器）、列表、阅读、写信、发信、搜索、前台同步 + WorkManager | Android 真机上 QQ 直连和 Gmail 经服务器同时可用 |
 | P4 增强 | 实时模式 / 厂商推送、大附件懒加载、草稿跨设备、经服务器账户的日历 | — |
 
 服务器的写接口（`/v1/ops`、`/v1/send`）和 P2 一起做：桌面端是第一个客户端，用来验证接口设计。

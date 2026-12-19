@@ -1380,7 +1380,8 @@ fn tool_definitions(allow_modify_flags: bool) -> Vec<Value> {
 mod tests {
     use super::*;
     use crate::model::{
-        Account, Address, AppSettings, AuthMethod, Flags, MessageBody, Security, ServerConfig,
+        Account, AccountSource, Address, AppSettings, AuthMethod, Flags, MessageBody, Security,
+        ServerConfig,
     };
 
     fn setup_db() -> (
@@ -1411,6 +1412,7 @@ mod tests {
             note: String::new(),
             group_id: None,
             sort_order: 0,
+            source: AccountSource::Direct,
         };
         let a1 = store.add_account(&mk_acc("allowed@ex.com")).unwrap();
         let a2 = store.add_account(&mk_acc("secret@ex.com")).unwrap();

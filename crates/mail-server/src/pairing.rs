@@ -6,7 +6,9 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use mail_core::relay::proto::{PairingLink, Secret};
+use mail_core::relay::pair_link::PairLink;
+use mail_core::relay::proto::Secret;
+use mail_core::tls::CertPin;
 use qrcode::QrCode;
 use qrcode::render::unicode::Dense1x2;
 
@@ -50,13 +52,11 @@ pub fn issue_code(
 }
 
 /// 配对链接 `minimail://pair?url=…&code=…[&pin=sha256:…]`。
-pub fn pairing_link(public_url: &str, code: &Secret, pin: Option<&str>) -> String {
-    PairingLink {
-        url: public_url.to_owned(),
-        code: code.clone(),
-        pin: pin.map(str::to_owned),
-    }
-    .to_uri()
+///
+/// 直接用客户端解析时用的 [`PairLink`] 生成，保证客户端 `PairLink::parse` 能原样读回；
+/// 地址按 [`PairLink::new`] 的规则校验（只接受 https，本机回环地址允许 http）。
+pub fn pairing_link(public_url: &str, code: &Secret, pin: Option<CertPin>) -> Result<String> {
+    Ok(PairLink::new(public_url, code.expose(), pin)?.to_link())
 }
 
 /// 把文本渲染成终端里的二维码（每个字符上下两个模块）。按深色终端反色，四周留白。
@@ -160,13 +160,51 @@ mod tests {
         assert!(parse_ttl("").is_err());
     }
 
+    /// 服务器生成的链接，客户端 `PairLink::parse` 原样读回；读出的配对码在服务器上能换到设备。
     #[test]
-    fn link_and_qr_render() {
-        let code = Secret::new("7K3M-9XQ2");
-        let link = pairing_link("https://1.2.3.4:8443", &code, Some("sha256:ab"));
-        assert!(link.starts_with(
-            "minimail://pair?url=https%3A%2F%2F1.2.3.4%3A8443&code=7K3M-9XQ2&pin=sha256%3Aab"
-        ));
+    fn generated_link_roundtrips_through_client_parser() {
+        let mut db = ServerDb::open_in_memory().unwrap();
+        let issued = issue_code(&db, &grant(), DEFAULT_TTL, 1_000).unwrap();
+        let pin = CertPin::of_der(b"self-signed cert der");
+
+        let link = pairing_link("https://1.2.3.4:8443/", &issued.code, Some(pin)).unwrap();
+        assert!(link.starts_with("minimail://pair?url=https%3A%2F%2F1.2.3.4%3A8443&code="));
+        let parsed = PairLink::parse(&link).unwrap();
+        assert_eq!(parsed.base_url, "https://1.2.3.4:8443");
+        assert_eq!(parsed.code, issued.code.expose());
+        assert_eq!(parsed.pin, Some(pin));
+        assert_eq!(parsed.to_link(), link);
+
+        let hash = secret::hash_pairing_code(&parsed.code).unwrap();
+        let device = crate::db::NewDevice {
+            id: "dev1",
+            requested_name: "",
+            platform: "",
+            token_hash: &[1u8; 32],
+        };
+        assert!(
+            db.redeem_pairing_code(&hash, &device, 1_100)
+                .unwrap()
+                .is_some()
+        );
+
+        // 公共证书：链接不带指纹。
+        let public = pairing_link("https://mail.example.com", &issued.code, None).unwrap();
+        assert!(!public.contains("pin="));
+        assert_eq!(PairLink::parse(&public).unwrap().pin, None);
+
+        // 地址不合规（非回环的 http）时拒绝生成。
+        assert!(pairing_link("http://1.2.3.4:8443", &issued.code, None).is_err());
+    }
+
+    #[test]
+    fn qr_renders_link() {
+        let link = pairing_link(
+            "https://1.2.3.4:8443",
+            &Secret::new("7K3M-9XQ2"),
+            Some(CertPin::of_der(b"x")),
+        )
+        .unwrap();
         let qr = render_qr(&link).unwrap();
         assert!(qr.lines().count() > 10);
         assert!(qr.contains('█'));

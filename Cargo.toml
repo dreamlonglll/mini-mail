@@ -44,12 +44,14 @@ base64 = "0.23"
 url = "2.5"
 socket2 = "0.6"
 pulldown-cmark = { version = "0.13", default-features = false }
+# 自签名证书：mail-core 测试里现场生成（只作 dev-dependency），mail-server 首次启动时生成并输出 PEM。
+# 用 ring 后端，避免 aws-lc-rs 的 C 构建依赖。
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 
 # mail-server（邮件中转服务）专用：HTTP 框架只开 HTTP/1、JSON、查询参数；
-# 自签证书走 ring 后端（不引入 aws-lc-rs）；二维码关掉 image 等默认特性，只用终端字符渲染。
+# 二维码关掉 image 等默认特性，只用终端字符渲染。
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
-rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 clap = { version = "4.6", features = ["derive", "env"] }
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
 subtle = "2.6"

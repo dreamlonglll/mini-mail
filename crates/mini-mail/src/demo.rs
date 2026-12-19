@@ -11,8 +11,9 @@ use mail_core::calendar::model::{
 };
 use mail_core::calendar::tz::local_naive_to_utc_ts;
 use mail_core::model::{
-    Account, Address, Attachment, AttachmentData, AuthMethod, Flags, Folder, FolderId, FolderRole,
-    MessageBody, MessageId, MessageSummary, OAuthProvider, Security, ServerConfig,
+    Account, AccountSource, Address, Attachment, AttachmentData, AuthMethod, Flags, Folder,
+    FolderId, FolderRole, MessageBody, MessageId, MessageSummary, OAuthProvider, Security,
+    ServerConfig,
 };
 use mail_core::smtp::{OutgoingAttachment, OutgoingMessage};
 use mail_core::store::Store;
@@ -52,6 +53,7 @@ pub fn seed_store(store: &mut Store) -> Result<()> {
         note: "工作邮箱".into(),
         group_id: None,
         sort_order: 0,
+        source: AccountSource::Direct,
     })?;
     let gmail = store.add_account(&Account {
         id: 0,
@@ -65,6 +67,7 @@ pub fn seed_store(store: &mut Store) -> Result<()> {
         note: String::new(),
         group_id: None,
         sort_order: 0,
+        source: AccountSource::Direct,
     })?;
 
     let qq_folders = store.folders_of(qq.id)?;

@@ -23,7 +23,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::model::{AccountId, OAuthProvider};
+use crate::model::{AccountId, MailServerId, OAuthProvider};
 
 const MAGIC: &[u8; 4] = b"MMVL";
 const VERSION: u8 = 1;
@@ -89,19 +89,23 @@ impl Drop for Credential {
     }
 }
 
+/// `vault.bin` 解密后的 JSON 内容。新增条目一律带 `#[serde(default)]`，旧文件缺字段也能读取；
+/// 旧版本程序读到新文件时会忽略不认识的字段。
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct VaultPayload {
     credentials: HashMap<AccountId, Credential>,
     /// 独立 CalDAV 日历本的密码/授权码（按 `CalendarId` 索引，未复用邮箱账户凭据时使用）。
     #[serde(default)]
     caldav_secrets: HashMap<i64, String>,
+    /// 邮件中转服务器（mail-server）配对后拿到的设备令牌（按 `MailServerId` 索引）。
+    #[serde(default)]
+    server_tokens: HashMap<MailServerId, String>,
 }
 
 /// 加密凭据文件句柄。
 pub struct Vault {
     path: PathBuf,
-    credentials: HashMap<AccountId, Credential>,
-    caldav_secrets: HashMap<i64, String>,
+    payload: VaultPayload,
 }
 
 impl Vault {
@@ -109,118 +113,117 @@ impl Vault {
     pub fn open(path: impl AsRef<Path>) -> Result<Vault> {
         let path = path.as_ref().to_path_buf();
         let payload = with_vault_lock(&path, || read_disk_payload(&path))?;
-        Ok(Vault {
-            path,
-            credentials: payload.credentials,
-            caldav_secrets: payload.caldav_secrets,
-        })
+        Ok(Vault { path, payload })
     }
 
     /// 内存模式凭据仓库（仅用于演示或测试，不写盘）。
     pub fn in_memory() -> Vault {
         Vault {
             path: PathBuf::new(),
-            credentials: HashMap::new(),
-            caldav_secrets: HashMap::new(),
+            payload: VaultPayload::default(),
         }
     }
 
     /// 从磁盘重新加载最新凭据（用于读取后台同步线程刷新的令牌）。
     pub fn reload(&mut self) -> Result<()> {
-        if self.path.as_os_str().is_empty() {
+        if self.is_in_memory() {
             return Ok(());
         }
         let path = self.path.clone();
-        let payload = with_vault_lock(&path, || read_disk_payload(&path))?;
-        self.credentials = payload.credentials;
-        self.caldav_secrets = payload.caldav_secrets;
+        self.payload = with_vault_lock(&path, || read_disk_payload(&path))?;
         Ok(())
     }
 
     pub fn get(&self, account_id: AccountId) -> Option<&Credential> {
-        self.credentials.get(&account_id)
+        self.payload.credentials.get(&account_id)
     }
 
     pub fn has(&self, account_id: AccountId) -> bool {
-        self.credentials.contains_key(&account_id)
+        self.payload.credentials.contains_key(&account_id)
     }
 
     /// 在排他锁保护下执行「读取磁盘最新内容 → 合并更新 → 加密落盘」，避免旧副本覆盖其他线程刚刷新的令牌。
     pub fn set(&mut self, account_id: AccountId, credential: Credential) -> Result<()> {
-        if self.path.as_os_str().is_empty() {
-            self.credentials.insert(account_id, credential);
-            return Ok(());
-        }
-        let path = self.path.clone();
-        let updated = with_vault_lock(&path, || {
-            let mut latest = read_disk_payload(&path)?;
-            latest.credentials.insert(account_id, credential);
-            write_disk_payload(&path, &latest)?;
-            Ok(latest)
-        })?;
-        self.credentials = updated.credentials;
-        self.caldav_secrets = updated.caldav_secrets;
-        Ok(())
+        self.update(|p| {
+            p.credentials.insert(account_id, credential);
+            true
+        })
     }
 
     /// 在排他锁保护下删除某账户的凭据并更新磁盘文件。
     pub fn remove(&mut self, account_id: AccountId) -> Result<()> {
-        if self.path.as_os_str().is_empty() {
-            self.credentials.remove(&account_id);
-            return Ok(());
-        }
-        let path = self.path.clone();
-        let updated = with_vault_lock(&path, || {
-            let mut latest = read_disk_payload(&path)?;
-            if latest.credentials.remove(&account_id).is_some() {
-                write_disk_payload(&path, &latest)?;
-            }
-            Ok(latest)
-        })?;
-        self.credentials = updated.credentials;
-        self.caldav_secrets = updated.caldav_secrets;
-        Ok(())
+        self.update(|p| p.credentials.remove(&account_id).is_some())
     }
 
     /// 读取独立 CalDAV 日历密码/授权码。
     pub fn get_caldav_secret(&self, calendar_id: i64) -> Option<&str> {
-        self.caldav_secrets.get(&calendar_id).map(String::as_str)
+        self.payload
+            .caldav_secrets
+            .get(&calendar_id)
+            .map(String::as_str)
     }
 
     /// 加密保存独立 CalDAV 日历密码/授权码。
     pub fn set_caldav_secret(&mut self, calendar_id: i64, secret: String) -> Result<()> {
-        if self.path.as_os_str().is_empty() {
-            self.caldav_secrets.insert(calendar_id, secret);
-            return Ok(());
-        }
-        let path = self.path.clone();
-        let updated = with_vault_lock(&path, || {
-            let mut latest = read_disk_payload(&path)?;
-            latest.caldav_secrets.insert(calendar_id, secret);
-            write_disk_payload(&path, &latest)?;
-            Ok(latest)
-        })?;
-        self.credentials = updated.credentials;
-        self.caldav_secrets = updated.caldav_secrets;
-        Ok(())
+        self.update(|p| {
+            p.caldav_secrets.insert(calendar_id, secret);
+            true
+        })
     }
 
     /// 删除指定 CalDAV 日历保存的独立密码。
     pub fn remove_caldav_secret(&mut self, calendar_id: i64) -> Result<()> {
-        if self.path.as_os_str().is_empty() {
-            self.caldav_secrets.remove(&calendar_id);
+        self.update(|p| p.caldav_secrets.remove(&calendar_id).is_some())
+    }
+
+    /// 读取某台邮件中转服务器的设备令牌。
+    pub fn server_token(&self, server_id: MailServerId) -> Option<&str> {
+        self.payload
+            .server_tokens
+            .get(&server_id)
+            .map(String::as_str)
+    }
+
+    /// 加密保存某台邮件中转服务器的设备令牌（配对或重新配对后调用，覆盖旧令牌）。
+    pub fn set_server_token(&mut self, server_id: MailServerId, token: String) -> Result<()> {
+        self.update(|p| {
+            if let Some(mut old) = p.server_tokens.insert(server_id, token) {
+                old.zeroize();
+            }
+            true
+        })
+    }
+
+    /// 删除某台邮件中转服务器的设备令牌（移除服务器时调用）。
+    pub fn remove_server_token(&mut self, server_id: MailServerId) -> Result<()> {
+        self.update(|p| match p.server_tokens.remove(&server_id) {
+            Some(mut old) => {
+                old.zeroize();
+                true
+            }
+            None => false,
+        })
+    }
+
+    fn is_in_memory(&self) -> bool {
+        self.path.as_os_str().is_empty()
+    }
+
+    /// 修改凭据内容：内存模式直接改；磁盘模式在排他锁内读取最新内容、修改后加密落盘，
+    /// 再用落盘后的内容刷新本句柄。`mutate` 返回 `false` 表示没有改动，不写盘。
+    fn update(&mut self, mutate: impl FnOnce(&mut VaultPayload) -> bool) -> Result<()> {
+        if self.is_in_memory() {
+            mutate(&mut self.payload);
             return Ok(());
         }
         let path = self.path.clone();
-        let updated = with_vault_lock(&path, || {
+        self.payload = with_vault_lock(&path, || {
             let mut latest = read_disk_payload(&path)?;
-            if latest.caldav_secrets.remove(&calendar_id).is_some() {
+            if mutate(&mut latest) {
                 write_disk_payload(&path, &latest)?;
             }
             Ok(latest)
         })?;
-        self.credentials = updated.credentials;
-        self.caldav_secrets = updated.caldav_secrets;
         Ok(())
     }
 }
@@ -280,6 +283,12 @@ fn write_disk_payload(path: &Path, payload: &VaultPayload) -> Result<()> {
 }
 
 fn encrypt_vault(payload: &VaultPayload, vault_path: &Path) -> Result<Vec<u8>> {
+    let plaintext = Zeroizing::new(serde_json::to_vec(payload).context("序列化凭据失败")?);
+    encrypt_plaintext(&plaintext, vault_path)
+}
+
+/// 把已序列化的凭据 JSON 加密成完整的 `vault.bin` 文件内容。
+fn encrypt_plaintext(plaintext: &[u8], vault_path: &Path) -> Result<Vec<u8>> {
     let rng = SystemRandom::new();
     let mut key_bytes = Zeroizing::new([0u8; KEY_LEN]);
     rng.fill(&mut *key_bytes)
@@ -299,7 +308,6 @@ fn encrypt_vault(payload: &VaultPayload, vault_path: &Path) -> Result<Vec<u8>> {
     header.extend_from_slice(&wrapped_len.to_be_bytes());
     header.extend_from_slice(&wrapped_key);
 
-    let plaintext = Zeroizing::new(serde_json::to_vec(payload).context("序列化凭据失败")?);
     let mut in_out = plaintext.to_vec();
 
     let unbound = UnboundKey::new(&AES_256_GCM, &*key_bytes)
@@ -618,6 +626,79 @@ mod tests {
         vault.remove(1).unwrap();
         let reopened = Vault::open(&path).unwrap();
         assert!(!reopened.has(1));
+    }
+
+    #[test]
+    fn vault_server_tokens_roundtrip_and_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.bin");
+        let mut vault = Vault::open(&path).unwrap();
+        assert_eq!(vault.server_token(1), None);
+        vault
+            .set(
+                1,
+                Credential::Password {
+                    secret: "imap-pw".into(),
+                },
+            )
+            .unwrap();
+        vault.set_caldav_secret(1, "caldav-pw".into()).unwrap();
+        vault.set_server_token(1, "mst_token_one".into()).unwrap();
+        vault.set_server_token(2, "mst_token_two".into()).unwrap();
+        // 重新配对覆盖旧令牌。
+        vault
+            .set_server_token(2, "mst_token_two_v2".into())
+            .unwrap();
+
+        let raw = fs::read(&path).unwrap();
+        assert!(!raw.windows(13).any(|w| w == b"mst_token_one"));
+
+        // 服务器令牌与账户凭据、CalDAV 密码按各自的 id 独立存放，互不覆盖。
+        let mut reopened = Vault::open(&path).unwrap();
+        assert_eq!(reopened.server_token(1), Some("mst_token_one"));
+        assert_eq!(reopened.server_token(2), Some("mst_token_two_v2"));
+        assert_eq!(reopened.get_caldav_secret(1), Some("caldav-pw"));
+        assert!(reopened.has(1));
+
+        reopened.remove_server_token(1).unwrap();
+        reopened.remove_server_token(99).unwrap();
+        let again = Vault::open(&path).unwrap();
+        assert_eq!(again.server_token(1), None);
+        assert_eq!(again.server_token(2), Some("mst_token_two_v2"));
+        assert!(again.has(1));
+
+        // 内存模式同样可用。
+        let mut mem = Vault::in_memory();
+        mem.set_server_token(5, "mem-token".into()).unwrap();
+        assert_eq!(mem.server_token(5), Some("mem-token"));
+        mem.remove_server_token(5).unwrap();
+        assert_eq!(mem.server_token(5), None);
+    }
+
+    #[test]
+    fn vault_reads_legacy_payload_without_server_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.bin");
+        // 旧版本写出的 vault.bin：只有账户凭据，没有 caldav_secrets 和 server_tokens。
+        let legacy = br#"{"credentials":{"1":{"Password":{"secret":"old-pw"}}}}"#;
+        let encoded = encrypt_plaintext(legacy, &path).unwrap();
+        fs::write(&path, encoded).unwrap();
+
+        let mut vault = Vault::open(&path).unwrap();
+        assert_eq!(
+            vault.get(1),
+            Some(&Credential::Password {
+                secret: "old-pw".into(),
+            })
+        );
+        assert_eq!(vault.server_token(1), None);
+        assert_eq!(vault.get_caldav_secret(1), None);
+
+        // 在旧文件上新增令牌后，原有凭据保留。
+        vault.set_server_token(3, "new-token".into()).unwrap();
+        let reopened = Vault::open(&path).unwrap();
+        assert!(reopened.has(1));
+        assert_eq!(reopened.server_token(3), Some("new-token"));
     }
 
     #[test]

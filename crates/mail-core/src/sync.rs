@@ -17,7 +17,9 @@ use tokio::sync::{Notify, mpsc as tokio_mpsc};
 
 use crate::imap::{self, IdleOutcome, ImapAuth, ImapClient};
 use crate::mime;
-use crate::model::{Account, AccountId, Folder, FolderId, FolderRole, MessageId, MessageSummary};
+use crate::model::{
+    Account, AccountId, Folder, FolderId, FolderRole, MailServerId, MessageId, MessageSummary,
+};
 use crate::oauth::{
     OAuthConfig, is_oauth_reauth_required, is_token_expiring, refresh_access_token,
 };
@@ -204,6 +206,37 @@ enum EngineCommand {
         path: String,
     },
     Shutdown,
+}
+
+impl EngineCommand {
+    /// 指向单个账户的指令返回 `(账户 id, 指令中文名)`；广播类指令返回 `None`。
+    fn target_account(&self) -> Option<(AccountId, &'static str)> {
+        let target = match self {
+            EngineCommand::ReloadAccounts
+            | EngineCommand::ReconnectAll
+            | EngineCommand::Shutdown
+            | EngineCommand::SyncNow { account_id: None } => return None,
+            EngineCommand::ReconnectAccount { account_id } => (*account_id, "重新连接"),
+            EngineCommand::SyncNow {
+                account_id: Some(account_id),
+            } => (*account_id, "立即同步"),
+            EngineCommand::SyncFolder { account_id, .. } => (*account_id, "同步文件夹"),
+            EngineCommand::FlushPendingOps { account_id } => (*account_id, "回写待办操作"),
+            EngineCommand::LoadOlder { account_id, .. } => (*account_id, "加载更早邮件"),
+            EngineCommand::SearchRemote { account_id, .. } => (*account_id, "服务器端搜索"),
+            EngineCommand::FetchBody { account_id, .. } => (*account_id, "下载正文"),
+            EngineCommand::SetSeen { account_id, .. } => (*account_id, "标记已读"),
+            EngineCommand::SetFlagged { account_id, .. } => (*account_id, "标记星标"),
+            EngineCommand::SetAnswered { account_id, .. } => (*account_id, "标记已回复"),
+            EngineCommand::AppendSent { account_id, .. } => (*account_id, "保存到已发送"),
+            EngineCommand::MoveMessage { account_id, .. } => (*account_id, "移动邮件"),
+            EngineCommand::DeleteMessage { account_id, .. } => (*account_id, "删除邮件"),
+            EngineCommand::CreateFolder { account_id, .. } => (*account_id, "新建文件夹"),
+            EngineCommand::RenameFolder { account_id, .. } => (*account_id, "重命名文件夹"),
+            EngineCommand::DeleteFolder { account_id, .. } => (*account_id, "删除文件夹"),
+        };
+        Some(target)
+    }
 }
 
 #[derive(Debug)]
@@ -544,8 +577,19 @@ async fn coordinator(
     emitter: EventEmitter,
 ) {
     let mut workers: HashMap<AccountId, WorkerHandle> = HashMap::new();
+    // 经服务器收发的账户 → 所属服务器。它们不走 IMAP，暂不启动任何 worker。
+    let mut relay_accounts: HashMap<AccountId, MailServerId> = HashMap::new();
 
     while let Some(cmd) = cmd_rx.recv().await {
+        if let Some((account_id, kind)) = cmd.target_account()
+            && let Some(server_id) = relay_accounts.get(&account_id)
+        {
+            // TODO(server_worker)：经服务器的账户由后续任务接入的 server_worker 处理，这里先安全丢弃。
+            log::warn!(
+                "账户 id={account_id} 经邮件服务器 id={server_id} 收发，暂不支持「{kind}」，已忽略该指令"
+            );
+            continue;
+        }
         match cmd {
             EngineCommand::Shutdown => {
                 for (_, w) in workers.drain() {
@@ -570,7 +614,15 @@ async fn coordinator(
                         continue;
                     }
                 };
-                let live_ids: HashSet<AccountId> = accounts.iter().map(|a| a.id).collect();
+                // 只有直连账户起 IMAP account_worker；经服务器的账户交给每台服务器一个的
+                // server_worker（由后续任务接入），这里只记下归属，指令先在上面安全丢弃。
+                let (direct, relay): (Vec<Account>, Vec<Account>) =
+                    accounts.into_iter().partition(|a| a.source.is_direct());
+                relay_accounts = relay
+                    .iter()
+                    .filter_map(|a| a.source.server_id().map(|sid| (a.id, sid)))
+                    .collect();
+                let live_ids: HashSet<AccountId> = direct.iter().map(|a| a.id).collect();
                 workers.retain(|id, handle| {
                     if !live_ids.contains(id) {
                         handle.abort.abort();
@@ -579,7 +631,7 @@ async fn coordinator(
                         true
                     }
                 });
-                for account in accounts {
+                for account in direct {
                     if let Some(existing) = workers.get(&account.id) {
                         // 已有账户可能是刚更新完密码/重新授权，唤醒它立即重连。
                         existing.wake.notify_one();
@@ -2694,5 +2746,95 @@ mod tests {
             assert!(j >= Duration::from_millis(7500));
             assert!(j <= Duration::from_millis(12500));
         }
+    }
+
+    #[test]
+    fn relay_accounts_start_no_imap_worker_and_their_commands_are_dropped() {
+        use crate::model::{AccountSource, AuthMethod, MailServer, Security, ServerConfig};
+
+        let account = |email: &str, source: AccountSource| Account {
+            id: 0,
+            display_name: "测试".into(),
+            email: email.into(),
+            login: email.into(),
+            imap: ServerConfig {
+                host: "127.0.0.1".into(),
+                port: 1,
+                security: Security::None,
+            },
+            smtp: ServerConfig {
+                host: "127.0.0.1".into(),
+                port: 1,
+                security: Security::None,
+            },
+            auth: AuthMethod::Password,
+            signature: String::new(),
+            note: String::new(),
+            group_id: None,
+            sort_order: 0,
+            source,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (direct_id, relay_id) = {
+            let mut store = Store::open(dir.path().join("mail.db")).unwrap();
+            let server = store
+                .add_mail_server(&MailServer {
+                    id: 0,
+                    name: "中转".into(),
+                    base_url: "https://relay.example.com".into(),
+                    tls_pin: None,
+                    device_id: "dev".into(),
+                    server_epoch: "epoch".into(),
+                    change_cursor: 0,
+                    sort_order: 0,
+                    created_at: 0,
+                })
+                .unwrap();
+            let direct = store
+                .add_account(&account("direct@ex.com", AccountSource::Direct))
+                .unwrap();
+            let relay = store
+                .add_account(&account(
+                    "relay@ex.com",
+                    AccountSource::Relay {
+                        server_id: server.id,
+                        remote_account_id: 1,
+                    },
+                ))
+                .unwrap();
+            (direct.id, relay.id)
+        };
+
+        let engine =
+            SyncEngine::start_with_config(SyncConfig::new(dir.path()), Arc::new(|| {})).unwrap();
+        // 发给经服务器账户的指令都应安全丢弃，不能 panic。
+        engine.reconnect_account(relay_id);
+        engine.sync_now(Some(relay_id));
+        engine.fetch_body(relay_id, 1, 1, 1);
+        engine.set_seen(relay_id, 1, 1, true);
+        engine.append_sent(relay_id, b"Subject: x\r\n\r\nbody".to_vec());
+        engine.move_message(relay_id, 1, 2, 1);
+        engine.create_folder(relay_id, "新文件夹".into());
+        engine.sync_now(None);
+
+        // 直连账户照常起 account_worker：本地没有凭据，很快报出账户状态。
+        let has_state = |events: &[SyncEvent], id: AccountId| {
+            events.iter().any(
+                |ev| matches!(ev, SyncEvent::AccountState { account_id, .. } if *account_id == id),
+            )
+        };
+        let mut events = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && !has_state(&events, direct_id) {
+            events.extend(engine.drain_events());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(has_state(&events, direct_id), "直连账户应启动 worker");
+        std::thread::sleep(Duration::from_millis(300));
+        events.extend(engine.drain_events());
+        assert!(
+            !has_state(&events, relay_id),
+            "经服务器的账户不应启动 IMAP worker"
+        );
     }
 }
