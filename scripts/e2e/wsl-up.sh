@@ -77,15 +77,14 @@ EOF
 # 3. 两台 mail-server：导入账户 → 启动 → 生成配对链接（含 admin 权限，桌面端可以推送直连账户）。
 start_server() { # 名称 目录 端口 导入包
   local name="$1" dir="$2" port="$3" bundle="$4"
-  # 先启动再导入：服务运行中每 30 秒核对一次账户，命令行导入的账户会被自动接手；
-  # 这样不依赖「导入前必须先 serve 过一次」的限制，新旧版本的 mail-server 都适用。
+  # 推荐的部署顺序：先导入账户，再启动服务（命令行在首次 serve 之前也能用）。
+  "$BIN/mail-server" accounts import --data-dir "$dir" "$bundle" >&2
   nohup "$BIN/mail-server" serve --data-dir "$dir" \
     --listen "127.0.0.1:$port" --public-url "https://127.0.0.1:$port" \
     --name "$name" --initial-fetch 200 \
     >"$dir.out" 2>"$dir.log" &
   echo $! >"$dir.pid"
   wait_port "$port" 30
-  "$BIN/mail-server" accounts import --data-dir "$dir" "$bundle" >&2
 }
 pair_link() { # 目录 设备名
   "$BIN/mail-server" pair --data-dir "$1" --name "$2" --scopes read,write,send,admin --ttl 2h \

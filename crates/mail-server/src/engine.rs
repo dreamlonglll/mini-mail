@@ -531,6 +531,10 @@ pub async fn scan_accounts(state: &AppState) {
 
     let previous = lock(&state.hub.account_fingerprints).replace((current.clone(), vault_modified));
     let Some((previous, previous_vault)) = previous else {
+        // 第一次核对只记基线。引擎启动时已经加载过一次账户，但「引擎启动」到「记下基线」之间
+        // 用命令行导入的账户会被算进基线、却没被引擎加载；这里补一次重新加载，关掉这个窗口。
+        // 重新加载对已在运行的账户只是唤醒，不会断开重连。
+        state.hub.with_engine(|engine| engine.reload_accounts());
         return;
     };
     let changed: Vec<AccountId> = current
@@ -538,20 +542,23 @@ pub async fn scan_accounts(state: &AppState) {
         .filter(|(id, hash)| previous.get(id).is_some_and(|old| old != *hash))
         .map(|(id, _)| *id)
         .collect();
-    let added = current.keys().any(|id| !previous.contains_key(id));
+    let added = current
+        .keys()
+        .filter(|id| !previous.contains_key(id))
+        .count();
     let removed: Vec<AccountId> = previous
         .keys()
         .filter(|id| !current.contains_key(id))
         .copied()
         .collect();
     let vault_changed = previous_vault != vault_modified;
-    if changed.is_empty() && !added && removed.is_empty() && !vault_changed {
+    if changed.is_empty() && added == 0 && removed.is_empty() && !vault_changed {
         return;
     }
 
     log::info!(
         "发现账户变化（新增 {}、修改 {}、移除 {}、凭据文件{}），重新加载账户",
-        usize::from(added),
+        added,
         changed.len(),
         removed.len(),
         if vault_changed {
