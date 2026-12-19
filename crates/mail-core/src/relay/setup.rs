@@ -143,19 +143,51 @@ pub fn pair_server_blocking(
     save_paired_server(store, vault, link, &paired)
 }
 
+/// 配对被服务器拒绝的原因，界面据此给出不同的提示（错误文字本身已是中文）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairingErrorKind {
+    /// 配对码无效、已使用或已过期。
+    InvalidCode,
+    /// 配对尝试过于频繁。
+    RateLimited,
+    /// 服务器拒绝了这次配对。
+    Forbidden,
+    /// 服务器证书与配对链接里的指纹不一致。
+    CertPinMismatch,
+}
+
+/// 配对被服务器拒绝。显示文字与原先的纯文本错误相同，另外带上类别供界面区分。
+///
+/// 网络不通、超时、证书不受信任等其余错误仍是 `RelayError`（外层带「配对失败」上下文），
+/// 可以用 `anyhow::Error::downcast_ref::<RelayError>()` 取出。
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
+pub struct PairingError {
+    pub kind: PairingErrorKind,
+    pub message: String,
+}
+
 fn pairing_error(err: RelayError) -> anyhow::Error {
-    let message = match &err {
-        RelayError::Unauthorized => {
-            "配对码无效、已使用或已过期，请在服务器上重新生成配对码".to_owned()
-        }
-        RelayError::RateLimited { .. } => "配对尝试次数过多，请稍后再试".to_owned(),
-        RelayError::Forbidden => "服务器拒绝了这次配对".to_owned(),
-        RelayError::CertPinMismatch { .. } => {
-            "服务器证书与配对链接里的指纹不一致，请确认链接确实来自这台服务器".to_owned()
-        }
+    let (kind, message) = match &err {
+        RelayError::Unauthorized => (
+            PairingErrorKind::InvalidCode,
+            "配对码无效、已使用或已过期，请在服务器上重新生成配对码",
+        ),
+        RelayError::RateLimited { .. } => (
+            PairingErrorKind::RateLimited,
+            "配对尝试次数过多，请稍后再试",
+        ),
+        RelayError::Forbidden => (PairingErrorKind::Forbidden, "服务器拒绝了这次配对"),
+        RelayError::CertPinMismatch { .. } => (
+            PairingErrorKind::CertPinMismatch,
+            "服务器证书与配对链接里的指纹不一致，请确认链接确实来自这台服务器",
+        ),
         other => return anyhow::Error::new(other.clone()).context("配对失败"),
     };
-    anyhow!(message)
+    anyhow::Error::new(PairingError {
+        kind,
+        message: message.to_owned(),
+    })
 }
 
 fn same_base_url(a: &str, b: &str) -> bool {
@@ -530,7 +562,9 @@ pub fn push_accounts_to_server_blocking(
 }
 
 /// 在当前线程上起一个单线程运行时跑完一个异步任务。不能在 tokio 运行时里调用。
-pub(crate) fn block_on<F: Future>(future: F) -> Result<F::Output> {
+///
+/// 供界面的后台线程直接调用 [`RelayClient`] 的单个接口（例如 `info`）时使用。
+pub fn block_on<F: Future>(future: F) -> Result<F::Output> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -721,6 +755,35 @@ mod tests {
                 .to_string()
                 .contains("不能再推送")
         );
+    }
+
+    #[test]
+    fn pairing_errors_keep_text_and_expose_kind() {
+        let err = pairing_error(RelayError::Unauthorized);
+        assert_eq!(
+            err.downcast_ref::<PairingError>().map(|e| e.kind),
+            Some(PairingErrorKind::InvalidCode)
+        );
+        assert_eq!(
+            format!("{err:#}"),
+            "配对码无效、已使用或已过期，请在服务器上重新生成配对码"
+        );
+        let pin = pairing_error(RelayError::CertPinMismatch {
+            expected: crate::tls::CertPin::from_sha256([1; 32]),
+            actual: crate::tls::CertPin::from_sha256([2; 32]),
+        });
+        assert_eq!(
+            pin.downcast_ref::<PairingError>().map(|e| e.kind),
+            Some(PairingErrorKind::CertPinMismatch)
+        );
+        // 其余错误仍是带「配对失败」上下文的 RelayError。
+        let net = pairing_error(RelayError::Timeout);
+        assert!(net.downcast_ref::<PairingError>().is_none());
+        assert!(matches!(
+            net.downcast_ref::<RelayError>(),
+            Some(RelayError::Timeout)
+        ));
+        assert!(format!("{net:#}").starts_with("配对失败"));
     }
 
     #[test]

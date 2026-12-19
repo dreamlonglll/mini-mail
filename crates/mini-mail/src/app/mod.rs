@@ -29,7 +29,8 @@ use mail_core::calendar::sync::CalendarEngine;
 use mail_core::mcp::{McpEvent, McpHttpHandle, McpServerStatus, generate_mcp_token};
 use mail_core::model::{
     Account, AccountGroup, AccountGroupId, AccountId, Address, AppSettings, Attachment, Folder,
-    FolderId, FolderRole, MessageId, MessageSummary, MotionPreference, ThemeMode,
+    FolderId, FolderRole, MailServer, MailServerId, MessageId, MessageSummary, MotionPreference,
+    ThemeMode,
 };
 use mail_core::otp::{self, DetectedOtp};
 use mail_core::remote_fetch::RemoteImageLoader;
@@ -785,6 +786,14 @@ pub struct MailApp {
 
     wizard: AccountWizard,
     reauth_dialog: ReauthDialog,
+    /// 已配对的邮件中转服务器快照（与账户快照一起刷新）。
+    mail_servers: Vec<MailServer>,
+    /// 经服务器收发的后台请求（配对、列出 / 添加账户、推送、服务器信息）。
+    relay_jobs: relay_glue::RelayJobs,
+    /// 设置页打开期间各服务器信息的检查结果（判断有没有 admin 权限）。
+    relay_server_info: HashMap<MailServerId, crate::relay_ui::ServerInfoState>,
+    /// 写信窗口里点了「重新配对服务器」，等主窗口出帧时打开配对界面。
+    pending_repair_server: Option<MailServerId>,
     /// 修改账户备注弹窗状态。
     pending_edit_note: Option<EditAccountNoteState>,
     /// 等待二次确认删除的账户 `(id, label)`。
@@ -846,6 +855,7 @@ mod list;
 mod mailbox;
 mod open_confirm;
 mod reader;
+mod relay_glue;
 mod search;
 mod sidebar;
 mod system;
@@ -1033,6 +1043,10 @@ impl MailApp {
             reader_background: Color::hex(0xffffff),
             wizard: AccountWizard::default(),
             reauth_dialog: ReauthDialog::default(),
+            mail_servers: Vec::new(),
+            relay_jobs: relay_glue::RelayJobs::new(),
+            relay_server_info: HashMap::new(),
+            pending_repair_server: None,
             pending_edit_note: None,
             pending_delete_account: None,
             pending_permanent_delete: None,
@@ -1085,7 +1099,11 @@ impl MailApp {
     fn main_window(&mut self, ui: &mut Ui<'_>) {
         self.ensure_ui_hydrated();
         self.drain_local_search_results();
+        self.drain_relay_results();
         self.apply_appearance(ui);
+        if let Some(server_id) = self.pending_repair_server.take() {
+            self.open_repair_wizard(ui, server_id);
+        }
 
         let has_accounts = !self.accounts.is_empty();
         let selected_msg = self.selected.and_then(|id| self.message_by_id(id));
@@ -1419,6 +1437,9 @@ impl MailApp {
             WizardAction::OpenUrl(url) => {
                 self.open_app_url(ui, &url);
             }
+            WizardAction::Relay(request) => {
+                self.handle_wizard_relay_request(request);
+            }
         }
         match self.reauth_dialog.show(ui, self.reduced_motion) {
             ReauthAction::None => {}
@@ -1441,12 +1462,23 @@ impl MailApp {
                 self.open_app_url(ui, &url);
             }
         }
+        // 设置页只在打开时需要服务器列表；停在「账户与签名」时检查各服务器的权限。
+        let relay_servers = if ui.is_dialog_open(settings::DIALOG_KEY) {
+            if self.settings_dialog.on_accounts_tab() {
+                self.request_server_info();
+            }
+            self.relay_server_views()
+        } else {
+            self.relay_server_info.clear();
+            Vec::new()
+        };
         let settings_action = self.settings_dialog.show(
             ui,
             &self.settings,
             self.autostart_cached,
             &self.trusted_senders_cache,
             &self.accounts,
+            &relay_servers,
             &self.updater,
             &self.mcp_status,
             self.demo_mode,
@@ -1777,6 +1809,7 @@ impl App for MailApp {
         self.drain_sync_events();
         self.drain_calendar_events();
         self.drain_local_search_results();
+        self.drain_relay_results();
         if let Some(outcome) = self.compose.poll_send() {
             self.finish_sent_mail(outcome, false, true);
         }

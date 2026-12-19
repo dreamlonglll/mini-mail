@@ -59,6 +59,16 @@ pub fn open_oauth_url(url: &str) -> Result<(), String> {
     imp::open_url(&normalized)
 }
 
+/// 本机计算机名，配对邮件服务器时作为设备名登记（Windows 取 `COMPUTERNAME`，其它平台取 `HOSTNAME`）。
+pub fn device_name() -> String {
+    ["COMPUTERNAME", "HOSTNAME"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .map(|v| v.to_string_lossy().trim().to_owned())
+        .find(|v| !v.is_empty())
+        .unwrap_or_else(|| "mini-mail 桌面端".to_owned())
+}
+
 /// 在系统文件管理器中打开本地目录（用于存储错误恢复页打开数据目录）。
 pub fn open_directory(path: &Path) -> Result<(), String> {
     imp::open_directory(path)

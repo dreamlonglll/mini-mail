@@ -21,6 +21,7 @@ mod motion;
 mod notify_popup;
 mod platform;
 mod reauth;
+mod relay_ui;
 mod settings;
 mod update_dialog;
 mod updater;

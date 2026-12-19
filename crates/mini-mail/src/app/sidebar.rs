@@ -1268,11 +1268,14 @@ impl MailApp {
                                         _ => None,
                                     });
                                 let mut acc_action = None;
-                                let tip = if unread > 0 {
+                                let mut tip = if unread > 0 {
                                     format!("{} · {unread} 未读", acc.title_label())
                                 } else {
                                     acc.title_label()
                                 };
+                                if let Some(server) = self.relay_server_name(acc) {
+                                    tip.push_str(&format!("\n经服务器 {server} 收发"));
+                                }
                                 ui.key(("rail-acc", acc.id), |ui| {
                                     let resp = ui
                                         .add(RailAccountButton {
@@ -2249,6 +2252,7 @@ impl MailApp {
     ) -> Rect {
         let mut measured_row_rect = Rect::default();
         let sync_state = self.account_states.get(&account.id).cloned();
+        let relay_server = self.relay_server_name(account);
         let acc_folders = self.folders_of(account.id);
         let account_unread = self.account_unread_count(account.id);
         let account_has_archive = acc_folders
@@ -2277,6 +2281,7 @@ impl MailApp {
                     let (action, hdr_rect, full_row_rect) = account_header(
                         ui,
                         account,
+                        relay_server.as_deref(),
                         &self.account_groups,
                         (!self.demo_mode).then_some(sync_state.as_ref()).flatten(),
                         account_unread,
@@ -2341,14 +2346,15 @@ impl MailApp {
                                             .w_fill()
                                             .selectable();
                                         ui.row().w_fill().justify_end().children(|ui| {
+                                            let label = crate::relay_ui::reauth_label(
+                                                relay_server.is_some(),
+                                            );
                                             if motion::animated_action(
                                                 ui,
                                                 ("sidebar-reauth", account.id),
                                                 false,
                                                 self.reduced_motion,
-                                                |ui| {
-                                                    ui.button("重新授权").small().link().response()
-                                                },
+                                                |ui| ui.button(label).small().link().response(),
                                             )
                                             .clicked()
                                             {
@@ -2359,6 +2365,9 @@ impl MailApp {
                             }
                             Some(AccountSyncState::Error(msg)) => {
                                 let t = ui.theme();
+                                // 服务器上这个邮箱的授权失效：本机没有这个邮箱的凭据，重试没用，说明怎么处理。
+                                let remote_auth = relay_server.is_some()
+                                    && crate::relay_ui::is_remote_mailbox_auth_error(msg);
                                 ui.column()
                                     .w_fill()
                                     .px(8)
@@ -2372,6 +2381,12 @@ impl MailApp {
                                             .text_color(t.danger)
                                             .w_fill()
                                             .selectable();
+                                        if remote_auth {
+                                            ui.text(crate::relay_ui::REMOTE_AUTH_HINT)
+                                                .text_size(11)
+                                                .muted()
+                                                .w_fill();
+                                        }
                                         ui.row().w_fill().justify_end().children(|ui| {
                                             if motion::animated_action(
                                                 ui,
@@ -2624,6 +2639,11 @@ impl MailApp {
     }
 
     pub(super) fn open_reauth_for_account(&mut self, ui: &mut Ui<'_>, acc: Account) {
+        // 经服务器收发的账户在本机没有邮箱凭据：令牌失效、证书变化都靠重新配对所属服务器。
+        if let Some(server_id) = acc.source.server_id() {
+            self.open_repair_wizard(ui, server_id);
+            return;
+        }
         let (cid, csec) = match self.vault.get(acc.id) {
             Some(Credential::OAuth2 {
                 client_id,
@@ -4360,6 +4380,8 @@ pub(super) enum AccountMenu {
 /// 侧栏 Accounts 块内的可点击账户区（左侧激活条 + 头像 + 备注/邮箱）：单击切换到该邮箱，双击直达其收件箱，也支持拖拽排序或归组。
 struct AccountHeaderButton<'a> {
     account: &'a Account,
+    /// 经邮件服务器收发：名称右侧画一个小服务器标记。
+    relay: bool,
     active: bool,
     rail_active: bool,
     kick_dy: f32,
@@ -4439,6 +4461,11 @@ impl cpui::Widget for AccountHeaderButton<'_> {
                             .truncate();
                     }
                 });
+                if self.relay {
+                    ui.icon(IconName::Server)
+                        .size(12)
+                        .text_color(t.muted_foreground);
+                }
             });
 
         if resp.hovered() && !ui.is_dragging() {
@@ -4522,9 +4549,19 @@ fn account_menu_items(
     if ui.menu_item("修改备注…").icon(IconName::Edit).clicked() {
         *action = Some(AccountMenu::EditNote);
     }
+    // 经服务器收发的账户没有本机凭据：令牌失效或证书变化时重新配对所属服务器。
+    let reauth_label = if account.source.is_direct() {
+        "更新密码 / 重新授权…"
+    } else {
+        "重新配对服务器…"
+    };
     if ui
-        .menu_item("更新密码 / 重新授权…")
-        .icon(IconName::Shield)
+        .menu_item(reauth_label)
+        .icon(if account.source.is_direct() {
+            IconName::Shield
+        } else {
+            IconName::Link
+        })
         .clicked()
     {
         *action = Some(AccountMenu::Reauth);
@@ -4545,6 +4582,7 @@ fn account_menu_items(
 pub(super) fn account_header(
     ui: &mut Ui<'_>,
     account: &Account,
+    relay_server: Option<&str>,
     groups: &[AccountGroup],
     state: Option<&AccountSyncState>,
     unread: u32,
@@ -4579,9 +4617,10 @@ pub(super) fn account_header(
         .rounded(7)
         .bg(row_bg)
         .children_with_response(|ui| {
-            let target_resp = ui
+            let target = ui
                 .add(AccountHeaderButton {
                     account,
+                    relay: relay_server.is_some(),
                     active: is_active,
                     rail_active,
                     kick_dy,
@@ -4593,13 +4632,21 @@ pub(super) fn account_header(
                     format!("选择账户 {}", account.title_label())
                 } else {
                     format!("打开 {} 收件箱", account.title_label())
-                })
-                .response();
+                });
+            let target_resp = match relay_server {
+                Some(server) => target
+                    .aria_description(format!("经服务器 {server} 收发"))
+                    .response(),
+                None => target.response(),
+            };
             target_rect = target_resp.rect();
-            let title_tip = match note {
+            let mut title_tip = match note {
                 Some(note) => format!("{note} · {}", account.email),
                 None => account.email.clone(),
             };
+            if let Some(server) = relay_server {
+                title_tip.push_str(&format!("\n经服务器 {server} 收发"));
+            }
             if !ui.is_dragging() {
                 ui.tooltip(&target_resp, title_tip);
             }

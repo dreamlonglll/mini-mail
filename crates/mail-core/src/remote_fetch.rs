@@ -15,6 +15,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::Semaphore;
 
 use crate::proxy::{HttpProxy, detect_http_proxy, establish_connect_tunnel};
+use crate::relay::client::RelayClient;
 use crate::tls::tls_connector;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -76,6 +77,31 @@ impl RemoteImageLoader {
             let result = fetch_url(&url, timeout, max_bytes)
                 .await
                 .map_err(|e| format!("{e:#}"));
+            done(result);
+        });
+    }
+
+    /// 经邮件中转服务器的图片代理（`GET /v1/proxy/image`）下载远程图片，与 [`Self::fetch`]
+    /// 共用并发上限；供经服务器收发的账户使用（国内网络直连不了的图床由服务器代取）。
+    pub fn fetch_via_relay(
+        self: &Arc<Self>,
+        client: RelayClient,
+        url: String,
+        done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>,
+    ) {
+        let sem = Arc::clone(&self.semaphore);
+        self.runtime.spawn(async move {
+            let _permit = match sem.acquire_owned().await {
+                Ok(p) => p,
+                Err(_) => {
+                    done(Err("下载器已关闭".into()));
+                    return;
+                }
+            };
+            let result = client
+                .image(&url)
+                .await
+                .map_err(|e| format!("经邮件服务器代理加载图片失败：{e}"));
             done(result);
         });
     }
