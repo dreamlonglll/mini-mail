@@ -2073,4 +2073,44 @@ mod tests {
         assert_eq!(endpoint::admin_account(7), "/v1/admin/accounts/7");
         assert_eq!(endpoint::admin_device("k3m9"), "/v1/admin/devices/k3m9");
     }
+
+    #[test]
+    fn device_permissions_and_account_info_helpers() {
+        let mut device = DeviceInfo {
+            id: "d1".into(),
+            name: "手机".into(),
+            platform: String::new(),
+            scopes: vec![Scope::Read],
+            allowed_accounts: None,
+            created_at: 0,
+            last_seen_at: None,
+            revoked_at: None,
+        };
+        assert!(device.has_scope(Scope::Read));
+        assert!(!device.has_scope(Scope::Admin));
+        assert!(device.can_access_account(42));
+        device.allowed_accounts = Some(vec![1, 3]);
+        assert!(device.can_access_account(3));
+        assert!(!device.can_access_account(2));
+        device.allowed_accounts = Some(Vec::new());
+        assert!(!device.can_access_account(1));
+
+        let account: Account = serde_json::from_value(json!({
+            "id": 9,
+            "display_name": "我",
+            "email": "me@gmail.com",
+            "login": "login@gmail.com",
+            "imap": server("imap.gmail.com", 993),
+            "smtp": server("smtp.gmail.com", 465),
+            "auth": AuthMethod::OAuth2(OAuthProvider::Google),
+            "signature": "签名"
+        }))
+        .unwrap();
+        let info = AccountInfo::from_account(&account, AccountSyncStatus::Listening);
+        assert_eq!(info.id, 9);
+        assert_eq!(info.login, "login@gmail.com");
+        assert_eq!(info.imap, account.imap);
+        assert_eq!(info.sync, AccountSyncStatus::Listening);
+        roundtrip(&info);
+    }
 }

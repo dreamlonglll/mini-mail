@@ -1,0 +1,58 @@
+# mini-mail 邮件中转服务（mail-server）的 systemd 服务单元。
+#
+# 安装步骤见 deploy/README.md。使用前至少改两处：
+#   1. ExecStart 里的 --public-url 改成客户端实际访问的地址；
+#   2. 放在 Caddy / Nginx 后面时，改用 --plain-http --listen 127.0.0.1:8080。
+#
+# 管理命令（pair、devices）请以同一用户执行，例如：
+#   sudo -u mail-server mail-server pair --name 我的手机 --scopes read,write,send
+
+[Unit]
+Description=mini-mail 邮件中转服务（mail-server）
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mail-server
+Group=mail-server
+Environment=MAIL_SERVER_DATA_DIR=/var/lib/mail-server
+Environment=RUST_LOG=info
+ExecStart=/usr/local/bin/mail-server serve --listen 0.0.0.0:8443 --public-url https://203.0.113.10:8443
+Restart=on-failure
+RestartSec=5s
+# 长轮询最多挂 60 秒，留足优雅退出时间。
+TimeoutStopSec=90s
+
+# 数据目录 /var/lib/mail-server 由 systemd 创建并交给 mail-server 用户，只有属主可访问。
+StateDirectory=mail-server
+StateDirectoryMode=0700
+UMask=0077
+
+# 安全加固：服务器上存着邮箱凭据和全部邮件。
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+# 直接监听 1024 以下的端口（如 443）时，把上面两行改成：
+# CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+# AmbientCapabilities=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target
