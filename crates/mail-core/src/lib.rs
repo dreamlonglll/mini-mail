@@ -11,6 +11,7 @@ pub mod otp;
 pub mod preset;
 pub mod probe;
 pub(crate) mod proxy;
+pub mod relay;
 pub mod remote_fetch;
 pub mod search;
 pub mod security;
