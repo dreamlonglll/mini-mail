@@ -18,7 +18,7 @@ cargo build --release -p mail-server
 | 文件 | 内容 |
 |---|---|
 | `mail.db` | 邮件数据（与桌面端同一格式），另含变更日志和回写失败事件 |
-| `vault.bin`、`vault.key` | 加密的邮箱凭据和它的主密钥 |
+| `vault.bin`、`vault.key` | 加密的邮箱凭据和它的主密钥。`vault.key` 第一次写入凭据时生成（`0600`），之后不再改动；两个文件必须一起备份、一起迁移，缺了 `vault.key` 就解不开 `vault.bin` |
 | `server.db` | 已配对的设备、配对码、幂等记录、`server_epoch` |
 | `raw-cache/` | 原始邮件磁盘缓存（按账户分目录，超过上限按最近最少使用淘汰，可以随时删） |
 | `tls/cert.pem`、`tls/key.pem` | 自签名证书（只在自签名方式下生成） |
