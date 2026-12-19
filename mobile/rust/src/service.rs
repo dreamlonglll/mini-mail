@@ -17,7 +17,9 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
-use mail_core::model::{Account, AccountId, Address, AuthMethod, FolderId, FolderRole, MessageId};
+use mail_core::model::{
+    Account, AccountId, AccountSource, Address, AuthMethod, FolderId, FolderRole, MessageId,
+};
 use mail_core::preset::{detect_preset_by_email, normalize_secret_for_provider};
 use mail_core::probe::{ProbeConfig, probe_account_blocking};
 use mail_core::smtp::{
@@ -249,6 +251,7 @@ impl MailService {
             note: String::new(),
             group_id: None,
             sort_order: 0,
+            source: AccountSource::Direct,
         };
 
         let probe = if skip_probe {
@@ -688,6 +691,7 @@ mod tests {
             note: String::new(),
             group_id: None,
             sort_order: 0,
+            source: AccountSource::Direct,
         }
     }
 

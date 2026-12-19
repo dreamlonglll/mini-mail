@@ -2,7 +2,7 @@
 
 use mail_core::content::Document;
 use mail_core::model::{
-    Account, Address, Attachment, Folder, FolderRole, MessageBody, MessageSummary,
+    Account, AccountSource, Address, Attachment, Folder, FolderRole, MessageBody, MessageSummary,
 };
 use mail_core::preset::ProviderPreset;
 use mail_core::probe::ProbeReport;
@@ -38,9 +38,11 @@ pub(crate) fn account_info(account: &Account, status: AccountStatus) -> AccountI
         email: account.email.clone(),
         display_name: account.display_name.clone(),
         label: account.short_label().to_owned(),
-        // TODO(经服务器账户)：mail-core 加入 `Account::source` 后按来源填 `source` / `server_id`。
-        source: AccountSourceKind::Direct,
-        server_id: None,
+        source: match account.source {
+            AccountSource::Direct => AccountSourceKind::Direct,
+            AccountSource::Relay { .. } => AccountSourceKind::Relay,
+        },
+        server_id: account.source.server_id(),
         imap_host: account.imap.host.clone(),
         smtp_host: account.smtp.host.clone(),
         status,
