@@ -235,6 +235,9 @@ class AppState extends ChangeNotifier {
   }
 }
 
+String _orDefault(String? text, String fallback) =>
+    text == null || text.isEmpty ? fallback : text;
+
 /// 账户状态的一行说明（账户列表的副标题）
 String statusText(AccountStatus status, {bool relay = false}) {
   final detail = status.detail;
@@ -246,10 +249,12 @@ String statusText(AccountStatus status, {bool relay = false}) {
     case SyncStateKind.listening:
       return '实时接收中';
     case SyncStateKind.authFailed:
-      // 经服务器的账户：设备令牌失效或证书变化，要重新配对服务器
-      if (relay) return '需要重新配对：${detail ?? '服务器令牌已失效'}';
+      // 经服务器的账户：设备令牌失效或证书变化，要重新配对服务器。内核的文案已写明是哪台服务器、
+      // 怎么处理，原样显示，不再加前缀
+      if (relay) return _orDefault(detail, '需要重新配对邮件服务器');
       return '登录失败：${detail ?? '密码或授权码无效'}';
     case SyncStateKind.error:
+      if (relay) return _orDefault(detail, '连不上邮件服务器，稍后会自动重试。');
       return '连接出错：${detail ?? '未知错误'}';
   }
 }

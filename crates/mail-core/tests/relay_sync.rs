@@ -1528,7 +1528,9 @@ fn unauthorized_marks_all_accounts_auth_failed_and_stops_retrying() {
 
     // 令牌被吊销：挂住的长轮询立即拿到 401，名下所有账户都标为授权失效。
     fake.with(|f| f.unauthorized = true);
-    let auth_failed = AccountSyncState::AuthFailed("服务器令牌已失效，请重新配对".into());
+    let auth_failed = AccountSyncState::AuthFailed(
+        "邮件服务器「srv」的设备令牌已失效（可能已被吊销），请重新配对。".into(),
+    );
     assert!(
         wait_events(&engine, &mut events, Duration::from_secs(10), |ev| {
             last_state(ev, alice) == Some(auth_failed.clone())

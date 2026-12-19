@@ -1254,7 +1254,10 @@ impl SettingsDialog {
             ),
             Some(ServerInfoState::Failed(err)) => (
                 false,
-                Some(format!("无法确认这台设备的权限，暂时不能推送账户：{err}")),
+                Some(format!(
+                    "无法确认这台设备的权限，暂时不能推送账户：{}",
+                    err.message
+                )),
                 true,
             ),
             Some(ServerInfoState::Ready { admin: false, .. }) => (
@@ -1268,6 +1271,11 @@ impl SettingsDialog {
                 false,
             ),
             Some(ServerInfoState::Ready { admin: true, .. }) => (true, None, false),
+        };
+        // 检查失败的底层原因（os error 等）放在提示文字的悬停提示里。
+        let hint_detail = match &view.info {
+            Some(ServerInfoState::Failed(err)) => err.detail.as_deref(),
+            _ => None,
         };
         if !push_enabled && self.push_panel == Some(id) {
             self.push_panel = None;
@@ -1416,7 +1424,18 @@ impl SettingsDialog {
                 });
                 if let Some(hint) = &push_hint {
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        ui.text(hint).text_sm().muted().w_fill();
+                        match hint_detail {
+                            Some(detail) => {
+                                ui.text(hint)
+                                    .text_sm()
+                                    .muted()
+                                    .w_fill()
+                                    .tooltip(format!("原因：{detail}"));
+                            }
+                            None => {
+                                ui.text(hint).text_sm().muted().w_fill();
+                            }
+                        }
                         if offer_recheck
                             && ui
                                 .button("重新检查权限")

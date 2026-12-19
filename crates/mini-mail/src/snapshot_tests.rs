@@ -546,6 +546,52 @@ fn relay_ui_snapshots() {
     // 侧栏：经服务器的账户在名称后带服务器标记。
     let (sidebar, _, _) = relay_demo_app(ThemeMode::Light);
     render("relay-14-sidebar", sidebar, Scene::Main, full);
+
+    // 服务器停掉：错误条、侧栏和设置页写明是哪台服务器、出了什么事，os error 只在悬停提示与日志里。
+    let server_down = |theme: ThemeMode| {
+        use mail_core::relay::error_text::{RetryHint, relay_error_text};
+        use mail_core::relay::transport::{NetworkErrorKind, RelayError};
+        let (mut app, servers, carol) = relay_demo_app(theme);
+        app.demo_mode = false;
+        let err = RelayError::network(
+            NetworkErrorKind::Reset,
+            "TLS 握手失败: 远程主机强迫关闭了一个现有的连接。 (os error 10054)",
+        );
+        app.account_states.insert(
+            carol,
+            crate::app::AccountSyncState::Error(
+                relay_error_text(&err, "家里的服务器", RetryHint::Automatic).message,
+            ),
+        );
+        app.relay_server_info.insert(
+            servers[0],
+            ServerInfoState::Failed(relay_error_text(&err, "家里的服务器", RetryHint::Manual)),
+        );
+        app.open_account_inbox(carol);
+        app
+    };
+    render(
+        "relay-15-server-down-main",
+        server_down(ThemeMode::Light),
+        Scene::Main,
+        full,
+    );
+    render(
+        "relay-16-server-down-main-min",
+        server_down(ThemeMode::Dark),
+        Scene::Main,
+        min_win,
+    );
+    render_scrolled(
+        "relay-17-server-down-settings",
+        server_down(ThemeMode::Light),
+        Scene::RelaySettings {
+            account: None,
+            confirm_remove: None,
+        },
+        full,
+        300.0,
+    );
 }
 
 #[test]

@@ -1804,13 +1804,17 @@ fn server_outage_restart_and_rebuild() {
     w.open_body(carol, inbox.id, &contract);
     let epoch = w.b.epoch();
 
-    // 1. B 停掉：carol 显示错误，A 上的账户照常收信。
+    // 1. B 停掉：carol 显示错误（写明是哪台服务器、会自动重试，不带 os error 之类的底层原因），
+    //    A 上的账户照常收信。
     let mark = w.client.mark();
     w.b.stop();
     w.client
         .wait_event("B 停掉后 carol 显示错误", mark, WAIT, |ev| {
-            matches!(ev, SyncEvent::AccountState { account_id, state: AccountSyncState::Error(_) }
-            if *account_id == carol)
+            matches!(ev, SyncEvent::AccountState { account_id, state: AccountSyncState::Error(msg) }
+            if *account_id == carol
+                && msg.starts_with("连不上邮件服务器「中转 B」：")
+                && msg.ends_with("稍后会自动重试。")
+                && !msg.contains("os error"))
         });
     w.deliver_expect_new_mail(ALICE, alice, "alice-during-b-outage");
     let down_mid = "carol-while-b-down@relay-it.test";

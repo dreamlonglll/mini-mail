@@ -2752,7 +2752,7 @@ mod tests {
         assert_eq!(
             state_of(&events, relay_id),
             Some(AccountSyncState::AuthFailed(
-                server_worker::TOKEN_INVALID.to_owned()
+                "没有邮件服务器「中转」的设备令牌（令牌已失效或被清除），请重新配对。".to_owned()
             ))
         );
         assert!(body_failed(&events), "下载正文应立即回报失败");
