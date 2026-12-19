@@ -50,7 +50,10 @@ void main() {
 
     await tester.tap(find.text('邮件服务器'));
     await tester.pumpAndSettle();
-    expect(find.text('本机会以「Test Phone」的名称登记到服务器'), findsOneWidget);
+    expect(
+      find.text('本机在服务器上的设备名，以生成配对码时 --name 指定的为准；留空时登记为「Test Phone」。'),
+      findsOneWidget,
+    );
 
     await _tapVisible(tester, find.text('从剪贴板读取'));
     expect(_field(tester, '配对链接').text, _link);

@@ -4517,6 +4517,12 @@ fn relay_wizard_pairs_lists_accounts_and_adds_checked_ones() {
     let mut ax = AxDriver::new(1240.0, 780.0);
     open_relay_wizard(&mut ax, &mut app);
     assert!(ax.has(Role::TextInput, "配对链接"));
+    // 设备名以服务器上 `pair --name` 指定的为准，本机名字只在留空时才用：不能再说「会以本机名称登记」。
+    let own_name = crate::platform::device_name();
+    assert!(ax.has_text(&format!(
+        "本机在服务器上的设备名，以生成配对码时 --name 指定的为准；留空时登记为「{own_name}」。"
+    )));
+    assert!(!ax.has_text("的名称登记到服务器"));
 
     ax.set_text(
         &mut app,

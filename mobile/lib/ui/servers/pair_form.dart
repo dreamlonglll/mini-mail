@@ -2,7 +2,8 @@
 // 配对码与可选的证书指纹；「从剪贴板读取」先在 Rust 侧解析一遍，格式不对当场提示。
 //
 // 配对在 Rust 侧完成（联网拿设备令牌，令牌写进本机凭据文件），失败不抛异常，结果里带类别、标题与处理建议，
-// 这里原样显示成错误卡片（文案与桌面端 `relay_ui` 一致）。设备名取 Android 设备型号，登记到服务器上便于辨认。
+// 这里原样显示成错误卡片（文案与桌面端 `relay_ui` 一致）。配对时报上 Android 设备型号作为设备名，
+// 但服务器以 `mail-server pair --name` 指定的名字为准，只有 --name 留空时才用它。
 //
 // TODO(扫码)：扫描服务器上显示的配对二维码（要相机权限与扫码插件），扫出来的就是同一条配对链接，交给 [PairForm] 即可。
 
@@ -168,8 +169,12 @@ class _PairFormState extends State<PairForm> {
         const SizedBox(height: 12),
         if (_manual) ..._manualFields() else ..._linkFields(),
         const SizedBox(height: 8),
+        // 服务器以 `mail-server pair --name` 指定的名字登记本机，本机自报的名字只在 --name 留空时才用
         if (_deviceName.isNotEmpty)
-          Text('本机会以「$_deviceName」的名称登记到服务器', style: theme.textTheme.bodySmall),
+          Text(
+            '本机在服务器上的设备名，以生成配对码时 --name 指定的为准；留空时登记为「$_deviceName」。',
+            style: theme.textTheme.bodySmall,
+          ),
         const SizedBox(height: 12),
         if (_failure != null) ...[
           PairFailureCard(_failure!),
