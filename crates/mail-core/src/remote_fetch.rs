@@ -9,11 +9,12 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use rustls::pki_types::ServerName;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::runtime::Runtime;
 use tokio::sync::Semaphore;
 
+use crate::http_client::{MAX_CHUNK_LINE_BYTES, MAX_HEADER_BYTES, read_line_limited};
 use crate::proxy::{HttpProxy, detect_http_proxy, establish_connect_tunnel};
 use crate::relay::client::RelayClient;
 use crate::tls::tls_connector;
@@ -694,9 +695,11 @@ where
     stream.write_all(req.as_bytes()).await?;
     stream.flush().await?;
 
-    // 先逐行读出响应头（上限 64 KiB），自动跳过 1xx 临时响应（如 100 Continue）。
+    // 先逐行读出响应头（合计上限 64 KiB，含 1xx 临时响应），自动跳过 1xx 临时响应（如 100 Continue）。
+    // 每行都按剩余额度读：一行再长也只读到额度为止，不会为了找换行把整行读进内存。
     let mut reader = BufReader::new(stream);
     let mut header_bytes = 0usize;
+    let mut line_buf = Vec::new();
     let (status, location, content_type, content_length, chunked) = loop {
         let mut status: Option<u16> = None;
         let mut location = None;
@@ -705,15 +708,20 @@ where
         let mut chunked = false;
 
         loop {
-            let mut line = String::new();
-            let n = reader.read_line(&mut line).await?;
+            let Some(n) = read_line_limited(
+                &mut reader,
+                &mut line_buf,
+                MAX_HEADER_BYTES.saturating_sub(header_bytes),
+            )
+            .await?
+            else {
+                bail!("HTTP 响应头过大");
+            };
             if n == 0 {
                 bail!("服务器提前关闭连接");
             }
             header_bytes += n;
-            if header_bytes > 64 * 1024 {
-                bail!("HTTP 响应头过大");
-            }
+            let line = String::from_utf8_lossy(&line_buf);
             let trimmed = line.trim_end_matches(['\r', '\n']);
             if status.is_none() {
                 if trimmed.is_empty() {
@@ -780,20 +788,36 @@ where
     let body = if chunked {
         let mut out = Vec::new();
         loop {
-            let mut size_line = String::new();
-            let n = reader.read_line(&mut size_line).await?;
+            let Some(n) =
+                read_line_limited(&mut reader, &mut line_buf, MAX_CHUNK_LINE_BYTES).await?
+            else {
+                bail!("chunk 长度行过长");
+            };
             if n == 0 {
                 bail!("chunked 响应被截断");
             }
+            let size_line = String::from_utf8_lossy(&line_buf);
             let size_hex = size_line.split(';').next().unwrap_or("").trim();
             let size = usize::from_str_radix(size_hex, 16).context("chunk 十六进制长度无效")?;
             if size == 0 {
+                // 尾部字段与响应头共用同样的合计上限。
+                let mut trailer_bytes = 0usize;
                 loop {
-                    let mut trailer = String::new();
-                    match reader.read_line(&mut trailer).await {
-                        Ok(0) => break,
-                        Ok(_) if trailer.trim_end_matches(['\r', '\n']).is_empty() => break,
-                        Ok(_) => {}
+                    match read_line_limited(
+                        &mut reader,
+                        &mut line_buf,
+                        MAX_HEADER_BYTES.saturating_sub(trailer_bytes),
+                    )
+                    .await
+                    {
+                        Ok(None) => bail!("chunked 尾部字段过大"),
+                        Ok(Some(0)) => break,
+                        Ok(Some(n)) => {
+                            trailer_bytes += n;
+                            if line_buf.iter().all(|b| matches!(b, b'\r' | b'\n')) {
+                                break;
+                            }
+                        }
                         Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => break,
                         Err(err) => return Err(err.into()),
                     }
@@ -806,8 +830,13 @@ where
             let start = out.len();
             out.resize(start + size, 0);
             reader.read_exact(&mut out[start..]).await?;
-            let mut crlf = String::new();
-            let _ = reader.read_line(&mut crlf).await?;
+            // 数据块后面紧跟 CRLF（宽容只有 LF 的写法），不接受别的内容。
+            if read_line_limited(&mut reader, &mut line_buf, 2)
+                .await?
+                .is_none()
+            {
+                bail!("chunk 数据块后缺少换行");
+            }
         }
         out
     } else if let Some(len) = content_length {
@@ -1154,6 +1183,71 @@ mod tests {
         assert!(!is_image_content_type(Some("image/")));
         assert!(!is_image_content_type(Some("text/plain")));
         assert!(!is_image_content_type(None));
+    }
+
+    /// 回归（中危 3）：上游发一行没有换行的超长响应头、超长 chunk 长度行或超长尾部字段时，
+    /// 在额度内就失败，不会把 48 MiB 读进内存。
+    #[tokio::test]
+    async fn endless_header_and_chunk_lines_fail_within_budget() {
+        use std::sync::atomic::Ordering;
+
+        use crate::http_client::test_io::EndlessResponse;
+
+        const ENDLESS: usize = 48 * 1024 * 1024;
+        let url = ParsedUrl::parse("http://img.example.com/a.png").unwrap();
+        let head =
+            b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let mut with_trailer = head.to_vec();
+        with_trailer.extend_from_slice(b"4\r\n\x89PNG\r\n0\r\nX-Trailer: ");
+        let cases: [(&[u8], u8, &str, usize); 4] = [
+            (
+                b"HTTP/1.1 200 OK\r\nX-Big: ",
+                b'a',
+                "响应头过大",
+                MAX_HEADER_BYTES,
+            ),
+            (
+                b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nX-Big: ",
+                b'a',
+                "响应头过大",
+                MAX_HEADER_BYTES,
+            ),
+            (head, b'f', "chunk 长度行过长", MAX_CHUNK_LINE_BYTES),
+            (&with_trailer, b'a', "尾部字段过大", MAX_HEADER_BYTES),
+        ];
+        for (prefix, filler, expected, budget) in cases {
+            let (mut stream, served) = EndlessResponse::new(prefix, filler, ENDLESS);
+            let err = exchange_http(&mut stream, &url, None, 1024 * 1024, true)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("应当失败：{expected}"));
+            assert!(format!("{err:#}").contains(expected), "{err:#}");
+            let read = served.load(Ordering::Relaxed);
+            assert!(
+                read <= prefix.len() + budget + 32 * 1024,
+                "{expected}：读了 {read} 字节"
+            );
+        }
+
+        // 数据块后面跟的不是换行：拒绝，不去读后面的内容。
+        let mut bad_crlf = head.to_vec();
+        bad_crlf.extend_from_slice(b"4\r\n\x89PNGxx");
+        let (mut stream, _) = EndlessResponse::new(&bad_crlf, b'x', ENDLESS);
+        let err = exchange_http(&mut stream, &url, None, 1024 * 1024, true)
+            .await
+            .err()
+            .expect("应当失败");
+        assert!(format!("{err:#}").contains("缺少换行"), "{err:#}");
+
+        // 额度内的正常 chunked 响应照常读完。
+        let mut ok = head.to_vec();
+        ok.extend_from_slice(b"4;ext=1\r\n\x89PNG\r\n0\r\nX-Trailer: 1\r\n\r\n");
+        let (mut stream, _) = EndlessResponse::new(&ok, b'z', 0);
+        let resp = exchange_http(&mut stream, &url, None, 1024, true)
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"\x89PNG");
     }
 
     #[test]

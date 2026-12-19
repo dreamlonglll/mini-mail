@@ -14,7 +14,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use url::Url;
@@ -23,7 +25,10 @@ use crate::proxy::{detect_http_proxy, establish_connect_tunnel};
 use crate::tls::tls_connector;
 
 const USER_AGENT: &str = concat!("mini-mail/", env!("CARGO_PKG_VERSION"));
-const MAX_HEADER_BYTES: usize = 64 * 1024;
+/// 响应头（含状态行）合计的字节上限；chunked 的尾部字段同样按这个上限合计。
+pub(crate) const MAX_HEADER_BYTES: usize = 64 * 1024;
+/// chunked 响应里一个长度行（十六进制长度 + 扩展参数）的字节上限。
+pub(crate) const MAX_CHUNK_LINE_BYTES: usize = 4 * 1024;
 const DEFAULT_MAX_BODY_BYTES: usize = 20 * 1024 * 1024;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_REDIRECTS: usize = 5;
@@ -345,20 +350,25 @@ where
     let mut headers: Vec<(String, String)> = Vec::new();
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
+    let mut line_buf = Vec::new();
 
     loop {
-        let mut line = String::new();
-        let n = reader
-            .read_line(&mut line)
-            .await
-            .context("读取 HTTP 响应头失败")?;
+        // 按剩余额度读：一行再长也只读到额度为止，不会为了找换行把整行读进内存。
+        let Some(n) = read_line_limited(
+            &mut reader,
+            &mut line_buf,
+            MAX_HEADER_BYTES.saturating_sub(header_bytes),
+        )
+        .await
+        .context("读取 HTTP 响应头失败")?
+        else {
+            bail!("HTTP 响应头过大");
+        };
         if n == 0 {
             bail!("服务器返回了不完整的 HTTP 响应");
         }
         header_bytes += n;
-        if header_bytes > MAX_HEADER_BYTES {
-            bail!("HTTP 响应头过大");
-        }
+        let line = String::from_utf8_lossy(&line_buf);
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if status_code.is_none() {
             if !trimmed.starts_with("HTTP/") {
@@ -420,31 +430,69 @@ where
     })
 }
 
+/// 读一行（读到 `\n` 为止，含 `\n`）到 `buf`（先清空），最多读 `limit` 字节。
+///
+/// 返回 `Some(读到的字节数)`，0 表示对方已关闭连接，对方在行中间关闭时是不带换行的半行；
+/// 读满 `limit` 还没遇到换行时返回 `None`（这一行超长），已读的部分留在 `buf` 里、不再往下读，
+/// 不会为了找换行把任意长的数据读进内存。
+pub(crate) async fn read_line_limited<R>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    limit: usize,
+) -> std::io::Result<Option<usize>>
+where
+    R: AsyncBufRead + Unpin,
+{
+    buf.clear();
+    if limit == 0 {
+        return Ok(None);
+    }
+    let n = (&mut *reader)
+        .take(u64::try_from(limit).unwrap_or(u64::MAX))
+        .read_until(b'\n', buf)
+        .await?;
+    if n >= limit && buf.last() != Some(&b'\n') {
+        return Ok(None);
+    }
+    Ok(Some(n))
+}
+
 async fn read_chunked<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
     max_bytes: usize,
 ) -> Result<Vec<u8>> {
     let mut out = Vec::new();
+    let mut line = Vec::new();
     loop {
-        let mut size_line = String::new();
-        let n = reader
-            .read_line(&mut size_line)
+        let Some(n) = read_line_limited(reader, &mut line, MAX_CHUNK_LINE_BYTES)
             .await
-            .context("读取 HTTP chunk 长度失败")?;
+            .context("读取 HTTP chunk 长度失败")?
+        else {
+            bail!("HTTP chunk 长度行过长");
+        };
         if n == 0 {
             bail!("HTTP chunked 响应截断");
         }
+        let size_line = String::from_utf8_lossy(&line);
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
         let size = usize::from_str_radix(size_hex, 16)
             .with_context(|| format!("HTTP chunk 长度无效：{size_hex}"))?;
         if size == 0 {
+            // 尾部字段与响应头共用同样的合计上限。
+            let mut trailer_bytes = 0usize;
             loop {
-                let mut trailer = String::new();
-                let tn = reader
-                    .read_line(&mut trailer)
-                    .await
-                    .context("读取 HTTP chunk 尾部失败")?;
-                if tn == 0 || trailer.trim_end_matches(['\r', '\n']).is_empty() {
+                let Some(tn) = read_line_limited(
+                    reader,
+                    &mut line,
+                    MAX_HEADER_BYTES.saturating_sub(trailer_bytes),
+                )
+                .await
+                .context("读取 HTTP chunk 尾部失败")?
+                else {
+                    bail!("HTTP chunked 尾部字段过大");
+                };
+                trailer_bytes += tn;
+                if tn == 0 || line.iter().all(|b| matches!(b, b'\r' | b'\n')) {
                     break;
                 }
             }
@@ -492,10 +540,186 @@ async fn read_to_eof<R: AsyncRead + Unpin>(
     Ok(out)
 }
 
+/// 测试用的连接对端：先给出一段固定的响应开头，再无休止地给同一个字节（直到 `cap` 字节后才结束），
+/// 写入一概收下丢弃。用来验证读取方遇到超长的行时在额度内放弃，不会一直读下去。
+#[cfg(test)]
+pub(crate) mod test_io {
+    use std::io;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
+
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    pub(crate) struct EndlessResponse {
+        prefix: Vec<u8>,
+        filler: u8,
+        cap: usize,
+        served: Arc<AtomicUsize>,
+    }
+
+    impl EndlessResponse {
+        /// `prefix` 之后给 `cap` 个 `filler`。返回的计数器记着读取方一共取走了多少字节。
+        pub(crate) fn new(prefix: &[u8], filler: u8, cap: usize) -> (Self, Arc<AtomicUsize>) {
+            let served = Arc::new(AtomicUsize::new(0));
+            (
+                EndlessResponse {
+                    prefix: prefix.to_vec(),
+                    filler,
+                    cap,
+                    served: Arc::clone(&served),
+                },
+                served,
+            )
+        }
+    }
+
+    impl AsyncRead for EndlessResponse {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            let mut served = this.served.load(Ordering::Relaxed);
+            let total = this.prefix.len() + this.cap;
+            while buf.remaining() > 0 && served < total {
+                let n = if served < this.prefix.len() {
+                    let n = (this.prefix.len() - served).min(buf.remaining());
+                    buf.put_slice(&this.prefix[served..served + n]);
+                    n
+                } else {
+                    let n = (total - served).min(buf.remaining());
+                    buf.put_slice(&vec![this.filler; n]);
+                    n
+                };
+                served += n;
+            }
+            this.served.store(served, Ordering::Relaxed);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for EndlessResponse {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
+    use super::test_io::EndlessResponse;
     use super::*;
     use tokio::net::TcpListener;
+
+    /// 对端无休止地给数据时最多允许读取方取走多少字节：额度本身，加上 `BufReader` 多预读的一块（8 KiB）
+    /// 和响应开头，留足余量。
+    const READ_BUDGET: usize = MAX_HEADER_BYTES + 32 * 1024;
+    /// 测试对端最多给的数据量：与安全审查实验里的 48 MiB 响应头一致。
+    const ENDLESS: usize = 48 * 1024 * 1024;
+
+    async fn exchange_with(stream: &mut EndlessResponse) -> anyhow::Error {
+        let req = HttpRequest::new("GET", "http://example.test/");
+        exchange(stream, &req, "example.test", "/", None)
+            .await
+            .expect_err("超长的响应应当失败")
+    }
+
+    /// 回归（中危 3）：一行没有换行的超长响应头，在 64 KiB 额度内就失败，不会读进 48 MiB。
+    #[tokio::test]
+    async fn endless_header_line_fails_within_budget() {
+        let (mut stream, served) =
+            EndlessResponse::new(b"HTTP/1.1 200 OK\r\nX-Big: ", b'a', ENDLESS);
+        let err = exchange_with(&mut stream).await;
+        assert!(format!("{err:#}").contains("响应头过大"), "{err:#}");
+        let read = served.load(Ordering::Relaxed);
+        assert!(read <= READ_BUDGET, "读了 {read} 字节");
+
+        // 状态行本身超长同样在额度内失败。
+        let (mut stream, served) = EndlessResponse::new(b"HTTP/1.1 200 ", b'x', ENDLESS);
+        let err = exchange_with(&mut stream).await;
+        assert!(format!("{err:#}").contains("响应头过大"), "{err:#}");
+        assert!(served.load(Ordering::Relaxed) <= READ_BUDGET);
+    }
+
+    /// 回归（中危 3）：chunked 的长度行、尾部字段超长时同样在额度内失败。
+    #[tokio::test]
+    async fn endless_chunk_line_and_trailer_fail_within_budget() {
+        let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let (mut stream, served) = EndlessResponse::new(head, b'f', ENDLESS);
+        let err = exchange_with(&mut stream).await;
+        assert!(format!("{err:#}").contains("chunk 长度行过长"), "{err:#}");
+        let read = served.load(Ordering::Relaxed);
+        assert!(
+            read <= head.len() + MAX_CHUNK_LINE_BYTES + 16 * 1024,
+            "读了 {read} 字节"
+        );
+
+        let mut with_trailer = head.to_vec();
+        with_trailer.extend_from_slice(b"3\r\nabc\r\n0\r\nX-Trailer: ");
+        let (mut stream, served) = EndlessResponse::new(&with_trailer, b'a', ENDLESS);
+        let err = exchange_with(&mut stream).await;
+        assert!(format!("{err:#}").contains("尾部字段过大"), "{err:#}");
+        let read = served.load(Ordering::Relaxed);
+        assert!(read <= READ_BUDGET, "读了 {read} 字节");
+    }
+
+    /// 额度内的长行照常读：每行接近上限、合计不超额的响应头能正常解析。
+    #[tokio::test]
+    async fn long_but_bounded_lines_still_parse() {
+        let mut buf = Vec::new();
+        let data = format!("{}\nrest", "a".repeat(100));
+        let mut reader = BufReader::new(data.as_bytes());
+        assert_eq!(
+            read_line_limited(&mut reader, &mut buf, 101).await.unwrap(),
+            Some(101)
+        );
+        assert_eq!(
+            read_line_limited(&mut reader, &mut buf, 2).await.unwrap(),
+            None
+        );
+        assert_eq!(buf, b"re", "超长时只读到额度为止");
+        assert_eq!(
+            read_line_limited(&mut reader, &mut buf, 10).await.unwrap(),
+            Some(2)
+        );
+        assert_eq!(buf, b"st", "对端关闭时返回不带换行的半行");
+        assert_eq!(
+            read_line_limited(&mut reader, &mut buf, 10).await.unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            read_line_limited(&mut reader, &mut buf, 0).await.unwrap(),
+            None
+        );
+
+        let header = format!("X-Long: {}\r\n", "b".repeat(30 * 1024));
+        let response = format!("HTTP/1.1 200 OK\r\n{header}{header}Content-Length: 2\r\n\r\nok");
+        let (mut stream, _) = EndlessResponse::new(response.as_bytes(), b'z', 0);
+        let req = HttpRequest::new("GET", "http://example.test/");
+        let resp = exchange(&mut stream, &req, "example.test", "/", None)
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"ok");
+        assert_eq!(resp.header("x-long").map(str::len), Some(30 * 1024));
+    }
 
     #[tokio::test]
     async fn supports_custom_webdav_method_and_chunked_response() {
