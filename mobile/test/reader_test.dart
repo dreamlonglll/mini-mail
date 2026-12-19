@@ -27,9 +27,11 @@ AttachmentInfo _attachment(
   openBlocked: openBlocked,
 );
 
-FakeRepository _repoWithHtml() {
+/// `relay`：账户经邮件服务器收发（远程图片只经服务器的图片代理加载）
+FakeRepository _repoWithHtml({bool relay = false}) {
   final repo = FakeRepository(
-    accounts: [makeAccount(1, 'lilei@qq.com')],
+    accounts: [makeAccount(1, 'lilei@qq.com', serverId: relay ? 1 : null)],
+    servers: [if (relay) makeServer(1, 'mail.home.example')],
     folders: {
       1: [makeFolder(10, 1, '收件箱', role: FolderRoleKind.inbox)],
     },
@@ -46,10 +48,10 @@ FakeRepository _repoWithHtml() {
       _attachment(2, '更新.apk', dangerous: true, openBlocked: true),
     ],
   );
-  repo.htmlBodies[100] = const HtmlBody(
+  repo.htmlBodies[100] = HtmlBody(
     html: '<p>本周新闻</p>',
     linkPrefix: _linkPrefix,
-    links: [
+    links: const [
       BodyLink(href: 'https://evil.example/login', text: 'www.bank.com'),
       BodyLink(href: 'mailto:hr@example.com', text: '写信给我们'),
       BodyLink(href: 'javascript:alert(1)', text: '点我'),
@@ -60,6 +62,10 @@ FakeRepository _repoWithHtml() {
     senderTrusted: false,
     senderTrustedUnverified: false,
     inlineOmitted: 0,
+    remoteViaServer: relay,
+    proxyPending: false,
+    remoteLoaded: 0,
+    remoteFailed: 0,
   );
   return repo;
 }
@@ -97,6 +103,45 @@ void main() {
     expect(find.text('HTML 正文（显示远程图片）'), findsOneWidget);
     expect(find.textContaining('已拦截'), findsNothing);
     expect(repo.trustedSenders, isEmpty, reason: '只对本封生效，不写信任列表');
+  });
+
+  testWidgets('经服务器的账户：放行后先显示正文，再经服务器的图片代理加载图片', (tester) async {
+    final repo = _repoWithHtml(relay: true);
+    repo.proxiedBodies[100] = const HtmlBody(
+      html: '<p>本周新闻<img src="data:image/png;base64,AA=="></p>',
+      linkPrefix: _linkPrefix,
+      links: [],
+      remoteImages: 3,
+      remoteAllowed: true,
+      senderTrusted: false,
+      senderTrustedUnverified: false,
+      inlineOmitted: 0,
+      remoteViaServer: true,
+      proxyPending: false,
+      remoteLoaded: 2,
+      remoteFailed: 1,
+    );
+    final services = await pumpApp(tester, repo);
+    await _openNews(tester);
+    expect(find.text('已拦截 3 个远程图片，保护你的隐私'), findsOneWidget);
+
+    await tester.tap(find.text('显示远程图片'));
+    await tester.pump();
+    await tester.pump();
+    // 第一步：正文先显示（图片还拦着），提示正在经服务器加载
+    expect(find.text('正在经邮件服务器加载远程图片…'), findsOneWidget);
+    expect(services.shownBodies.last.proxyPending, isTrue);
+    expect(services.shownBodies.last.html, isNot(contains('data:image/png')));
+
+    await tester.pumpAndSettle();
+    expect(repo.calls.reversed.take(2).toList().reversed, [
+      'getHtmlBody(100, allowRemote=true)',
+      'getHtmlBody(100, allowRemote=true, loadProxied=true)',
+    ], reason: '先取拦截着图片的正文，再经服务器代理取内嵌图片的版本');
+    expect(services.shownBodies.last.proxyPending, isFalse);
+    expect(services.shownBodies.last.html, contains('data:image/png'));
+    expect(find.text('正在经邮件服务器加载远程图片…'), findsNothing);
+    expect(find.text('有 1 个远程图片没能经邮件服务器加载出来'), findsOneWidget);
   });
 
   testWidgets('始终信任该发件人：写入信任列表并显示本封，可以取消信任', (tester) async {

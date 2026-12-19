@@ -1,12 +1,17 @@
 // [MailRepository] 的真实实现：一层薄转发到 flutter_rust_bridge 生成的函数（`lib/src/rust/api/*`）。
 // 业务逻辑（同步、回写顺序、MIME、预设匹配）全在 Rust / mail-core 里，这里不加任何规则。
 
+// flutter_rust_bridge 把 `Vec<i64>` 映射成 Int64List
+import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
+    show Int64List;
+
 import '../src/rust/api/accounts.dart' as rust_accounts;
 import '../src/rust/api/app.dart' as rust_app;
 import '../src/rust/api/attachments.dart' as rust_attachments;
 import '../src/rust/api/compose.dart' as rust_compose;
 import '../src/rust/api/mailbox.dart' as rust_mailbox;
 import '../src/rust/api/reader.dart' as rust_reader;
+import '../src/rust/api/servers.dart' as rust_servers;
 import 'repository.dart';
 
 class RustMailRepository implements MailRepository {
@@ -77,8 +82,15 @@ class RustMailRepository implements MailRepository {
       rust_mailbox.getBody(messageId: messageId);
 
   @override
-  Future<HtmlBody?> getHtmlBody(int messageId, {bool allowRemote = false}) =>
-      rust_reader.getHtmlBody(messageId: messageId, allowRemote: allowRemote);
+  Future<HtmlBody?> getHtmlBody(
+    int messageId, {
+    bool allowRemote = false,
+    bool loadProxied = false,
+  }) => rust_reader.getHtmlBody(
+    messageId: messageId,
+    allowRemote: allowRemote,
+    loadProxied: loadProxied,
+  );
 
   @override
   Future<void> setSenderTrusted(String email, bool trusted) =>
@@ -128,6 +140,71 @@ class RustMailRepository implements MailRepository {
       rust_mailbox.loadOlder(folderId: folderId, limit: limit);
 
   @override
-  Future<SentInfo> sendMessage(SendRequest request) =>
-      rust_compose.sendMessage(request: request);
+  Future<SyncRoundReport> syncRound({
+    Duration timeout = const Duration(seconds: 60),
+  }) => rust_mailbox.syncRound(timeoutSecs: timeout.inSeconds);
+
+  @override
+  Future<List<NewMailNotice>> newMailNotices(List<int> messageIds) =>
+      rust_mailbox.newMailNotices(messageIds: Int64List.fromList(messageIds));
+
+  @override
+  Future<SentInfo> sendMessage(SendRequest request) async {
+    final outcome = await rust_compose.sendMessage(request: request);
+    final sent = outcome.sent;
+    if (sent != null) return sent;
+    throw SendFailure(
+      outcome.error ?? '发送失败',
+      repairServerId: outcome.repairServerId,
+    );
+  }
+
+  @override
+  Future<PairLinkInfo> parsePairLink(String link) =>
+      rust_servers.parsePairLink(link: link);
+
+  @override
+  Future<PairOutcome> pairServer(
+    PairInput input, {
+    required String deviceName,
+  }) => rust_servers.pairServer(input: input, deviceName: deviceName);
+
+  @override
+  Future<PairOutcome> repairServer(
+    int serverId,
+    PairInput input, {
+    required String deviceName,
+  }) => rust_servers.repairServer(
+    serverId: serverId,
+    input: input,
+    deviceName: deviceName,
+  );
+
+  @override
+  Future<List<MailServerInfo>> listServers() => rust_servers.listServers();
+
+  @override
+  Future<MailServerInfo> getServer(int serverId) =>
+      rust_servers.getServer(serverId: serverId);
+
+  @override
+  Future<List<RemoteAccountItem>> listRemoteAccounts(int serverId) =>
+      rust_servers.listRemoteAccounts(serverId: serverId);
+
+  @override
+  Future<List<AccountInfo>> addRemoteAccounts(
+    int serverId,
+    List<int> remoteIds,
+  ) => rust_servers.addRemoteAccounts(
+    serverId: serverId,
+    remoteIds: Int64List.fromList(remoteIds),
+  );
+
+  @override
+  Future<MailServerInfo> renameServer(int serverId, String name) =>
+      rust_servers.renameServer(serverId: serverId, name: name);
+
+  @override
+  Future<void> removeServer(int serverId) =>
+      rust_servers.removeServer(serverId: serverId);
 }

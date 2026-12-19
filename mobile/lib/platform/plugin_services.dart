@@ -1,5 +1,5 @@
 // [DeviceServices] 的真实实现：WebView 显示正文、url_launcher 打开链接、share_plus 把附件交给其它应用、
-// path_provider 取缓存目录。
+// path_provider 取缓存目录、MainActivity 的方法通道取设备型号、系统剪贴板。
 //
 // 附件用 share_plus（系统分享面板，ACTION_SEND）而不是 open_filex（ACTION_VIEW「打开方式」）：
 // - open_filex 把 compileSdk 写死成 34，本机 Android SDK 只装了 30 / 31 / 35 / 36（SDK 在 Program Files 下，装新平台要管理员权限），
@@ -52,6 +52,29 @@ class PluginDeviceServices implements DeviceServices {
     } on PlatformException catch (e) {
       return '打开附件失败：${e.message ?? e.code}';
     }
+  }
+
+  static const MethodChannel _device = MethodChannel('com.minimail.app/device');
+
+  @override
+  Future<String> deviceName() async {
+    // MainActivity 里的 `com.minimail.app/device`：Build.MANUFACTURER + Build.MODEL
+    try {
+      final name = await _device.invokeMethod<String>('model');
+      if (name != null && name.trim().isNotEmpty) return name.trim();
+    } on PlatformException catch (e) {
+      debugPrint('读取设备型号失败：$e');
+    } on MissingPluginException {
+      // 不是 Android（或冒烟入口没注册）：用通用名称
+    }
+    return 'Android 手机';
+  }
+
+  @override
+  Future<String?> readClipboardText() async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = data?.text;
+    return text == null || text.trim().isEmpty ? null : text;
   }
 
   @override

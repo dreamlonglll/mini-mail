@@ -5,7 +5,8 @@
 // 填写登录用户名（可选）、IMAP / SMTP 的主机、端口、加密方式（SSL/TLS、STARTTLS、不加密），参数由 Rust 侧校验，
 // 之后同样先测试连接再保存。
 //
-// 「连接邮件服务器」（经 mail-server 收发，配对码 / 二维码）是后续任务的入口，这里先占位。
+// 「邮件服务器」（经自己部署的 mail-server 收发）：粘贴配对链接或分别填写地址与配对码，配对成功后列出服务器上
+// 本设备可见的账户，勾选后添加（与桌面端向导一致）。扫码配对见 servers/pair_form.dart 里的 TODO。
 
 import 'dart:async';
 
@@ -14,6 +15,8 @@ import 'package:provider/provider.dart';
 
 import '../data/repository.dart';
 import '../state/app_state.dart';
+import 'servers/pair_form.dart';
+import 'servers/remote_account_picker.dart';
 
 enum _Source { direct, server }
 
@@ -28,10 +31,17 @@ int _defaultSmtpPort(ServerSecurity security) => switch (security) {
 };
 
 class AddAccountPage extends StatefulWidget {
-  const AddAccountPage({super.key, this.firstRun = false});
+  const AddAccountPage({
+    super.key,
+    this.firstRun = false,
+    this.startWithServer = false,
+  });
 
   /// 首次进入（还没有任何账户）：没有返回按钮，保存后首页自动切到账户列表
   final bool firstRun;
+
+  /// 一进来就选中「邮件服务器」（从服务器管理页「连接邮件服务器」进入）
+  final bool startWithServer;
 
   @override
   State<AddAccountPage> createState() => _AddAccountPageState();
@@ -48,8 +58,13 @@ class _AddAccountPageState extends State<AddAccountPage> {
   final _smtpPort = TextEditingController(text: '465');
   ServerSecurity _imapSecurity = ServerSecurity.tls;
   ServerSecurity _smtpSecurity = ServerSecurity.tls;
-  _Source _source = _Source.direct;
+  late _Source _source = widget.startWithServer
+      ? _Source.server
+      : _Source.direct;
   ProviderInfo? _provider;
+
+  /// 刚配对成功的邮件服务器（接着勾选它上面的账户）
+  MailServerInfo? _paired;
 
   /// 预设匹配结果对应的邮箱（防抖期间输入框里的内容可能已经变了）
   String? _detectedEmail;
@@ -255,7 +270,7 @@ class _AddAccountPageState extends State<AddAccountPage> {
             if (_source == _Source.direct)
               ..._directForm(context)
             else
-              _serverPlaceholder(context),
+              _serverForm(context),
           ],
         ),
       ),
@@ -446,15 +461,60 @@ class _AddAccountPageState extends State<AddAccountPage> {
     ];
   }
 
-  Widget _serverPlaceholder(BuildContext context) => const Card(
-    child: Padding(
-      padding: EdgeInsets.all(16),
-      child: Text(
-        '经 mail-server 收发（例如在国内也能收 Gmail）的账户即将支持：'
-        '届时在这里扫描服务器上显示的配对二维码，或粘贴配对链接。',
-      ),
-    ),
-  );
+  /// 「邮件服务器」：先配对，成功后勾选服务器上的账户添加
+  Widget _serverForm(BuildContext context) {
+    final state = context.read<AppState>();
+    final paired = _paired;
+    if (paired == null) {
+      return PairForm(
+        intro:
+            '在服务器上执行 mail-server pair，把输出的配对链接粘贴到下面；'
+            '也可以分别填写服务器地址和配对码。收发都由服务器完成，本机不保存邮箱密码。',
+        submitLabel: '开始配对',
+        onSubmit: (input, deviceName) =>
+            state.pairServer(input, deviceName: deviceName),
+        onPaired: (server) => setState(() => _paired = server),
+      );
+    }
+    final navigator = Navigator.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Card(
+          margin: EdgeInsets.zero,
+          child: ListTile(
+            leading: Icon(
+              Icons.check_circle,
+              color: Theme.of(context).colorScheme.primary,
+            ),
+            title: Text('已配对邮件服务器「${paired.name}」'),
+            subtitle: Text(paired.baseUrl),
+          ),
+        ),
+        const SizedBox(height: 16),
+        RemoteAccountPicker(
+          serverId: paired.id,
+          onAdded: (added) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text(
+                  '已添加经服务器收发的账户：${added.map((a) => a.email).join('、')}',
+                ),
+              ),
+            );
+            if (!widget.firstRun && navigator.canPop()) navigator.pop();
+          },
+        ),
+        if (!widget.firstRun) ...[
+          const SizedBox(height: 8),
+          TextButton(
+            onPressed: () => navigator.maybePop(),
+            child: const Text('稍后再说'),
+          ),
+        ],
+      ],
+    );
+  }
 }
 
 /// 一台服务器的主机、端口与加密方式

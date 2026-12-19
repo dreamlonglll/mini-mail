@@ -1,5 +1,8 @@
-// 账户列表：每个账户一行（名称、邮箱、同步状态），点进去是文件夹；右上角写信；菜单里删除账户。
-// 以后加「经服务器」账户：同一个列表里按来源显示标记，服务器管理入口放在 AppBar 的菜单里。
+// 账户列表：按来源分组——「直连账户」一组，每台邮件服务器一组（组名是服务器名称，点组名进服务器详情）；
+// 每个账户一行（名称、邮箱、同步状态），点进去是文件夹；右上角写信、设置；菜单里看账户信息、删除账户。
+//
+// 经服务器的账户授权失效（设备令牌失效、证书变化）或本机没有服务器的令牌时，列表顶部给出「重新配对」提示条。
+// 经服务器的账户的 IMAP / SMTP 只是服务器报的展示值，账户信息里只读显示。
 
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
@@ -9,6 +12,8 @@ import '../state/app_state.dart';
 import 'add_account_page.dart';
 import 'compose_page.dart';
 import 'folders_page.dart';
+import 'servers/server_pages.dart';
+import 'settings_page.dart';
 
 class AccountsPage extends StatelessWidget {
   const AccountsPage({super.key});
@@ -16,6 +21,25 @@ class AccountsPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final state = context.watch<AppState>();
+    final direct = [
+      for (final a in state.accounts)
+        if (a.source == AccountSourceKind.direct) a,
+    ];
+    // 服务器 id → 名下账户；按服务器列表的顺序分组，列表里还没有的（刚添加、服务器列表还没刷新）排在后面
+    final byServer = <int, List<AccountInfo>>{};
+    for (final a in state.accounts) {
+      final serverId = a.serverId;
+      if (a.source == AccountSourceKind.relay && serverId != null) {
+        byServer.putIfAbsent(serverId, () => []).add(a);
+      }
+    }
+    final serverIds = [
+      for (final s in state.servers)
+        if (byServer.containsKey(s.id)) s.id,
+      for (final id in byServer.keys)
+        if (state.serverById(id) == null) id,
+    ];
+    final grouped = serverIds.isNotEmpty;
     return Scaffold(
       appBar: AppBar(
         title: const Text('Mini Mail'),
@@ -33,6 +57,13 @@ class AccountsPage extends StatelessWidget {
                     ),
                   ),
           ),
+          IconButton(
+            tooltip: '设置',
+            icon: const Icon(Icons.settings_outlined),
+            onPressed: () => Navigator.of(context).push(
+              MaterialPageRoute<void>(builder: (_) => const SettingsPage()),
+            ),
+          ),
         ],
       ),
       body: RefreshIndicator(
@@ -42,13 +73,21 @@ class AccountsPage extends StatelessWidget {
         },
         child: ListView(
           physics: const AlwaysScrollableScrollPhysics(),
+          padding: const EdgeInsets.only(bottom: 88),
           children: [
+            for (final server in state.serversNeedingRepair)
+              _RepairBanner(server),
             if (state.loadError != null)
               ListTile(
                 leading: const Icon(Icons.error_outline),
                 title: Text('读取账户失败：${state.loadError}'),
               ),
-            for (final account in state.accounts) _AccountTile(account),
+            if (grouped && direct.isNotEmpty) const _GroupHeader(title: '直连账户'),
+            for (final account in direct) _AccountTile(account),
+            for (final id in serverIds) ...[
+              _ServerGroupHeader(serverId: id, server: state.serverById(id)),
+              for (final account in byServer[id]!) _AccountTile(account),
+            ],
           ],
         ),
       ),
@@ -63,10 +102,125 @@ class AccountsPage extends StatelessWidget {
   }
 }
 
+class _GroupHeader extends StatelessWidget {
+  const _GroupHeader({required this.title, this.trailing, this.onTap});
+
+  final String title;
+  final Widget? trailing;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return InkWell(
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
+        child: Row(
+          children: [
+            Expanded(
+              child: Text(
+                title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.titleSmall?.copyWith(
+                  color: theme.colorScheme.primary,
+                ),
+              ),
+            ),
+            ?trailing,
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ServerGroupHeader extends StatelessWidget {
+  const _ServerGroupHeader({required this.serverId, required this.server});
+
+  final int serverId;
+  final MailServerInfo? server;
+
+  @override
+  Widget build(BuildContext context) {
+    final server = this.server;
+    final theme = Theme.of(context);
+    return _GroupHeader(
+      title: server?.name ?? '服务器 $serverId',
+      trailing: server == null
+          ? null
+          : Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(server.healthLabel, style: theme.textTheme.bodySmall),
+                const SizedBox(width: 4),
+                const Icon(Icons.chevron_right, size: 18),
+              ],
+            ),
+      onTap: server == null
+          ? null
+          : () => Navigator.of(context).push(
+              MaterialPageRoute<void>(
+                builder: (_) => ServerDetailPage(serverId: serverId),
+              ),
+            ),
+    );
+  }
+}
+
+/// 某台服务器要重新配对的提示条
+class _RepairBanner extends StatelessWidget {
+  const _RepairBanner(this.server);
+
+  final MailServerInfo server;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final detail = server.healthDetail;
+    return Card(
+      color: scheme.errorContainer,
+      margin: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 12, 8, 4),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Icon(Icons.link_off, color: scheme.onErrorContainer),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '邮件服务器「${server.name}」需要重新配对'
+                    '${detail == null ? '' : '：$detail'}',
+                    style: TextStyle(color: scheme.onErrorContainer),
+                  ),
+                ),
+              ],
+            ),
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton(
+                onPressed: () => openRepairServer(context, server.id),
+                child: const Text('重新配对'),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _AccountTile extends StatelessWidget {
   const _AccountTile(this.account);
 
   final AccountInfo account;
+
+  bool get _relay => account.source == AccountSourceKind.relay;
 
   @override
   Widget build(BuildContext context) {
@@ -75,6 +229,7 @@ class _AccountTile extends StatelessWidget {
         status.kind == SyncStateKind.error ||
         status.kind == SyncStateKind.authFailed;
     final scheme = Theme.of(context).colorScheme;
+    final repair = _relay && status.kind == SyncStateKind.authFailed;
     return ListTile(
       leading: CircleAvatar(
         child: Text(
@@ -83,7 +238,7 @@ class _AccountTile extends StatelessWidget {
       ),
       title: Text(account.label),
       subtitle: Text(
-        '${account.email}\n${statusText(status)}',
+        '${account.email}\n${statusText(status, relay: _relay)}',
         maxLines: 2,
         overflow: TextOverflow.ellipsis,
         style: failed ? TextStyle(color: scheme.error) : null,
@@ -92,16 +247,68 @@ class _AccountTile extends StatelessWidget {
       trailing: PopupMenuButton<String>(
         tooltip: '更多',
         onSelected: (value) {
-          if (value == 'remove') _confirmRemove(context);
+          switch (value) {
+            case 'info':
+              _showInfo(context);
+            case 'repair':
+              openRepairServer(context, account.serverId!);
+            case 'remove':
+              _confirmRemove(context);
+          }
         },
-        itemBuilder: (_) => const [
-          PopupMenuItem(value: 'remove', child: Text('删除账户')),
+        itemBuilder: (_) => [
+          if (repair) const PopupMenuItem(value: 'repair', child: Text('重新配对')),
+          const PopupMenuItem(value: 'info', child: Text('账户信息')),
+          const PopupMenuItem(value: 'remove', child: Text('删除账户')),
         ],
       ),
       onTap: () => Navigator.of(context).push(
         MaterialPageRoute<void>(
           builder: (_) => FoldersPage(accountId: account.id),
         ),
+      ),
+    );
+  }
+
+  /// 账户信息：经服务器的账户的收发信服务器由服务器管理，只读显示
+  void _showInfo(BuildContext context) {
+    final server = account.serverId == null
+        ? null
+        : context.read<AppState>().serverById(account.serverId!);
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(account.email),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('发件人名称：${account.displayName}'),
+            const SizedBox(height: 8),
+            Text(
+              _relay
+                  ? '收发方式：经邮件服务器「${server?.name ?? account.serverId}」'
+                  : '收发方式：直连',
+            ),
+            const SizedBox(height: 8),
+            Text('收信（IMAP）：${account.imapHost}'),
+            Text('发信（SMTP）：${account.smtpHost}'),
+            if (_relay) ...[
+              const SizedBox(height: 8),
+              Text(
+                '收发都由邮件服务器完成，以上服务器地址只是服务器报告的信息，不能在本机修改；'
+                '本机也不保存这个邮箱的密码。',
+                style: Theme.of(ctx).textTheme.bodySmall,
+              ),
+            ],
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('关闭'),
+          ),
+        ],
       ),
     );
   }

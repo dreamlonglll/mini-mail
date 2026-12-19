@@ -5,7 +5,8 @@
 // 再弹二次确认显示真实地址，确认后才用系统浏览器打开（`mailto:` 打开写信页）。纯文本邮件（或选了「显示纯文本」）照旧显示文字。
 //
 // 远程图片：默认拦截并提示「已拦截 N 个远程图片」，可以只对本封显示，或「始终信任该发件人」（写入与桌面端共用的信任列表；
-// 与桌面端一样，只有通过 DMARC / DKIM 对齐认证的邮件才按信任列表自动显示）。
+// 与桌面端一样，只有通过 DMARC / DKIM 对齐认证的邮件才按信任列表自动显示）。经服务器收发的账户放行后，图片由 Rust 经
+// 邮件服务器的图片代理下载并内嵌（WebView 仍不直连图床）：先显示正文，再换成带图片的版本。
 //
 // 附件：点击后二次确认（危险类型醒目警告，安装包直接拒绝），确认后由 Rust 把附件写到缓存目录（文件名已消毒），
 // 再经系统分享面板交给用户选择的应用打开。
@@ -40,6 +41,9 @@ class _ReaderPageState extends State<ReaderPage> {
   String? _error;
   String? _bodyError;
   String? _htmlError;
+
+  /// 经邮件服务器加载远程图片失败的原因（正文照常显示）
+  String? _proxyError;
 
   /// 用户对这封邮件选了「显示远程图片」（只对本封、本次阅读有效）
   bool _allowRemote = false;
@@ -128,11 +132,14 @@ class _ReaderPageState extends State<ReaderPage> {
     }
   }
 
-  /// 读取（或按新的远程图片选择重新读取）HTML 正文
+  /// 读取（或按新的远程图片选择重新读取）HTML 正文。
+  /// 经服务器收发的账户放行了远程图片时分两步：先显示拦截着图片的正文，再经服务器的图片代理取已内嵌图片的版本
   Future<void> _loadHtml() async {
     final request = ++_htmlRequest;
+    _proxyError = null;
+    HtmlBody? html;
     try {
-      final html = await _repo.getHtmlBody(
+      html = await _repo.getHtmlBody(
         widget.messageId,
         allowRemote: _allowRemote,
       );
@@ -144,6 +151,21 @@ class _ReaderPageState extends State<ReaderPage> {
     } catch (e) {
       if (!mounted || request != _htmlRequest) return;
       setState(() => _htmlError = errorText(e));
+      return;
+    }
+    if (html == null || !html.proxyPending) return;
+    try {
+      final proxied = await _repo.getHtmlBody(
+        widget.messageId,
+        allowRemote: _allowRemote,
+        loadProxied: true,
+      );
+      if (!mounted || request != _htmlRequest) return;
+      setState(() => _html = proxied ?? html);
+    } catch (e) {
+      // 第二步失败：保留已显示的正文，只说明图片没加载出来
+      if (!mounted || request != _htmlRequest) return;
+      setState(() => _proxyError = errorText(e));
     }
   }
 
@@ -610,8 +632,12 @@ class _ReaderPageState extends State<ReaderPage> {
         ),
       ];
     }
+    final relay = html.remoteViaServer
+        ? _relayImagesNotice(context, html)
+        : null;
     if (sender != null && html.senderTrusted && !html.senderTrustedUnverified) {
       return [
+        ?relay,
         _padded(
           Padding(
             padding: const EdgeInsets.only(bottom: 8),
@@ -635,7 +661,45 @@ class _ReaderPageState extends State<ReaderPage> {
         ),
       ];
     }
-    return const [];
+    return [?relay];
+  }
+
+  /// 经服务器收发的账户放行远程图片后：正在经邮件服务器的图片代理加载，或加载失败的图片数
+  Widget? _relayImagesNotice(BuildContext context, HtmlBody html) {
+    final theme = Theme.of(context);
+    final String text;
+    Widget leading;
+    if (_proxyError != null) {
+      text = '经邮件服务器加载远程图片失败：$_proxyError';
+      leading = Icon(
+        Icons.error_outline,
+        size: 18,
+        color: theme.colorScheme.error,
+      );
+    } else if (html.proxyPending) {
+      text = '正在经邮件服务器加载远程图片…';
+      leading = const SizedBox.square(
+        dimension: 16,
+        child: CircularProgressIndicator(strokeWidth: 2),
+      );
+    } else if (html.remoteFailed > 0) {
+      text = '有 ${html.remoteFailed} 个远程图片没能经邮件服务器加载出来';
+      leading = Icon(Icons.image_not_supported_outlined, size: 18);
+    } else {
+      return null;
+    }
+    return _padded(
+      Padding(
+        padding: const EdgeInsets.only(bottom: 8),
+        child: Row(
+          children: [
+            leading,
+            const SizedBox(width: 8),
+            Expanded(child: Text(text, style: theme.textTheme.bodySmall)),
+          ],
+        ),
+      ),
+    );
   }
 
   Widget _attachments(BuildContext context) {
