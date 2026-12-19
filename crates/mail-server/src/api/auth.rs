@@ -185,6 +185,20 @@ async fn authenticate(parts: &Parts, state: &AppState) -> ApiResult<DeviceInfo> 
     }
 }
 
+/// 重新核对设备还没被吊销（会查库）：鉴权只在请求开始时做一次，挂得久的请求（长轮询）
+/// 在下发内容之前用它再确认一次。已吊销或已删除时回 401，与令牌失效相同。
+pub(super) async fn ensure_not_revoked(state: &AppState, device_id: &str) -> ApiResult<()> {
+    let id = device_id.to_owned();
+    let active = state
+        .with_db(move |db| Ok(db.device(&id)?.is_some_and(|d| d.revoked_at.is_none())))
+        .await?;
+    if active {
+        return Ok(());
+    }
+    log::info!("设备 {device_id} 已被吊销，结束它挂着的请求");
+    Err(ApiError::unauthorized(INVALID_TOKEN_MESSAGE))
+}
+
 /// 令牌无效：给来源记一次失败。窗口内的失败此前已经用满时回 429，否则回 401。
 fn reject_invalid_token(state: &AppState, ip: IpAddr) -> ApiError {
     match state.auth_limiter.record_failure(ip) {

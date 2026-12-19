@@ -10,7 +10,7 @@ use axum::body::{Body, to_bytes};
 use axum::extract::ConnectInfo;
 use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderMap, Method, Request, StatusCode};
-use mail_core::model::{AccountId, AuthMethod};
+use mail_core::model::{AccountId, AuthMethod, Folder, FolderRole};
 use mail_core::relay::proto::{
     API_VERSION, AccountList, ChangeBatch, DeviceList, IDEMPOTENCY_KEY_HEADER, Info,
     MAX_OPS_PER_REQUEST, OpStatus, OpsResponse, PairResponse, Scope, Secret,
@@ -1223,5 +1223,111 @@ async fn raw_downloads_and_sends_are_capped() {
     assert_eq!(
         send(phone_token).await.status,
         StatusCode::UNPROCESSABLE_ENTITY
+    );
+}
+
+/// 当前变更日志头（长轮询从这里开始等）。
+async fn change_log_head(h: &Harness, token: &str) -> i64 {
+    let first = h.get("/v1/changes?since=0&wait=0", token).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    serde_json::from_value::<ChangeBatch>(first.body)
+        .unwrap()
+        .next
+}
+
+/// 回归（低危 9）：经接口吊销设备后，这台设备挂着的长轮询立即结束并返回 401，不用等到超时；
+/// 别的设备的长轮询不受影响，继续挂着。
+#[tokio::test]
+async fn revoking_a_device_ends_its_waiting_long_poll_at_once() {
+    let h = Harness::new();
+    let admin = h.pair(&[Scope::Admin], None).await;
+    let phone = h.pair(&[Scope::Read], None).await;
+    let laptop = h.pair(&[Scope::Read], None).await;
+    let head = change_log_head(&h, phone.token.expose()).await;
+    let limit = &h.state.limits.long_poll;
+
+    let phone_poll = spawn_long_poll(&h, phone.token.expose(), head);
+    let laptop_poll = spawn_long_poll(&h, laptop.token.expose(), head);
+    assert!(
+        eventually(|| limit.in_use() == 2).await,
+        "两个长轮询应挂在服务器上"
+    );
+    // 让两个长轮询都进入等待（第一次查库已经做完）。
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let revoked = h
+        .delete(
+            &format!("/v1/admin/devices/{}", phone.device_id),
+            admin.token.expose(),
+        )
+        .await;
+    assert_eq!(revoked.status, StatusCode::NO_CONTENT, "{}", revoked.body);
+
+    // 长轮询每 5 秒才自查一次：3 秒内结束说明是吊销叫醒的。
+    let status = tokio::time::timeout(Duration::from_secs(3), phone_poll)
+        .await
+        .expect("吊销后挂着的长轮询应立即结束")
+        .unwrap();
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!laptop_poll.is_finished(), "别的设备的长轮询应继续挂着");
+    laptop_poll.abort();
+}
+
+/// 回归（低危 9）：设备在另一个进程里被吊销（命令行直接改库，本进程收不到吊销通知）后，
+/// 挂着的长轮询被新数据叫醒时也不能把数据发给它，而是返回 401。
+#[tokio::test]
+async fn revoked_device_gets_no_data_from_a_waiting_long_poll() {
+    let h = Harness::new();
+    let phone = h.pair(&[Scope::Read], None).await;
+    let head = change_log_head(&h, phone.token.expose()).await;
+    let phone_poll = spawn_long_poll(&h, phone.token.expose(), head);
+    assert!(eventually(|| h.state.limits.long_poll.in_use() == 1).await);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // 命令行吊销：直接改库，不经接口。
+    h.state
+        .lock_db()
+        .revoke_device(&phone.device_id, now_unix())
+        .unwrap();
+    // 同步引擎随后写入这台设备本来能看到的新文件夹，并通知长轮询。
+    h.state
+        .with_mail_blocking(|store| {
+            let account = serde_json::from_value(json!({
+                "id": 0,
+                "display_name": "我",
+                "email": "me@example.com",
+                "login": "me@example.com",
+                "imap": {"host": "imap.example.com", "port": 993, "security": "Tls"},
+                "smtp": {"host": "smtp.example.com", "port": 465, "security": "Tls"},
+                "auth": "Password",
+                "signature": ""
+            }))?;
+            let account = store.add_account(&account)?;
+            let inbox = Folder {
+                id: 0,
+                account_id: account.id,
+                path: "INBOX".into(),
+                delimiter: Some('/'),
+                role: FolderRole::Inbox,
+                selectable: true,
+                unread: 0,
+                total: 0,
+            };
+            store.upsert_folder(&inbox, Some(1), Some(1))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    h.state.hub.notify_changed();
+
+    let status = tokio::time::timeout(Duration::from_secs(3), phone_poll)
+        .await
+        .expect("长轮询被新数据叫醒后应立即返回")
+        .unwrap();
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "已吊销的设备不能拿到吊销之后的新数据"
     );
 }

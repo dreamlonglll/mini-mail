@@ -5,6 +5,9 @@
 //! - 没有可下发的内容时挂住最多 `wait` 秒（上限 60），同步引擎写库后立即唤醒；另外每 5 秒自查一次，
 //!   兜住命令行等其它进程写库时没有通知的情况。每台设备、全服务器同时挂着的长轮询有上限
 //!   （`limits`），超出返回 429 + `Retry-After`。
+//! - 挂着期间设备可能被吊销：挂过之后，下发任何内容（含超时的空批次）之前都重新核对设备，
+//!   已吊销返回 401。经接口吊销时会立即叫醒长轮询（`AppState::notify_revoked`）；命令行在另一个
+//!   进程里吊销时，最迟在下一次 5 秒自查时发现。
 //! - 以下情况照常返回 200 并置 `reset = true`（不用 410）：`since` 为 0、早于日志保留下限
 //!   （游标过期）、大于服务器当前日志头（游标来自别的库）、或请求带的 `epoch` 与服务器不一致。
 //!   reset 批次的 `folders` 是全部可见文件夹的完整快照，`messages`、`events` 为空，
@@ -29,7 +32,7 @@ use mail_core::relay::proto::{
 use mail_core::store::{ChangeOp, ChangePage, ChangeTarget, Store};
 use serde::Deserialize;
 
-use super::{ApiQuery, ApiResult, AppState, Authed, ReadScope};
+use super::{ApiQuery, ApiResult, AppState, Authed, ReadScope, auth};
 
 /// 没有通知时也每隔这么久自查一次。
 const SAFETY_RECHECK: Duration = Duration::from_secs(5);
@@ -82,17 +85,24 @@ pub(super) async fn changes(
         .is_some_and(|epoch| !epoch.is_empty() && epoch != state.server_epoch);
     let device = auth.device;
     let mut notifications = state.hub.subscribe_changes();
+    let mut revocations = state.subscribe_revocations();
     let mut cursor = query.since;
+    // 鉴权刚做过，第一次查库后不必再核对；挂过之后，下发任何内容之前都要确认设备没被吊销。
+    let mut waited = false;
 
     loop {
-        // 先标记「已看过」再查库：查库之后才写入的变更一定会再触发一次通知。
+        // 先标记「已看过」再查库：查库之后才写入的变更、才发生的吊销一定会再触发一次通知。
         notifications.borrow_and_update();
+        revocations.borrow_and_update();
         let epoch = state.server_epoch.clone();
         let reader = device.clone();
         let since = cursor;
         let outcome = state
             .with_mail(move |store| read(store, &epoch, &reader, since, limit, epoch_mismatch))
             .await?;
+        if waited {
+            auth::ensure_not_revoked(&state, &device.id).await?;
+        }
         match outcome {
             Outcome::Batch(batch) => return Ok(Json(batch)),
             Outcome::Empty { next } => cursor = next,
@@ -108,8 +118,17 @@ pub(super) async fn changes(
                     break;
                 }
             }
+            changed = revocations.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+            }
             () = tokio::time::sleep(nap) => {}
         }
+        waited = true;
+    }
+    if waited {
+        auth::ensure_not_revoked(&state, &device.id).await?;
     }
     Ok(Json(ChangeBatch::empty(state.server_epoch.clone(), cursor)))
 }

@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use axum::Router;
-use axum::extract::{DefaultBodyLimit, Request};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::header::CACHE_CONTROL;
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
@@ -188,6 +188,8 @@ pub struct AppInner {
     pub proxy_permits: Semaphore,
     /// 长轮询、发信、下载原文的并发上限（每台设备 / 全服务器）。
     pub limits: Limits,
+    /// 经接口吊销设备的次数，见 [`AppState::notify_revoked`]。
+    revocations: watch::Sender<u64>,
     /// 正在运行的「不随请求取消」的任务数，见 [`AppState::spawn_detached`]。
     detached: Arc<watch::Sender<usize>>,
     event_loop_started: AtomicBool,
@@ -250,6 +252,7 @@ impl AppState {
             ops: OpsTracker::new(),
             proxy_permits: Semaphore::new(MAX_CONCURRENT_PROXY_FETCHES),
             limits,
+            revocations: watch::channel(0).0,
             detached: Arc::new(watch::channel(0).0),
             event_loop_started: AtomicBool::new(false),
             paths,
@@ -339,6 +342,20 @@ impl AppState {
         self.hub.begin_shutdown();
     }
 
+    /// 有设备刚被吊销：叫醒挂着的长轮询重新核对自己的设备，被吊销的立即收到 401。
+    ///
+    /// 经 `DELETE /v1/admin/devices/{id}` 吊销时由路由自动调用；命令行在另一个进程里吊销时
+    /// 本进程收不到通知，长轮询每 5 秒自查时发现。
+    pub fn notify_revoked(&self) {
+        self.revocations
+            .send_modify(|count| *count = count.wrapping_add(1));
+    }
+
+    /// 订阅 [`AppState::notify_revoked`] 的通知。
+    pub fn subscribe_revocations(&self) -> watch::Receiver<u64> {
+        self.revocations.subscribe()
+    }
+
     pub(crate) fn downgrade(&self) -> Weak<AppInner> {
         Arc::downgrade(&self.0)
     }
@@ -417,6 +434,7 @@ impl AppState {
 
 /// 完整的路由表。
 pub fn router(state: AppState) -> Router {
+    let wake_after_revoke = middleware::from_fn_with_state(state.clone(), wake_after_revoke);
     Router::new()
         .route(endpoint::PAIR, post(pair::pair))
         .route(endpoint::INFO, get(info::info))
@@ -434,7 +452,10 @@ pub fn router(state: AppState) -> Router {
         .route(endpoint::ADMIN_ACCOUNTS, post(admin::import_accounts))
         .route("/v1/admin/accounts/{id}", delete(admin::remove_account))
         .route(endpoint::ADMIN_DEVICES, get(admin::list_devices))
-        .route("/v1/admin/devices/{id}", delete(admin::revoke_device))
+        .route(
+            "/v1/admin/devices/{id}",
+            delete(admin::revoke_device).route_layer(wake_after_revoke),
+        )
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(middleware::from_fn(common_headers))
@@ -443,6 +464,16 @@ pub fn router(state: AppState) -> Router {
 
 async fn not_found() -> ApiError {
     ApiError::not_found("接口不存在")
+}
+
+/// `DELETE /v1/admin/devices/{id}` 成功后叫醒挂着的长轮询（[`AppState::notify_revoked`]），
+/// 被吊销的设备立即收到 401，不用等到长轮询超时。
+async fn wake_after_revoke(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let response = next.run(req).await;
+    if response.status().is_success() {
+        state.notify_revoked();
+    }
+    response
 }
 
 async fn method_not_allowed() -> ApiError {
