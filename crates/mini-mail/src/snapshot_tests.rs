@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use cpui::{App, Context, Frame, Offscreen, Rect, Theme, Ui};
-use mail_core::model::{Account, AuthMethod, ThemeMode};
+use mail_core::model::{Account, AccountSource, AuthMethod, ThemeMode};
 use mail_core::preset::{ProviderId, preset_by_id};
 
 use crate::settings::SettingsTab;
@@ -104,6 +104,7 @@ impl App for Harness {
                         note: String::new(),
                         group_id: None,
                         sort_order: 0,
+                        source: AccountSource::Direct,
                     };
                     self.app.reauth_dialog.open(ui, account, None, None);
                 }
@@ -793,7 +794,7 @@ fn filter_bar_motion_frames() {
 #[test]
 #[ignore = "生成侧栏账户分组与折叠汇总快照 PNG，用于人工肉眼检视排版"]
 fn account_groups_ui_snapshots() {
-    use mail_core::model::{Account, AuthMethod, Security, ServerConfig};
+    use mail_core::model::{Account, AccountSource, AuthMethod, Security, ServerConfig};
 
     let build_grouped_app = |theme: ThemeMode| {
         let mut app = demo_app(theme);
@@ -820,6 +821,7 @@ fn account_groups_ui_snapshots() {
                 note: "个人Gmail".into(),
                 group_id: None,
                 sort_order: 0,
+                source: AccountSource::Direct,
             })
             .expect("添加演示账户失败");
         let work_group = app.store.create_account_group("工作").unwrap();
@@ -863,6 +865,7 @@ fn account_groups_ui_snapshots() {
                 note: "备用 163".into(),
                 group_id: None,
                 sort_order: 0,
+                source: AccountSource::Direct,
             })
             .expect("添加未分组演示账户失败");
         app.refresh_snapshot();

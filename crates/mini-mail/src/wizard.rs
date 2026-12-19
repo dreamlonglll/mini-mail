@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use cpui::accesskit::Role;
 use cpui::{IconName, Key, Place, Rect, Response, Ui, Widget};
-use mail_core::model::{Account, AuthMethod, OAuthProvider, Security, ServerConfig};
+use mail_core::model::{Account, AccountSource, AuthMethod, OAuthProvider, Security, ServerConfig};
 use mail_core::oauth::{
     OAuthCancel, OAuthConfig, OAuthToken, authorize_loopback_blocking, cancel_pair,
 };
@@ -1260,6 +1260,7 @@ impl AccountWizard {
             note: String::new(),
             group_id: None,
             sort_order: 0,
+            source: AccountSource::Direct,
         }
     }
 
