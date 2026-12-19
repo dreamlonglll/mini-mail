@@ -581,6 +581,22 @@ impl ServerWorker {
         self.refresh_states();
     }
 
+    /// 重新取服务器上的账户列表（`GET /v1/accounts`），更新各账户的同步状态和「服务器上没有」；
+    /// 返回之前没有、现在又有了的账户（例如服务器重建后运维重新导入了它）。
+    async fn refresh_remote_accounts(
+        &mut self,
+        ctx: &ServerContext,
+        client: &RelayClient,
+    ) -> Result<Vec<AccountId>, Failure> {
+        let before = self.missing.clone();
+        let remote = client.accounts().await.map_err(Failure::from_relay)?;
+        self.update_remote_accounts(ctx, &remote.accounts);
+        Ok(before
+            .into_iter()
+            .filter(|id| !self.missing.contains(id))
+            .collect())
+    }
+
     // -----------------------------------------------------------------------
     // 会话
     // -----------------------------------------------------------------------
@@ -642,8 +658,9 @@ impl ServerWorker {
 
         // 2. 服务器信息（epoch）与账户状态（设计文档 6.2）。
         let info = client.info().await.map_err(Failure::from_relay)?;
-        let remote = client.accounts().await.map_err(Failure::from_relay)?;
-        self.update_remote_accounts(ctx, &remote.accounts);
+        self.refresh_remote_accounts(ctx, &client).await?;
+        // 账户列表是刚取的：开始长轮询之前的全量重同步不必再取一次。
+        let mut accounts_fresh = true;
 
         let mut cursor = ctx.server.change_cursor;
         let mut epoch = ctx.server.server_epoch.trim().to_owned();
@@ -679,7 +696,10 @@ impl ServerWorker {
                     })
                     .await
                     .map_err(Failure::from_relay)?;
-                (cursor, epoch) = self.full_resync(ctx, &client, batch).await?;
+                let refresh_accounts = !std::mem::take(&mut accounts_fresh);
+                (cursor, epoch) = self
+                    .full_resync(ctx, &client, batch, refresh_accounts)
+                    .await?;
                 need_reset = false;
                 continue;
             }
@@ -715,6 +735,7 @@ impl ServerWorker {
             }
 
             // 6. 长轮询：等变更或界面的指令，谁先到先处理。
+            accounts_fresh = false;
             let wait = if self.poll_now {
                 0
             } else {
@@ -758,7 +779,7 @@ impl ServerWorker {
                 if resets_in_row > MAX_RESETS_IN_ROW {
                     return Err(Failure::Fatal(RESET_LOOP.to_owned()));
                 }
-                (cursor, epoch) = self.full_resync(ctx, &client, batch).await?;
+                (cursor, epoch) = self.full_resync(ctx, &client, batch, true).await?;
             } else if batch.epoch.trim() != epoch {
                 log::info!(
                     "邮件服务器 {} 的 epoch 变了（服务器重装过），全量重同步",
@@ -1010,13 +1031,21 @@ impl ServerWorker {
     }
 
     /// 全量重同步：应用文件夹快照，拉各账户收件箱（及已同步过的文件夹）最新一页，完成后保存游标与 epoch。
+    ///
+    /// `refresh_accounts`：先重新取一次服务器上的账户列表。会话中途的重同步（服务器重建、
+    /// 游标过期）都要取：账户可能已被移除或重新导入，只靠会话开始时取的那份，找不到的账户
+    /// 会一直显示「服务器上已没有这个账户」，收件箱也不会被刷新。会话开始时刚取过就不必再取。
     async fn full_resync(
         &mut self,
         ctx: &ServerContext,
         client: &RelayClient,
         batch: ChangeBatch,
+        refresh_accounts: bool,
     ) -> Result<(i64, String), Failure> {
         self.set_connection(AccountSyncState::Syncing("正在同步文件夹…".into()));
+        if refresh_accounts {
+            self.refresh_remote_accounts(ctx, client).await?;
+        }
         let next = batch.next;
         let epoch = batch.epoch.trim().to_owned();
         let has_more = batch.has_more;
@@ -1143,6 +1172,26 @@ impl ServerWorker {
             .map_err(Failure::local)?;
         self.emit_applied(&applied);
         self.restore_failed_relocations(&applied).await;
+        // 之前在服务器上找不到的账户又有了动静（服务器重建后被重新导入）：重新核对账户列表，
+        // 恢复它的状态，并刷新它的收件箱，补上找不到它期间服务器上的变化。
+        let stirred = applied
+            .folders_changed
+            .iter()
+            .chain(applied.account_states.iter().map(|(id, _)| id))
+            .any(|id| self.missing.contains(id));
+        if stirred {
+            for account_id in self.refresh_remote_accounts(ctx, client).await? {
+                let inbox = self
+                    .store
+                    .run(move |s| inbox_of(s, account_id))
+                    .await
+                    .map_err(Failure::local)?;
+                if let Some(inbox) = inbox {
+                    self.refresh_folder(ctx, client, account_id, &inbox, false)
+                        .await?;
+                }
+            }
+        }
         // 服务器刚建好某个账户的文件夹（例如新导入的账户首次同步完）：补拉它的收件箱。
         for &account_id in &applied.folders_changed {
             let inbox = self
