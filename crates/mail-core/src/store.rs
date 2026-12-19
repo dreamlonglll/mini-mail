@@ -29,8 +29,10 @@ use crate::security::{SenderAuthStatus, extract_angle_ids};
 use crate::smtp::{OutgoingMessage, parse_recipient_input};
 
 mod change_log;
+mod server_query;
 
 pub use change_log::{ChangeEntry, ChangeOp, ChangePage, ChangeTarget};
+pub use server_query::ServerEventRecord;
 
 const SCHEMA_VERSION: i32 = 14;
 /// 账户查询的列清单，列序号与 [`map_account`] 一一对应，改动时两处要一起改。
