@@ -11,10 +11,10 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::config::FakeProviderConfig;
-use crate::imap;
 use crate::state::{
     INBOX, MailboxSnapshot, ProviderState, Shared, SmtpRecord, flag_set, normalize_crlf,
 };
+use crate::{imap, smtp};
 
 /// 假邮件服务商：内存 IMAP + SMTP。
 pub struct FakeProvider;
@@ -37,20 +37,33 @@ impl FakeProvider {
             .await
             .with_context(|| format!("IMAP 无法监听 {}", config.imap_addr))?;
         let imap_addr = imap_listener.local_addr()?;
+        let smtp_listener = TcpListener::bind(config.smtp_addr)
+            .await
+            .with_context(|| format!("SMTP 无法监听 {}", config.smtp_addr))?;
+        let smtp_addr = smtp_listener.local_addr()?;
 
         let (shutdown, shutdown_rx) = watch::channel(false);
-        let tasks = vec![tokio::spawn(accept_loop(
-            imap_listener,
-            Arc::clone(&shared),
-            shutdown_rx,
-            "IMAP",
-            |stream, peer, shared| imap::serve(stream, peer, shared),
-        ))];
-        log::info!("IMAP 监听 {imap_addr}");
+        let tasks = vec![
+            tokio::spawn(accept_loop(
+                imap_listener,
+                Arc::clone(&shared),
+                shutdown_rx.clone(),
+                "IMAP",
+                |stream, peer, shared| imap::serve(stream, peer, shared),
+            )),
+            tokio::spawn(accept_loop(
+                smtp_listener,
+                Arc::clone(&shared),
+                shutdown_rx,
+                "SMTP",
+                |stream, peer, shared| smtp::serve(stream, peer, shared),
+            )),
+        ];
+        log::info!("IMAP 监听 {imap_addr}，SMTP 监听 {smtp_addr}");
 
         Ok(FakeProviderHandle {
             imap_addr,
-            smtp_addr: config.smtp_addr,
+            smtp_addr,
             users: config.users.iter().map(|u| u.email.clone()).collect(),
             shared,
             shutdown,

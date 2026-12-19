@@ -5,7 +5,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mail_core::model::{Account, AccountSource, AuthMethod, FolderRole, Security, ServerConfig};
+use mail_core::model::{
+    Account, AccountSource, Address, AuthMethod, FolderRole, Security, ServerConfig,
+};
+use mail_core::smtp::{OutgoingAttachment, OutgoingMessage, send_mail};
 use mail_core::store::Store;
 use mail_core::sync::{AccountSyncState, SyncConfig, SyncEngine, SyncEvent};
 use mail_core::vault::{Credential, Vault};
@@ -207,4 +210,150 @@ fn login_folder_sync_and_inbox_headers() {
     assert_eq!(msgs[0].message_id.as_deref(), Some("m1@fake.test"));
     assert!(!msgs[0].flags.seen);
     assert_eq!(inbox.unread, 2);
+}
+
+#[test]
+fn smtp_send_delivers_to_recipient_and_append_lands_in_sent() {
+    let harness = Harness::start(base_config().with_seed(false));
+    let provider = &harness.provider;
+    let alice_dir = tempfile::tempdir().unwrap();
+    let bob_dir = tempfile::tempdir().unwrap();
+    let alice = add_account(alice_dir.path(), provider, ALICE);
+    let _bob = add_account(bob_dir.path(), provider, BOB);
+    // mail-core 对空收件箱的第一封新信按首次同步处理、不发 NewMail，所以先放一封。
+    provider
+        .deliver(BOB, plain_mail("welcome-bob@fake.test", "欢迎", "你好"))
+        .unwrap();
+    let alice_engine =
+        SyncEngine::start_with_config(engine_config(alice_dir.path()), Arc::new(|| {})).unwrap();
+    let bob_engine =
+        SyncEngine::start_with_config(engine_config(bob_dir.path()), Arc::new(|| {})).unwrap();
+    wait_listening(&alice_engine);
+    wait_listening(&bob_engine);
+
+    let msg = OutgoingMessage {
+        from: Address::new("Alice", ALICE),
+        to: vec![Address::new("Bob", BOB)],
+        cc: vec![Address::new("", "partner@external.example")],
+        subject: "周五评审材料".into(),
+        body_text: "附件是评审材料，请查收。".into(),
+        body_html: Some("<p>附件是<b>评审材料</b>，请查收。</p>".into()),
+        attachments: vec![OutgoingAttachment {
+            filename: "评审要点.txt".into(),
+            mime_type: "text/plain".into(),
+            data: "1. 进度\n2. 风险".as_bytes().to_vec(),
+            content_id: None,
+        }],
+        ..Default::default()
+    };
+    let receipt = harness
+        .rt
+        .block_on(send_mail(
+            &alice.smtp,
+            ALICE,
+            PASSWORD,
+            &msg,
+            Duration::from_secs(10),
+        ))
+        .unwrap();
+
+    // 收件人收件箱：未读，正在 IDLE 的 bob 引擎收到 NewMail。
+    let new_mail = wait_event(&bob_engine, Duration::from_secs(10), |ev| {
+        matches!(ev, SyncEvent::NewMail { .. })
+    });
+    assert!(new_mail.is_some(), "SMTP 投递后 bob 的 IDLE 应推送新邮件");
+    let bob_inbox = provider.mailbox(BOB, "INBOX").unwrap();
+    let delivered = bob_inbox.by_message_id(&receipt.message_id).unwrap();
+    assert!(!delivered.seen());
+    assert_eq!(delivered.subject, "周五评审材料");
+
+    // 外部收件人只记录不投递；SMTP 不碰发件人的「已发送」。
+    let log = provider.smtp_log();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].auth_user.as_deref(), Some(ALICE));
+    assert_eq!(log[0].local_recipients, [BOB]);
+    assert_eq!(log[0].external_recipients, ["partner@external.example"]);
+    assert!(provider.mailbox(ALICE, "Sent").unwrap().messages.is_empty());
+
+    // 客户端 APPEND 到「已发送」。
+    alice_engine.append_sent(alice.id, receipt.raw_rfc5322.clone());
+    assert!(wait_until(Duration::from_secs(10), || {
+        provider
+            .mailbox(ALICE, "Sent")
+            .unwrap()
+            .by_message_id(&receipt.message_id)
+            .is_some()
+    }));
+    let sent = provider.mailbox(ALICE, "Sent").unwrap();
+    let appended = sent.by_message_id(&receipt.message_id).unwrap();
+    assert!(appended.seen());
+    assert_eq!(appended.raw, receipt.raw_rfc5322);
+
+    // APPEND 后引擎同步「已发送」，本地库里能看到这封（UID 已绑定）。
+    let store = Store::open(alice_dir.path().join("mail.db")).unwrap();
+    let sent_folder = store
+        .folders_of(alice.id)
+        .unwrap()
+        .into_iter()
+        .find(|f| f.role == FolderRole::Sent)
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(10), || {
+        store
+            .list_messages(sent_folder.id, "")
+            .unwrap()
+            .iter()
+            .any(|m| m.message_id.as_deref() == Some(receipt.message_id.as_str()) && m.uid > 0)
+    }));
+}
+
+#[test]
+fn smtp_rejects_bad_password_and_unauthenticated_relay() {
+    let harness = Harness::start(base_config().with_seed(false));
+    let provider = &harness.provider;
+    let server = ServerConfig {
+        host: "127.0.0.1".into(),
+        port: provider.smtp_addr().port(),
+        security: Security::None,
+    };
+    let msg = OutgoingMessage {
+        from: Address::new("", ALICE),
+        to: vec![Address::new("", BOB)],
+        subject: "hello".into(),
+        body_text: "hi".into(),
+        ..Default::default()
+    };
+    let err = harness
+        .rt
+        .block_on(send_mail(
+            &server,
+            ALICE,
+            "wrong",
+            &msg,
+            Duration::from_secs(5),
+        ))
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("535"), "{err:#}");
+    assert!(provider.mailbox(BOB, "INBOX").unwrap().messages.is_empty());
+
+    // 不认证（空密码不发 AUTH）：本地收件人照收，外部收件人被拒。
+    harness
+        .rt
+        .block_on(send_mail(&server, "", "", &msg, Duration::from_secs(5)))
+        .unwrap();
+    assert_eq!(provider.mailbox(BOB, "INBOX").unwrap().messages.len(), 1);
+    let external = OutgoingMessage {
+        to: vec![Address::new("", "someone@external.example")],
+        ..msg
+    };
+    let err = harness
+        .rt
+        .block_on(send_mail(
+            &server,
+            "",
+            "",
+            &external,
+            Duration::from_secs(5),
+        ))
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("554"), "{err:#}");
 }

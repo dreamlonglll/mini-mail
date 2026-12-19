@@ -12,6 +12,7 @@ mod imap;
 mod mime;
 mod mutf7;
 mod provider;
+mod smtp;
 mod state;
 
 pub use config::{FakeProviderConfig, UserSpec, parse_listen_addr};
