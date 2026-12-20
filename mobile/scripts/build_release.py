@@ -41,7 +41,7 @@ APK_DIR = MOBILE / "build" / "app" / "outputs" / "flutter-apk"
 # 正式密钥的别名与证书 SHA-256 指纹，同 mobile/README.md「release 签名」。
 # 指纹为空表示还没登记正式密钥：这时不能出正式包（--require-release-key / --sign-only 直接失败）
 RELEASE_KEY_ALIAS = "mini-mail"
-RELEASE_CERT_SHA256 = ""
+RELEASE_CERT_SHA256 = "62:BC:9C:62:0E:50:90:7C:08:55:38:27:98:32:CB:56:17:F2:F5:74:99:37:F3:57:AB:D9:D8:A5:08:7A:8D:C9"
 
 # ABI → flutter --target-platform
 ABIS = {

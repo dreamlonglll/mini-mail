@@ -84,7 +84,8 @@ Rust 的 Android 目标、`flutter_rust_bridge_codegen 2.13.0`（与 pubspec 里
 - `android/app/build.gradle.kts` 读 `android/key.properties`（不提交，模板 `android/key.properties.example`）：有就用正式密钥签 release，
   没有就退回 debug 签名并在构建输出里警告（只能自测，不能对外发布）。本机出正式包：`python mobile/scripts/build_release.py --require-release-key`
 - 正式密钥库在维护者本机（`E:/keys/mini-mail-release.jks`，不在仓库里），别名 `mini-mail`，PKCS12（密钥口令 = 密钥库口令）。
-  证书 SHA-256 指纹登记在 `scripts/build_release.py` 的 `RELEASE_CERT_SHA256`，签名后逐个核对（`apksigner verify --print-certs <apk>`）。
+  证书 SHA-256 指纹（登记在 `scripts/build_release.py` 的 `RELEASE_CERT_SHA256`，签名后逐个核对，也可以用 `apksigner verify --print-certs <apk>` 自己核对）：
+  `62:BC:9C:62:0E:50:90:7C:08:55:38:27:98:32:CB:56:17:F2:F5:74:99:37:F3:57:AB:D9:D8:A5:08:7A:8D:C9`。
   **密钥库与口令丢了，已安装的用户就无法再升级**，务必多处备份
 - 同一包名换签名的包装不上去（只能卸载重装、丢本机数据）：从 debug 签名的测试包换成正式包时要先卸载
 - CI：`build-android` 不碰任何 Secrets（构建期会执行几百个依赖的构建脚本），打出 debug 签名的包；`sign-android` 在另一台 runner 上
