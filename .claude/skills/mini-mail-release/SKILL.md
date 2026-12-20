@@ -175,4 +175,6 @@ mail-server 的部署方法见压缩包里的 README.md（即仓库的 `deploy/R
 - **Linux 上 fontconfig 编译失败**：cpui-render 通过 `fontconfig/dlopen` 把 `yeslogic-fontconfig-sys/dlopen` 合并打开了，fontique 也必须打开自己的 `fontconfig-dlopen`，否则 Linux 编译时找不到 `Fc*` 符号。这个设置在 `crates/mini-mail/Cargo.toml` 里针对 Linux 目标的依赖段，升级 cpui 或 parley 后要确认它还在、版本还匹配。
 - **只在 Windows 上用到的函数**：在 Linux 上会报 dead_code，CI 的 clippy 带 `-D warnings` 会直接失败。给它加 `#[cfg(any(windows, test))]`。
 - **依赖字体的像素测试**：各平台的字体和行高不一样，取样点要避开文字。
-- **经 `wsl.exe` 传命令行**：部分 `$VAR` 会被展开成空值，所以 Linux 检查一律用 `ci-linux.sh` 脚本文件来跑。
+- **经 `wsl.exe` 传命令行**：部分 `$VAR` 会被展开成空值，所以 Linux 检查一律用 `ci-linux.sh` 脚本文件来跑。在 Git Bash 里执行时还要先 `export MSYS_NO_PATHCONV=1`，否则 `/mnt/d/...` 会被改写成 Windows 路径，脚本根本没跑（管道后面的 `tail` 照样返回 0，容易误以为通过）。
+- **Android 构建被 Maven Central 限流（HTTP 429）**：v0.4.0 首次发版时 `build-android` 因此失败（`build_release.py` 重试 3 次仍是 429），`gh run rerun <id> --failed` 后一次通过，签名与转正跟着重跑。如果以后经常遇到，可以照 mini-todo 给 Gradle 加只读依赖缓存。
+- **cargokit 是原样取自上游的代码**：`.gitattributes` 对 `mobile/rust_builder/cargokit/**` 关了空白检查，同步上游时不要去改它的文件。
