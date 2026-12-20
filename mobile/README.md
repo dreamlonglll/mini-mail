@@ -15,6 +15,7 @@ Flutter 3.50 + flutter_rust_bridge 2.13.0。邮件内核（同步引擎、本地
 | `rust/` | 桥接 crate `mini_mail_mobile`（独立 Cargo 工程，path 依赖 `../../crates/mail-core`；`Cargo.lock` 与根目录的锁文件保持同版本，不要随手 `cargo update`） |
 | `rust/src/api/` | 暴露给 Dart 的函数与类型；`service.rs` 是门面实现（调用顺序照搬桌面端），同在 `rust/src/` 下的 `servers.rs`（邮件服务器）、`compose.rs`（写信：预填、草稿、准备发送与发出）、`background.rs`（同步一轮、新邮件通知内容）同样不依赖 flutter_rust_bridge，可单独测试；`relay_tests.rs` 是回环假服务器上的测试 |
 | `android/app/src/main/kotlin/com/minimail/app/` | `WebViewMetricsPlugin`：正文 WebView 禁用了 JavaScript，由原生侧读内容高度（阅读页整页展开正文）；`ComposeFilesPlugin`：写信时用系统文件选择器选附件、复制到缓存目录；`MainActivity` 提供设备型号（配对时登记的设备名） |
+| `android/app/src/main/res/mipmap-*/` | 启动器图标，与 PC 端同一张图：`ic_launcher.png` 是透明底原图（Android 7.x），`ic_launcher_foreground.png` 是 8.0+ 自适应图标的前景（缩放进 66dp 安全区，背景是白色，见 `mipmap-anydpi-v26/ic_launcher.xml`）。两者都由仓库根目录的 `node scripts/generate-icons.mjs` 从 `resources/icon.png` 生成，CI 会逐字节校验，不要手改 |
 | `rust_builder/` | cargokit（取自 mini-todo）：gradle 构建时按 ABI 编译 `rust/`；`run_build_tool.cmd` 已修成会把 Rust 编译失败的退出码带出来 |
 | `test/` | widget / 逻辑测试（假 Repository，不需要 Rust 动态库） |
 
