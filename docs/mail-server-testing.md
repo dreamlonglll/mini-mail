@@ -1,6 +1,6 @@
 # 邮件中转服务：测试与部署指南
 
-> 2026-12-20 整理。代码在分支 `feat/mail-server`（worktree `D:\Git\mini-mail-worktrees\mail-server`），**没有合并进 main，也没有 push**。设计见 [mail-server-design.md](mail-server-design.md)。
+> 2026-12-20 整理，同日合并进 main。设计见 [mail-server-design.md](mail-server-design.md)。
 
 ## 0. 现状一览
 
@@ -21,7 +21,7 @@ e2e 报告与 41 张截图：`D:\Git\mini-mail\.scratch\e2e-relay-2026-12-20\`�
 ### 1.1 起服务（WSL）
 
 ```bash
-cd /mnt/d/Git/mini-mail-worktrees/mail-server
+cd /mnt/d/Git/mini-mail
 bash scripts/e2e/wsl-up.sh          # 每次都会清空 ~/mini-mail-e2e 重建
 ```
 
@@ -38,11 +38,10 @@ bash scripts/e2e/wsl-up.sh          # 每次都会清空 ~/mini-mail-e2e 重建
 ### 1.2 桌面端（Windows PowerShell）
 
 ```powershell
-cd D:\Git\mini-mail-worktrees\mail-server
-$env:CARGO_TARGET_DIR = 'D:/Git/mini-mail/target/wt-integration'
+cd D:\Git\mini-mail
 cargo build -p mini-mail
 $env:MINI_MAIL_DATA_DIR = "$env:LOCALAPPDATA\mini-mail-relay-test"   # 独立数据目录，和装机版互不影响
-D:\Git\mini-mail\target\wt-integration\debug\mini-mail.exe
+D:\Git\mini-mail\target\debug\mini-mail.exe
 ```
 
 设置了 `MINI_MAIL_DATA_DIR` 的实例，单实例锁与装机版是分开的，两个可以同时开着。
@@ -98,15 +97,15 @@ bash scripts/e2e/wsl-down.sh
 
 cargokit 在 `mobile\build\` 下编译出的 build script 会被卡巴斯基拦截，报拒绝访问（os error 5）。处理方法：
 
-1. 在卡巴斯基里把 `D:\Git\mini-mail-worktrees\` 和 `D:\Git\mini-mail\mobile\build\` 加进排除项。
-2. 删掉残留目录：`D:\Git\mini-mail-worktrees\mail-server\mobile\build\mini_mail_mobile\build\debug\build\rustversion-*`。
+1. 在卡巴斯基里把 `D:\Git\mini-mail\mobile\build\` 加进排除项。
+2. 删掉残留目录：`D:\Git\mini-mail\mobile\build\mini_mail_mobile\build\debug\build\rustversion-*`。
 
 另外，你之前运行的 `flutter doctor --android-licenses` 中断后，可能还留着一个等待输入的 java（sdkmanager）进程。子代理没有动它，需要的话请自行结束。
 
 ### 3.2 编译与安装
 
 ```powershell
-cd D:\Git\mini-mail-worktrees\mail-server\mobile
+cd D:\Git\mini-mail\mobile
 flutter build apk --debug --target-platform android-arm64     # 真机；MuMu 模拟器用 android-x64
 adb install -r build\app\outputs\flutter-apk\app-debug.apk
 ```
@@ -125,7 +124,7 @@ adb install -r build\app\outputs\flutter-apk\app-debug.apk
 ### 3.4 不装 APK 也能验证（桥接层对接真实服务器）
 
 ```powershell
-cd D:\Git\mini-mail-worktrees\mail-server\mobile\rust
+cd D:\Git\mini-mail\mobile\rust
 $env:MINI_MAIL_E2E_SUMMARY = '\\wsl.localhost\Ubuntu-24.04\home\long\mini-mail-e2e\summary.json'
 cargo test --locked --test e2e_wsl -- --ignored
 ```
@@ -133,8 +132,11 @@ cargo test --locked --test e2e_wsl -- --ignored
 ## 4. 已知限制与后续可做
 
 - 手机端没上过真机：WebView 测高、WorkManager 实际间隔、国产 ROM 的后台限制都待验证。扫码配对没做。
-- 服务器重建后，如果重新导入的账户 id 和原来不同，客户端会一直显示「服务器上已没有这个账户」，需要在客户端移除后重新添加。
-- 吊销设备后，正在挂着的长轮询要等这一轮结束（最长约 1 分钟）才会提示令牌失效。
+- 删掉 mail.db 重建后，账户按重新导入的顺序重新编号：
+  - 配对时用 `--accounts` 限定了账户的设备会被吊销，要按新的账户 id 重新配对；不限账户的设备不用重新配对。
+  - 客户端连上后按 id 和邮箱核对账户。id 换成了别的邮箱的账户显示「服务器上的账户已变化」，停止收发，在客户端移除后重新添加即可；按原顺序重新导入时 id 不变，照常同步。
+  - 详见 [deploy/README.md](../deploy/README.md) 的数据目录一节。
+- 吊销设备后，它挂着的长轮询随即结束并提示令牌失效：经管理接口吊销时立即生效，用 `mail-server devices revoke` 命令吊销时最迟 5 秒。
 - 原始邮件下载没有用 gzip。
 - 还没做：经服务器账户的日历、草稿跨设备同步、厂商推送（第 4 期）。
 - Docker 镜像没有实测。
