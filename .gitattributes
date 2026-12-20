@@ -1,3 +1,6 @@
 # shell 脚本一律 LF：Windows 上 core.autocrlf=true 会把它们检出成 CRLF，
 # 在 WSL / Linux runner 里执行时 bash 会因行尾的 \r 报错。
 *.sh text eol=lf
+
+# cargokit 是原样取自上游（经 mini-todo）的第三方代码，保持与上游一致，不做空白检查（git diff --check）
+mobile/rust_builder/cargokit/** -whitespace
