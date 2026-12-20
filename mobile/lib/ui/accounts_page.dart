@@ -252,9 +252,10 @@ class _AccountTile extends StatelessWidget {
         ),
       ),
       title: Text(account.label),
+      // 出错时的文案（如「连不上邮件服务器…稍后会自动重试」）要能看全，最多放宽到 5 行
       subtitle: Text(
         '${account.email}\n${statusText(status, relay: _relay)}',
-        maxLines: 2,
+        maxLines: failed ? 5 : 2,
         overflow: TextOverflow.ellipsis,
         style: failed ? TextStyle(color: scheme.error) : null,
       ),

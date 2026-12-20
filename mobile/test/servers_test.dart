@@ -2,6 +2,7 @@
 // 从此服务器添加账户、移除前二次确认）、账户列表按来源分组、要重新配对时的提示条与发信失败的入口。
 // 全部用假仓库，不需要 Rust 动态库。
 
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mini_mail/data/repository.dart';
@@ -168,7 +169,9 @@ void main() {
     expect(find.text('重新配对邮件服务器'), findsOneWidget);
     expect(find.textContaining('「家里的服务器」名下的账户和本机已下载的邮件都会保留'), findsOneWidget);
 
-    await _tapVisible(tester, find.text('分别填写服务器地址和配对码'));
+    // 重新配对默认就是「分别填写」：预填的地址和指纹直接可见，只要填新配对码
+    expect(find.text('改为粘贴配对链接'), findsOneWidget);
+    expect(find.text('分别填写服务器地址和配对码'), findsNothing);
     expect(_field(tester, '服务器地址').text, 'https://home.example');
     // 预填已记下的证书指纹：自签名证书的服务器只填新配对码就能重新配对
     expect(_field(tester, '证书指纹（可选）').text, _homePin);
@@ -210,6 +213,33 @@ void main() {
     );
     // 连不上不是令牌问题，不提示重新配对
     expect(find.text('邮件服务器「家里的服务器」需要重新配对'), findsNothing);
+  });
+
+  testWidgets('手机宽度下，账户的错误文案折行显示完整，不截成一行', (tester) async {
+    tester.view.physicalSize = const Size(360, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+    const relayError =
+        '连不上邮件服务器「家里的服务器」：服务器可能已停止，或网络不通。稍后会自动重试。';
+    await pumpApp(
+      tester,
+      _repoWithServer(
+        relayStatus: const AccountStatus(
+          kind: SyncStateKind.error,
+          detail: relayError,
+        ),
+      ),
+    );
+
+    final failed = find.text('me@gmail.com\n$relayError');
+    expect(
+      tester.renderObject<RenderParagraph>(failed).didExceedMaxLines,
+      isFalse,
+      reason: '「稍后会自动重试」也要看得到',
+    );
+    // 正常状态仍是两行：邮箱 + 状态
+    final normal = tester.widget<Text>(find.textContaining('lilei@qq.com\n'));
+    expect(normal.maxLines, 2);
   });
 
   testWidgets('经服务器的账户：账户信息里的收发信服务器只读', (tester) async {
