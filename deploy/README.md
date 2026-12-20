@@ -13,7 +13,7 @@ mail-server 是 mini-mail 的邮件中转服务：部署在能直连邮箱服务
 | x86_64 | `mail-server_<版本>_linux-x86_64.tar.gz` |
 | aarch64（ARM 服务器） | `mail-server_<版本>_linux-aarch64.tar.gz` |
 
-在 Ubuntu 22.04（glibc 2.35）上编译，glibc 2.35 及以上的发行版都能直接运行（Debian 12、Ubuntu 22.04 / 24.04 等）。
+在 Ubuntu 22.04 上编译，只需要 glibc 2.34 及以上：Ubuntu 22.04 / 24.04、Debian 12、RHEL / Rocky / Alma 9 等都能直接运行。
 解开后是同名目录，里面有可执行文件 `mail-server`、systemd 服务单元 `mail-server.service` 和本说明。
 同一个 Release 里的 `SHA256SUMS.txt` 可以校验下载是否完整：
 
