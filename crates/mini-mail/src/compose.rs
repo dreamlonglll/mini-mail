@@ -22,6 +22,7 @@ use mail_core::model::{
 };
 use mail_core::oauth::{OAuthConfig, is_token_expiring, refresh_access_token_blocking};
 use mail_core::relay::send::{RelaySendError, RelaySendTarget, send_outgoing_via_server_blocking};
+use mail_core::reply::{decode_draft_quote, encode_draft_quote, quote_inline_images};
 use mail_core::smtp::{
     OutgoingAttachment, OutgoingMessage, SmtpAuth, build_reply_html, guess_mime_type,
     parse_recipient_input, sanitize_quoted_html, send_mail_blocking_with_auth,
@@ -529,11 +530,19 @@ impl ComposeState {
             .filter(|a| a.content_id.is_some())
             .count() as u32)
             .saturating_add(1);
-        let quoted_html = draft
-            .body_html
-            .as_deref()
-            .map(sanitize_quoted_html)
-            .filter(|s| !s.trim().is_empty());
+        // 引用抬头与纯文本引用记在 body_html 开头的注释里；旧版本存的草稿没有，只恢复引用 HTML。
+        let (quote_header, quoted_plain, quoted_html) = match draft.body_html.as_deref() {
+            Some(stored) => match decode_draft_quote(stored) {
+                Some(quote) => (quote.header, quote.plain, sanitize_quoted_html(&quote.html)),
+                None => (String::new(), String::new(), sanitize_quoted_html(stored)),
+            },
+            None => Default::default(),
+        };
+        let (quote_header, quoted_plain, quoted_html) = if quoted_html.trim().is_empty() {
+            Default::default()
+        } else {
+            (quote_header, quoted_plain, Some(quoted_html))
+        };
         let preserve_html_quote = quoted_html.is_some();
         let mut state = ComposeState {
             draft_id: draft.message_id,
@@ -547,6 +556,8 @@ impl ComposeState {
             subject: draft.subject,
             body: draft.body,
             quoted_html,
+            quote_header,
+            quoted_plain,
             preserve_html_quote,
             in_reply_to: draft.in_reply_to,
             references: draft.references,
@@ -660,8 +671,11 @@ impl ComposeState {
                 data: a.data.clone(),
             })
             .collect();
+        // 引用 HTML 前面记下抬头与纯文本引用，草稿重新打开后发出的邮件仍带「在 …，… 写道：」与纯文本引用。
         let body_html = if self.preserve_html_quote {
-            self.quoted_html.clone()
+            self.quoted_html
+                .as_deref()
+                .map(|html| encode_draft_quote(&self.quote_header, &self.quoted_plain, html))
         } else {
             None
         };
@@ -2299,10 +2313,45 @@ impl ComposeState {
         }
     }
 
+    /// 新插入图片的 Content-ID：`img-N@mini-mail`，跳过附件里已经用掉的（回复 mini-mail 发出的邮件时，
+    /// 引用带进来的内嵌图片可能也叫这个名字）。
     fn alloc_inline_image_cid(&mut self) -> String {
-        let id = self.next_inline_image_id.max(1);
-        self.next_inline_image_id = id.saturating_add(1);
-        format!("img-{id}@mini-mail")
+        loop {
+            let id = self.next_inline_image_id.max(1);
+            self.next_inline_image_id = id.saturating_add(1);
+            let cid = format!("img-{id}@mini-mail");
+            let taken = self.attachments.iter().any(|a| {
+                a.content_id
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case(&cid))
+            });
+            if !taken {
+                return cid;
+            }
+        }
+    }
+
+    /// 保留原排版的引用 HTML 与它用到的内嵌图片（没有保留引用时为 `None`）：图片从附件里按 Content-ID 挑，
+    /// 附件里已经没有的图片从引用里去掉（规则见 [`mail_core::reply::quote_inline_images`]）。
+    fn quote_with_images(&self) -> Option<(String, Vec<&OutgoingAttachment>)> {
+        let html = self
+            .quoted_html
+            .as_deref()
+            .filter(|h| self.preserve_html_quote && !h.trim().is_empty())?;
+        let inline: Vec<&OutgoingAttachment> = self
+            .attachments
+            .iter()
+            .filter(|a| a.content_id.is_some())
+            .collect();
+        Some(quote_inline_images(html, inline, |a| {
+            a.content_id.as_deref()
+        }))
+    }
+
+    /// 发信用的引用：同 [`Self::quote_with_images`]，图片复制一份放进待发邮件。
+    fn quote_html_for_send(&self) -> Option<(String, Vec<OutgoingAttachment>)> {
+        self.quote_with_images()
+            .map(|(html, images)| (html, images.into_iter().cloned().collect()))
     }
 
     fn poll_inline_image_dialog(&mut self, ui: &mut Ui<'_>, body_resp: Option<&cpui::Response>) {
@@ -2389,15 +2438,10 @@ impl ComposeState {
         } else {
             markdown_to_email_html(&self.body)
         };
-        let (q_hdr, q_html) = if self.preserve_html_quote {
-            (
-                Some(self.quote_header.as_str()),
-                self.quoted_html.as_deref(),
-            )
-        } else {
-            (None, None)
-        };
-        let full_html = build_composed_html(&inner, q_hdr, q_html);
+        // 与发信时一致：附件里已经没有的引用图片不显示
+        let quote_html = self.quote_with_images().map(|(html, _)| html);
+        let q_hdr = quote_html.as_ref().map(|_| self.quote_header.as_str());
+        let full_html = build_composed_html(&inner, q_hdr, quote_html.as_deref());
         let plain = markdown_to_plain_text(&self.body);
         (plain, full_html)
     }
@@ -2532,14 +2576,16 @@ impl ComposeState {
             return Err("请至少填写一位收件人".into());
         }
 
+        // 保留原排版的引用：引用用到的内嵌图片随信带上，附件里已经没有的图片从引用里去掉
+        let (quote_html, quote_images) = match self.quote_html_for_send() {
+            Some((html, images)) => (Some(html), images),
+            None => (None, Vec::new()),
+        };
         let (body_text, body_html, attachments) = match self.format {
             ComposeFormat::Markdown => {
                 let inner_html = markdown_to_email_html(&self.body);
                 let plain_core = markdown_to_plain_text(&self.body);
-                let (plain, quote_hdr, quote_html) = if self.preserve_html_quote
-                    && let Some(orig_html) =
-                        self.quoted_html.as_deref().filter(|s| !s.trim().is_empty())
-                {
+                let (plain, quote_hdr) = if quote_html.is_some() {
                     let combined_plain = if !self.quoted_plain.trim().is_empty()
                         && !plain_core.contains(self.quoted_plain.trim())
                     {
@@ -2551,18 +2597,14 @@ impl ComposeState {
                     } else {
                         plain_core
                     };
-                    (
-                        combined_plain,
-                        Some(self.quote_header.as_str()),
-                        Some(orig_html),
-                    )
+                    (combined_plain, Some(self.quote_header.as_str()))
                 } else {
-                    (plain_core, None, None)
+                    (plain_core, None)
                 };
-                let full_html = build_composed_html(&inner_html, quote_hdr, quote_html);
-                // 自动剔除正文中已删掉 `cid:` 引用的孤儿内嵌图片，保留所有普通附件。
+                let full_html = build_composed_html(&inner_html, quote_hdr, quote_html.as_deref());
+                // 自动剔除正文中已删掉 `cid:` 引用的孤儿内嵌图片（引用用到的另算），保留所有普通附件。
                 let referenced_cids = extract_referenced_cids(&self.body);
-                let kept_atts: Vec<OutgoingAttachment> = self
+                let mut kept_atts: Vec<OutgoingAttachment> = self
                     .attachments
                     .iter()
                     .filter(|att| match &att.content_id {
@@ -2571,13 +2613,11 @@ impl ComposeState {
                     })
                     .cloned()
                     .collect();
+                append_inline_images(&mut kept_atts, quote_images);
                 (plain, Some(full_html), kept_atts)
             }
             ComposeFormat::Plain => {
-                let (plain, html) = if self.preserve_html_quote
-                    && let Some(orig_html) =
-                        self.quoted_html.as_deref().filter(|s| !s.trim().is_empty())
-                {
+                let (plain, html) = if let Some(quote_html) = quote_html.as_deref() {
                     let plain = if !self.quoted_plain.trim().is_empty()
                         && !self.body.contains(self.quoted_plain.trim())
                     {
@@ -2589,18 +2629,19 @@ impl ComposeState {
                     } else {
                         self.body.clone()
                     };
-                    let html = build_reply_html(&self.body, &self.quote_header, orig_html);
+                    let html = build_reply_html(&self.body, &self.quote_header, quote_html);
                     (plain, Some(html))
                 } else {
                     (self.body.clone(), None)
                 };
-                // 纯文本模式下不携带孤立的内嵌 cid 图。
-                let kept_atts: Vec<OutgoingAttachment> = self
+                // 纯文本模式下只带引用用到的内嵌图片，其余孤立的内嵌 cid 图不带。
+                let mut kept_atts: Vec<OutgoingAttachment> = self
                     .attachments
                     .iter()
                     .filter(|att| att.content_id.is_none())
                     .cloned()
                     .collect();
+                append_inline_images(&mut kept_atts, quote_images);
                 (plain, html, kept_atts)
             }
         };
@@ -2618,6 +2659,21 @@ impl ComposeState {
             attachments,
             calendar_part: None,
         })
+    }
+}
+
+/// 把引用用到的内嵌图片并进要发出的附件；正文里也引用了同一张图（已在 `kept` 里）时不重复带。
+fn append_inline_images(kept: &mut Vec<OutgoingAttachment>, images: Vec<OutgoingAttachment>) {
+    for image in images {
+        let duplicate = kept
+            .iter()
+            .any(|k| match (&k.content_id, &image.content_id) {
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                _ => false,
+            });
+        if !duplicate {
+            kept.push(image);
+        }
     }
 }
 
@@ -3291,6 +3347,161 @@ mod tests {
         assert_eq!(out.attachments.len(), 2, "孤儿内嵌图应被自动剔除");
         assert!(out.attachments.iter().any(|a| a.filename == "keep.png"));
         assert!(out.attachments.iter().any(|a| a.filename == "doc.pdf"));
+    }
+
+    /// 测引用用的直连发件账户（id 1）。
+    fn quote_test_account() -> Account {
+        let srv = mail_core::model::ServerConfig {
+            host: "mail.example.com".into(),
+            port: 993,
+            security: mail_core::model::Security::Tls,
+        };
+        Account {
+            id: 1,
+            display_name: "李雷".into(),
+            email: "lilei@example.com".into(),
+            login: "lilei@example.com".into(),
+            imap: srv.clone(),
+            smtp: srv,
+            auth: mail_core::model::AuthMethod::Password,
+            signature: String::new(),
+            note: String::new(),
+            group_id: None,
+            sort_order: 0,
+            source: mail_core::model::AccountSource::Direct,
+        }
+    }
+
+    fn quote_test_image(name: &str, cid: &str) -> OutgoingAttachment {
+        OutgoingAttachment {
+            filename: name.into(),
+            mime_type: "image/png".into(),
+            data: vec![0x89, b'P', b'N', b'G'],
+            content_id: Some(cid.into()),
+        }
+    }
+
+    /// 回复保留原排版时，引用用到的原邮件内嵌图片随信发出；改成不保留、或图片已从附件移除时不带，引用里也不留裂图。
+    #[test]
+    fn quoted_html_carries_its_inline_images() {
+        let acc = quote_test_account();
+        let image = quote_test_image;
+        let quoted = "<p>Logo：<img src=\"cid:logo@corp\"></p><p><img src=\"cid:chart@corp\"></p>";
+        for format in [ComposeFormat::Plain, ComposeFormat::Markdown] {
+            let mut compose = ComposeState {
+                format,
+                subject: "Re: 设计稿".into(),
+                body: "收到".into(),
+                quoted_html: Some(quoted.into()),
+                quote_header: "在 …，张伟 写道：".into(),
+                preserve_html_quote: true,
+                attachments: vec![
+                    image("logo.png", "logo@corp"),
+                    image("chart.png", "chart@corp"),
+                    OutgoingAttachment {
+                        filename: "doc.pdf".into(),
+                        mime_type: "application/pdf".into(),
+                        data: vec![7, 8],
+                        content_id: None,
+                    },
+                ],
+                ..ComposeState::default()
+            };
+            compose.to.set_raw("zhang@corp.example");
+
+            let out = compose
+                .build_outgoing(std::slice::from_ref(&acc), 1)
+                .unwrap();
+            let html = out.body_html.as_deref().unwrap();
+            assert!(html.contains("cid:logo@corp") && html.contains("cid:chart@corp"));
+            let names: Vec<&str> = out
+                .attachments
+                .iter()
+                .map(|a| a.filename.as_str())
+                .collect();
+            assert_eq!(names, ["doc.pdf", "logo.png", "chart.png"], "{format:?}");
+            assert_eq!(
+                out.attachments[1].content_id.as_deref(),
+                Some("logo@corp"),
+                "按原来的 Content-ID 作为内嵌部分发出"
+            );
+
+            // 用户把其中一张图从附件里移除：引用里去掉这张，不留裂图
+            compose.attachments.remove(1);
+            let out = compose
+                .build_outgoing(std::slice::from_ref(&acc), 1)
+                .unwrap();
+            let html = out.body_html.as_deref().unwrap();
+            assert!(html.contains("cid:logo@corp") && !html.contains("cid:chart@corp"));
+            assert_eq!(out.attachments.len(), 2, "{format:?}");
+
+            // 不保留原排版：引用的内嵌图片一张都不带
+            compose.preserve_html_quote = false;
+            let out = compose
+                .build_outgoing(std::slice::from_ref(&acc), 1)
+                .unwrap();
+            let names: Vec<&str> = out
+                .attachments
+                .iter()
+                .map(|a| a.filename.as_str())
+                .collect();
+            assert_eq!(names, ["doc.pdf"], "{format:?}");
+        }
+    }
+
+    /// 保留原排版的回复存成草稿、重新打开后再发：引用抬头、纯文本引用、引用 HTML 和引用里的图片都还在。
+    #[test]
+    fn reopened_draft_still_sends_the_whole_quote() {
+        let acc = quote_test_account();
+        let header = "在 2026年12月17日 周四 10:39，张伟 <zhang@corp.example> 写道：";
+        for format in [ComposeFormat::Plain, ComposeFormat::Markdown] {
+            let mut compose = ComposeState {
+                format,
+                subject: "Re: 设计稿".into(),
+                body: "收到".into(),
+                quoted_html: Some("<p>Logo：<img src=\"cid:logo@corp\"></p>".into()),
+                quote_header: header.into(),
+                quoted_plain: format!("{header}\n> Logo 见下图"),
+                preserve_html_quote: true,
+                attachments: vec![quote_test_image("logo.png", "logo@corp")],
+                ..ComposeState::default()
+            };
+            compose.to.set_raw("zhang@corp.example");
+
+            let reopened = ComposeState::from_saved_draft(compose.to_saved_draft(1));
+            assert!(reopened.preserve_html_quote);
+            assert_eq!(reopened.quote_header, compose.quote_header, "{format:?}");
+            assert_eq!(reopened.quoted_plain, compose.quoted_plain, "{format:?}");
+            assert_eq!(reopened.quoted_html, compose.quoted_html, "{format:?}");
+
+            let out = reopened
+                .build_outgoing(std::slice::from_ref(&acc), 1)
+                .unwrap();
+            assert!(
+                out.body_text.contains(header) && out.body_text.contains("> Logo 见下图"),
+                "纯文本部分带着引用：{format:?}"
+            );
+            let html = out.body_html.as_deref().unwrap();
+            assert!(html.contains("张伟") && html.contains("写道"), "{format:?}");
+            assert!(html.contains("cid:logo@corp"), "{format:?}");
+            assert_eq!(out.attachments.len(), 1, "{format:?}");
+            assert_eq!(out.attachments[0].content_id.as_deref(), Some("logo@corp"));
+        }
+    }
+
+    #[test]
+    fn inline_image_cids_skip_ones_already_taken() {
+        let mut compose = ComposeState {
+            attachments: vec![OutgoingAttachment {
+                filename: "quoted.png".into(),
+                mime_type: "image/png".into(),
+                data: vec![1],
+                content_id: Some("IMG-1@mini-mail".into()),
+            }],
+            ..ComposeState::default()
+        };
+        assert_eq!(compose.alloc_inline_image_cid(), "img-2@mini-mail");
+        assert_eq!(compose.alloc_inline_image_cid(), "img-3@mini-mail");
     }
 
     #[test]

@@ -156,7 +156,7 @@ fn reply_draft_honors_reply_to_and_preserves_references_chain() {
         sender_auth_aligned: true,
         sender_auth_failed: false,
     };
-    let draft = reply_draft(&msg, "正文", None, "me@example.com", "", true);
+    let draft = reply_draft(&msg, "正文", None, "me@example.com", "", true, vec![]);
     assert_eq!(draft.to.to_raw(), "support@example.com");
     assert_eq!(draft.cc.to_raw(), "peer@example.com, cc@example.com");
     assert_eq!(draft.in_reply_to.as_deref(), Some("leaf@example.com"));
@@ -1134,7 +1134,15 @@ fn reply_and_forward_preserve_sanitized_html_and_allow_plain_fallback() {
         sender_auth_failed: false,
     };
     let raw_html = r#"<div><table><tr><td>Q4 营收</td></tr></table><script>evil()</script></div>"#;
-    let mut reply = reply_draft(&msg, "Q4 营收", Some(raw_html), "me@ex.com", "-- 我", false);
+    let mut reply = reply_draft(
+        &msg,
+        "Q4 营收",
+        Some(raw_html),
+        "me@ex.com",
+        "-- 我",
+        false,
+        vec![],
+    );
     assert!(reply.preserve_html_quote);
     assert!(
         reply
@@ -1144,15 +1152,119 @@ fn reply_and_forward_preserve_sanitized_html_and_allow_plain_fallback() {
     );
     let saved = reply.to_saved_draft(1);
     assert!(saved.body_html.is_some());
-    let restored = ComposeState::from_saved_draft(saved);
+    let restored = ComposeState::from_saved_draft(saved.clone());
     assert!(restored.preserve_html_quote);
+    assert_eq!(restored.quoted_html, reply.quoted_html);
+    assert!(
+        restored.quote_header.contains("王芳"),
+        "草稿重新打开后引用抬头还在"
+    );
+    assert_eq!(restored.quote_header, reply.quote_header);
+    assert_eq!(restored.quoted_plain, reply.quoted_plain);
+
+    // 旧版本存的草稿只有引用 HTML：照旧恢复引用，抬头与纯文本引用为空
+    let legacy = ComposeState::from_saved_draft(mail_core::model::SavedDraft {
+        body_html: reply.quoted_html.clone(),
+        ..saved
+    });
+    assert!(legacy.preserve_html_quote);
+    assert_eq!(legacy.quoted_html, reply.quoted_html);
+    assert!(legacy.quote_header.is_empty() && legacy.quoted_plain.is_empty());
 
     reply.preserve_html_quote = false;
     assert!(reply.to_saved_draft(1).body_html.is_none());
 
-    let fwd = forward_draft(&msg, "Q4 营收", Some(raw_html), "", vec![]);
+    let fwd = forward_draft(&msg, "Q4 营收", Some(raw_html), "", vec![], vec![]);
     assert!(fwd.preserve_html_quote);
     assert!(fwd.quote_header.contains("转发的邮件"));
+}
+
+/// 回复 / 转发保留原排版时，引用用到的原邮件内嵌图片放进附件（与粘贴的截图一样是内嵌图片）；
+/// 本地没有数据的图片从引用里去掉；预填完草稿仍是「未改动」。
+#[test]
+fn reply_and_forward_bring_quoted_inline_images_along() {
+    use mail_core::model::{Address, Flags};
+    let msg = MessageSummary {
+        id: 89,
+        account_id: 1,
+        folder_id: 1,
+        uid: 89,
+        message_id: Some("orig89@ex.com".into()),
+        subject: "新版 Logo".into(),
+        from: Some(Address::new("王芳", "wang@ex.com")),
+        reply_to: vec![],
+        to: vec![Address::new("我", "me@ex.com")],
+        cc: vec![],
+        date: 1_765_700_000,
+        preview: String::new(),
+        flags: Flags::default(),
+        has_attachments: true,
+        size: 256,
+        in_reply_to: None,
+        references: None,
+        sender_auth_aligned: true,
+        sender_auth_failed: false,
+    };
+    let html = r#"<p>新版 Logo：<img src="cid:logo@ex.com" alt="Logo"></p><p><img src="cid:gone@ex.com"></p>"#;
+    let inline = || {
+        vec![
+            OutgoingAttachment {
+                filename: "logo.png".into(),
+                mime_type: "image/png".into(),
+                data: vec![1, 2, 3],
+                content_id: Some("<logo@ex.com>".into()),
+            },
+            OutgoingAttachment {
+                filename: "unused.png".into(),
+                mime_type: "image/png".into(),
+                data: vec![4],
+                content_id: Some("unused@ex.com".into()),
+            },
+        ]
+    };
+
+    let reply = reply_draft(
+        &msg,
+        "新版 Logo",
+        Some(html),
+        "me@ex.com",
+        "",
+        false,
+        inline(),
+    );
+    let quoted = reply.quoted_html.as_deref().unwrap();
+    assert!(quoted.contains("cid:logo@ex.com"));
+    assert!(
+        !quoted.contains("cid:gone@ex.com"),
+        "本地没有数据的图片不留在引用里"
+    );
+    assert_eq!(reply.attachments.len(), 1, "只带引用用到的那张");
+    assert_eq!(reply.attachments[0].filename, "logo.png");
+    assert_eq!(
+        reply.attachments[0].content_id.as_deref(),
+        Some("<logo@ex.com>")
+    );
+    assert!(!reply.is_dirty(), "预填的内嵌图片不算用户改动");
+
+    // 转发：普通附件在前，引用的内嵌图片接在后面
+    let pdf = OutgoingAttachment {
+        filename: "报价单.pdf".into(),
+        mime_type: "application/pdf".into(),
+        data: vec![9],
+        content_id: None,
+    };
+    let fwd = forward_draft(&msg, "新版 Logo", Some(html), "", vec![pdf], inline());
+    let names: Vec<&str> = fwd
+        .attachments
+        .iter()
+        .map(|a| a.filename.as_str())
+        .collect();
+    assert_eq!(names, ["报价单.pdf", "logo.png"]);
+    assert!(!fwd.is_dirty());
+
+    // 没有 HTML（纯文本引用）时不带任何内嵌图片
+    let plain = reply_draft(&msg, "新版 Logo", None, "me@ex.com", "", false, inline());
+    assert!(plain.attachments.is_empty());
 }
 
 #[test]

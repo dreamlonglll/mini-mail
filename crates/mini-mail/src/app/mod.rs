@@ -39,8 +39,7 @@ use mail_core::search::{
     parse_query, remove_query_span,
 };
 use mail_core::security::{
-    InspectedLink, build_references_chain, inspect_link, is_dangerous_attachment_ext,
-    sanitize_attachment_filename,
+    InspectedLink, inspect_link, is_dangerous_attachment_ext, sanitize_attachment_filename,
 };
 use mail_core::smtp::{OutgoingAttachment, OutgoingMessage, build_mime_message};
 use mail_core::store::{SearchScope, Store, default_data_dir};

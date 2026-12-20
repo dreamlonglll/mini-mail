@@ -1,3 +1,5 @@
+use mail_core::reply::QuotedDraft;
+
 use super::*;
 
 impl MailApp {
@@ -14,7 +16,16 @@ impl MailApp {
         let full = self.plain_text_for(message);
         let orig_html = self.original_html_for(message);
         let (self_email, sig) = self.account_email_and_signature(message.account_id);
-        let mut draft = reply_draft(message, &full, orig_html.as_deref(), &self_email, &sig, all);
+        let inline = self.quote_inline_resources(message.id, orig_html.as_deref());
+        let mut draft = reply_draft(
+            message,
+            &full,
+            orig_html.as_deref(),
+            &self_email,
+            &sig,
+            all,
+            inline,
+        );
         draft.format = self.settings.default_compose_format;
         self.open_compose(ui, draft);
     }
@@ -24,9 +35,49 @@ impl MailApp {
         let orig_html = self.original_html_for(message);
         let (_, sig) = self.account_email_and_signature(message.account_id);
         let attachments = self.forwardable_attachments(message.id);
-        let mut draft = forward_draft(message, &full, orig_html.as_deref(), &sig, attachments);
+        let inline = self.quote_inline_resources(message.id, orig_html.as_deref());
+        let mut draft = forward_draft(
+            message,
+            &full,
+            orig_html.as_deref(),
+            &sig,
+            attachments,
+            inline,
+        );
         draft.format = self.settings.default_compose_format;
         self.open_compose(ui, draft);
+    }
+
+    /// 原邮件里带 Content-ID、本机存有数据的资源：保留原排版引用时，引用用到的图片要随信带上
+    /// （[`mail_core::reply::quote_inline_images`] 挑选）。原邮件 HTML 里没有 `cid:` 时不读库。
+    pub(super) fn quote_inline_resources(
+        &self,
+        message_id: MessageId,
+        original_html: Option<&str>,
+    ) -> Vec<OutgoingAttachment> {
+        if !original_html.is_some_and(|h| h.to_ascii_lowercase().contains("cid:")) {
+            return Vec::new();
+        }
+        let metas = self
+            .store
+            .body(message_id)
+            .ok()
+            .flatten()
+            .map(|b| b.attachments)
+            .unwrap_or_default();
+        metas
+            .into_iter()
+            .filter(|meta| meta.content_id.is_some())
+            .filter_map(|meta| {
+                let data = self.store.attachment_data(message_id, meta.index).ok()??;
+                Some(OutgoingAttachment {
+                    filename: data.filename,
+                    mime_type: data.mime_type,
+                    data: data.data,
+                    content_id: data.content_id.or(meta.content_id),
+                })
+            })
+            .collect()
     }
 
     /// 「复制到写信」：用已发送邮件的收件人、抄送、密送、主题、正文和附件新建一封邮件。
@@ -844,28 +895,43 @@ impl MailApp {
     }
 }
 
-/// 主题前加 `Re:` / `Fwd:`，已经带了同类前缀（含中文客户端的“回复：”“转发：”）就不重复加。
-pub(super) fn prefixed(subject: &str, prefix: &str, known: &[&str]) -> String {
-    let lower = subject.trim_start().to_lowercase();
-    if known.iter().any(|p| lower.starts_with(p)) {
-        subject.to_owned()
+/// 签名加在正文开头：空一行后是签名（引用放在签名后面）。
+fn signature_part(signature: &str) -> String {
+    if signature.trim().is_empty() {
+        String::new()
     } else {
-        format!("{prefix} {subject}")
+        format!("\n\n{}", signature.trim())
     }
 }
 
-pub(super) fn reply_subject(subject: &str) -> String {
-    prefixed(
-        subject,
-        "Re:",
-        &["re:", "回复：", "回复:", "答复：", "答复:"],
-    )
+/// 把回复 / 转发的预填内容放进写信状态：原邮件有 HTML 时保留原排版引用（正文只放签名），否则把纯文本引用接在签名后面。
+///
+/// 保留原排版时，引用用到的原邮件内嵌图片（`inline` 里挑）作为内嵌图片加进附件，与粘贴的截图一样随草稿保存、随信发出；
+/// 取不到数据的图片从引用里去掉。
+fn apply_quote(
+    state: &mut ComposeState,
+    signature: &str,
+    quoted: QuotedDraft,
+    inline: Vec<OutgoingAttachment>,
+) {
+    let sig_part = signature_part(signature);
+    state.subject = quoted.subject;
+    if let Some(html) = quoted.quoted_html {
+        let (html, images) =
+            mail_core::reply::quote_inline_images(&html, inline, |a| a.content_id.as_deref());
+        state.body = sig_part;
+        state.quoted_html = Some(html);
+        state.quote_header = quoted.quote_header;
+        state.quoted_plain = quoted.quoted_plain;
+        state.preserve_html_quote = true;
+        state.attachments.extend(images);
+    } else {
+        state.body = format!("{sig_part}\n\n{}", quoted.quoted_plain);
+    }
 }
 
-pub(super) fn forward_subject(subject: &str) -> String {
-    prefixed(subject, "Fwd:", &["fw:", "fwd:", "转发：", "转发:"])
-}
-
+/// 回复 / 全部回复（收件人、主题、引用的规则见 [`mail_core::reply`]）。`inline` 是原邮件里带 Content-ID 的资源，
+/// 保留原排版引用时随信带上被引用的那些。
 pub(super) fn reply_draft(
     message: &MessageSummary,
     full_text: &str,
@@ -873,114 +939,49 @@ pub(super) fn reply_draft(
     self_email: &str,
     signature: &str,
     all: bool,
+    inline: Vec<OutgoingAttachment>,
 ) -> ComposeState {
-    // 遵循 RFC 5322：存在 Reply-To 时优先回复 Reply-To，否则回复 From。
-    let to_list: Vec<String> = if !message.reply_to.is_empty() {
-        message.reply_to.iter().map(|a| a.email.clone()).collect()
-    } else {
-        message.from.iter().map(|a| a.email.clone()).collect()
-    };
-    let self_lower = self_email.trim().to_ascii_lowercase();
-    let mut seen: HashSet<String> = to_list
-        .iter()
-        .map(|e| e.trim().to_ascii_lowercase())
-        .collect();
-    if !self_lower.is_empty() {
-        seen.insert(self_lower);
-    }
-
-    let mut cc_list = Vec::new();
-    if all {
-        for addr in message.to.iter().chain(&message.cc) {
-            let lower = addr.email.trim().to_ascii_lowercase();
-            if !lower.is_empty() && seen.insert(lower) {
-                cc_list.push(addr.email.clone());
-            }
-        }
-    }
-
-    let from = message
-        .from
-        .as_ref()
-        .map(ToString::to_string)
-        .unwrap_or_default();
-    let quote_header = format!("在 {}，{} 写道：", format::full_date(message.date), from);
-    let quoted: String = full_text.lines().map(|l| format!("> {l}\n")).collect();
-    let quoted_plain = format!("{quote_header}\n{quoted}");
-    let sig_part = if signature.trim().is_empty() {
-        String::new()
-    } else {
-        format!("\n\n{}", signature.trim())
-    };
-    let references =
-        build_references_chain(message.references.as_deref(), message.message_id.as_deref());
-    let cleaned_html = original_html
-        .map(mail_core::smtp::sanitize_quoted_html)
-        .filter(|h| !h.trim().is_empty());
-
+    let quoted = mail_core::reply::reply(
+        message,
+        full_text,
+        original_html,
+        self_email,
+        all,
+        &format::full_date(message.date),
+    );
     let mut state = ComposeState::default();
     state.account_id = Some(message.account_id);
-    state.to.set_raw(&to_list.join(", "));
-    state.cc.set_raw(&cc_list.join(", "));
-    state.show_cc_bcc = !cc_list.is_empty();
-    state.subject = reply_subject(&message.subject);
-    if let Some(html) = cleaned_html {
-        state.body = sig_part;
-        state.quoted_html = Some(html);
-        state.quote_header = quote_header;
-        state.quoted_plain = quoted_plain;
-        state.preserve_html_quote = true;
-    } else {
-        state.body = format!("{sig_part}\n\n{quoted_plain}");
-    }
-    state.in_reply_to = message.message_id.clone();
-    state.references = references;
+    state.to.set_raw(&quoted.to.join(", "));
+    state.cc.set_raw(&quoted.cc.join(", "));
+    state.show_cc_bcc = !quoted.cc.is_empty();
+    state.in_reply_to = quoted.in_reply_to.clone();
+    state.references = quoted.references.clone();
+    apply_quote(&mut state, signature, quoted, inline);
     state.reply_to_message = Some(message.id);
     state.initial_focus = ComposeFocus::Body;
     state.mark_clean();
     state
 }
 
+/// 转发：带上原邮件的普通附件（引用的规则见 [`mail_core::reply`]）；`inline` 同 [`reply_draft`]。
 pub(super) fn forward_draft(
     message: &MessageSummary,
     text: &str,
     original_html: Option<&str>,
     signature: &str,
     attachments: Vec<OutgoingAttachment>,
+    inline: Vec<OutgoingAttachment>,
 ) -> ComposeState {
-    let from = message
-        .from
-        .as_ref()
-        .map(ToString::to_string)
-        .unwrap_or_default();
-    let quote_header = format!(
-        "---------- 转发的邮件 ----------\n发件人：{from}\n日期：{}\n主题：{}",
-        format::full_date(message.date),
-        message.subject
+    let quoted = mail_core::reply::forward(
+        message,
+        text,
+        original_html,
+        &format::full_date(message.date),
     );
-    let quoted: String = text.lines().map(|l| format!("> {l}\n")).collect();
-    let quoted_plain = format!("{quote_header}\n\n{quoted}");
-    let sig_part = if signature.trim().is_empty() {
-        String::new()
-    } else {
-        format!("\n\n{}", signature.trim())
-    };
-    let cleaned_html = original_html
-        .map(mail_core::smtp::sanitize_quoted_html)
-        .filter(|h| !h.trim().is_empty());
     let mut state = ComposeState::default();
     state.account_id = Some(message.account_id);
-    state.subject = forward_subject(&message.subject);
-    if let Some(html) = cleaned_html {
-        state.body = sig_part;
-        state.quoted_html = Some(html);
-        state.quote_header = quote_header;
-        state.quoted_plain = quoted_plain;
-        state.preserve_html_quote = true;
-    } else {
-        state.body = format!("{sig_part}\n\n{quoted_plain}");
-    }
     state.attachments = attachments;
+    apply_quote(&mut state, signature, quoted, inline);
     state.mark_clean();
     state
 }
