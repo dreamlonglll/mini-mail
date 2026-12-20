@@ -73,7 +73,28 @@ Rust 的 Android 目标、`flutter_rust_bridge_codegen 2.13.0`（与 pubspec 里
 - 通知：一个账户一封时标题是发件人、正文是主题，点开打开邮件；多封合并为「收到 N 封新邮件」，点开打开收件箱；
   Android 13+ 有账户时请求一次通知权限，之后在设置页「去开启」。
 
-## release 签名
+## 发版打包与 release 签名
 
-`android/app/build.gradle.kts` 读 `android/key.properties`（不提交，模板 `android/key.properties.example`）：有就用正式密钥签 release，
-没有就退回 debug 签名并在构建输出里警告（只能自测，不能对外发布）。
+手机版与 PC、mail-server 同一个版本号（根 `Cargo.toml` 的 `[workspace.package] version`），随同一个 `v<版本>` tag 发布
+（`.github/workflows/release.yml` 的 `build-android` → `sign-android`）。`pubspec.yaml` 里的 `0.0.0+1` 只给开发构建用。
+
+- 打包一律用 `scripts/build_release.py`（仓库根目录执行）：按 ABI 分包，输出 `dist/Mini-Mail_<版本>_android-<abi>.apk`
+  （arm64-v8a 给绝大多数真机，armeabi-v7a 给老设备，x86_64 只给模拟器）。versionName = 版本号，
+  versionCode = 主 × 10000 + 次 × 100 + 修订，分包后 Flutter 再加 ABI 号 × 1000。**版本号只能往上走**，改小了新包装不上去
+- `android/app/build.gradle.kts` 读 `android/key.properties`（不提交，模板 `android/key.properties.example`）：有就用正式密钥签 release，
+  没有就退回 debug 签名并在构建输出里警告（只能自测，不能对外发布）。本机出正式包：`python mobile/scripts/build_release.py --require-release-key`
+- 正式密钥库在维护者本机（`E:/keys/mini-mail-release.jks`，不在仓库里），别名 `mini-mail`，PKCS12（密钥口令 = 密钥库口令）。
+  证书 SHA-256 指纹登记在 `scripts/build_release.py` 的 `RELEASE_CERT_SHA256`，签名后逐个核对（`apksigner verify --print-certs <apk>`）。
+  **密钥库与口令丢了，已安装的用户就无法再升级**，务必多处备份
+- 同一包名换签名的包装不上去（只能卸载重装、丢本机数据）：从 debug 签名的测试包换成正式包时要先卸载
+- CI：`build-android` 不碰任何 Secrets（构建期会执行几百个依赖的构建脚本），打出 debug 签名的包；`sign-android` 在另一台 runner 上
+  只跑 `build_release.py --sign-only`（apksigner 重新签名 + 核对证书指纹）再上传到 Release。密钥放在仓库的**环境** `android-release` 里：
+  Settings → Environments → `android-release`，"Deployment branches and tags" 选 Selected branches and tags，只放行 tag `v*` 与分支
+  `main`（手动补建用），别的分支上的工作流拿不到正式密钥。环境里添加两个 Environment secret：
+  - `ANDROID_KEYSTORE_BASE64`：密钥库文件的 base64（单行）。Windows PowerShell：
+    `[Convert]::ToBase64String([IO.File]::ReadAllBytes('E:\keys\mini-mail-release.jks')) | Set-Clipboard`
+  - `ANDROID_KEYSTORE_PASSWORD`：密钥库口令（= 密钥口令）
+
+  没配或配错时 `sign-android` 失败、release 停在 draft：配好后在该次运行上 Re-run failed jobs。
+  已发布的版本缺 APK 时用 workflow_dispatch 补建（`tag=v<版本>`，`platforms=android`）
+- iOS 还没有工程（用了 Android 专用的 WebView 测高插件、Hybrid Composition 等），暂不出 IPA

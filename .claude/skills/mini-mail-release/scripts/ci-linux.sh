@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# 在 WSL（Ubuntu）里按 .github/workflows/ci.yml 的 Linux 任务跑一遍检查，可选再跑发布流水线的 release 构建。
+# 在 WSL（Ubuntu）里按 .github/workflows/ci.yml 的 Linux 任务跑一遍检查，可选再跑发布流水线的 release 构建
+# （桌面端，以及 mail-server 的编译与打包）。
 #
 # 用法（在 Windows 侧执行）：
 #   wsl.exe -d Ubuntu-24.04 -- bash /mnt/d/Git/mini-mail/.claude/skills/mini-mail-release/scripts/ci-linux.sh [--release-build]
@@ -43,5 +44,9 @@ step test cargo test --locked --workspace
 if [[ "${1:-}" == "--release-build" ]]; then
     step release cargo build --locked --release -p mini-mail
     ls -la "$CARGO_TARGET_DIR/release/mini-mail"
+    # mail-server：同发布流水线的 build-mail-server，编译后用同一个脚本打包（产物放 /tmp，只为确认能打出来）
+    step release-server cargo build --locked --release -p mail-server
+    step package-server bash scripts/package-mail-server.sh "$logdir/dist"
+    ls -la "$logdir/dist"
 fi
 echo "结果: 全部通过"
