@@ -4,7 +4,28 @@ mail-server 是 mini-mail 的邮件中转服务：部署在能直连邮箱服务
 
 服务里跑着与桌面端同一套同步引擎（mail-core `SyncEngine`，直连模式）：收件箱 IDLE 实时收信，写进服务器自己的 `mail.db`，客户端经长轮询变更流拿到增量；标记、移动、删除、文件夹管理和发信也由服务器代为执行。
 
+## 下载预编译版本
+
+每个 Release（与桌面端、手机版同一个 `v<版本>`）都带 Linux 的预编译包：
+
+| 架构 | 文件 |
+|---|---|
+| x86_64 | `mail-server_<版本>_linux-x86_64.tar.gz` |
+| aarch64（ARM 服务器） | `mail-server_<版本>_linux-aarch64.tar.gz` |
+
+在 Ubuntu 22.04（glibc 2.35）上编译，glibc 2.35 及以上的发行版都能直接运行（Debian 12、Ubuntu 22.04 / 24.04 等）。
+解开后是同名目录，里面有可执行文件 `mail-server`、systemd 服务单元 `mail-server.service` 和本说明。
+同一个 Release 里的 `SHA256SUMS.txt` 可以校验下载是否完整：
+
+```bash
+tar -xzf mail-server_<版本>_linux-x86_64.tar.gz
+sudo install -m 0755 mail-server_<版本>_linux-x86_64/mail-server /usr/local/bin/mail-server
+mail-server --version
+```
+
 ## 构建
+
+系统更老、或者想自己编译时：
 
 ```bash
 cargo build --release -p mail-server

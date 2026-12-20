@@ -4,6 +4,7 @@ name: CI
 # - 推 v* tag（发版）：与 release.yml 并行验证整版代码；
 # - pull_request：PR 合并门禁；
 # - workflow_dispatch：手动在任意分支触发一次完整检查。
+# mail-server、android 两个作业试编发版附加产物，推 tag 时跳过（由 release.yml 构建）。
 on:
   push:
     tags:
@@ -157,3 +158,128 @@ jobs:
       - name: Audit Cargo.lock
         shell: bash
         run: cargo audit --file Cargo.lock
+
+  # 发版附加产物试编：mail-server 两个架构的压缩包，与 release.yml 的 build-mail-server 用同一个打包脚本。
+  # 推 tag 时 release.yml 自己会编，这里跳过；发版前在 main 上手动触发一次 CI，先确认能编出来
+  mail-server:
+    if: github.event_name != 'push'
+    name: mail-server package (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      # ⚠️ 与 release.yml 的 build-mail-server 同名步骤一致
+      - name: Setup Rust (rust-toolchain.toml)
+        shell: bash
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install --no-self-update
+          rustc -vV
+
+      - name: Build mail-server
+        run: cargo build --locked --release -p mail-server
+
+      - name: Package
+        run: bash scripts/package-mail-server.sh dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: mail-server-${{ matrix.arch }}
+          path: dist/mail-server_*_linux-*.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+
+  # 手机版：analyze、widget 测试，再用发版脚本打三个 ABI 的 APK（debug 签名，不碰任何 Secrets）。
+  # 推 tag 时 release.yml 的 build-android 自己会编，这里跳过
+  android:
+    if: github.event_name != 'push'
+    name: Android (analyze, test, APK)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      # 与 release.yml 的 build-android 一致（升级 Flutter 时一起改）
+      FLUTTER_VERSION: '3.50.1'
+      NDK_VERSION: '28.2.13676358'
+
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      # cargokit 固定用 stable 工具链编译 mobile/rust（不读 rust-toolchain.toml）
+      - name: Install Rust stable (Android targets)
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update \
+            --target aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+          rustup run stable rustc -vV
+
+      - name: Install Flutter
+        shell: bash
+        run: |
+          git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+
+      # ⚠️ 与 release.yml 的 build-android 同名步骤逐字一致
+      - name: Gradle init script (io.flutter only from Flutter storage)
+        shell: bash
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/flutter-artifacts.gradle <<'EOF'
+          def flutterStorage = (System.getenv('FLUTTER_STORAGE_BASE_URL') ?: 'https://storage.googleapis.com') + '/download.flutter.io'
+          allprojects {
+              // 只管应用自己的构建（android/）：flutter_tools 的插件构建（includeBuild）用 FAIL_ON_PROJECT_REPOS，加项目仓库会报错
+              if (gradle.parent != null || rootProject.name != 'android') return
+              repositories {
+                  exclusiveContent {
+                      forRepository { maven { url = uri(flutterStorage) } }
+                      filter { includeGroup 'io.flutter' }
+                  }
+              }
+          }
+          EOF
+
+      - name: Android SDK / NDK / JDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$sdkmanager" --licenses > /dev/null || true
+          "$sdkmanager" --install "ndk;$NDK_VERSION" "platforms;android-36" "build-tools;36.0.0" > /dev/null
+          echo "sdk.dir=$ANDROID_HOME" > mobile/android/local.properties
+
+      - name: Flutter analyze & test
+        working-directory: mobile
+        run: |
+          flutter --version
+          flutter analyze
+          flutter test
+
+      - name: Build APKs (debug-signed)
+        run: |
+          python3 mobile/scripts/build_release.py --out dist
+          ls -la dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: android-apks-debug-signed
+          path: dist/Mini-Mail_*_android-*.apk
+          if-no-files-found: error
+          retention-days: 3

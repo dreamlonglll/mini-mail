@@ -8,6 +8,14 @@ name: Build & Release
 #   Actions runner 的 hdiutil 偶发空间估算失败；CFBundleIdentifier 与 APP_ID 保持一致）；
 # - Linux x64：.deb + .tar.gz（deb 版本号把 `-` 换成 `~` 保证预发布序正确；Depends 在构建机
 #   上经 dpkg-shlibdeps 实算并补齐 Ubuntu 24.04 t64 改名备选）；
+# - mail-server（邮件中转服务）：Linux x86_64 / aarch64 各一个 tar.gz（可执行文件 + systemd 服务单元 + 部署说明，
+#   scripts/package-mail-server.sh），在 ubuntu-22.04（glibc 2.35）上原生编译，兼容较老的 VPS 系统；
+# - Android：按 ABI 分包的 APK（arm64-v8a / armeabi-v7a / x86_64，mobile/scripts/build_release.py）。build-android 不碰
+#   任何 Secrets（构建期会执行几百个 Rust / Gradle 依赖的构建脚本），打出 debug 签名的包；sign-android 在另一台 runner 上
+#   只跑签名脚本与 SDK 自带的 apksigner：从环境 android-release 的 Secrets 还原正式密钥库、重新签名、核对证书指纹，再上传。
+#   环境 android-release 只放行 tag v* 与分支 main（手动补建），见 mobile/README.md「release 签名」；
+# - PC、mail-server、手机版用同一个版本号（根 Cargo.toml 的 [workspace.package] version），tag 必须是 v<版本>；
+#   附加产物的文件名与桌面端不同，应用内更新（按文件名精确匹配）不会误选；
 # - 先由 create-release 建 draft release（tag 含 `-` 自动标 prerelease），编译与打包拆成两阶段
 #   （打包失败重跑无需重编 Rust），全部平台成功上传后由 publish 生成 SHA256SUMS.txt 并把 draft
 #   转正，保证应用内更新检查（mail_core::update）不会在产物传齐前看到空 release；
@@ -25,7 +33,7 @@ on:
         required: true
         type: string
       platforms:
-        description: '要补建的平台 key，逗号分隔：windows / macos-arm64 / macos-x64 / linux'
+        description: '要补建的平台 key，逗号分隔：windows / macos-arm64 / macos-x64 / linux / mail-server / android'
         required: true
         default: 'macos-x64'
         type: string
@@ -87,6 +95,9 @@ jobs:
     runs-on: ubuntu-22.04
     outputs:
       include: ${{ steps.plan.outputs.include }}
+      desktop: ${{ steps.plan.outputs.desktop }}
+      server: ${{ steps.plan.outputs.server }}
+      android: ${{ steps.plan.outputs.android }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -101,6 +112,7 @@ jobs:
     needs: [create-release, plan]
     if: >-
       needs.plan.result == 'success' &&
+      needs.plan.outputs.desktop == 'true' &&
       !cancelled() &&
       (needs.create-release.result == 'success' || needs.create-release.result == 'skipped')
     strategy:
@@ -208,6 +220,7 @@ jobs:
     if: >-
       !cancelled() &&
       needs.plan.result == 'success' &&
+      needs.plan.outputs.desktop == 'true' &&
       (needs.create-release.result == 'success' || needs.create-release.result == 'skipped') &&
       (needs.build-desktop.result == 'success' || needs.build-desktop.result == 'failure')
     strategy:
@@ -423,13 +436,233 @@ jobs:
           printf 'upload: %s\n' "${files[@]}"
           gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
 
-  publish:
-    needs: [create-release, build-desktop, package-release]
+  # mail-server：两个架构都在 ubuntu-22.04 上原生编译（aarch64 用 GitHub 的 ARM runner，公开仓库免费），
+  # 打成 mail-server_<版本>_linux-<架构>.tar.gz 上传
+  build-mail-server:
+    needs: [create-release, plan]
     if: >-
       !cancelled() &&
-      needs.build-desktop.result == 'success' &&
-      needs.package-release.result == 'success' &&
+      needs.plan.result == 'success' &&
+      needs.plan.outputs.server == 'true' &&
       (needs.create-release.result == 'success' || needs.create-release.result == 'skipped')
+    name: mail-server (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
+
+      # ARM runner 的镜像不一定自带 rustup：没有就先装，再按 rust-toolchain.toml 装固定版本
+      - name: Setup Rust (rust-toolchain.toml)
+        shell: bash
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install --no-self-update
+          rustc -vV
+
+      - name: Check version matches tag
+        shell: bash
+        run: |
+          VERSION=$(cargo pkgid -p mail-server | sed 's/.*[#@]//')
+          if [ "v$VERSION" != "$RELEASE_TAG" ]; then
+            echo "::error::tag $RELEASE_TAG 与 Cargo.toml 的版本 $VERSION 不一致"
+            exit 1
+          fi
+
+      - name: Build mail-server
+        run: cargo build --locked --release -p mail-server
+
+      - name: Package
+        run: bash scripts/package-mail-server.sh dist
+
+      - name: Upload to release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          shopt -s nullglob
+          files=(dist/mail-server_*_linux-*.tar.gz)
+          if [ "${#files[@]}" -ne 1 ]; then
+            echo "::error::dist/ 下应有 1 个 mail-server 压缩包，实际：${files[*]:-<none>}"
+            exit 1
+          fi
+          printf 'upload: %s\n' "${files[@]}"
+          gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
+
+  # 手机版构建：不碰任何 Secrets，产出 debug 签名的 APK 交给 sign-android
+  build-android:
+    needs: [create-release, plan]
+    if: >-
+      !cancelled() &&
+      needs.plan.result == 'success' &&
+      needs.plan.outputs.android == 'true' &&
+      (needs.create-release.result == 'success' || needs.create-release.result == 'skipped')
+    name: Android build (debug-signed)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      # 与 mobile/README.md、ci.yml 的 android 作业一致：Flutter stable 版本与它默认的 ndkVersion（升级 Flutter 时一起改）
+      FLUTTER_VERSION: '3.50.1'
+      NDK_VERSION: '28.2.13676358'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
+
+      # cargokit 固定用 stable 工具链编译 mobile/rust（不读 rust-toolchain.toml），这里先把三个 Android 目标装好
+      - name: Install Rust stable (Android targets)
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update \
+            --target aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+          rustup run stable rustc -vV
+
+      # 直接从 Flutter 官方仓库取固定版本的 stable（不经第三方 action）
+      - name: Install Flutter
+        shell: bash
+        run: |
+          git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+
+      # Flutter 引擎包（io.flutter:*）只在 Flutter 自己的仓库里，但 Gradle 默认会先去 Maven Central 查：那边常对 runner 限流（429），
+      # 一次 429 就让整个构建失败。用初始化脚本把 io.flutter 限定到 Flutter 仓库（做法取自 mini-todo）。
+      # ⚠️ 与 ci.yml 的 android 作业同名步骤逐字一致
+      - name: Gradle init script (io.flutter only from Flutter storage)
+        shell: bash
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/flutter-artifacts.gradle <<'EOF'
+          def flutterStorage = (System.getenv('FLUTTER_STORAGE_BASE_URL') ?: 'https://storage.googleapis.com') + '/download.flutter.io'
+          allprojects {
+              // 只管应用自己的构建（android/）：flutter_tools 的插件构建（includeBuild）用 FAIL_ON_PROJECT_REPOS，加项目仓库会报错
+              if (gradle.parent != null || rootProject.name != 'android') return
+              repositories {
+                  exclusiveContent {
+                      forRepository { maven { url = uri(flutterStorage) } }
+                      filter { includeGroup 'io.flutter' }
+                  }
+              }
+          }
+          EOF
+
+      - name: Android SDK / NDK / JDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$sdkmanager" --licenses > /dev/null || true
+          "$sdkmanager" --install "ndk;$NDK_VERSION" "platforms;android-36" "build-tools;36.0.0" > /dev/null
+          echo "sdk.dir=$ANDROID_HOME" > mobile/android/local.properties
+
+      - name: Build APKs (debug-signed)
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          if [ "v$VERSION" != "$RELEASE_TAG" ]; then
+            echo "::error::tag $RELEASE_TAG 与 Cargo.toml 的版本 $VERSION 不一致"
+            exit 1
+          fi
+          flutter --version
+          python3 mobile/scripts/build_release.py --out dist
+          ls -la dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: android-apks-debug-signed
+          path: dist/Mini-Mail_*_android-*.apk
+          if-no-files-found: error
+          retention-days: 3
+
+  # 手机版签名与上传：只检出签名脚本，不执行任何第三方构建代码；密钥库只在这一步的临时目录里存在
+  sign-android:
+    needs: [build-android]
+    if: ${{ !cancelled() && needs.build-android.result == 'success' }}
+    name: Android sign & upload
+    runs-on: ubuntu-24.04
+    # 密钥库的 Secrets 放在这个环境里，环境只放行 tag v* 与分支 main（手动补建），
+    # 别的分支上的工作流（含改了工作流的分支）拿不到正式密钥
+    environment: android-release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
+          sparse-checkout: |
+            mobile/scripts
+            Cargo.toml
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: android-apks-debug-signed
+          path: dist
+
+      # Secrets（环境 android-release）：ANDROID_KEYSTORE_BASE64（密钥库文件的 base64）、ANDROID_KEYSTORE_PASSWORD
+      # （密钥库口令 = 密钥口令），配置方法见 mobile/README.md「release 签名」。脚本核对证书指纹，用错密钥直接失败
+      - name: Sign with the release key
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ]; then
+            echo "::error::没有配置 Secrets ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD（见 mobile/README.md「release 签名」）"
+            exit 1
+          fi
+          ks="$RUNNER_TEMP/release.jks"
+          trap 'rm -f "$ks"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$ks"
+          python3 mobile/scripts/build_release.py --sign-only --keystore "$ks" --out dist
+
+      - name: Upload to release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          shopt -s nullglob
+          files=(dist/Mini-Mail_*_android-*.apk)
+          if [ "${#files[@]}" -ne 3 ]; then
+            echo "::error::dist/ 下应有 3 个 APK（arm64-v8a / armeabi-v7a / x86_64），实际：${files[*]:-<none>}"
+            exit 1
+          fi
+          printf 'upload: %s\n' "${files[@]}"
+          gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
+
+  # 本次要构建的产物（push 是全部；手动补建按 platforms）都成功了才算 SHA256SUMS.txt，推 tag 时再把 draft 转正
+  publish:
+    needs: [create-release, plan, build-desktop, package-release, build-mail-server, sign-android]
+    if: >-
+      !cancelled() &&
+      needs.plan.result == 'success' &&
+      (needs.create-release.result == 'success' || needs.create-release.result == 'skipped') &&
+      (needs.plan.outputs.desktop != 'true' ||
+        (needs.build-desktop.result == 'success' && needs.package-release.result == 'success')) &&
+      (needs.plan.outputs.server != 'true' || needs.build-mail-server.result == 'success') &&
+      (needs.plan.outputs.android != 'true' || needs.sign-android.result == 'success')
     runs-on: ubuntu-22.04
     permissions:
       contents: write
