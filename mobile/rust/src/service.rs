@@ -44,7 +44,7 @@ use mail_core::smtp::{
     OutgoingMessage, SentReceipt, SmtpAuth, parse_recipient_input, send_mail_blocking_with_auth,
 };
 use mail_core::store::Store;
-use mail_core::sync::{SyncConfig, SyncEngine};
+use mail_core::sync::{SyncConfig, SyncEngine, SyncEvent};
 use mail_core::vault::{Credential, Vault};
 
 use crate::api::models::{
@@ -587,8 +587,14 @@ impl MailService {
         let seen_queued = if msg.flags.seen {
             false
         } else {
-            match self.store().queue_set_seen(id, true) {
-                Ok(queued) => queued,
+            // 先放开数据库锁（match 的临时值会活到整个 match 结束），再通知界面
+            let marked = self.store().queue_set_seen(id, true);
+            match marked {
+                Ok(queued) => {
+                    // 列表里这封邮件的未读标记和文件夹的未读数都要跟着变
+                    self.notify_local_change(msg.account_id, &[msg.folder_id]);
+                    queued
+                }
                 Err(err) => {
                     // 桌面端同样只记日志：标已读失败不影响阅读
                     log::warn!("本地标记已读失败，已取消远端回写：{err:#}");
@@ -878,6 +884,23 @@ impl MailService {
     // 写操作：先改本地库并入队 pending_ops，入队了再通知引擎回写
     // ------------------------------------------------------------------
 
+    /// 本地已经改了邮件（已读、星标、移动、删除）：马上让界面重读这些文件夹的列表和账户的文件夹计数。
+    ///
+    /// 不能只等同步事件：回写成功后本地早已是新状态，引擎再同步源文件夹时发现没有变化，
+    /// 不会发 `MessagesUpdated`，列表就会一直显示已经移走的邮件。
+    fn notify_local_change(&self, account_id: AccountId, folders: &[FolderId]) {
+        let updated = folders
+            .iter()
+            .map(|&folder_id| SyncEvent::MessagesUpdated {
+                account_id,
+                folder_id,
+            })
+            .chain([SyncEvent::FoldersUpdated { account_id }]);
+        for event in updated.filter_map(convert::mail_event) {
+            self.hub.dispatch(event);
+        }
+    }
+
     pub(crate) fn set_seen(&self, id: MessageId, seen: bool) -> Result<(), String> {
         let Some(msg) = self.store().message(id).map_err(text)? else {
             return Ok(());
@@ -885,6 +908,9 @@ impl MailService {
         let queued = self.store().queue_set_seen(id, seen).map_err(text)?;
         if queued {
             self.engine().flush_pending_ops(msg.account_id);
+        }
+        if msg.flags.seen != seen {
+            self.notify_local_change(msg.account_id, &[msg.folder_id]);
         }
         Ok(())
     }
@@ -905,6 +931,7 @@ impl MailService {
         if queued {
             self.engine().flush_pending_ops(msg.account_id);
         }
+        self.notify_local_change(msg.account_id, &[msg.folder_id]);
         Ok(())
     }
 
@@ -917,6 +944,8 @@ impl MailService {
         if queued {
             self.engine().flush_pending_ops(detail.item.account_id);
         }
+        // 「已删除」里的列表此时不在屏幕上，它的计数随 FoldersUpdated 刷新。
+        self.notify_local_change(detail.item.account_id, &[detail.item.folder_id]);
         Ok(detail.delete_is_permanent)
     }
 
@@ -947,6 +976,7 @@ impl MailService {
         if queued {
             self.engine().flush_pending_ops(msg.account_id);
         }
+        self.notify_local_change(msg.account_id, &[msg.folder_id, dest.id]);
         Ok(())
     }
 
@@ -1534,6 +1564,68 @@ mod tests {
             trash
         );
         assert_eq!(service.list_messages(inbox, 0, 10).unwrap().items.len(), 1);
+    }
+
+    /// 本地写操作马上通知界面重读受影响的文件夹：移动、删除后回写成功时引擎不会再为源文件夹发事件，
+    /// 不补发的话列表会一直显示已经移走的邮件（MuMu e2e 发现的问题）。
+    #[test]
+    fn local_writes_notify_affected_folders() {
+        use MailEventKind::{FoldersUpdated, MessagesUpdated};
+
+        let dir = tempfile::tempdir().unwrap();
+        let service = MailService::open(dir.path()).unwrap();
+        let (account, inbox, trash, ids) = seed_messages(&service, 4);
+        let (sink, rx) = channel_sink();
+        service.set_event_sink(sink);
+        // 只看列表与计数相关的事件；引擎连不上测试端口，只会报账户状态
+        let local_events = || -> Vec<(MailEventKind, Option<i64>)> {
+            rx.try_iter()
+                .filter(|ev| matches!(ev.kind, MessagesUpdated | FoldersUpdated))
+                .map(|ev| {
+                    assert_eq!(ev.account_id, Some(account.id));
+                    (ev.kind, ev.folder_id)
+                })
+                .collect()
+        };
+        let inbox_changed = vec![(MessagesUpdated, Some(inbox)), (FoldersUpdated, None)];
+        local_events();
+
+        service.open_message(ids[0]).unwrap();
+        assert_eq!(local_events(), inbox_changed, "打开未读邮件会标为已读");
+        service.open_message(ids[0]).unwrap();
+        assert!(local_events().is_empty(), "已读邮件再打开，本地没有变化");
+
+        service.set_seen(ids[0], false).unwrap();
+        assert_eq!(local_events(), inbox_changed);
+        service.set_seen(ids[0], false).unwrap();
+        assert!(local_events().is_empty(), "已是未读时不通知");
+
+        service.set_flagged(ids[1], true).unwrap();
+        assert_eq!(local_events(), inbox_changed);
+        service.set_flagged(ids[1], true).unwrap();
+        assert!(local_events().is_empty(), "已加星时不通知");
+
+        service.move_message(ids[2], trash).unwrap();
+        assert_eq!(
+            local_events(),
+            vec![
+                (MessagesUpdated, Some(inbox)),
+                (MessagesUpdated, Some(trash)),
+                (FoldersUpdated, None)
+            ]
+        );
+
+        assert!(!service.delete_message(ids[3]).unwrap());
+        assert_eq!(local_events(), inbox_changed);
+        // 列表重读时，移走和删掉的邮件都不在收件箱里了
+        let left: Vec<i64> = service
+            .list_messages(inbox, 0, 10)
+            .unwrap()
+            .items
+            .iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(left, ids[..2]);
     }
 
     fn send_request(account_id: AccountId, to: &str) -> SendRequest {

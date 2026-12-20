@@ -614,6 +614,19 @@ impl ServerWorker {
         }
     }
 
+    /// 界面要求「立即同步」：下一次轮询不等待。
+    ///
+    /// 正在长轮询时先把状态切到 Syncing，这一轮做完、回到长轮询时再切回 Listening，和直连账户一样。
+    /// 界面据此知道这一轮同步结束了（手机端下拉刷新收起转圈、后台收信判断一轮结束）；
+    /// 否则状态一直是 Listening，去重后一个事件也不发，只能等到超时。
+    /// 连接不正常时状态不动：退避等待会被这条指令打断，重连时状态照常变化。
+    fn request_sync_now(&mut self) {
+        self.poll_now = true;
+        if self.connection == AccountSyncState::Listening {
+            self.set_connection(AccountSyncState::Syncing("正在检查新邮件…".into()));
+        }
+    }
+
     fn set_account_state(&mut self, account_id: AccountId, state: AccountSyncState) {
         if self.states.get(&account_id) != Some(&state) {
             self.states.insert(account_id, state.clone());
@@ -957,7 +970,7 @@ impl ServerWorker {
         let (account_id, cmd) = match cmd {
             ServerCmd::Account { account_id, cmd } => (account_id, cmd),
             ServerCmd::SyncAll => {
-                self.poll_now = true;
+                self.request_sync_now();
                 return Ok(None);
             }
             ServerCmd::Reconnect => return Ok(Some(SessionEnd::Restart)),
@@ -965,7 +978,7 @@ impl ServerWorker {
         };
         match cmd {
             AccountCmd::Reconnect => return Ok(Some(SessionEnd::Restart)),
-            AccountCmd::SyncAll => self.poll_now = true,
+            AccountCmd::SyncAll => self.request_sync_now(),
             AccountCmd::FlushPendingOps => {}
             AccountCmd::AppendSent { .. } => {
                 log::debug!(
@@ -1056,7 +1069,7 @@ impl ServerWorker {
                     .await?;
             }
             AccountCmd::Reconnect => return Ok(Some(SessionEnd::Restart)),
-            AccountCmd::SyncAll => self.poll_now = true,
+            AccountCmd::SyncAll => self.request_sync_now(),
             // 写操作和文件夹操作在收下时已落盘，不会进队列。
             _ => {}
         }

@@ -54,8 +54,9 @@ class _PairFormState extends State<PairForm> {
   final _code = TextEditingController();
   late final _pin = TextEditingController(text: widget.initialPin);
 
-  /// 分别填写服务器地址和配对码（否则粘贴配对链接）
-  bool _manual = false;
+  /// 分别填写服务器地址和配对码（否则粘贴配对链接）。重新配对时预填了地址和指纹，默认就用分别填写，
+  /// 用户只要填新配对码；在粘贴模式下这些预填的值是看不到的
+  late bool _manual = widget.initialBaseUrl != null;
   bool _busy = false;
   PairFailure? _failure;
   String _deviceName = '';

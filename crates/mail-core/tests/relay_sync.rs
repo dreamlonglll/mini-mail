@@ -1629,6 +1629,46 @@ fn two_servers_sync_independently() {
     assert!(message_by_subject(&store, inbox_b, "Mail 4").is_none());
 }
 
+/// 「立即同步」打断长轮询后先报 Syncing、做完这一轮再回到 Listening，和直连账户一样。
+/// 原先状态一直是 Listening、一个事件也不发，手机端下拉刷新要等满 15 秒超时（MuMu e2e 发现）。
+#[test]
+fn sync_now_reports_syncing_then_listening() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeServer::start("srv-a", "deva");
+    seed_account(&fake, 1, "alice@relay.test");
+    let (_, accounts) = pair_and_add(dir.path(), &fake, "CODE-A", &[1]);
+    let alice = accounts[0].id;
+
+    let engine = SyncEngine::start_with_config(test_config(dir.path()), Arc::new(|| {})).unwrap();
+    let mut events = Vec::new();
+    assert!(
+        wait_events(&engine, &mut events, Duration::from_secs(10), |ev| {
+            is_listening(ev, alice)
+        }),
+        "应进入长轮询：{events:?}"
+    );
+
+    // 单个账户的「立即同步」和全部账户的都要报；测试的长轮询要等 5 秒，4 秒内必须走完一轮。
+    for target in [Some(alice), None] {
+        thread::sleep(Duration::from_millis(300));
+        events.clear();
+        engine.sync_now(target);
+        assert!(
+            wait_events(&engine, &mut events, Duration::from_secs(4), |ev| {
+                let syncing = ev.iter().any(|e| {
+                    matches!(
+                        e,
+                        SyncEvent::AccountState { account_id, state: AccountSyncState::Syncing(_) }
+                            if *account_id == alice
+                    )
+                });
+                syncing && is_listening(ev, alice)
+            }),
+            "sync_now({target:?}) 后应先报 Syncing 再回到 Listening：{events:?}"
+        );
+    }
+}
+
 #[test]
 fn send_via_server_retries_with_the_same_idempotency_key() {
     let dir = tempfile::tempdir().unwrap();
