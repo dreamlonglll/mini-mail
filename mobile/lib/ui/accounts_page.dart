@@ -12,6 +12,7 @@ import '../state/app_state.dart';
 import 'add_account_page.dart';
 import 'compose_page.dart';
 import 'folders_page.dart';
+import 'motion.dart';
 import 'servers/server_pages.dart';
 import 'settings_page.dart';
 
@@ -40,6 +41,7 @@ class AccountsPage extends StatelessWidget {
         if (state.serverById(id) == null) id,
     ];
     final grouped = serverIds.isNotEmpty;
+    final repairIds = {for (final s in state.serversNeedingRepair) s.id};
     return Scaffold(
       appBar: AppBar(
         title: const Text('Mini Mail'),
@@ -75,8 +77,16 @@ class AccountsPage extends StatelessWidget {
           physics: const AlwaysScrollableScrollPhysics(),
           padding: const EdgeInsets.only(bottom: 88),
           children: [
-            for (final server in state.serversNeedingRepair)
-              _RepairBanner(server),
+            // 提示条是收信途中才发现授权失效时插进来的：展开出现、修好后收起，不把下面的账户一下顶开。
+            // 每台服务器固定占一个位置（不需要时内容为 null），否则修好后整个位置被删掉，只能瞬间消失
+            for (final server in state.servers)
+              Reveal(
+                key: ValueKey('repair-${server.id}'),
+                appearOnMount: true,
+                child: repairIds.contains(server.id)
+                    ? _RepairBanner(server)
+                    : null,
+              ),
             if (state.loadError != null)
               ListTile(
                 leading: const Icon(Icons.error_outline),
@@ -184,46 +194,52 @@ class _RepairBanner extends StatelessWidget {
     return Card(
       color: scheme.errorContainer,
       margin: const EdgeInsets.fromLTRB(12, 8, 12, 0),
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 12, 8, 4),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Icon(Icons.link_off, color: scheme.onErrorContainer),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        '邮件服务器「${server.name}」需要重新配对',
-                        style: TextStyle(color: scheme.onErrorContainer),
-                      ),
-                      if (detail != null && detail.isNotEmpty) ...[
-                        const SizedBox(height: 4),
+      // 账户先报授权失效、提示条先出现，服务器的详情稍后才到：补上说明文字时平滑长高，不让下面的账户一下跳开
+      child: AnimatedSize(
+        duration: Motion.reduced(context) ? Duration.zero : Motion.enter,
+        curve: Motion.curve,
+        alignment: Alignment.topCenter,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 12, 8, 4),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(Icons.link_off, color: scheme.onErrorContainer),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
                         Text(
-                          detail,
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: scheme.onErrorContainer,
-                          ),
+                          '邮件服务器「${server.name}」需要重新配对',
+                          style: TextStyle(color: scheme.onErrorContainer),
                         ),
+                        if (detail != null && detail.isNotEmpty) ...[
+                          const SizedBox(height: 4),
+                          Text(
+                            detail,
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: scheme.onErrorContainer,
+                            ),
+                          ),
+                        ],
                       ],
-                    ],
+                    ),
                   ),
-                ),
-              ],
-            ),
-            Align(
-              alignment: Alignment.centerRight,
-              child: TextButton(
-                onPressed: () => openRepairServer(context, server.id),
-                child: const Text('重新配对'),
+                ],
               ),
-            ),
-          ],
+              Align(
+                alignment: Alignment.centerRight,
+                child: TextButton(
+                  onPressed: () => openRepairServer(context, server.id),
+                  child: const Text('重新配对'),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );

@@ -23,6 +23,7 @@ import 'state/app_state.dart';
 import 'ui/accounts_page.dart';
 import 'ui/add_account_page.dart';
 import 'ui/message_list_page.dart';
+import 'ui/motion.dart';
 import 'ui/reader_page.dart';
 
 const Color _seed = Color(0xFF2F6FED);
@@ -198,19 +199,32 @@ class _MiniMailAppState extends State<MiniMailApp> {
   );
 }
 
+/// 首页在「启动中」「首次添加账户」「账户列表」之间切换时淡入，不是一下子换掉整页。
+/// 淡入的是整页，后面要垫一层不透明的底色：否则开头几帧透出的是窗口下面的黑色背景，冷启动时会闪一下黑
 class _Home extends StatelessWidget {
   const _Home();
 
   @override
   Widget build(BuildContext context) {
     final state = context.watch<AppState>();
+    final Widget page;
     if (!state.loaded) {
-      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+      page = const Scaffold(
+        key: ValueKey('home-loading'),
+        body: Center(child: CircularProgressIndicator()),
+      );
+    } else if (state.accounts.isEmpty && state.loadError == null) {
+      page = const AddAccountPage(
+        key: ValueKey('home-first-run'),
+        firstRun: true,
+      );
+    } else {
+      page = const AccountsPage(key: ValueKey('home-accounts'));
     }
-    if (state.accounts.isEmpty && state.loadError == null) {
-      return const AddAccountPage(firstRun: true);
-    }
-    return const AccountsPage();
+    return ColoredBox(
+      color: Theme.of(context).colorScheme.surface,
+      child: FadeSwitch(child: page),
+    );
   }
 }
 

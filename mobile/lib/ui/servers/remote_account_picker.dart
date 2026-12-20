@@ -8,6 +8,7 @@ import 'package:provider/provider.dart';
 
 import '../../data/repository.dart';
 import '../../state/app_state.dart';
+import '../motion.dart';
 
 class RemoteAccountPicker extends StatefulWidget {
   const RemoteAccountPicker({
@@ -86,12 +87,17 @@ class _RemoteAccountPickerState extends State<RemoteAccountPicker> {
     }
   }
 
+  /// 「正在读取」与读到的账户列表高度差别大，下面还有按钮：换内容时淡入并过渡高度
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) =>
+      FadeSwitch(animateSize: true, child: _content(context));
+
+  Widget _content(BuildContext context) {
     final theme = Theme.of(context);
     final items = _items;
     if (_loadError != null) {
       return Column(
+        key: const ValueKey('load-error'),
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
@@ -108,6 +114,7 @@ class _RemoteAccountPickerState extends State<RemoteAccountPicker> {
     }
     if (items == null) {
       return const Padding(
+        key: ValueKey('loading'),
         padding: EdgeInsets.symmetric(vertical: 16),
         child: Row(
           children: [
@@ -123,6 +130,7 @@ class _RemoteAccountPickerState extends State<RemoteAccountPicker> {
     }
     if (items.isEmpty) {
       return Column(
+        key: const ValueKey('empty'),
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           const Text('服务器上还没有这台设备可以使用的账户'),
@@ -142,6 +150,7 @@ class _RemoteAccountPickerState extends State<RemoteAccountPicker> {
     }
     final addable = items.where((i) => i.canAdd).toList();
     return Column(
+      key: const ValueKey('list'),
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Text(addable.isEmpty ? '服务器上的账户都已添加，或不能再添加：' : '勾选要经这台服务器收发的账户：'),
@@ -168,10 +177,17 @@ class _RemoteAccountPickerState extends State<RemoteAccountPicker> {
             ],
           ),
         for (final item in items) _tile(context, item),
-        if (_error != null) ...[
-          const SizedBox(height: 8),
-          Text(_error!, style: TextStyle(color: theme.colorScheme.error)),
-        ],
+        Reveal(
+          child: _error == null
+              ? null
+              : Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Text(
+                    _error!,
+                    style: TextStyle(color: theme.colorScheme.error),
+                  ),
+                ),
+        ),
         const SizedBox(height: 12),
         if (addable.isNotEmpty)
           FilledButton.icon(

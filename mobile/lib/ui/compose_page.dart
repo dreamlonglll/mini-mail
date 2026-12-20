@@ -8,6 +8,7 @@ import 'package:provider/provider.dart';
 
 import '../data/repository.dart';
 import '../state/app_state.dart';
+import 'motion.dart';
 import 'servers/server_pages.dart';
 
 class ComposePage extends StatefulWidget {
@@ -146,25 +147,40 @@ class _ComposePageState extends State<ComposePage> {
               hintText: '多个地址用逗号或分号分隔',
               suffixIcon: IconButton(
                 tooltip: _showCc ? '收起抄送' : '抄送 / 密送',
-                icon: Icon(_showCc ? Icons.expand_less : Icons.expand_more),
+                icon: AnimatedRotation(
+                  turns: _showCc ? 0.5 : 0,
+                  duration: Motion.reduced(context)
+                      ? Duration.zero
+                      : Motion.enter,
+                  curve: Motion.move,
+                  child: const Icon(Icons.expand_more),
+                ),
                 onPressed: () => setState(() => _showCc = !_showCc),
               ),
             ),
           ),
-          if (_showCc) ...[
-            TextField(
-              controller: _cc,
-              enabled: !_sending,
-              keyboardType: TextInputType.emailAddress,
-              decoration: const InputDecoration(labelText: '抄送'),
-            ),
-            TextField(
-              controller: _bcc,
-              enabled: !_sending,
-              keyboardType: TextInputType.emailAddress,
-              decoration: const InputDecoration(labelText: '密送'),
-            ),
-          ],
+          Reveal(
+            child: _showCc
+                ? Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      TextField(
+                        controller: _cc,
+                        enabled: !_sending,
+                        keyboardType: TextInputType.emailAddress,
+                        decoration: const InputDecoration(labelText: '抄送'),
+                      ),
+                      TextField(
+                        controller: _bcc,
+                        enabled: !_sending,
+                        keyboardType: TextInputType.emailAddress,
+                        decoration: const InputDecoration(labelText: '密送'),
+                      ),
+                    ],
+                  )
+                : null,
+          ),
           TextField(
             controller: _subject,
             enabled: !_sending,
@@ -182,24 +198,30 @@ class _ComposePageState extends State<ComposePage> {
               border: OutlineInputBorder(),
             ),
           ),
-          if (_error != null) ...[
-            const SizedBox(height: 12),
-            Text(
-              _error!,
-              style: TextStyle(color: Theme.of(context).colorScheme.error),
-            ),
-            if (_repairServerId != null)
-              Align(
-                alignment: Alignment.centerLeft,
-                child: TextButton.icon(
-                  onPressed: () => openRepairServer(context, _repairServerId!),
-                  icon: const Icon(Icons.link),
-                  label: const Text('重新配对'),
-                ),
-              ),
-          ],
+          Reveal(child: _error == null ? null : _errorBlock(context, _error!)),
         ],
       ),
+    );
+  }
+
+  Widget _errorBlock(BuildContext context, String error) {
+    final repairServerId = _repairServerId;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const SizedBox(height: 12),
+        Text(
+          error,
+          style: TextStyle(color: Theme.of(context).colorScheme.error),
+        ),
+        if (repairServerId != null)
+          TextButton.icon(
+            onPressed: () => openRepairServer(context, repairServerId),
+            icon: const Icon(Icons.link),
+            label: const Text('重新配对'),
+          ),
+      ],
     );
   }
 }

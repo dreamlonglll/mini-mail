@@ -21,6 +21,7 @@ import '../platform/device_services.dart';
 import '../state/app_state.dart';
 import 'compose_page.dart';
 import 'format.dart';
+import 'motion.dart';
 import 'open_confirm.dart';
 
 class ReaderPage extends StatefulWidget {
@@ -390,8 +391,11 @@ class _ReaderPageState extends State<ReaderPage> {
             : [
                 IconButton(
                   tooltip: detail.item.flagged ? '取消星标' : '加星标',
-                  icon: Icon(
-                    detail.item.flagged ? Icons.star : Icons.star_border,
+                  icon: IconSwap(
+                    child: Icon(
+                      detail.item.flagged ? Icons.star : Icons.star_border,
+                      key: ValueKey(detail.item.flagged),
+                    ),
                   ),
                   onPressed: _toggleFlag,
                 ),
