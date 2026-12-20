@@ -31,12 +31,7 @@ FakeRepository _repoWithServer({AccountStatus? relayStatus}) => FakeRepository(
     makeAccount(2, 'me@gmail.com', serverId: 1, status: relayStatus),
   ],
   servers: [
-    makeServer(
-      1,
-      '家里的服务器',
-      baseUrl: 'https://home.example',
-      tlsPin: _homePin,
-    ),
+    makeServer(1, '家里的服务器', baseUrl: 'https://home.example', tlsPin: _homePin),
   ],
 );
 
@@ -187,8 +182,7 @@ void main() {
   });
 
   testWidgets('经服务器的账户连不上服务器：显示写明服务器的文案，直连账户的错误文案不变', (tester) async {
-    const relayError =
-        '连不上邮件服务器「家里的服务器」：服务器可能已停止，或网络不通。稍后会自动重试。';
+    const relayError = '连不上邮件服务器「家里的服务器」：服务器可能已停止，或网络不通。稍后会自动重试。';
     final repo = _repoWithServer(
       relayStatus: const AccountStatus(
         kind: SyncStateKind.error,
@@ -219,8 +213,7 @@ void main() {
     tester.view.physicalSize = const Size(360, 800);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.reset);
-    const relayError =
-        '连不上邮件服务器「家里的服务器」：服务器可能已停止，或网络不通。稍后会自动重试。';
+    const relayError = '连不上邮件服务器「家里的服务器」：服务器可能已停止，或网络不通。稍后会自动重试。';
     await pumpApp(
       tester,
       _repoWithServer(
@@ -321,11 +314,15 @@ void main() {
 
   testWidgets('写信：经服务器发信要重新配对时，错误下方给出入口', (tester) async {
     final repo = _repoWithServer();
-    repo.sendFailure = const SendFailure('服务器令牌已失效，请重新配对', repairServerId: 1);
+    repo.prepareFailure = const SendFailure(
+      '服务器令牌已失效，请重新配对',
+      repairServerId: 1,
+    );
     await pumpApp(tester, repo);
     await tester.tap(find.byTooltip('写邮件'));
     await tester.pumpAndSettle();
     await tester.enterText(find.widgetWithText(TextField, '收件人'), 'a@b.com');
+    await tester.enterText(find.widgetWithText(TextField, '主题'), '周报');
     await tester.tap(find.byTooltip('发送'));
     await tester.pumpAndSettle();
 

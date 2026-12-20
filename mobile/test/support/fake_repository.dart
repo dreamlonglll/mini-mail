@@ -5,21 +5,25 @@ import 'dart:async';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
     show Int64List;
 import 'package:mini_mail/data/repository.dart';
+import 'package:mini_mail/state/compose_models.dart';
 
 AccountInfo makeAccount(
   int id,
   String email, {
   AccountStatus? status,
   int? serverId,
+  String? displayName,
+  String signature = '',
 }) => AccountInfo(
   id: id,
   email: email,
-  displayName: email.split('@').first,
+  displayName: displayName ?? email.split('@').first,
   label: email.split('@').first,
   source: serverId == null ? AccountSourceKind.direct : AccountSourceKind.relay,
   serverId: serverId,
   imapHost: serverId == null ? 'imap.example.com' : 'imap.gmail.com',
   smtpHost: serverId == null ? 'smtp.example.com' : 'smtp.gmail.com',
+  signature: signature,
   status: status ?? const AccountStatus(kind: SyncStateKind.idle),
 );
 
@@ -92,6 +96,8 @@ MessageItem makeMessage(
   int accountId = 1,
   bool seen = false,
   int date = 1765000000,
+  bool isDraft = false,
+  bool hasAttachments = false,
 }) => MessageItem(
   id: id,
   accountId: accountId,
@@ -103,7 +109,8 @@ MessageItem makeMessage(
   seen: seen,
   flagged: false,
   answered: false,
-  hasAttachments: false,
+  hasAttachments: hasAttachments,
+  isDraft: isDraft,
 );
 
 MailEvent makeEvent(
@@ -155,8 +162,27 @@ class FakeRepository implements MailRepository {
   /// 收到的配对参数与设备名
   final List<(PairInput, String)> pairRequests = [];
 
-  /// 下一次发信失败（null = 成功）
+  /// 准备发送时的失败（null = 通过；没有收件人时总是失败）
+  SendFailure? prepareFailure;
+
+  /// 发信失败（null = 成功）
   SendFailure? sendFailure;
+
+  /// 发信要花的时间（模拟连 SMTP）
+  Duration sendDelay = Duration.zero;
+
+  /// 草稿箱：草稿 id → 草稿（不含签名段，与 Rust 侧读出的一致）
+  final Map<int, ComposeDraft> drafts = {};
+  int _nextDraftId = 900;
+
+  /// 发出去的邮件
+  final List<ComposeDraft> sentMail = [];
+
+  /// 往来联系人（写信补全）
+  List<AddressInfo> contacts = [];
+
+  /// 读不出来的附件文件（保存草稿时报错）
+  final Set<String> unreadableFiles = {};
 
   /// 经服务器图片代理加载后的正文（`loadProxied: true` 时返回）
   final Map<int, HtmlBody> proxiedBodies = {};
@@ -259,6 +285,28 @@ class FakeRepository implements MailRepository {
   @override
   Future<void> removeAccount(int accountId) async {
     accounts.removeWhere((a) => a.id == accountId);
+  }
+
+  @override
+  Future<AccountInfo> updateAccountProfile(
+    int accountId, {
+    required String displayName,
+    required String signature,
+  }) async {
+    calls.add('updateAccountProfile($accountId, $displayName, $signature)');
+    final index = accounts.indexWhere((a) => a.id == accountId);
+    if (index < 0) throw '账户已不存在';
+    final old = accounts[index];
+    final updated = makeAccount(
+      old.id,
+      old.email,
+      serverId: old.serverId,
+      status: old.status,
+      displayName: displayName.trim(),
+      signature: signature.trim(),
+    );
+    accounts[index] = updated;
+    return updated;
   }
 
   @override
@@ -475,14 +523,246 @@ class FakeRepository implements MailRepository {
     ];
   }
 
+  // ---- 写信（简化版的 mobile/rust/src/compose.rs） ----
+
+  AccountInfo _account(int id) =>
+      accounts.firstWhere((a) => a.id == id, orElse: () => throw '请先选择有效的发件账户');
+
+  ComposeDraft _emptyDraft(AccountInfo account) {
+    final block = signatureBlockOf(account.signature);
+    return ComposeDraft(
+      accountId: account.id,
+      to: '',
+      cc: '',
+      bcc: '',
+      subject: '',
+      body: block,
+      attachments: const [],
+      signatureBlock: block,
+      skippedAttachments: 0,
+    );
+  }
+
+  /// 引用：有 HTML 正文时保留排版（放进 quote），否则把纯文本引用接在签名后面
+  ComposeDraft _quoted(
+    MessageItem m, {
+    required String to,
+    required String cc,
+    required String subject,
+    required String header,
+    int? replyTo,
+  }) {
+    final account = _account(m.accountId);
+    final block = signatureBlockOf(account.signature);
+    final text = bodies[m.id]?.text ?? m.preview;
+    final plain = '$header\n${text.split('\n').map((l) => '> $l').join('\n')}';
+    final html = htmlBodies[m.id]?.html;
+    return ComposeDraft(
+      accountId: account.id,
+      to: to,
+      cc: cc,
+      bcc: '',
+      subject: subject,
+      body: html == null ? '$block\n\n$plain' : block,
+      quote: html == null
+          ? null
+          : ComposeQuote(header: header, plain: plain, html: html),
+      replyToMessageId: replyTo,
+      inReplyTo: replyTo == null ? null : 'msg-${m.id}@example.com',
+      attachments: const [],
+      signatureBlock: block,
+      skippedAttachments: 0,
+    );
+  }
+
   @override
-  Future<SentInfo> sendMessage(SendRequest request) async {
-    calls.add('sendMessage(${request.to}, ${request.subject})');
-    if (request.to.trim().isEmpty) throw const SendFailure('请至少填写一位收件人');
+  Future<ComposeDraft> newDraft(int accountId) async {
+    calls.add('newDraft($accountId)');
+    return _emptyDraft(_account(accountId));
+  }
+
+  @override
+  Future<ComposeDraft> replyDraft(
+    int messageId, {
+    required bool replyAll,
+  }) async {
+    calls.add('replyDraft($messageId, all=$replyAll)');
+    final m = _find(messageId)!;
+    final self = _account(m.accountId).email;
+    return _quoted(
+      m,
+      to: m.from!.email,
+      cc: replyAll
+          ? _detail(m).to.map((a) => a.email).where((e) => e != self).join(', ')
+          : '',
+      subject: 'Re: ${m.subject}',
+      header: '在 ${m.date}，${m.from!.name} 写道：',
+      replyTo: m.id,
+    );
+  }
+
+  /// 转发时本机没有数据的附件个数
+  int forwardSkipped = 0;
+
+  @override
+  Future<ComposeDraft> forwardDraft(int messageId) async {
+    calls.add('forwardDraft($messageId)');
+    final m = _find(messageId)!;
+    final draft = _quoted(
+      m,
+      to: '',
+      cc: '',
+      subject: 'Fwd: ${m.subject}',
+      header: '---------- 转发的邮件 ----------',
+    );
+    return ComposeDraft(
+      accountId: draft.accountId,
+      to: draft.to,
+      cc: draft.cc,
+      bcc: draft.bcc,
+      subject: draft.subject,
+      body: draft.body,
+      quote: draft.quote,
+      attachments: [
+        for (final a
+            in bodies[messageId]?.attachments ?? const <AttachmentInfo>[])
+          if (!a.inline)
+            ComposeAttachment(
+              filename: a.safeName,
+              mimeType: a.mimeType,
+              size: a.size,
+              messageId: messageId,
+              index: a.index,
+            ),
+      ],
+      signatureBlock: draft.signatureBlock,
+      skippedAttachments: forwardSkipped,
+    );
+  }
+
+  @override
+  Future<ComposeDraft> loadDraft(int draftId) async {
+    calls.add('loadDraft($draftId)');
+    final draft = drafts[draftId];
+    if (draft == null) throw '这封草稿已不存在（可能已经发出或删除）';
+    return draft;
+  }
+
+  FolderInfo? _draftsFolder(int accountId) {
+    for (final f in folders[accountId] ?? const <FolderInfo>[]) {
+      if (f.role == FolderRoleKind.drafts) return f;
+    }
+    return null;
+  }
+
+  /// 草稿箱的邮件列表里加上 / 去掉这封草稿，并像 Rust 侧一样发 MessagesUpdated
+  void _syncDraftList(int draftId, ComposeDraft? draft) {
+    for (final entry in messages.entries) {
+      final before = entry.value.length;
+      entry.value.removeWhere((m) => m.id == draftId);
+      if (entry.value.length != before) {
+        emit(makeEvent(MailEventKind.messagesUpdated, folderId: entry.key));
+      }
+    }
+    if (draft == null) return;
+    final folder = _draftsFolder(draft.accountId);
+    if (folder == null) return;
+    (messages[folder.id] ??= []).insert(
+      0,
+      makeMessage(
+        draftId,
+        folder.id,
+        draft.subject,
+        accountId: draft.accountId,
+        seen: true,
+        isDraft: true,
+        hasAttachments: draft.attachments.isNotEmpty,
+      ),
+    );
+    emit(
+      makeEvent(
+        MailEventKind.messagesUpdated,
+        accountId: draft.accountId,
+        folderId: folder.id,
+      ),
+    );
+  }
+
+  @override
+  Future<ComposeDraft> saveDraft(ComposeDraft draft) async {
+    calls.add('saveDraft(${draft.to}, ${draft.subject})');
+    _account(draft.accountId);
+    for (final a in draft.attachments) {
+      if (a.path != null && unreadableFiles.contains(a.path)) {
+        throw '读取附件「${a.filename}」失败，请移除后重新添加';
+      }
+    }
+    final id = draft.draftId ?? _nextDraftId++;
+    final saved = ComposeDraft(
+      draftId: id,
+      accountId: draft.accountId,
+      to: draft.to,
+      cc: draft.cc,
+      bcc: draft.bcc,
+      subject: draft.subject,
+      body: draft.body,
+      quote: draft.quote,
+      replyToMessageId: draft.replyToMessageId,
+      inReplyTo: draft.inReplyTo,
+      references: draft.references,
+      attachments: [
+        for (var i = 0; i < draft.attachments.length; i++)
+          ComposeAttachment(
+            filename: draft.attachments[i].filename,
+            mimeType: draft.attachments[i].mimeType,
+            size: draft.attachments[i].size,
+            messageId: id,
+            index: i,
+          ),
+      ],
+      signatureBlock: '',
+      skippedAttachments: 0,
+    );
+    drafts[id] = saved;
+    _syncDraftList(id, saved);
+    return saved.copyWith(signatureBlock: draft.signatureBlock);
+  }
+
+  @override
+  Future<void> deleteDraft(int draftId) async {
+    calls.add('deleteDraft($draftId)');
+    drafts.remove(draftId);
+    _syncDraftList(draftId, null);
+  }
+
+  @override
+  Future<ComposeDraft> prepareSend(ComposeDraft draft) async {
+    calls.add('prepareSend(${draft.to}, ${draft.subject})');
+    if ('${draft.to}${draft.cc}${draft.bcc}'.trim().isEmpty) {
+      throw const SendFailure('请至少填写一位收件人');
+    }
+    final failure = prepareFailure;
+    if (failure != null) throw failure;
+    return saveDraft(draft);
+  }
+
+  @override
+  Future<SentInfo> sendDraft(int draftId) async {
+    calls.add('sendDraft($draftId)');
+    if (sendDelay > Duration.zero) await Future<void>.delayed(sendDelay);
+    final draft = drafts[draftId];
+    if (draft == null) throw const SendFailure('这封邮件已不在草稿箱里（可能已经发出或删除）');
     final failure = sendFailure;
     if (failure != null) throw failure;
+    drafts.remove(draftId);
+    _syncDraftList(draftId, null);
+    sentMail.add(draft);
     return const SentInfo(messageIdHeader: 'test@example.com');
   }
+
+  @override
+  Future<List<AddressInfo>> knownContacts({int limit = 200}) async =>
+      contacts.take(limit).toList();
 
   // ---- 邮件服务器 ----
 

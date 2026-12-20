@@ -1,5 +1,5 @@
 // 账户列表：按来源分组——「直连账户」一组，每台邮件服务器一组（组名是服务器名称，点组名进服务器详情）；
-// 每个账户一行（名称、邮箱、同步状态），点进去是文件夹；右上角写信、设置；菜单里看账户信息、删除账户。
+// 每个账户一行（名称、邮箱、同步状态），点进去是文件夹；右上角写信、设置；菜单里改发件人名称与签名、看账户信息、删除账户。
 //
 // 经服务器的账户授权失效（设备令牌失效、证书变化）或本机没有服务器的令牌时，列表顶部给出「重新配对」提示条。
 // 经服务器的账户的 IMAP / SMTP 只是服务器报的展示值，账户信息里只读显示。
@@ -9,8 +9,9 @@ import 'package:provider/provider.dart';
 
 import '../data/repository.dart';
 import '../state/app_state.dart';
+import 'account_profile_page.dart';
 import 'add_account_page.dart';
-import 'compose_page.dart';
+import 'compose/open_compose.dart';
 import 'folders_page.dart';
 import 'motion.dart';
 import 'servers/server_pages.dart';
@@ -51,13 +52,8 @@ class AccountsPage extends StatelessWidget {
             icon: const Icon(Icons.edit_outlined),
             onPressed: state.accounts.isEmpty
                 ? null
-                : () => Navigator.of(context).push(
-                    MaterialPageRoute<void>(
-                      builder: (_) => ComposePage(
-                        initialAccountId: state.accounts.first.id,
-                      ),
-                    ),
-                  ),
+                : () =>
+                      openNewMail(context, accountId: state.accounts.first.id),
           ),
           IconButton(
             tooltip: '设置',
@@ -280,6 +276,12 @@ class _AccountTile extends StatelessWidget {
         tooltip: '更多',
         onSelected: (value) {
           switch (value) {
+            case 'profile':
+              Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => AccountProfilePage(accountId: account.id),
+                ),
+              );
             case 'info':
               _showInfo(context);
             case 'repair':
@@ -290,6 +292,7 @@ class _AccountTile extends StatelessWidget {
         },
         itemBuilder: (_) => [
           if (repair) const PopupMenuItem(value: 'repair', child: Text('重新配对')),
+          const PopupMenuItem(value: 'profile', child: Text('发件人与签名')),
           const PopupMenuItem(value: 'info', child: Text('账户信息')),
           const PopupMenuItem(value: 'remove', child: Text('删除账户')),
         ],

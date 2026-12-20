@@ -1,4 +1,4 @@
-// 设置：邮件服务器管理入口、后台收信（开关与间隔）、新邮件通知权限。
+// 设置：邮件服务器管理入口、后台收信（开关与间隔）、新邮件通知权限、撤销发送的等待时间。
 //
 // 后台收信由系统的 WorkManager 安排，间隔是「大约」：省电模式、待机分组和部分国产系统的后台限制都会推迟或不执行。
 // 设置存在本机（shared_preferences），不进邮件库；改了立即重新登记后台任务。
@@ -6,6 +6,7 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
+import '../services/outbox.dart';
 import '../services/sync_coordinator.dart';
 import '../services/sync_settings.dart';
 import '../state/app_state.dart';
@@ -48,6 +49,7 @@ class _SettingsPageState extends State<SettingsPage> {
     final servers = context.select<AppState, int>((s) => s.servers.length);
     final settings = sync.settings;
     final notifications = _notificationsEnabled;
+    final outbox = context.watch<Outbox>();
     return Scaffold(
       appBar: AppBar(title: const Text('设置')),
       body: ListView(
@@ -124,6 +126,36 @@ class _SettingsPageState extends State<SettingsPage> {
                       child: const Text('去开启'),
                     ),
             ),
+          const Divider(),
+          _Header('写信'),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('撤销发送', style: theme.textTheme.bodyLarge),
+                const SizedBox(height: 4),
+                Text(
+                  '点「发送」后先等一会儿再发出，这段时间里可以在底部提示条点「撤销」，回到写信页接着改。',
+                  style: theme.textTheme.bodySmall,
+                ),
+                const SizedBox(height: 8),
+                SegmentedButton<int>(
+                  showSelectedIcon: false,
+                  segments: [
+                    for (final seconds in kUndoSendOptions)
+                      ButtonSegment(
+                        value: seconds,
+                        label: Text(undoSendLabel(seconds)),
+                      ),
+                  ],
+                  selected: {outbox.undoSeconds},
+                  onSelectionChanged: (value) =>
+                      outbox.setUndoSeconds(value.first),
+                ),
+              ],
+            ),
+          ),
         ],
       ),
     );

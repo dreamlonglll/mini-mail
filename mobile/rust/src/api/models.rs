@@ -47,6 +47,8 @@ pub struct AccountInfo {
     pub server_id: Option<i64>,
     pub imap_host: String,
     pub smtp_host: String,
+    /// 邮件签名（纯文本，新邮件、回复、转发时加在正文开头）；没有时为空
+    pub signature: String,
     /// 最近一次收到的同步状态；引擎还没报告过时为 `Idle`
     pub status: AccountStatus,
 }
@@ -175,6 +177,8 @@ pub struct MessageItem {
     pub flagged: bool,
     pub answered: bool,
     pub has_attachments: bool,
+    /// 草稿（IMAP `\Draft` 标记，本机保存的草稿也有）：点开进写信页接着写，而不是阅读页
+    pub is_draft: bool,
 }
 
 /// 本地库里的一页邮件，新的在前。
@@ -310,17 +314,76 @@ pub struct OpenedMessage {
     pub body_requested: bool,
 }
 
-/// 写信内容（纯文本）。收件人支持中英文逗号、分号分隔，`张三 <a@b.com>` 或裸地址。
+// ---------------------------------------------------------------------------
+// 写信
+// ---------------------------------------------------------------------------
+
+/// 写信页的一个附件。来源二选一：
+/// - 用户刚选的文件：`path` 是 App 缓存目录里的副本（绝对路径）；
+/// - 本地库里某封邮件的附件：`message_id` + `index`（转发的原邮件，或草稿箱里这封草稿自己的附件）。
+///
+/// 保存草稿时附件数据写进库，返回的草稿里附件都换成草稿自己的（界面随后可以删掉缓存文件）。
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SendRequest {
+pub struct ComposeAttachment {
+    /// 显示与发出时用的文件名（发出前经 mail-core `sanitize_attachment_filename` 消毒）
+    pub filename: String,
+    pub mime_type: String,
+    /// 字节（用 `i64`：Dart 侧是普通 `int`）
+    pub size: i64,
+    pub path: Option<String>,
+    pub message_id: Option<i64>,
+    pub index: Option<u32>,
+}
+
+/// 回复 / 转发时保留原排版的引用（原邮件有 HTML 时）。正文里不含它，发出时接在正文后面：
+/// HTML 部分是「正文 + 抬头 + 原邮件 HTML」，纯文本部分是「正文 + `plain`」（与桌面端纯文本写信一致）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposeQuote {
+    /// 引用抬头：回复是「在 …，… 写道：」，转发是「---------- 转发的邮件 ----------」加发件人、日期、主题
+    pub header: String,
+    /// 纯文本引用（抬头 + 每行以 `> ` 开头的原文）；界面「改为纯文本引用」时把它并进正文
+    pub plain: String,
+    /// 清洗过的原邮件 HTML 片段（界面不显示，原样传回）
+    pub html: String,
+    /// 引用里 `cid:` 图片的数据在哪封邮件里：回复 / 转发时是原邮件，草稿箱里的草稿是草稿自己。保存草稿时按它把
+    /// 用到的图片存进草稿（界面上不显示），发信时随信带上（界面原样传回）
+    pub source_message_id: Option<i64>,
+}
+
+/// 写信页编辑的一封邮件：新邮件、回复、转发或草稿箱里的草稿。界面改完整份传回（保存草稿、准备发送）。
+/// 收件人、抄送、密送支持中英文逗号、分号分隔，`张三 <a@b.com>` 或裸地址。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposeDraft {
+    /// 草稿箱里的这封草稿（本地 id）；还没保存过时为空
+    pub draft_id: Option<i64>,
     pub account_id: i64,
     pub to: String,
     pub cc: String,
     pub bcc: String,
     pub subject: String,
+    /// 纯文本正文（含签名；原邮件没有 HTML 时也含纯文本引用）
     pub body: String,
-    /// 回复的原邮件（本地 id）：带上 In-Reply-To / References，发出后把原邮件标为已回复并回写
+    pub quote: Option<ComposeQuote>,
+    /// 回复的原邮件（本地 id）：发出后把它标为已回复并回写
     pub reply_to_message_id: Option<i64>,
+    /// 回复时的 In-Reply-To（原邮件的 Message-ID）与 References 链
+    pub in_reply_to: Option<String>,
+    pub references: Option<String>,
+    pub attachments: Vec<ComposeAttachment>,
+    /// 打开时自动加在正文开头的签名段（新邮件、回复、转发）；界面换发件账户时据此替换成新账户的签名。
+    /// 草稿箱里读出的草稿为空（不知道正文里哪段是签名）
+    pub signature_block: String,
+    /// 转发时原邮件里没能带上的附件数（本地没有附件数据，例如超过缓存上限）；界面打开时提示一次
+    pub skipped_attachments: u32,
+}
+
+/// 准备发送的结果（`compose::prepare_send`）：检查通过并存进草稿箱时 `draft` 非空，之后用 `compose::send_draft` 发出；
+/// 没通过时 `error` 是提示，经服务器的账户要重新配对时 `repair_server_id` 指出服务器（界面给出「重新配对」入口）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrepareSendOutcome {
+    pub draft: Option<ComposeDraft>,
+    pub error: Option<String>,
+    pub repair_server_id: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -331,7 +394,7 @@ pub struct SentInfo {
     pub local_message_id: Option<i64>,
 }
 
-/// 发信结果（`compose::send_message`）：成功时 `sent` 非空；失败时 `error` 是面向用户的提示。
+/// 发信结果（`compose::send_draft`）：成功时 `sent` 非空（草稿已删除）；失败时 `error` 是面向用户的提示，草稿留在草稿箱。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SendOutcome {
     pub sent: Option<SentInfo>,

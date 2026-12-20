@@ -51,6 +51,17 @@ class RustMailRepository implements MailRepository {
       rust_accounts.removeAccount(accountId: accountId);
 
   @override
+  Future<AccountInfo> updateAccountProfile(
+    int accountId, {
+    required String displayName,
+    required String signature,
+  }) => rust_accounts.updateAccountProfile(
+    accountId: accountId,
+    displayName: displayName,
+    signature: signature,
+  );
+
+  @override
   Future<List<FolderInfo>> listFolders(int accountId) =>
       rust_mailbox.listFolders(accountId: accountId);
 
@@ -149,8 +160,43 @@ class RustMailRepository implements MailRepository {
       rust_mailbox.newMailNotices(messageIds: Int64List.fromList(messageIds));
 
   @override
-  Future<SentInfo> sendMessage(SendRequest request) async {
-    final outcome = await rust_compose.sendMessage(request: request);
+  Future<ComposeDraft> newDraft(int accountId) =>
+      rust_compose.newDraft(accountId: accountId);
+
+  @override
+  Future<ComposeDraft> replyDraft(int messageId, {required bool replyAll}) =>
+      rust_compose.replyDraft(messageId: messageId, replyAll: replyAll);
+
+  @override
+  Future<ComposeDraft> forwardDraft(int messageId) =>
+      rust_compose.forwardDraft(messageId: messageId);
+
+  @override
+  Future<ComposeDraft> loadDraft(int draftId) =>
+      rust_compose.loadDraft(draftId: draftId);
+
+  @override
+  Future<ComposeDraft> saveDraft(ComposeDraft draft) =>
+      rust_compose.saveDraft(draft: draft);
+
+  @override
+  Future<void> deleteDraft(int draftId) =>
+      rust_compose.deleteDraft(draftId: draftId);
+
+  @override
+  Future<ComposeDraft> prepareSend(ComposeDraft draft) async {
+    final outcome = await rust_compose.prepareSend(draft: draft);
+    final saved = outcome.draft;
+    if (saved != null) return saved;
+    throw SendFailure(
+      outcome.error ?? '发送失败',
+      repairServerId: outcome.repairServerId,
+    );
+  }
+
+  @override
+  Future<SentInfo> sendDraft(int draftId) async {
+    final outcome = await rust_compose.sendDraft(draftId: draftId);
     final sent = outcome.sent;
     if (sent != null) return sent;
     throw SendFailure(
@@ -158,6 +204,10 @@ class RustMailRepository implements MailRepository {
       repairServerId: outcome.repairServerId,
     );
   }
+
+  @override
+  Future<List<AddressInfo>> knownContacts({int limit = 200}) =>
+      rust_compose.knownContacts(limit: limit);
 
   @override
   Future<PairLinkInfo> parsePairLink(String link) =>

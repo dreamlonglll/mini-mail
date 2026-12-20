@@ -4,6 +4,9 @@
 // 收信与通知（见 services/sync_coordinator.dart）：App 进入 / 离开前台告诉协调器（回到前台立即同步一次，在后台时
 // 新邮件发系统通知）；登记主 isolate 的端口，后台收信任务在界面还在时把活交给界面（services/isolate_bridge.dart）；
 // 点通知打开那封邮件，或那个账户的收件箱。
+//
+// 发信（见 services/outbox.dart）：写信页交来的邮件在发件箱里等撤销时间再发出，底部提示条由 ui/compose/outbox_snackbars.dart
+// 经根 ScaffoldMessenger 显示（跟着当前页面）；App 退到后台时等着的立即发出。
 
 import 'dart:async';
 
@@ -17,11 +20,13 @@ import 'services/background_sync.dart';
 import 'services/isolate_bridge.dart';
 import 'services/new_mail_notifier.dart';
 import 'services/notification_platform.dart';
+import 'services/outbox.dart';
 import 'services/sync_coordinator.dart';
 import 'services/sync_settings.dart';
 import 'state/app_state.dart';
 import 'ui/accounts_page.dart';
 import 'ui/add_account_page.dart';
+import 'ui/compose/outbox_snackbars.dart';
 import 'ui/message_list_page.dart';
 import 'ui/motion.dart';
 import 'ui/reader_page.dart';
@@ -73,7 +78,13 @@ class _MiniMailAppState extends State<MiniMailApp> {
     notifications: widget.notifications,
     background: widget.background,
   );
+  late final Outbox _outbox = Outbox(
+    repo: widget.repository,
+    settingsStore: widget.settingsStore,
+  );
   final _navigatorKey = GlobalKey<NavigatorState>();
+  final _messengerKey = GlobalKey<ScaffoldMessengerState>();
+  late final OutboxSnackBars _outboxSnackBars;
   late final AppLifecycleListener _lifecycle;
   MainIsolateBridge? _bridge;
 
@@ -85,9 +96,19 @@ class _MiniMailAppState extends State<MiniMailApp> {
   void initState() {
     super.initState();
     unawaited(_sync.start());
+    unawaited(_outbox.start());
+    _outboxSnackBars = OutboxSnackBars(
+      outbox: _outbox,
+      messengerKey: _messengerKey,
+      navigatorKey: _navigatorKey,
+    );
     _lifecycle = AppLifecycleListener(
       onShow: () => _sync.setForeground(true),
-      onHide: () => _sync.setForeground(false),
+      onHide: () {
+        _sync.setForeground(false);
+        // 离开 App 就没法再撤销了：等着的邮件立即发出
+        _outbox.flush();
+      },
     );
     if (widget.attachIsolateBridge) {
       _bridge = MainIsolateBridge(
@@ -172,6 +193,8 @@ class _MiniMailAppState extends State<MiniMailApp> {
   void dispose() {
     _bridge?.detach();
     _lifecycle.dispose();
+    _outboxSnackBars.dispose();
+    _outbox.dispose();
     _sync.dispose();
     _state.dispose();
     super.dispose();
@@ -182,10 +205,12 @@ class _MiniMailAppState extends State<MiniMailApp> {
     providers: [
       ChangeNotifierProvider<AppState>.value(value: _state),
       ChangeNotifierProvider<SyncCoordinator>.value(value: _sync),
+      ChangeNotifierProvider<Outbox>.value(value: _outbox),
       Provider<DeviceServices>.value(value: widget.services),
     ],
     child: MaterialApp(
       navigatorKey: _navigatorKey,
+      scaffoldMessengerKey: _messengerKey,
       title: 'Mini Mail',
       debugShowCheckedModeBanner: false,
       theme: buildTheme(Brightness.light),

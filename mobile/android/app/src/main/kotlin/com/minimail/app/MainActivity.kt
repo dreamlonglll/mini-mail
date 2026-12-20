@@ -10,6 +10,8 @@ class MainActivity : FlutterActivity() {
         // 先注册 pubspec 里的插件（其中有 webview_flutter_android），再注册 App 自己的
         super.configureFlutterEngine(flutterEngine)
         flutterEngine.plugins.add(WebViewMetricsPlugin())
+        // 写信时选附件（系统文件选择器，不需要存储权限）
+        flutterEngine.plugins.add(ComposeFilesPlugin())
         // 设备型号：配对邮件服务器时作为设备名登记（lib/platform/plugin_services.dart 的 deviceName）。
         // 只在界面的引擎上注册，后台收信的引擎（WorkManager）用不到
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, DEVICE_CHANNEL)

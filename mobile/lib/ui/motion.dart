@@ -41,13 +41,21 @@ abstract final class Motion {
 /// 要让内容能「收起」，[Reveal] 本身得一直留在树里，用 [child] 为 null 表示隐藏；
 /// 如果是整个 [Reveal] 被删掉，就只能瞬间消失。
 class Reveal extends StatefulWidget {
-  const Reveal({super.key, required this.child, this.appearOnMount = false});
+  const Reveal({
+    super.key,
+    required this.child,
+    this.appearOnMount = false,
+    this.onHidden,
+  });
 
   final Widget? child;
 
   /// 第一次构建时就有内容的话，也从收起状态展开（异步到来、插进列表里的提示条）。
   /// 放在 ListView 里时会保持存活：滚出屏幕被回收后再滚回来，不会重新播放一次展开
   final bool appearOnMount;
+
+  /// 收起完成、内容移出之后调用（系统关了动画时在下一帧调用）。用来在收起动画播完后再把这一项从列表里删掉
+  final VoidCallback? onHidden;
 
   @override
   State<Reveal> createState() => _RevealState();
@@ -112,9 +120,15 @@ class _RevealState extends State<Reveal>
 
   void _hide() {
     if (Motion.reduced(context)) {
-      // 直接移出：紧接着就会重建，状态监听里也就不必再 setState
+      // 直接移出：紧接着就会重建，状态监听里也就不必再 setState。
+      // 现在处在构建过程中，不能让父组件当场 setState，收起完成的通知放到这一帧之后
       _shown = null;
       if (_controller.value != 0) _controller.value = 0;
+      if (widget.onHidden != null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && widget.child == null) widget.onHidden?.call();
+        });
+      }
     } else {
       _controller.reverse();
     }
@@ -125,6 +139,7 @@ class _RevealState extends State<Reveal>
         widget.child == null &&
         _shown != null) {
       setState(() => _shown = null);
+      widget.onHidden?.call();
     }
   }
 

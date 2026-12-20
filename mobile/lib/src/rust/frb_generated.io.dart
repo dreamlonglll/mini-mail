@@ -78,6 +78,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   BodyInfo dco_decode_box_autoadd_body_info(dynamic raw);
 
   @protected
+  ComposeDraft dco_decode_box_autoadd_compose_draft(dynamic raw);
+
+  @protected
+  ComposeQuote dco_decode_box_autoadd_compose_quote(dynamic raw);
+
+  @protected
   HtmlBody dco_decode_box_autoadd_html_body(dynamic raw);
 
   @protected
@@ -107,10 +113,19 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ProviderInfo dco_decode_box_autoadd_provider_info(dynamic raw);
 
   @protected
-  SendRequest dco_decode_box_autoadd_send_request(dynamic raw);
+  SentInfo dco_decode_box_autoadd_sent_info(dynamic raw);
 
   @protected
-  SentInfo dco_decode_box_autoadd_sent_info(dynamic raw);
+  int dco_decode_box_autoadd_u_32(dynamic raw);
+
+  @protected
+  ComposeAttachment dco_decode_compose_attachment(dynamic raw);
+
+  @protected
+  ComposeDraft dco_decode_compose_draft(dynamic raw);
+
+  @protected
+  ComposeQuote dco_decode_compose_quote(dynamic raw);
 
   @protected
   ExportedAttachment dco_decode_exported_attachment(dynamic raw);
@@ -150,6 +165,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<BodyLink> dco_decode_list_body_link(dynamic raw);
+
+  @protected
+  List<ComposeAttachment> dco_decode_list_compose_attachment(dynamic raw);
 
   @protected
   List<FolderInfo> dco_decode_list_folder_info(dynamic raw);
@@ -215,6 +233,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   BodyInfo? dco_decode_opt_box_autoadd_body_info(dynamic raw);
 
   @protected
+  ComposeDraft? dco_decode_opt_box_autoadd_compose_draft(dynamic raw);
+
+  @protected
+  ComposeQuote? dco_decode_opt_box_autoadd_compose_quote(dynamic raw);
+
+  @protected
   HtmlBody? dco_decode_opt_box_autoadd_html_body(dynamic raw);
 
   @protected
@@ -239,6 +263,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   SentInfo? dco_decode_opt_box_autoadd_sent_info(dynamic raw);
 
   @protected
+  int? dco_decode_opt_box_autoadd_u_32(dynamic raw);
+
+  @protected
   PairFailure dco_decode_pair_failure(dynamic raw);
 
   @protected
@@ -254,6 +281,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PairOutcome dco_decode_pair_outcome(dynamic raw);
 
   @protected
+  PrepareSendOutcome dco_decode_prepare_send_outcome(dynamic raw);
+
+  @protected
   ProbeOutcome dco_decode_probe_outcome(dynamic raw);
 
   @protected
@@ -267,9 +297,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   SendOutcome dco_decode_send_outcome(dynamic raw);
-
-  @protected
-  SendRequest dco_decode_send_request(dynamic raw);
 
   @protected
   SentInfo dco_decode_sent_info(dynamic raw);
@@ -358,6 +385,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   BodyInfo sse_decode_box_autoadd_body_info(SseDeserializer deserializer);
 
   @protected
+  ComposeDraft sse_decode_box_autoadd_compose_draft(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  ComposeQuote sse_decode_box_autoadd_compose_quote(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   HtmlBody sse_decode_box_autoadd_html_body(SseDeserializer deserializer);
 
   @protected
@@ -395,10 +432,19 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  SendRequest sse_decode_box_autoadd_send_request(SseDeserializer deserializer);
+  SentInfo sse_decode_box_autoadd_sent_info(SseDeserializer deserializer);
 
   @protected
-  SentInfo sse_decode_box_autoadd_sent_info(SseDeserializer deserializer);
+  int sse_decode_box_autoadd_u_32(SseDeserializer deserializer);
+
+  @protected
+  ComposeAttachment sse_decode_compose_attachment(SseDeserializer deserializer);
+
+  @protected
+  ComposeDraft sse_decode_compose_draft(SseDeserializer deserializer);
+
+  @protected
+  ComposeQuote sse_decode_compose_quote(SseDeserializer deserializer);
 
   @protected
   ExportedAttachment sse_decode_exported_attachment(
@@ -442,6 +488,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<BodyLink> sse_decode_list_body_link(SseDeserializer deserializer);
+
+  @protected
+  List<ComposeAttachment> sse_decode_list_compose_attachment(
+    SseDeserializer deserializer,
+  );
 
   @protected
   List<FolderInfo> sse_decode_list_folder_info(SseDeserializer deserializer);
@@ -521,6 +572,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   BodyInfo? sse_decode_opt_box_autoadd_body_info(SseDeserializer deserializer);
 
   @protected
+  ComposeDraft? sse_decode_opt_box_autoadd_compose_draft(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  ComposeQuote? sse_decode_opt_box_autoadd_compose_quote(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   HtmlBody? sse_decode_opt_box_autoadd_html_body(SseDeserializer deserializer);
 
   @protected
@@ -555,6 +616,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   SentInfo? sse_decode_opt_box_autoadd_sent_info(SseDeserializer deserializer);
 
   @protected
+  int? sse_decode_opt_box_autoadd_u_32(SseDeserializer deserializer);
+
+  @protected
   PairFailure sse_decode_pair_failure(SseDeserializer deserializer);
 
   @protected
@@ -568,6 +632,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PairOutcome sse_decode_pair_outcome(SseDeserializer deserializer);
+
+  @protected
+  PrepareSendOutcome sse_decode_prepare_send_outcome(
+    SseDeserializer deserializer,
+  );
 
   @protected
   ProbeOutcome sse_decode_probe_outcome(SseDeserializer deserializer);
@@ -587,9 +656,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   SendOutcome sse_decode_send_outcome(SseDeserializer deserializer);
-
-  @protected
-  SendRequest sse_decode_send_request(SseDeserializer deserializer);
 
   @protected
   SentInfo sse_decode_sent_info(SseDeserializer deserializer);
@@ -697,6 +763,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_compose_draft(
+    ComposeDraft self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_compose_quote(
+    ComposeQuote self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_html_body(
     HtmlBody self,
     SseSerializer serializer,
@@ -751,16 +829,25 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  void sse_encode_box_autoadd_send_request(
-    SendRequest self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_box_autoadd_sent_info(
     SentInfo self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_box_autoadd_u_32(int self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_compose_attachment(
+    ComposeAttachment self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_compose_draft(ComposeDraft self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_compose_quote(ComposeQuote self, SseSerializer serializer);
 
   @protected
   void sse_encode_exported_attachment(
@@ -815,6 +902,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_list_body_link(List<BodyLink> self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_list_compose_attachment(
+    List<ComposeAttachment> self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_list_folder_info(
@@ -919,6 +1012,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_compose_draft(
+    ComposeDraft? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_compose_quote(
+    ComposeQuote? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_box_autoadd_html_body(
     HtmlBody? self,
     SseSerializer serializer,
@@ -967,6 +1072,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_u_32(int? self, SseSerializer serializer);
+
+  @protected
   void sse_encode_pair_failure(PairFailure self, SseSerializer serializer);
 
   @protected
@@ -983,6 +1091,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_pair_outcome(PairOutcome self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_prepare_send_outcome(
+    PrepareSendOutcome self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_probe_outcome(ProbeOutcome self, SseSerializer serializer);
@@ -1004,9 +1118,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_send_outcome(SendOutcome self, SseSerializer serializer);
-
-  @protected
-  void sse_encode_send_request(SendRequest self, SseSerializer serializer);
 
   @protected
   void sse_encode_sent_info(SentInfo self, SseSerializer serializer);

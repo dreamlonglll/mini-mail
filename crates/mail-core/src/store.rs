@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::{
     Connection, OptionalExtension, Transaction, TransactionBehavior, params, params_from_iter,
     types::Value,
@@ -3599,6 +3599,17 @@ impl Store {
             .map_err(Into::into)
     }
 
+    /// 本地存有数据的附件序号（不读附件内容）。超过缓存上限的附件没有落库，不在其中。
+    pub fn stored_attachment_indexes(&self, message_id: MessageId) -> Result<Vec<usize>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT idx FROM message_attachments WHERE message_id = ?1 ORDER BY idx ASC",
+        )?;
+        let rows = stmt
+            .query_map([message_id], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows.into_iter().map(|i| i as usize).collect())
+    }
+
     /// 读取某封邮件所有带 `Content-ID` 的内嵌资源，交给 Blitz 解析 `cid:` URL。
     pub fn inline_resources(&self, message_id: MessageId) -> Result<Vec<(String, Vec<u8>)>> {
         let mut stmt = self.conn.prepare(
@@ -3741,6 +3752,18 @@ impl Store {
 
     /// 保存或更新一封草稿到账户的“草稿箱”，返回草稿的 `MessageId`。
     pub fn save_draft(&mut self, draft: &SavedDraft) -> Result<MessageId> {
+        self.save_draft_with(draft, DraftAttachments::Replace)
+    }
+
+    /// 更新一封已有的草稿，但**保留**已存的附件，不把附件数据重新写一遍（`draft.attachments` 不用）。
+    ///
+    /// 给写信时的自动保存用：附件没变时，每次停顿都把几十 MB 的附件删了重写既慢又磨损存储。
+    /// `draft.message_id` 必须是 `draft.account_id` 草稿箱里已有的草稿（换了发件账户、草稿已删除时报错，改用 [`Self::save_draft`]）。
+    pub fn save_draft_keep_attachments(&mut self, draft: &SavedDraft) -> Result<MessageId> {
+        self.save_draft_with(draft, DraftAttachments::Keep)
+    }
+
+    fn save_draft_with(&mut self, draft: &SavedDraft, mode: DraftAttachments) -> Result<MessageId> {
         let account = self
             .account(draft.account_id)?
             .ok_or_else(|| anyhow!("草稿所属账户不存在（id={}）", draft.account_id))?;
@@ -3753,19 +3776,30 @@ impl Store {
         let cc_json = serde_json::to_string(&cc_addrs)?;
         let now = chrono::Utc::now().timestamp();
 
-        let attachments_meta: Vec<Attachment> = draft
-            .attachments
-            .iter()
-            .enumerate()
-            .map(|(i, a)| Attachment {
-                index: i,
-                filename: a.filename.clone(),
-                mime_type: a.mime_type.clone(),
-                size: a.data.len(),
-                content_id: a.content_id.clone(),
-                inline: a.inline || a.content_id.is_some(),
-            })
-            .collect();
+        let attachments_meta: Vec<Attachment> = match mode {
+            DraftAttachments::Replace => draft
+                .attachments
+                .iter()
+                .enumerate()
+                .map(|(i, a)| Attachment {
+                    index: i,
+                    filename: a.filename.clone(),
+                    mime_type: a.mime_type.clone(),
+                    size: a.data.len(),
+                    content_id: a.content_id.clone(),
+                    inline: a.inline || a.content_id.is_some(),
+                })
+                .collect(),
+            // 已存附件的清单（文件名、大小）在正文行里；草稿是否存在在下面的事务里核对
+            DraftAttachments::Keep => {
+                let id = draft
+                    .message_id
+                    .ok_or_else(|| anyhow!("还没有保存过的草稿不能只更新文字"))?;
+                self.body(id)?
+                    .map(|body| body.attachments)
+                    .unwrap_or_default()
+            }
+        };
         let body = MessageBody {
             text: Some(draft.body.clone()),
             html: draft.body_html.clone(),
@@ -3773,12 +3807,8 @@ impl Store {
         };
         let preview = build_preview(&body);
         let attachments_json = serde_json::to_string(&body.attachments)?;
-        let total_size = (draft.body.len()
-            + draft
-                .attachments
-                .iter()
-                .map(|a| a.data.len())
-                .sum::<usize>()) as u32;
+        let total_size = (draft.body.len() + body.attachments.iter().map(|a| a.size).sum::<usize>())
+            .min(u32::MAX as usize) as u32;
 
         let searchable_body = extract_searchable_body(body.text.as_deref(), body.html.as_deref());
         let tx = self.write_tx()?;
@@ -3794,11 +3824,17 @@ impl Store {
                 Some((acc_id, fid)) if acc_id == draft.account_id && fid == drafts_folder => {
                     Some(id)
                 }
+                Some(_) if mode == DraftAttachments::Keep => {
+                    bail!("草稿已不在这个账户的草稿箱里，不能只更新文字")
+                }
                 Some((_, old_fid)) => {
                     // 切换了发件账户时，删掉旧草稿并在新账户草稿箱重建。
                     tx.execute("DELETE FROM messages WHERE id = ?1", [id])?;
                     recount_folder_tx(&tx, old_fid)?;
                     None
+                }
+                None if mode == DraftAttachments::Keep => {
+                    bail!("草稿已不存在（id={id}），不能只更新文字")
                 }
                 None => None,
             }
@@ -3821,7 +3857,7 @@ impl Store {
                     cc_json,
                     now,
                     preview,
-                    i64::from(!draft.attachments.is_empty()),
+                    i64::from(!body.attachments.is_empty()),
                     total_size,
                     id,
                 ],
@@ -3851,7 +3887,7 @@ impl Store {
                     cc_json,
                     now,
                     preview,
-                    i64::from(!draft.attachments.is_empty()),
+                    i64::from(!body.attachments.is_empty()),
                     total_size,
                 ],
             )?;
@@ -3868,26 +3904,28 @@ impl Store {
             params![msg_id, draft.body, draft.body_html, attachments_json],
         )?;
 
-        tx.execute(
-            "DELETE FROM message_attachments WHERE message_id = ?1",
-            [msg_id],
-        )?;
-        for (i, att) in draft.attachments.iter().enumerate() {
-            let is_inline = att.inline || att.content_id.is_some();
+        if mode == DraftAttachments::Replace {
             tx.execute(
-                "INSERT INTO message_attachments
-                    (message_id, idx, filename, mime_type, content_id, inline, data)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    msg_id,
-                    i as i64,
-                    att.filename,
-                    att.mime_type,
-                    att.content_id,
-                    i64::from(is_inline),
-                    att.data,
-                ],
+                "DELETE FROM message_attachments WHERE message_id = ?1",
+                [msg_id],
             )?;
+            for (i, att) in draft.attachments.iter().enumerate() {
+                let is_inline = att.inline || att.content_id.is_some();
+                tx.execute(
+                    "INSERT INTO message_attachments
+                        (message_id, idx, filename, mime_type, content_id, inline, data)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        msg_id,
+                        i as i64,
+                        att.filename,
+                        att.mime_type,
+                        att.content_id,
+                        i64::from(is_inline),
+                        att.data,
+                    ],
+                )?;
+            }
         }
 
         let compose_fmt = compose_format_to_str(draft.compose_format);
@@ -3915,7 +3953,7 @@ impl Store {
             ],
         )?;
 
-        let searchable_atts = draft
+        let searchable_atts = body
             .attachments
             .iter()
             .map(|a| a.filename.trim())
@@ -5376,6 +5414,15 @@ fn str_to_auth(s: &str) -> AuthMethod {
     }
 }
 
+/// 保存草稿时附件怎样处理（[`Store::save_draft`] / [`Store::save_draft_keep_attachments`]）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DraftAttachments {
+    /// 换成 `SavedDraft::attachments`：删掉旧的附件行再写入
+    Replace,
+    /// 保留已存的附件行不动
+    Keep,
+}
+
 fn compose_format_to_str(fmt: ComposeFormat) -> &'static str {
     match fmt {
         ComposeFormat::Plain => "plain",
@@ -5672,6 +5719,13 @@ mod tests {
         let pdf = store.attachment_data(msg_id, 0).unwrap().unwrap();
         assert_eq!(pdf.filename, "invoice.pdf");
         assert_eq!(pdf.data, b"%PDF-1.4 demo");
+        assert_eq!(store.stored_attachment_indexes(msg_id).unwrap(), vec![0, 1]);
+        assert!(
+            store
+                .stored_attachment_indexes(msg_id + 999)
+                .unwrap()
+                .is_empty()
+        );
 
         let inlines = store.inline_resources(msg_id).unwrap();
         assert_eq!(inlines.len(), 1);
@@ -5729,6 +5783,40 @@ mod tests {
         assert_eq!(loaded.in_reply_to.as_deref(), Some("orig-42@example.com"));
         assert_eq!(loaded.attachments.len(), 1);
         assert_eq!(loaded.attachments[0].data, b"hello draft");
+
+        // 只更新文字：附件行原样保留（传进来的附件不用），附件清单、大小与搜索都照旧
+        let mut text_only = updated.clone();
+        text_only.subject = "只改了主题".into();
+        text_only.body = "改过的正文".into();
+        text_only.attachments.clear();
+        assert_eq!(store.save_draft_keep_attachments(&text_only).unwrap(), id1);
+        let loaded = store.load_draft(id1).unwrap().unwrap();
+        assert_eq!(loaded.subject, "只改了主题");
+        assert_eq!(loaded.body, "改过的正文");
+        assert_eq!(loaded.attachments.len(), 1);
+        assert_eq!(loaded.attachments[0].data, b"hello draft");
+        let summary = store.message(id1).unwrap().unwrap();
+        assert!(summary.has_attachments);
+        assert_eq!(
+            summary.size as usize,
+            "改过的正文".len() + b"hello draft".len()
+        );
+        let body = store.body(id1).unwrap().unwrap();
+        assert_eq!(body.attachments.len(), 1);
+        assert_eq!(body.attachments[0].filename, "notes.txt");
+        // 没保存过、已删除、换了账户的草稿不能只更新文字
+        let mut unsaved = text_only.clone();
+        unsaved.message_id = None;
+        assert!(store.save_draft_keep_attachments(&unsaved).is_err());
+        let other = store.add_account(&sample_account("other@qq.com")).unwrap();
+        let mut moved = text_only.clone();
+        moved.account_id = other.id;
+        assert!(store.save_draft_keep_attachments(&moved).is_err());
+        assert_eq!(
+            store.load_draft(id1).unwrap().unwrap().attachments.len(),
+            1,
+            "出错时什么也没改"
+        );
 
         // 发出后删草稿并记入已发送。
         store.delete_draft(id1).unwrap();

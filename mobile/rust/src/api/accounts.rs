@@ -40,6 +40,16 @@ pub fn add_manual_account(
     state::service()?.add_manual_account(&request, skip_probe)
 }
 
+/// 改发件人名称（发信时显示的名字）与邮件签名（纯文本，新邮件、回复、转发时自动加在正文开头），返回更新后的账户。
+/// 只改本机：经服务器收发的账户也一样，发信时由本机按这里的名称写进邮件。
+pub fn update_account_profile(
+    account_id: i64,
+    display_name: String,
+    signature: String,
+) -> Result<AccountInfo, String> {
+    state::service()?.update_account_profile(account_id, &display_name, &signature)
+}
+
 /// 删除账户及其本地缓存的文件夹、邮件、待回写操作与凭据（不影响服务器上的邮件）。
 pub fn remove_account(account_id: i64) -> Result<(), String> {
     state::service()?.remove_account(account_id)

@@ -59,6 +59,7 @@ pub(crate) fn account_info(account: &Account, status: AccountStatus) -> AccountI
         server_id: account.source.server_id(),
         imap_host: account.imap.host.clone(),
         smtp_host: account.smtp.host.clone(),
+        signature: account.signature.clone(),
         status,
     }
 }
@@ -156,6 +157,7 @@ pub(crate) fn message_item(msg: &MessageSummary) -> MessageItem {
         flagged: msg.flags.flagged,
         answered: msg.flags.answered,
         has_attachments: msg.has_attachments,
+        is_draft: msg.flags.draft,
     }
 }
 
@@ -202,13 +204,17 @@ pub(crate) fn link_check(link: &InspectedLink) -> LinkCheck {
 }
 
 /// 正文：优先 text/plain；只有 HTML 时用 mail-core 的 `Document`（桌面端纯文本视图同一套转换）转成纯文本。
-pub(crate) fn body_info(body: &MessageBody) -> BodyInfo {
-    let text = match body.text.as_deref() {
+/// 正文的纯文本：有 text/plain 用它，只有 HTML 时由 `content::Document` 转成纯文本（阅读页显示的、回复转发引用的都是它）。
+pub(crate) fn plain_text(body: &MessageBody) -> String {
+    match body.text.as_deref() {
         Some(text) if !text.trim().is_empty() => text.to_owned(),
         _ => Document::from_body(body).plain_text(),
-    };
+    }
+}
+
+pub(crate) fn body_info(body: &MessageBody) -> BodyInfo {
     BodyInfo {
-        text,
+        text: plain_text(body),
         html: body.html.clone(),
         attachments: body.attachments.iter().map(attachment_info).collect(),
     }

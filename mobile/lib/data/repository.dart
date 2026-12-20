@@ -8,6 +8,9 @@
 //
 // 经服务器（mail-server）收发的账户：配对、服务器列表、服务器上的账户等转发到 `rust/src/api/servers.rs`。配对失败不抛异常，
 // 结果里带类别、标题与处理建议（与桌面端一致）；发信失败抛 [SendFailure]，经服务器发信要重新配对时带上服务器 id。
+//
+// 写信（`rust/src/api/compose.rs`）：写信页编辑一份 [ComposeDraft]；点发送先 [MailRepository.prepareSend]（检查并存进草稿箱），
+// 撤销时间过了再 [MailRepository.sendDraft]（从草稿箱发出，成功后删草稿）。
 
 import '../src/rust/api/models.dart';
 
@@ -39,6 +42,13 @@ abstract class MailRepository {
   });
 
   Future<void> removeAccount(int accountId);
+
+  /// 改发件人名称与邮件签名，返回更新后的账户
+  Future<AccountInfo> updateAccountProfile(
+    int accountId, {
+    required String displayName,
+    required String signature,
+  });
 
   // ---- 文件夹与邮件 ----
 
@@ -113,10 +123,34 @@ abstract class MailRepository {
   /// 新邮件通知的内容（账户、发件人、主题）；只留还在收件箱里、仍未读的
   Future<List<NewMailNotice>> newMailNotices(List<int> messageIds);
 
-  // ---- 发信 ----
+  // ---- 写信 ----
 
-  /// 按账户来源选路发信（直连 SMTP / 经服务器）。失败时抛 [SendFailure]
-  Future<SentInfo> sendMessage(SendRequest request);
+  /// 新邮件：正文开头是发件账户的签名
+  Future<ComposeDraft> newDraft(int accountId);
+
+  /// 回复 / 全部回复（用原邮件所属的账户；原邮件有 HTML 时保留原排版引用）
+  Future<ComposeDraft> replyDraft(int messageId, {required bool replyAll});
+
+  /// 转发：带上原邮件的附件（本地没有数据的不带，个数见 [ComposeDraft.skippedAttachments]）
+  Future<ComposeDraft> forwardDraft(int messageId);
+
+  /// 草稿箱里的一封草稿（接着写）
+  Future<ComposeDraft> loadDraft(int draftId);
+
+  /// 存进草稿箱，返回保存后的草稿：有了 `draftId`，附件都换成草稿自己的（选的文件已读进库）
+  Future<ComposeDraft> saveDraft(ComposeDraft draft);
+
+  /// 删除草稿箱里的一封草稿（只删本机的）
+  Future<void> deleteDraft(int draftId);
+
+  /// 准备发送：检查收件人与发信路线（不联网），通过后存进草稿箱并返回保存后的草稿；没通过时抛 [SendFailure]
+  Future<ComposeDraft> prepareSend(ComposeDraft draft);
+
+  /// 发出草稿箱里的一封草稿（直连 SMTP / 经服务器），成功后草稿删除；失败时抛 [SendFailure]，草稿留在草稿箱
+  Future<SentInfo> sendDraft(int draftId);
+
+  /// 往来联系人（写信时补全收件人）
+  Future<List<AddressInfo>> knownContacts({int limit = 200});
 
   // ---- 邮件服务器（mail-server） ----
 

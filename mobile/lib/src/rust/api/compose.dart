@@ -8,11 +8,52 @@ import 'models.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-/// 发送一封纯文本邮件，阻塞到发送完成，按账户来源选路：
-/// - 直连：本机凭据连 SMTP，成功后写入本地「已发送」并排队 IMAP APPEND（由同步引擎按服务商规则保存到服务器的「已发送」）；
-/// - 经服务器：交给所属服务器的 `/v1/send`（网络失败时用同一个幂等键重试，服务器保证只发一次），成功后写入本地「已发送」，
-///   由服务器追加到「已发送」。设备令牌失效或证书变化时 `repair_server_id` 指出要重新配对的服务器。
+/// 新邮件：发件账户的签名放在正文开头（空一行后是签名）。
+Future<ComposeDraft> newDraft({required PlatformInt64 accountId}) =>
+    RustLib.instance.api.crateApiComposeNewDraft(accountId: accountId);
+
+/// 回复（`reply_all = false`）或全部回复：原邮件有 Reply-To 时回复它，否则回复发件人；全部回复把原邮件的收件人、
+/// 抄送（去掉自己）放进抄送。主题加 `Re:`，带 In-Reply-To / References，发出后原邮件标为已回复。
+/// 用原邮件所属的账户发出；正文是签名 + 引用（原邮件有 HTML 时保留原排版，放在 `quote` 里）。
+Future<ComposeDraft> replyDraft({
+  required PlatformInt64 messageId,
+  required bool replyAll,
+}) => RustLib.instance.api.crateApiComposeReplyDraft(
+  messageId: messageId,
+  replyAll: replyAll,
+);
+
+/// 转发：主题加 `Fwd:`，带上原邮件的普通附件（本地没有数据的不带，个数见 `skipped_attachments`）。
+Future<ComposeDraft> forwardDraft({required PlatformInt64 messageId}) =>
+    RustLib.instance.api.crateApiComposeForwardDraft(messageId: messageId);
+
+/// 读出草稿箱里的一封草稿接着写（草稿的附件以「邮件 id + 序号」引用，不经过 Dart）。
+Future<ComposeDraft> loadDraft({required PlatformInt64 draftId}) =>
+    RustLib.instance.api.crateApiComposeLoadDraft(draftId: draftId);
+
+/// 存进草稿箱（新建或更新），返回保存后的草稿：有了 `draft_id`，附件都换成草稿自己的（选的文件已读进库，
+/// 界面可以删掉缓存里的副本）。附件没变时只更新文字，不重写附件数据。草稿箱的列表与计数经事件流刷新。
+Future<ComposeDraft> saveDraft({required ComposeDraft draft}) =>
+    RustLib.instance.api.crateApiComposeSaveDraft(draft: draft);
+
+/// 删除草稿箱里的一封草稿（「丢弃」）；只删本机的草稿，已经不在了不算错。
+Future<void> deleteDraft({required PlatformInt64 draftId}) =>
+    RustLib.instance.api.crateApiComposeDeleteDraft(draftId: draftId);
+
+/// 准备发送：检查收件人格式与发信路线（直连要有密码 / 授权码，经服务器要有设备令牌，不联网），通过后存进草稿箱。
+/// 没通过时什么也不存，看 [`PrepareSendOutcome::error`]（要重新配对时带上服务器）。
+Future<PrepareSendOutcome> prepareSend({required ComposeDraft draft}) =>
+    RustLib.instance.api.crateApiComposePrepareSend(draft: draft);
+
+/// 发出草稿箱里的一封草稿，阻塞到发送完成，按账户来源选路：
+/// - 直连：本机凭据连 SMTP，成功后写入本地「已发送」并排队 IMAP APPEND（由同步引擎保存到服务器的「已发送」）；
+/// - 经服务器：交给所属服务器的 `/v1/send`（网络失败时用同一个幂等键重试，服务器保证只发一次），由服务器追加到「已发送」。
 ///
-/// `reply_to_message_id` 非空时带上回复头，发出后把原邮件标为已回复。发送失败不抛异常，看 [`SendOutcome::error`]。
-Future<SendOutcome> sendMessage({required SendRequest request}) =>
-    RustLib.instance.api.crateApiComposeSendMessage(request: request);
+/// 成功后删掉草稿；失败不抛异常、草稿留着，看 [`SendOutcome::error`]，设备令牌失效或证书变化时 `repair_server_id`
+/// 指出要重新配对的服务器。
+Future<SendOutcome> sendDraft({required PlatformInt64 draftId}) =>
+    RustLib.instance.api.crateApiComposeSendDraft(draftId: draftId);
+
+/// 往来联系人（写信时补全收件人）：按邮箱去重，有名字的优先，最近往来的在前，最多 `limit` 个。
+Future<List<AddressInfo>> knownContacts({required int limit}) =>
+    RustLib.instance.api.crateApiComposeKnownContacts(limit: limit);

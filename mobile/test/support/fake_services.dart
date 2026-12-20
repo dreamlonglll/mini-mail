@@ -59,4 +59,26 @@ class FakeDeviceServices implements DeviceServices {
 
   @override
   Future<String?> readClipboardText() async => clipboard;
+
+  /// 下一次选附件的结果（null = 用户取消）
+  AttachmentPick? nextPick;
+
+  /// pickAttachments 收到的大小上限
+  final List<int> pickLimits = [];
+
+  /// deletePickedFile 收到的路径
+  final List<String> deletedFiles = [];
+
+  @override
+  Future<AttachmentPick> pickAttachments({required int maxBytes}) async {
+    pickLimits.add(maxBytes);
+    final pick = nextPick ?? const AttachmentPick();
+    nextPick = null;
+    return pick;
+  }
+
+  @override
+  Future<void> deletePickedFile(String path) async {
+    deletedFiles.add(path);
+  }
 }

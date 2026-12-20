@@ -116,7 +116,7 @@ void main() {
     expect(find.text('发票已附上。'), findsOneWidget);
   });
 
-  testWidgets('写信：没有收件人时显示 Rust 侧的提示', (tester) async {
+  testWidgets('写信：没有收件人时显示 Rust 侧的提示，填好后交给发件箱发出', (tester) async {
     final repo = _repoWithMail();
     await pumpApp(tester, repo);
     await tester.tap(find.byTooltip('写邮件'));
@@ -125,14 +125,29 @@ void main() {
     await tester.tap(find.byTooltip('发送'));
     await tester.pumpAndSettle();
     expect(find.text('请至少填写一位收件人'), findsOneWidget);
+    expect(find.text('写邮件'), findsOneWidget, reason: '没通过检查时留在写信页');
 
     await tester.enterText(
       find.widgetWithText(TextField, '收件人'),
       'hanmeimei@163.com',
     );
     await tester.tap(find.byTooltip('发送'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(repo.calls, contains('prepareSend(hanmeimei@163.com, 你好)'));
+    expect(find.text('写邮件'), findsNothing, reason: '通过检查后关闭写信页');
+    expect(find.text('邮件即将发出'), findsOneWidget);
+    expect(repo.calls, isNot(contains(startsWith('sendDraft'))));
+
+    // 默认 5 秒撤销时间过后从草稿箱发出
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(repo.calls, contains('sendDraft(900)'));
+    expect(find.text('邮件已发送'), findsOneWidget);
+    expect(repo.drafts, isEmpty, reason: '发出后草稿删除');
+    expect(repo.sentMail.single.subject, '你好');
+    await tester.pump(const Duration(seconds: 5));
     await tester.pumpAndSettle();
-    expect(repo.calls.last, 'sendMessage(hanmeimei@163.com, 你好)');
-    expect(find.text('写邮件'), findsNothing, reason: '发送成功后关闭写信页');
+    expect(find.text('邮件已发送'), findsNothing, reason: '几秒后收起');
   });
 }

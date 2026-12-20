@@ -1,5 +1,5 @@
-// 后台收信的本机设置：开关与间隔（15 分钟 / 30 分钟 / 1 小时），以及「是否请求过通知权限」。
-// 设备本地的界面偏好，存 shared_preferences，不进邮件库（桌面端没有对应设置）。后台收信的 isolate 也读它。
+// 本机设置：后台收信的开关与间隔（15 分钟 / 30 分钟 / 1 小时）、「是否请求过通知权限」、撤销发送的等待时间。
+// 设备本地的界面偏好，存 shared_preferences，不进邮件库。后台收信的 isolate 也读它。
 
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -9,6 +9,12 @@ const List<int> kBackgroundIntervals = [15, 30, 60];
 
 String intervalLabel(int minutes) =>
     minutes % 60 == 0 ? '${minutes ~/ 60} 小时' : '$minutes 分钟';
+
+/// 撤销发送的等待时间选项（秒），0 = 关闭；默认 5 秒。与桌面端设置一致
+const List<int> kUndoSendOptions = [0, 5, 10, 15, 30];
+const int kDefaultUndoSendSeconds = 5;
+
+String undoSendLabel(int seconds) => seconds == 0 ? '关闭' : '$seconds 秒';
 
 @immutable
 class BackgroundSyncSettings {
@@ -50,6 +56,11 @@ abstract class SettingsStore {
   Future<bool> notificationPermissionAsked();
 
   Future<void> setNotificationPermissionAsked();
+
+  /// 撤销发送的等待时间（秒），取 [kUndoSendOptions] 之一
+  Future<int> loadUndoSendSeconds();
+
+  Future<void> saveUndoSendSeconds(int seconds);
 }
 
 /// shared_preferences 实现
@@ -59,6 +70,7 @@ class PrefsSettingsStore implements SettingsStore {
   static const String _enabledKey = 'mini_mail.background_sync.enabled';
   static const String _intervalKey = 'mini_mail.background_sync.interval';
   static const String _askedKey = 'mini_mail.notifications.asked';
+  static const String _undoSendKey = 'mini_mail.compose.undo_send_secs';
 
   final SharedPreferencesAsync _prefs = SharedPreferencesAsync();
 
@@ -87,6 +99,18 @@ class PrefsSettingsStore implements SettingsStore {
   @override
   Future<void> setNotificationPermissionAsked() =>
       _prefs.setBool(_askedKey, true);
+
+  @override
+  Future<int> loadUndoSendSeconds() async {
+    final seconds = await _prefs.getInt(_undoSendKey);
+    return kUndoSendOptions.contains(seconds)
+        ? seconds!
+        : kDefaultUndoSendSeconds;
+  }
+
+  @override
+  Future<void> saveUndoSendSeconds(int seconds) =>
+      _prefs.setInt(_undoSendKey, seconds);
 }
 
 /// 内存实现（widget 测试、没有插件时）
@@ -95,6 +119,7 @@ class MemorySettingsStore implements SettingsStore {
 
   BackgroundSyncSettings settings;
   bool asked = false;
+  int undoSendSeconds = kDefaultUndoSendSeconds;
 
   @override
   Future<BackgroundSyncSettings> loadBackgroundSync() async => settings;
@@ -110,5 +135,13 @@ class MemorySettingsStore implements SettingsStore {
   @override
   Future<void> setNotificationPermissionAsked() async {
     asked = true;
+  }
+
+  @override
+  Future<int> loadUndoSendSeconds() async => undoSendSeconds;
+
+  @override
+  Future<void> saveUndoSendSeconds(int seconds) async {
+    undoSendSeconds = seconds;
   }
 }

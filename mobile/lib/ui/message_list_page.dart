@@ -1,4 +1,5 @@
 // 文件夹的邮件列表：下拉刷新（立即同步账户）、滚到底加载更多（本地翻完后从服务器回填更早的邮件）。
+// 点草稿（草稿箱里的）进写信页接着写，其它邮件进阅读页。
 
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
@@ -6,7 +7,7 @@ import 'package:provider/provider.dart';
 import '../data/repository.dart';
 import '../state/app_state.dart';
 import '../state/message_list_controller.dart';
-import 'compose_page.dart';
+import 'compose/open_compose.dart';
 import 'format.dart';
 import 'reader_page.dart';
 
@@ -39,11 +40,7 @@ class MessageListPage extends StatelessWidget {
           body: const _MessageList(),
           floatingActionButton: FloatingActionButton(
             tooltip: '写邮件',
-            onPressed: () => Navigator.of(context).push(
-              MaterialPageRoute<void>(
-                builder: (_) => ComposePage(initialAccountId: accountId),
-              ),
-            ),
+            onPressed: () => openNewMail(context, accountId: accountId),
             child: const Icon(Icons.edit_outlined),
           ),
         ),
@@ -176,11 +173,13 @@ class _MessageTile extends StatelessWidget {
             Text(message.preview, maxLines: 1, overflow: TextOverflow.ellipsis),
         ],
       ),
-      onTap: () => Navigator.of(context).push(
-        MaterialPageRoute<void>(
-          builder: (_) => ReaderPage(messageId: message.id),
-        ),
-      ),
+      onTap: message.isDraft
+          ? () => openDraft(context, message.id)
+          : () => Navigator.of(context).push(
+              MaterialPageRoute<void>(
+                builder: (_) => ReaderPage(messageId: message.id),
+              ),
+            ),
     );
   }
 }

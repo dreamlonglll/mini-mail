@@ -812,6 +812,7 @@ dependencies = [
  "android_logger",
  "anyhow",
  "base64",
+ "chrono",
  "flutter_rust_bridge",
  "log",
  "mail-core",

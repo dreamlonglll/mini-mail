@@ -140,6 +140,21 @@ class AppState extends ChangeNotifier {
     await reloadAccounts();
   }
 
+  /// 改发件人名称与邮件签名；成功后刷新账户列表
+  Future<AccountInfo> updateAccountProfile(
+    int accountId, {
+    required String displayName,
+    required String signature,
+  }) async {
+    final account = await repo.updateAccountProfile(
+      accountId,
+      displayName: displayName,
+      signature: signature,
+    );
+    await reloadAccounts();
+    return account;
+  }
+
   // ---- 邮件服务器 ----
 
   /// 配对；成功时刷新服务器列表
@@ -222,6 +237,7 @@ class AppState extends ChangeNotifier {
         serverId: a.serverId,
         imapHost: a.imapHost,
         smtpHost: a.smtpHost,
+        signature: a.signature,
         status: status,
       );
 
