@@ -734,7 +734,88 @@ pub async fn send_mail_with_auth(
     if recipients.is_empty() {
         bail!("请至少填写一位有效收件人");
     }
+    deliver(
+        server,
+        login,
+        auth,
+        &msg.from.email,
+        &recipients,
+        &receipt.raw_rfc5322,
+        timeout,
+    )
+    .await?;
+    Ok(receipt)
+}
 
+/// 邮件正文和结束标记已经发出、但没拿到服务器的最终确认：邮件**可能已经投递**，调用方不要自动重发。
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct DeliveryUncertain(pub String);
+
+/// 错误链里是否有 [`DeliveryUncertain`]（邮件可能已经发出）。
+pub fn is_delivery_uncertain(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<DeliveryUncertain>().is_some()
+        || err
+            .chain()
+            .any(|cause| cause.downcast_ref::<DeliveryUncertain>().is_some())
+}
+
+/// 按调用方给的信封发送一封已经编码好的原始邮件：`MAIL FROM` 用 `mail_from`，
+/// `RCPT TO` 逐个用 `recipients`（含密送）；`raw_message` 原样作为 `DATA`（自动点填充）。
+///
+/// 给 mail-server 转发客户端用 [`build_mime_message`] 生成的 MIME 用。密送只出现在信封里，
+/// 调用方要保证 `raw_message` 里没有 `Bcc` 头。失败时：
+/// - 投递前（连接、认证、收件人被拒、`DATA` 被拒等）失败：普通错误，可以安全重试；
+/// - 结束标记发出后没拿到确认：[`DeliveryUncertain`]，邮件可能已经发出，不要自动重发。
+pub async fn send_raw_mail_with_auth(
+    server: &ServerConfig,
+    login: &str,
+    auth: SmtpAuth<'_>,
+    mail_from: &str,
+    recipients: &[String],
+    raw_message: &[u8],
+    timeout: Duration,
+) -> Result<()> {
+    validate_email(mail_from.trim())?;
+    let recipients: Vec<String> = {
+        let mut seen = HashSet::new();
+        recipients
+            .iter()
+            .map(|r| r.trim().to_owned())
+            .filter(|r| !r.is_empty() && seen.insert(r.to_ascii_lowercase()))
+            .collect()
+    };
+    if recipients.is_empty() {
+        bail!("请至少填写一位有效收件人");
+    }
+    for rcpt in &recipients {
+        validate_email(rcpt)?;
+    }
+    if raw_message.is_empty() {
+        bail!("邮件内容为空");
+    }
+    deliver(
+        server,
+        login,
+        auth,
+        mail_from.trim(),
+        &recipients,
+        raw_message,
+        timeout,
+    )
+    .await
+}
+
+/// 建立 SMTP 连接（TLS / STARTTLS / 明文）并完成一次投递。
+async fn deliver(
+    server: &ServerConfig,
+    login: &str,
+    auth: SmtpAuth<'_>,
+    mail_from: &str,
+    recipients: &[String],
+    raw_message: &[u8],
+    timeout: Duration,
+) -> Result<()> {
     let host = server.host.trim();
     if host.is_empty() || server.port == 0 {
         bail!("SMTP 服务器配置不完整");
@@ -757,13 +838,13 @@ pub async fn send_mail_with_auth(
                 BufReader::new(tls),
                 login,
                 auth,
-                &msg.from.email,
-                &recipients,
-                &receipt.raw_rfc5322,
+                mail_from,
+                recipients,
+                raw_message,
                 false,
                 timeout,
             )
-            .await?;
+            .await
         }
         Security::StartTls => {
             let mut reader = BufReader::new(tcp);
@@ -780,30 +861,28 @@ pub async fn send_mail_with_auth(
                 BufReader::new(tls),
                 login,
                 auth,
-                &msg.from.email,
-                &recipients,
-                &receipt.raw_rfc5322,
+                mail_from,
+                recipients,
+                raw_message,
                 true,
                 timeout,
             )
-            .await?;
+            .await
         }
         Security::None => {
             smtp_session(
                 BufReader::new(tcp),
                 login,
                 auth,
-                &msg.from.email,
-                &recipients,
-                &receipt.raw_rfc5322,
+                mail_from,
+                recipients,
+                raw_message,
                 false,
                 timeout,
             )
-            .await?;
+            .await
         }
     }
-
-    Ok(receipt)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -900,9 +979,13 @@ where
     if !stuffed.ends_with(b"\r\n") {
         write_all_progress(&mut reader, b"\r\n", io_timeout).await?;
     }
-    write_all_progress(&mut reader, b".\r\n", io_timeout)
-        .await
-        .context("结束邮件正文传输失败")?;
+    // 结束标记写到一半断开时，服务器可能已经收全，同样按「可能已发送」处理。
+    if let Err(err) = write_all_progress(&mut reader, b".\r\n", io_timeout).await {
+        return Err(DeliveryUncertain(format!(
+            "结束邮件正文传输失败（邮件可能已发送，请检查“已发送”后再决定是否重发）：{err:#}"
+        ))
+        .into());
+    }
 
     // 结束标记 `.\r\n` 已经发完，此时超时说明服务器可能已经投递成功，明确提示用户避免误重发。
     match tokio::time::timeout(io_timeout, read_smtp_reply(&mut reader, io_timeout)).await {
@@ -911,14 +994,17 @@ where
             bail!("SMTP 提交邮件失败（{code}）：{}", lines.join(" "));
         }
         Ok(Err(err)) => {
-            return Err(err.context(
-                "邮件正文已发出但读取提交确认失败（邮件可能已发送，请检查“已发送”后再决定是否重发）",
-            ));
+            return Err(DeliveryUncertain(format!(
+                "邮件正文已发出但读取提交确认失败（邮件可能已发送，请检查“已发送”后再决定是否重发）：{err:#}"
+            ))
+            .into());
         }
         Err(_) => {
-            bail!(
+            return Err(DeliveryUncertain(
                 "邮件正文已发送，但等待服务器最终确认超时（邮件可能已发送，请检查“已发送”后再决定是否重发）"
-            );
+                    .into(),
+            )
+            .into());
         }
     }
 
@@ -1315,7 +1401,13 @@ mod tests {
         let (rcpts, data) = rx.await.unwrap();
         assert_eq!(rcpts.len(), 3);
         assert!(rcpts.iter().any(|r| r.contains("bcc@mock.local")));
-        assert!(!data.contains("bcc@mock.local"));
+        // Message-ID 形如 `<时间戳.随机十六进制@mock.local>`，随机部分恰好以 `bcc` 结尾时也会
+        // 「包含」密送地址，所以先去掉这一行再检查（否则约 1/4096 的概率误报）。
+        let without_message_id: Vec<&str> = data
+            .lines()
+            .filter(|line| !line.to_ascii_lowercase().starts_with("message-id:"))
+            .collect();
+        assert!(!without_message_id.join("\n").contains("bcc@mock.local"));
     }
 
     #[tokio::test]
@@ -1400,7 +1492,109 @@ mod tests {
             format!("{err2:#}").contains("可能已发送"),
             "DATA 结束等待确认超时应提示可能已发送，实际：{err2:#}"
         );
+        assert!(
+            is_delivery_uncertain(&err2),
+            "DATA 提交后超时应标记为 DeliveryUncertain"
+        );
+        assert!(!is_delivery_uncertain(&err), "SIZE 超限不算可能已发送");
         srv2.abort();
+    }
+
+    #[tokio::test]
+    async fn send_raw_uses_given_envelope_and_keeps_message_bytes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = tokio::sync::oneshot::channel::<(String, Vec<String>, String)>();
+        tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(sock);
+            let _ = reader.get_mut().write_all(b"220 ready\r\n").await;
+            let mut mail_from = String::new();
+            let mut rcpts = Vec::new();
+            let mut data = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                let trimmed = line.trim().to_owned();
+                let upper = trimmed.to_ascii_uppercase();
+                if upper.starts_with("EHLO") {
+                    let _ = reader
+                        .get_mut()
+                        .write_all(b"250-mock\r\n250 AUTH PLAIN\r\n")
+                        .await;
+                } else if upper.starts_with("AUTH PLAIN") {
+                    let _ = reader.get_mut().write_all(b"235 OK\r\n").await;
+                } else if upper.starts_with("MAIL FROM:") {
+                    mail_from = trimmed;
+                    let _ = reader.get_mut().write_all(b"250 OK\r\n").await;
+                } else if upper.starts_with("RCPT TO:") {
+                    rcpts.push(trimmed);
+                    let _ = reader.get_mut().write_all(b"250 OK\r\n").await;
+                } else if upper == "DATA" {
+                    let _ = reader.get_mut().write_all(b"354 Go ahead\r\n").await;
+                    loop {
+                        let mut d = String::new();
+                        if reader.read_line(&mut d).await.unwrap_or(0) == 0 || d == ".\r\n" {
+                            break;
+                        }
+                        data.push_str(&d);
+                    }
+                    let _ = reader.get_mut().write_all(b"250 Queued\r\n").await;
+                } else if upper == "QUIT" {
+                    let _ = reader.get_mut().write_all(b"221 Bye\r\n").await;
+                    break;
+                }
+            }
+            let _ = tx.send((mail_from, rcpts, data));
+        });
+
+        let server = ServerConfig {
+            host: "127.0.0.1".into(),
+            port,
+            security: Security::None,
+        };
+        let raw = b"From: me@mock.local\r\nTo: to@mock.local\r\nSubject: raw\r\n\r\n.leading dot\r\nbody\r\n";
+        let recipients = vec![
+            "to@mock.local".to_owned(),
+            "secret@mock.local".to_owned(),
+            "TO@mock.local".to_owned(),
+        ];
+        send_raw_mail_with_auth(
+            &server,
+            "me@mock.local",
+            SmtpAuth::Password("pw"),
+            "me@mock.local",
+            &recipients,
+            raw,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+
+        let (mail_from, rcpts, data) = rx.await.unwrap();
+        assert!(mail_from.contains("<me@mock.local>"), "{mail_from}");
+        // 大小写不同的同一地址只投一次；密送只在信封里。
+        assert_eq!(rcpts.len(), 2, "{rcpts:?}");
+        assert!(rcpts.iter().any(|r| r.contains("secret@mock.local")));
+        assert!(!data.contains("secret@mock.local"));
+        // 以句点开头的行经过点填充，服务器收到的是 `..leading dot`。
+        assert!(data.contains("..leading dot"), "{data}");
+
+        // 信封不合法时在连接前就报错。
+        let err = send_raw_mail_with_auth(
+            &server,
+            "",
+            SmtpAuth::Password("pw"),
+            "me@mock.local",
+            &[],
+            raw,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("收件人"), "{err:#}");
     }
 
     #[test]

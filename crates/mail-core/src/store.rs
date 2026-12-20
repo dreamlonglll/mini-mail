@@ -17,10 +17,10 @@ use crate::content::Document;
 use crate::imap::RemoteFolder;
 use crate::mime::build_preview;
 use crate::model::{
-    Account, AccountGroup, AccountGroupId, AccountId, Address, AppSettings, Attachment,
-    AttachmentData, AuthMethod, ComposeFormat, Flags, Folder, FolderId, FolderRole, MessageBody,
-    MessageId, MessageSummary, OAuthProvider, SavedDraft, Security, ServerConfig,
-    sanitize_account_note, sanitize_group_name,
+    Account, AccountGroup, AccountGroupId, AccountId, AccountSource, Address, AppSettings,
+    Attachment, AttachmentData, AuthMethod, ComposeFormat, Flags, Folder, FolderId, FolderRole,
+    MailServer, MailServerId, MessageBody, MessageId, MessageSummary, OAuthProvider, SavedDraft,
+    Security, ServerConfig, sanitize_account_note, sanitize_group_name,
 };
 use crate::search::{
     SearchClauseKind, SearchHit, TextField, format_addresses, hit_snippet, parse_query,
@@ -28,7 +28,29 @@ use crate::search::{
 use crate::security::{SenderAuthStatus, extract_angle_ids};
 use crate::smtp::{OutgoingMessage, parse_recipient_input};
 
-const SCHEMA_VERSION: i32 = 13;
+mod change_log;
+mod server_query;
+
+pub use change_log::{ChangeEntry, ChangeOp, ChangePage, ChangeTarget};
+pub use server_query::{PendingOpBrief, ServerEventRecord};
+
+// 经服务器（mail-server）收发的账户：变更流与信头页写库（同步引擎的 server_worker 用）。
+mod relay_apply;
+pub use relay_apply::{
+    QueuedRelayFolderOp, RelayAccountRef, RelayApplied, RelayApplyOptions, RelayFolderOp,
+    RelayMessageTarget, RelayNewMail, RelayOpFailure, RelayPageApplied, RelayPageKind,
+};
+
+const SCHEMA_VERSION: i32 = 14;
+/// 账户查询的列清单，列序号与 [`map_account`] 一一对应，改动时两处要一起改。
+const ACCOUNT_COLUMNS: &str = "id, display_name, email, login,
+        imap_host, imap_port, imap_security,
+        smtp_host, smtp_port, smtp_security,
+        auth_method, signature, note, group_id, sort_order,
+        source, server_id, remote_account_id";
+/// 邮件中转服务器查询的列清单，列序号与 [`map_mail_server`] 一一对应。
+const MAIL_SERVER_COLUMNS: &str = "id, name, base_url, tls_pin, device_id, server_epoch,
+        change_cursor, sort_order, created_at";
 /// 本地暂存记录（未同步草稿、发信乐观写入的已发送、乐观移动/删除占位行）使用的临时 UID 起点，避免与 IMAP 服务器 UID 冲突。
 const LOCAL_UID_BASE: u32 = 2_000_000_000;
 /// 写入 FTS5 索引的正文最大字节数，防止超大 HTML 撑爆全文索引与写事务。
@@ -544,6 +566,40 @@ impl Store {
             ensure_column_tx(&tx, "messages", "bcc_json", "TEXT NOT NULL DEFAULT '[]'")
                 .context("迁移数据库至 v13（添加密送列）失败")?;
         }
+        if version < 14 {
+            // 账户来源：直连，或经某台邮件中转服务器（mail-server）收发。
+            // 删除服务器时级联删除其名下账户，进而级联删除这些账户的文件夹与邮件。
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS mail_servers (
+                    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name          TEXT    NOT NULL,
+                    base_url      TEXT    NOT NULL UNIQUE,
+                    tls_pin       TEXT,
+                    device_id     TEXT    NOT NULL,
+                    server_epoch  TEXT    NOT NULL,
+                    change_cursor INTEGER NOT NULL DEFAULT 0,
+                    sort_order    INTEGER NOT NULL DEFAULT 0,
+                    created_at    INTEGER NOT NULL
+                );",
+            )
+            .context("迁移数据库至 v14（创建邮件中转服务器表）失败")?;
+            ensure_column_tx(&tx, "accounts", "source", "TEXT NOT NULL DEFAULT 'direct'")
+                .context("迁移数据库至 v14（添加账户来源列）失败")?;
+            ensure_column_tx(
+                &tx,
+                "accounts",
+                "server_id",
+                "INTEGER REFERENCES mail_servers(id) ON DELETE CASCADE",
+            )
+            .context("迁移数据库至 v14（添加账户所属服务器列）失败")?;
+            ensure_column_tx(&tx, "accounts", "remote_account_id", "INTEGER")
+                .context("迁移数据库至 v14（添加服务器账户 id 列）失败")?;
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_accounts_server
+                    ON accounts(server_id);",
+            )
+            .context("迁移数据库至 v14（创建账户服务器索引）失败")?;
+        }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)
             .context("更新数据库版本号失败")?;
         tx.commit().context("提交迁移事务失败")?;
@@ -569,14 +625,11 @@ impl Store {
 
     /// 列出所有账户，按 `sort_order ASC, id ASC` 排序。
     pub fn list_accounts(&self) -> Result<Vec<Account>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, display_name, email, login,
-                    imap_host, imap_port, imap_security,
-                    smtp_host, smtp_port, smtp_security,
-                    auth_method, signature, note, group_id, sort_order
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {ACCOUNT_COLUMNS}
                FROM accounts
-              ORDER BY sort_order ASC, id ASC",
-        )?;
+              ORDER BY sort_order ASC, id ASC"
+        ))?;
         let rows = stmt.query_map([], map_account)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .context("读取账户列表失败")
@@ -586,12 +639,11 @@ impl Store {
     pub fn account(&self, id: AccountId) -> Result<Option<Account>> {
         self.conn
             .query_row(
-                "SELECT id, display_name, email, login,
-                        imap_host, imap_port, imap_security,
-                        smtp_host, smtp_port, smtp_security,
-                        auth_method, signature, note, group_id, sort_order
-                   FROM accounts
-                  WHERE id = ?1",
+                &format!(
+                    "SELECT {ACCOUNT_COLUMNS}
+                       FROM accounts
+                      WHERE id = ?1"
+                ),
                 [id],
                 map_account,
             )
@@ -600,12 +652,15 @@ impl Store {
     }
 
     /// 新增账户，并预建标准初始文件夹（收件箱、草稿箱、已发送、垃圾邮件、已删除）。
+    ///
+    /// 同一邮箱（不区分大小写）在本地只能有一个账户，无论来源是直连还是经服务器。
     pub fn add_account(&mut self, account: &Account) -> Result<Account> {
         let email = account.email.trim();
         if email.is_empty() {
             return Err(anyhow!("邮箱地址不能为空"));
         }
         let note = sanitize_account_note(&account.note);
+        let (source, server_id, remote_account_id) = source_to_columns(account.source);
         let tx = self.write_tx()?;
         let exists: Option<i64> = tx
             .query_row(
@@ -617,6 +672,7 @@ impl Store {
         if exists.is_some() {
             return Err(anyhow!("邮箱账户 {email} 已存在"));
         }
+        ensure_mail_server_exists_tx(&tx, server_id)?;
         if let Some(gid) = account.group_id {
             let group_exists: Option<i64> = tx
                 .query_row("SELECT id FROM account_groups WHERE id = ?1", [gid], |r| {
@@ -638,8 +694,10 @@ impl Store {
                 display_name, email, login,
                 imap_host, imap_port, imap_security,
                 smtp_host, smtp_port, smtp_security,
-                auth_method, signature, note, group_id, sort_order, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                auth_method, signature, note, group_id, sort_order, created_at,
+                source, server_id, remote_account_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                       ?16, ?17, ?18)",
             params![
                 account.display_name.trim(),
                 email,
@@ -656,6 +714,9 @@ impl Store {
                 account.group_id,
                 next_order,
                 now,
+                source,
+                server_id,
+                remote_account_id,
             ],
         )
         .context("保存账户失败")?;
@@ -687,10 +748,13 @@ impl Store {
         Ok(saved)
     }
 
-    /// 更新已有账户的配置。
+    /// 更新已有账户的配置（含收发来源）。
     pub fn update_account(&mut self, account: &Account) -> Result<()> {
         let note = sanitize_account_note(&account.note);
-        let affected = self.conn.execute(
+        let (source, server_id, remote_account_id) = source_to_columns(account.source);
+        let tx = self.write_tx()?;
+        ensure_mail_server_exists_tx(&tx, server_id)?;
+        let affected = tx.execute(
             "UPDATE accounts
                 SET display_name = ?1,
                     email = ?2,
@@ -703,8 +767,11 @@ impl Store {
                     smtp_security = ?9,
                     auth_method = ?10,
                     signature = ?11,
-                    note = ?12
-              WHERE id = ?13",
+                    note = ?12,
+                    source = ?13,
+                    server_id = ?14,
+                    remote_account_id = ?15
+              WHERE id = ?16",
             params![
                 account.display_name.trim(),
                 account.email.trim(),
@@ -718,12 +785,16 @@ impl Store {
                 auth_to_str(account.auth),
                 account.signature,
                 note,
+                source,
+                server_id,
+                remote_account_id,
                 account.id,
             ],
         )?;
         if affected == 0 {
             return Err(anyhow!("未找到账户 id={}", account.id));
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -766,6 +837,189 @@ impl Store {
         )?;
         tx.execute("DELETE FROM accounts WHERE id = ?1", [id])
             .context("删除账户失败")?;
+        tx.commit()?;
+        if self.is_disk {
+            let _ = self
+                .conn
+                .execute_batch("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // 邮件中转服务器（mail-server）
+    // -----------------------------------------------------------------------
+
+    /// 列出全部已配对的邮件中转服务器，按 `sort_order ASC, id ASC` 排序。
+    pub fn list_mail_servers(&self) -> Result<Vec<MailServer>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {MAIL_SERVER_COLUMNS}
+               FROM mail_servers
+              ORDER BY sort_order ASC, id ASC"
+        ))?;
+        let rows = stmt.query_map([], map_mail_server)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .context("读取邮件服务器列表失败")
+    }
+
+    /// 按 id 读取单台邮件中转服务器。
+    pub fn mail_server(&self, id: MailServerId) -> Result<Option<MailServer>> {
+        self.conn
+            .query_row(
+                &format!(
+                    "SELECT {MAIL_SERVER_COLUMNS}
+                       FROM mail_servers
+                      WHERE id = ?1"
+                ),
+                [id],
+                map_mail_server,
+            )
+            .optional()
+            .context("读取邮件服务器失败")
+    }
+
+    /// 新增一台邮件中转服务器。
+    ///
+    /// 名称规整空白与控制字符后不能为空；`base_url` 去掉首尾空白和末尾的 `/` 后在本地唯一。
+    /// 传入的 `id`、`sort_order`、`created_at` 会被忽略：排在最后，添加时间取当前时间。
+    pub fn add_mail_server(&mut self, server: &MailServer) -> Result<MailServer> {
+        let name = sanitize_account_note(&server.name);
+        if name.is_empty() {
+            return Err(anyhow!("服务器名称不能为空"));
+        }
+        let base_url = normalize_base_url(&server.base_url);
+        if base_url.is_empty() {
+            return Err(anyhow!("服务器地址不能为空"));
+        }
+        let tls_pin = normalize_tls_pin(server.tls_pin.as_deref());
+        let tx = self.write_tx()?;
+        let exists: Option<MailServerId> = tx
+            .query_row(
+                "SELECT id FROM mail_servers WHERE lower(base_url) = lower(?1)",
+                [&base_url],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_some() {
+            return Err(anyhow!("邮件服务器 {base_url} 已存在"));
+        }
+        let next_order: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM mail_servers",
+            [],
+            |r| r.get(0),
+        )?;
+        let now = chrono::Utc::now().timestamp();
+        tx.execute(
+            "INSERT INTO mail_servers (
+                name, base_url, tls_pin, device_id, server_epoch,
+                change_cursor, sort_order, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                &name,
+                &base_url,
+                &tls_pin,
+                server.device_id.trim(),
+                server.server_epoch.trim(),
+                server.change_cursor,
+                next_order,
+                now,
+            ],
+        )
+        .context("保存邮件服务器失败")?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(MailServer {
+            id,
+            name,
+            base_url,
+            tls_pin,
+            device_id: server.device_id.trim().to_owned(),
+            server_epoch: server.server_epoch.trim().to_owned(),
+            change_cursor: server.change_cursor,
+            sort_order: next_order,
+            created_at: now,
+        })
+    }
+
+    /// 更新邮件中转服务器的名称、排序、证书指纹、设备 id 与 epoch（重新配对、改名或拖动排序时用）。
+    ///
+    /// `base_url` 是服务器的身份，不在这里修改；变更流游标走 [`Store::set_server_change_cursor`]。
+    pub fn update_mail_server(&mut self, server: &MailServer) -> Result<()> {
+        let name = sanitize_account_note(&server.name);
+        if name.is_empty() {
+            return Err(anyhow!("服务器名称不能为空"));
+        }
+        let tls_pin = normalize_tls_pin(server.tls_pin.as_deref());
+        let affected = self.conn.execute(
+            "UPDATE mail_servers
+                SET name = ?1,
+                    sort_order = ?2,
+                    tls_pin = ?3,
+                    device_id = ?4,
+                    server_epoch = ?5
+              WHERE id = ?6",
+            params![
+                &name,
+                server.sort_order,
+                &tls_pin,
+                server.device_id.trim(),
+                server.server_epoch.trim(),
+                server.id,
+            ],
+        )?;
+        if affected == 0 {
+            return Err(anyhow!("未找到邮件服务器 id={}", server.id));
+        }
+        Ok(())
+    }
+
+    /// 记下已处理到的变更流游标（服务器 `GET /v1/changes` 返回的 `next`）。
+    pub fn set_server_change_cursor(&mut self, id: MailServerId, cursor: i64) -> Result<()> {
+        let affected = self.conn.execute(
+            "UPDATE mail_servers SET change_cursor = ?1 WHERE id = ?2",
+            params![cursor, id],
+        )?;
+        if affected == 0 {
+            return Err(anyhow!("未找到邮件服务器 id={id}"));
+        }
+        Ok(())
+    }
+
+    /// 列出经指定服务器收发的账户，按 `sort_order ASC, id ASC` 排序。
+    pub fn accounts_of_server(&self, id: MailServerId) -> Result<Vec<Account>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {ACCOUNT_COLUMNS}
+               FROM accounts
+              WHERE source = 'relay' AND server_id = ?1
+              ORDER BY sort_order ASC, id ASC"
+        ))?;
+        let rows = stmt.query_map([id], map_account)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .context("读取服务器名下账户失败")
+    }
+
+    /// 删除邮件中转服务器，并级联删除其名下全部账户及这些账户的文件夹、邮件、附件与待办操作
+    /// （同步清理 FTS5 并回收空闲页与 WAL）。
+    ///
+    /// vault 里的设备令牌不在数据库中，由调用方另行调用 `Vault::remove_server_token` 清理。
+    pub fn delete_mail_server(&mut self, id: MailServerId) -> Result<()> {
+        let tx = self.write_tx()?;
+        tx.execute(
+            "DELETE FROM messages_fts
+              WHERE rowid IN (
+                    SELECT m.id
+                      FROM messages m
+                      JOIN accounts a ON a.id = m.account_id
+                     WHERE a.server_id = ?1
+              )",
+            [id],
+        )?;
+        let affected = tx
+            .execute("DELETE FROM mail_servers WHERE id = ?1", [id])
+            .context("删除邮件服务器失败")?;
+        if affected == 0 {
+            return Err(anyhow!("未找到邮件服务器 id={id}"));
+        }
         tx.commit()?;
         if self.is_disk {
             let _ = self
@@ -1061,6 +1315,20 @@ impl Store {
             )
             .optional()
             .context("读取文件夹失败")
+    }
+
+    /// 按账户与服务器上的完整路径读取单个文件夹（变更流按路径定位文件夹时用）。
+    pub fn folder_by_path(&self, account_id: AccountId, path: &str) -> Result<Option<Folder>> {
+        self.conn
+            .query_row(
+                "SELECT id, account_id, path, delimiter, role, selectable, unread, total
+                   FROM folders
+                  WHERE account_id = ?1 AND path = ?2",
+                params![account_id, path],
+                map_folder,
+            )
+            .optional()
+            .context("按路径读取文件夹失败")
     }
 
     /// 插入或更新文件夹，并按 RFC 3501 检查 `UIDVALIDITY`：
@@ -1801,6 +2069,33 @@ impl Store {
             )
             .optional()
             .context("读取邮件摘要失败")
+    }
+
+    /// 按 IMAP 定位（账户 + 文件夹路径 + UID）读取单封邮件摘要（变更流生成信头快照时用）。
+    ///
+    /// 只返回已与服务器对齐的真实邮件（`uidvalidity IS NOT NULL`）；本地乐观占位行、未同步草稿
+    /// 使用的是本地临时 UID，不对应服务器上的任何邮件，所以不会返回。
+    pub fn message_by_location(
+        &self,
+        account_id: AccountId,
+        folder_path: &str,
+        uid: u32,
+    ) -> Result<Option<MessageSummary>> {
+        self.conn
+            .query_row(
+                "SELECT m.id, m.account_id, m.folder_id, m.uid, m.message_id, m.subject,
+                        m.from_name, m.from_email, m.reply_to_json, m.to_json, m.cc_json, m.date, m.preview,
+                        m.seen, m.flagged, m.answered, m.draft, m.has_attachments, m.size,
+                        m.in_reply_to, m.references_header, m.sender_auth_aligned, m.sender_auth_failed
+                   FROM messages m
+                   JOIN folders f ON f.id = m.folder_id
+                  WHERE f.account_id = ?1 AND f.path = ?2 AND m.uid = ?3
+                    AND m.uidvalidity IS NOT NULL",
+                params![account_id, folder_path, uid],
+                map_message,
+            )
+            .optional()
+            .context("按定位读取邮件摘要失败")
     }
 
     /// 查找同一账户中与指定邮件属于同一会话串的关联邮件（按 `Message-ID` / `In-Reply-To` / `References` 匹配），按时间升序。
@@ -4011,6 +4306,37 @@ fn normalize_email(email: &str) -> String {
     email.trim().to_ascii_lowercase()
 }
 
+/// 规整服务器地址：去掉首尾空白与末尾的 `/`，同一服务器不会因写法不同而重复添加。
+fn normalize_base_url(raw: &str) -> String {
+    raw.trim().trim_end_matches('/').to_owned()
+}
+
+/// 规整证书指纹：去掉首尾空白，空串视为未设置（按公共 CA 校验）。
+fn normalize_tls_pin(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// 经服务器的账户写库前确认所属服务器存在，给出比外键报错更明确的提示。
+fn ensure_mail_server_exists_tx(
+    tx: &Transaction<'_>,
+    server_id: Option<MailServerId>,
+) -> Result<()> {
+    let Some(sid) = server_id else {
+        return Ok(());
+    };
+    let exists: Option<MailServerId> = tx
+        .query_row("SELECT id FROM mail_servers WHERE id = ?1", [sid], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    if exists.is_none() {
+        return Err(anyhow!("未找到邮件服务器 id={sid}"));
+    }
+    Ok(())
+}
+
 fn ensure_column_tx(
     tx: &Transaction<'_>,
     table: &str,
@@ -4868,7 +5194,61 @@ fn map_account(row: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
         note: row.get(12)?,
         group_id: row.get(13)?,
         sort_order: row.get(14)?,
+        source: columns_to_source(
+            row.get(0)?,
+            &row.get::<_, String>(15)?,
+            row.get(16)?,
+            row.get(17)?,
+        ),
     })
+}
+
+fn map_mail_server(row: &rusqlite::Row<'_>) -> rusqlite::Result<MailServer> {
+    Ok(MailServer {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        base_url: row.get(2)?,
+        tls_pin: row.get(3)?,
+        device_id: row.get(4)?,
+        server_epoch: row.get(5)?,
+        change_cursor: row.get(6)?,
+        sort_order: row.get(7)?,
+        created_at: row.get(8)?,
+    })
+}
+
+/// 账户来源拆成 `accounts` 表的 `(source, server_id, remote_account_id)` 三列。
+fn source_to_columns(source: AccountSource) -> (&'static str, Option<MailServerId>, Option<i64>) {
+    match source {
+        AccountSource::Direct => ("direct", None, None),
+        AccountSource::Relay {
+            server_id,
+            remote_account_id,
+        } => ("relay", Some(server_id), Some(remote_account_id)),
+    }
+}
+
+/// 由 `accounts` 表的三列还原账户来源。
+///
+/// `relay` 却缺少服务器 id 或服务器账户 id 的行只可能来自手工改库：按直连处理并记日志，
+/// 不让整张账户列表读取失败。
+fn columns_to_source(
+    account_id: AccountId,
+    source: &str,
+    server_id: Option<MailServerId>,
+    remote_account_id: Option<i64>,
+) -> AccountSource {
+    match (source, server_id, remote_account_id) {
+        ("relay", Some(server_id), Some(remote_account_id)) => AccountSource::Relay {
+            server_id,
+            remote_account_id,
+        },
+        ("direct", _, _) => AccountSource::Direct,
+        _ => {
+            log::warn!("账户 id={account_id} 的来源列不完整（source={source}），按直连处理");
+            AccountSource::Direct
+        }
+    }
 }
 
 fn apply_account_order_tx(tx: &Transaction<'_>, ordered_ids: &[AccountId]) -> Result<()> {
@@ -5065,6 +5445,21 @@ mod tests {
             note: String::new(),
             group_id: None,
             sort_order: 0,
+            source: AccountSource::Direct,
+        }
+    }
+
+    fn sample_server(base_url: &str) -> MailServer {
+        MailServer {
+            id: 0,
+            name: "境外 VPS".into(),
+            base_url: base_url.into(),
+            tls_pin: Some("sha256:abcdef".into()),
+            device_id: "dev-1".into(),
+            server_epoch: "epoch-1".into(),
+            change_cursor: 0,
+            sort_order: 0,
+            created_at: 0,
         }
     }
 
@@ -6567,5 +6962,305 @@ mod tests {
         assert!(store.delete_folder(all_f.id).is_err());
         assert!(store.rename_folder(imp_f.id, "Y").is_err());
         assert!(store.delete_folder(imp_f.id).is_err());
+    }
+
+    #[test]
+    fn mail_server_crud_and_relay_accounts() {
+        let mut store = Store::open_in_memory().unwrap();
+        let a = store
+            .add_mail_server(&sample_server("  https://1.2.3.4:8443/ "))
+            .unwrap();
+        assert!(a.id > 0);
+        assert_eq!(a.base_url, "https://1.2.3.4:8443");
+        assert_eq!(a.sort_order, 0);
+        assert!(a.created_at > 0);
+        // 同一地址（只差末尾斜杠或大小写）不能重复添加。
+        assert!(
+            store
+                .add_mail_server(&sample_server("HTTPS://1.2.3.4:8443"))
+                .is_err()
+        );
+        let mut nameless = sample_server("https://b.example.com");
+        nameless.name = " \t ".into();
+        assert!(store.add_mail_server(&nameless).is_err());
+        let mut b = sample_server("https://b.example.com");
+        b.tls_pin = Some("  ".into());
+        let b = store.add_mail_server(&b).unwrap();
+        assert_eq!(b.tls_pin, None);
+        assert_eq!(b.sort_order, 1);
+        assert_eq!(store.mail_server(a.id).unwrap().as_ref(), Some(&a));
+        assert_eq!(store.mail_server(9_999).unwrap(), None);
+
+        // 改名、排序、指纹、重新配对后的设备 id 与 epoch。
+        let mut renamed = a.clone();
+        renamed.name = "  香港\t节点 ".into();
+        renamed.sort_order = 5;
+        renamed.tls_pin = None;
+        renamed.device_id = "dev-2".into();
+        renamed.server_epoch = "epoch-2".into();
+        store.update_mail_server(&renamed).unwrap();
+        let loaded = store.mail_server(a.id).unwrap().unwrap();
+        assert_eq!(loaded.name, "香港 节点");
+        assert_eq!(loaded.sort_order, 5);
+        assert_eq!(loaded.tls_pin, None);
+        assert_eq!(loaded.device_id, "dev-2");
+        assert_eq!(loaded.server_epoch, "epoch-2");
+        assert_eq!(loaded.base_url, a.base_url);
+        let ids: Vec<MailServerId> = store
+            .list_mail_servers()
+            .unwrap()
+            .iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(ids, vec![b.id, a.id]);
+
+        store.set_server_change_cursor(a.id, 1532).unwrap();
+        assert_eq!(
+            store.mail_server(a.id).unwrap().unwrap().change_cursor,
+            1532
+        );
+        assert!(store.set_server_change_cursor(9_999, 1).is_err());
+        let mut missing = renamed.clone();
+        missing.id = 9_999;
+        assert!(store.update_mail_server(&missing).is_err());
+
+        // 经服务器的账户：来源随增删改查往返。
+        let direct = store.add_account(&sample_account("qq@qq.com")).unwrap();
+        let mut relay = sample_account("gmail@gmail.com");
+        relay.source = AccountSource::Relay {
+            server_id: a.id,
+            remote_account_id: 42,
+        };
+        let relay = store.add_account(&relay).unwrap();
+        let mut on_b = sample_account("work@corp.com");
+        on_b.source = AccountSource::Relay {
+            server_id: b.id,
+            remote_account_id: 7,
+        };
+        let on_b = store.add_account(&on_b).unwrap();
+        let mut orphan = sample_account("orphan@ex.com");
+        orphan.source = AccountSource::Relay {
+            server_id: 9_999,
+            remote_account_id: 1,
+        };
+        assert!(store.add_account(&orphan).is_err());
+
+        let listed = store.list_accounts().unwrap();
+        assert_eq!(listed.len(), 3);
+        assert_eq!(listed[0].source, AccountSource::Direct);
+        assert_eq!(listed[1], relay);
+        assert_eq!(store.account(on_b.id).unwrap().unwrap().source, on_b.source);
+        let of_a: Vec<AccountId> = store
+            .accounts_of_server(a.id)
+            .unwrap()
+            .iter()
+            .map(|acc| acc.id)
+            .collect();
+        assert_eq!(of_a, vec![relay.id]);
+
+        // update_account 也能切换来源。
+        let mut moved = store.account(on_b.id).unwrap().unwrap();
+        moved.source = AccountSource::Relay {
+            server_id: a.id,
+            remote_account_id: 8,
+        };
+        store.update_account(&moved).unwrap();
+        assert_eq!(store.accounts_of_server(a.id).unwrap().len(), 2);
+        assert!(store.accounts_of_server(b.id).unwrap().is_empty());
+        moved.source = AccountSource::Relay {
+            server_id: 9_999,
+            remote_account_id: 8,
+        };
+        assert!(store.update_account(&moved).is_err());
+
+        // 删除服务器：级联删除名下账户及其文件夹、邮件与全文索引，直连账户不受影响。
+        let relay_inbox = store
+            .folders_of(relay.id)
+            .unwrap()
+            .into_iter()
+            .find(|f| f.role == FolderRole::Inbox)
+            .unwrap()
+            .id;
+        let relay_msg = store
+            .upsert_message(&sample_message(relay.id, relay_inbox, 1), Some(3))
+            .unwrap();
+        assert_eq!(store.search_messages(None, "主题").unwrap().len(), 1);
+        store.delete_mail_server(a.id).unwrap();
+        assert!(store.mail_server(a.id).unwrap().is_none());
+        let remaining: Vec<AccountId> = store
+            .list_accounts()
+            .unwrap()
+            .iter()
+            .map(|acc| acc.id)
+            .collect();
+        assert_eq!(remaining, vec![direct.id]);
+        assert!(store.folders_of(relay.id).unwrap().is_empty());
+        assert!(store.message(relay_msg).unwrap().is_none());
+        assert!(store.search_messages(None, "主题").unwrap().is_empty());
+        let fts_rows: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM messages_fts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fts_rows, 0);
+        assert!(store.delete_mail_server(a.id).is_err());
+        assert_eq!(store.list_mail_servers().unwrap(), vec![b]);
+    }
+
+    #[test]
+    fn same_email_cannot_be_added_twice_across_sources() {
+        let mut store = Store::open_in_memory().unwrap();
+        let server = store
+            .add_mail_server(&sample_server("https://relay.example.com"))
+            .unwrap();
+        store.add_account(&sample_account("dup@gmail.com")).unwrap();
+        let mut relay = sample_account("DUP@gmail.com");
+        relay.source = AccountSource::Relay {
+            server_id: server.id,
+            remote_account_id: 1,
+        };
+        let err = store.add_account(&relay).unwrap_err();
+        assert!(err.to_string().contains("已存在"), "{err:#}");
+        // 绕过应用层检查直接写库，也会被 accounts.email 的 UNIQUE 约束拦下。
+        let raw = store.conn.execute(
+            "INSERT INTO accounts (
+                display_name, email, login, imap_host, imap_port, imap_security,
+                smtp_host, smtp_port, smtp_security, auth_method, created_at,
+                source, server_id, remote_account_id
+             ) VALUES ('x', 'dup@gmail.com', 'x', 'h', 993, 'tls', 'h', 465, 'tls',
+                       'password', 0, 'relay', ?1, 1)",
+            [server.id],
+        );
+        assert!(raw.is_err());
+        assert_eq!(store.list_accounts().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn message_and_folder_lookup_by_location() {
+        let mut store = Store::open_in_memory().unwrap();
+        let acc = store.add_account(&sample_account("loc@ex.com")).unwrap();
+        let inbox = store.folder_by_path(acc.id, "INBOX").unwrap().unwrap();
+        assert_eq!(inbox.role, FolderRole::Inbox);
+        assert!(store.folder_by_path(acc.id, "inbox").unwrap().is_none());
+        assert!(store.folder_by_path(acc.id + 1, "INBOX").unwrap().is_none());
+
+        store
+            .upsert_message(&sample_message(acc.id, inbox.id, 9), Some(4))
+            .unwrap();
+        let found = store
+            .message_by_location(acc.id, "INBOX", 9)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.uid, 9);
+        assert_eq!(found.subject, "主题 #9");
+        assert!(
+            store
+                .message_by_location(acc.id, "Sent", 9)
+                .unwrap()
+                .is_none()
+        );
+
+        // 乐观移动后的占位行没有服务器上的定位，按定位查不到。
+        let trash = store.folder_by_path(acc.id, "Trash").unwrap().unwrap();
+        store.move_message(found.id, trash.id).unwrap();
+        let placeholder = store.message(found.id).unwrap().unwrap();
+        assert!(placeholder.uid >= LOCAL_UID_BASE);
+        assert!(
+            store
+                .message_by_location(acc.id, "INBOX", 9)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .message_by_location(acc.id, "Trash", placeholder.uid)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn migrates_v13_database_to_v14_with_direct_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy_v13.db");
+        {
+            let conn = Connection::open(&db).unwrap();
+            // v13 时 accounts 表的完整结构（v1 原始列 + v6 备注 + v9 分组 + v10 排序），没有 mail_servers 表。
+            conn.execute_batch(
+                "CREATE TABLE account_groups (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    collapsed INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE TABLE accounts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    display_name TEXT NOT NULL,
+                    email TEXT NOT NULL UNIQUE,
+                    login TEXT NOT NULL,
+                    imap_host TEXT NOT NULL,
+                    imap_port INTEGER NOT NULL,
+                    imap_security TEXT NOT NULL,
+                    smtp_host TEXT NOT NULL,
+                    smtp_port INTEGER NOT NULL,
+                    smtp_security TEXT NOT NULL,
+                    auth_method TEXT NOT NULL,
+                    signature TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL,
+                    note TEXT NOT NULL DEFAULT '',
+                    group_id INTEGER REFERENCES account_groups(id) ON DELETE SET NULL,
+                    sort_order INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE folders (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                    path TEXT NOT NULL,
+                    delimiter TEXT,
+                    role TEXT NOT NULL,
+                    selectable INTEGER NOT NULL DEFAULT 1,
+                    uidvalidity INTEGER,
+                    uidnext INTEGER,
+                    unread INTEGER NOT NULL DEFAULT 0,
+                    total INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(account_id, path)
+                );
+                INSERT INTO accounts VALUES (1,'老用户','old@ex.com','old@ex.com','imap.ex.com',993,'tls','smtp.ex.com',465,'tls','password','',1700000000,'老备注',NULL,3);
+                INSERT INTO folders VALUES (1,1,'INBOX','/','inbox',1,77,2,0,0);
+                PRAGMA user_version = 13;",
+            )
+            .unwrap();
+        }
+        let mut store = Store::open(&db).unwrap();
+        let ver: i32 = store
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 14);
+        let accounts = store.list_accounts().unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].source, AccountSource::Direct);
+        assert_eq!(accounts[0].note, "老备注");
+        assert_eq!(accounts[0].sort_order, 3);
+        assert!(store.list_mail_servers().unwrap().is_empty());
+        // 迁移后可以添加服务器，并把老账户改成经服务器。
+        let server = store
+            .add_mail_server(&sample_server("https://relay.example.com"))
+            .unwrap();
+        let mut old = accounts[0].clone();
+        old.source = AccountSource::Relay {
+            server_id: server.id,
+            remote_account_id: 5,
+        };
+        store.update_account(&old).unwrap();
+        drop(store);
+
+        // 再次打开不重复迁移，数据保持。
+        let reopened = Store::open(&db).unwrap();
+        let accounts = reopened.list_accounts().unwrap();
+        assert_eq!(accounts[0].source, old.source);
+        assert_eq!(
+            reopened.accounts_of_server(server.id).unwrap()[0].email,
+            "old@ex.com"
+        );
     }
 }

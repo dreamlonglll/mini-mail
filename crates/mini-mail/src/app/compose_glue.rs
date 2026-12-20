@@ -303,7 +303,8 @@ impl MailApp {
                 engine.flush_pending_ops(outcome.account_id);
             }
         }
-        if !demo {
+        // 经邮件服务器发出的邮件由服务器按服务商规则追加到「已发送」，本机不再排 AppendSent。
+        if !demo && !outcome.via_server {
             match self.store.queue_append_sent(
                 outcome.account_id,
                 local_sent_id,
@@ -377,6 +378,7 @@ impl MailApp {
                         raw_rfc5322: receipt.raw_rfc5322,
                         draft_id: item.draft_id,
                         reply_to_message: item.reply_to_message,
+                        via_server: false,
                     };
                     self.finish_sent_mail(outcome, true, false);
                 }
@@ -385,6 +387,7 @@ impl MailApp {
                         subject,
                         error: format!("构造邮件失败：{err}"),
                         compose_snapshot: item.compose_snapshot,
+                        repair_server: None,
                     });
                 }
             }
@@ -401,31 +404,34 @@ impl MailApp {
                 subject,
                 error: "未找到所选发件账户".into(),
                 compose_snapshot: item.compose_snapshot,
+                repair_server: None,
             });
             return;
         };
-        if let Ok(fresh) = Vault::open(self.data_dir.join("vault.bin")) {
-            self.vault = fresh;
-        }
-        let Some(credential) = self.vault.get(account.id).cloned() else {
-            self.failed_send = Some(FailedSend {
-                subject,
-                error: "未找到该账户的发信凭据，请重新添加账户".into(),
-                compose_snapshot: item.compose_snapshot,
-            });
-            return;
+        let route = match self.send_route_for(&account) {
+            Ok(route) => route,
+            Err(failure) => {
+                self.failed_send = Some(FailedSend {
+                    subject,
+                    error: failure.message,
+                    compose_snapshot: item.compose_snapshot,
+                    repair_server: failure.repair_server,
+                });
+                return;
+            }
         };
         let Some(waker) = self.waker.clone() else {
             self.failed_send = Some(FailedSend {
                 subject,
                 error: "无法唤醒后台发信调度，请重新打开写信窗口发送".into(),
                 compose_snapshot: item.compose_snapshot,
+                repair_server: None,
             });
             return;
         };
-        let rx = spawn_smtp_send(
+        let rx = spawn_send(
             account,
-            credential,
+            route,
             Some(self.data_dir.clone()),
             item.outgoing,
             item.draft_id,
@@ -462,16 +468,18 @@ impl MailApp {
         for task in self.in_flight_sends.drain(..) {
             match task.rx.try_recv() {
                 Ok(Ok(outcome)) => completed.push(outcome),
-                Ok(Err(err)) => failed.push(FailedSend {
+                Ok(Err(failure)) => failed.push(FailedSend {
                     subject: task.subject,
-                    error: err,
+                    error: failure.message,
                     compose_snapshot: task.compose_snapshot,
+                    repair_server: failure.repair_server,
                 }),
                 Err(mpsc::TryRecvError::Empty) => still_running.push(task),
                 Err(mpsc::TryRecvError::Disconnected) => failed.push(FailedSend {
                     subject: task.subject,
                     error: "发信线程意外中止，原邮件内容已保留".into(),
                     compose_snapshot: task.compose_snapshot,
+                    repair_server: None,
                 }),
             }
         }
@@ -534,6 +542,7 @@ impl MailApp {
         let mut send_now_id: Option<u64> = None;
         let mut reopen_failed = false;
         let mut dismiss_failed = false;
+        let mut repair_failed: Option<MailServerId> = None;
 
         if let Some(pending) = self.pending_sends.last() {
             let reveal = motion::enter_on_change(
@@ -631,6 +640,16 @@ impl MailApp {
                             .truncate()
                             .tooltip(&failed.subject);
                         ui.spacer();
+                        if let Some(server_id) = failed.repair_server
+                            && ui
+                                .button("重新配对服务器")
+                                .icon(IconName::Link)
+                                .small()
+                                .outline()
+                                .clicked()
+                        {
+                            repair_failed = Some(server_id);
+                        }
                         if motion::animated_action(ui, "failed-send-reopen", false, reduced, |ui| {
                             ui.button("重新编辑").small().outline().response()
                         })
@@ -663,7 +682,18 @@ impl MailApp {
             self.open_compose_restored(ui, *fail.compose_snapshot);
         } else if dismiss_failed {
             self.failed_send = None;
+        } else if let Some(server_id) = repair_failed {
+            // 失败条保留：重新配对后可以「重新编辑」再发。
+            self.open_repair_wizard(ui, server_id);
         }
+    }
+
+    /// 发信前按账户来源取发信路线；先从磁盘重新读凭据（后台同步线程可能刚刷新过 OAuth2 令牌，或刚重新配对过）。
+    pub(super) fn send_route_for(&mut self, account: &Account) -> Result<SendRoute, SendFailure> {
+        if let Ok(fresh) = Vault::open(self.data_dir.join("vault.bin")) {
+            self.vault = fresh;
+        }
+        select_send_route(&self.store, &self.vault, account)
     }
 
     pub(super) fn compose(&mut self, ui: &mut Ui<'_>) {
@@ -756,6 +786,7 @@ impl MailApp {
                                 raw_rfc5322: receipt.raw_rfc5322,
                                 draft_id: self.compose.draft_id,
                                 reply_to_message: self.compose.reply_to_message,
+                                via_server: false,
                             };
                             self.finish_sent_mail(outcome, true, true);
                             self.close_compose_requested = false;
@@ -771,14 +802,14 @@ impl MailApp {
                     self.compose.set_error("未找到所选发件账户");
                     return;
                 };
-                // 若后台同步线程刚刷新过 OAuth2 令牌，先从磁盘 vault.bin 读最新凭据，避免用旧令牌发信。
-                if let Ok(fresh) = Vault::open(self.data_dir.join("vault.bin")) {
-                    self.vault = fresh;
-                }
-                let Some(credential) = self.vault.get(account.id).cloned() else {
-                    self.compose
-                        .set_error("未找到该账户的发信凭据，请重新添加账户");
-                    return;
+                // 按账户来源分支：直连账户取本机凭据走 SMTP，经服务器的账户取设备令牌交给服务器发出。
+                // 撤回发送的延迟仍在本地：先确认取得到发信路线，再进缓冲队列，到点后重新读取。
+                let route = match self.send_route_for(&account) {
+                    Ok(route) => route,
+                    Err(failure) => {
+                        self.compose.set_route_failure(failure);
+                        return;
+                    }
                 };
                 if undo_secs > 0 {
                     let snap = self.compose.clone_for_restore();
@@ -799,7 +830,15 @@ impl MailApp {
                 let data_dir = Some(self.data_dir.clone());
                 let waker = self.waker.clone().unwrap_or_else(|| ui.waker());
                 self.compose
-                    .start_smtp_send(account, credential, data_dir, outgoing, waker);
+                    .start_send(account, route, data_dir, outgoing, waker);
+            }
+            ComposeAction::RepairServer(server_id) => {
+                // 配对界面在主窗口：带到前台后打开，写信窗口保持不动，配对好后可以直接再发。
+                self.pending_repair_server = Some(server_id);
+                self.pending_open_main = true;
+                if let Some(waker) = &self.waker {
+                    waker.wake();
+                }
             }
         }
     }

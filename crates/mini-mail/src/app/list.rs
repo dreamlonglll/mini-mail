@@ -627,29 +627,38 @@ impl MailApp {
                         } else if self.query.trim().is_empty()
                             && let Some(AccountSyncState::AuthFailed(msg)) = &current_account_state
                         {
-                            ui.empty("登录凭据已失效")
-                                .icon(IconName::Warning)
-                                .description(msg)
-                                .children(|ui| {
-                                    if let Some(acc) = &current_account
-                                        && motion::animated_action(
-                                            ui,
-                                            ("list-empty-reauth", acc.id),
-                                            false,
-                                            reduced,
-                                            |ui| {
-                                                ui.button("重新授权")
-                                                    .icon(IconName::Key)
-                                                    .small()
-                                                    .primary()
-                                                    .response()
-                                            },
-                                        )
-                                        .clicked()
-                                    {
-                                        trigger_reauth_account = Some(acc.clone());
-                                    }
-                                });
+                            let relay = current_account
+                                .as_ref()
+                                .is_some_and(|a| !a.source.is_direct());
+                            ui.empty(if relay {
+                                "需要重新配对邮件服务器"
+                            } else {
+                                "登录凭据已失效"
+                            })
+                            .icon(IconName::Warning)
+                            .description(msg)
+                            .children(|ui| {
+                                if let Some(acc) = &current_account
+                                    && motion::animated_action(
+                                        ui,
+                                        ("list-empty-reauth", acc.id),
+                                        false,
+                                        reduced,
+                                        |ui| {
+                                            ui.button(crate::relay_ui::reauth_label(
+                                                !acc.source.is_direct(),
+                                            ))
+                                            .icon(IconName::Key)
+                                            .small()
+                                            .primary()
+                                            .response()
+                                        },
+                                    )
+                                    .clicked()
+                                {
+                                    trigger_reauth_account = Some(acc.clone());
+                                }
+                            });
                         } else if self.query.trim().is_empty()
                             && let Some(AccountSyncState::Error(msg)) = &current_account_state
                         {
@@ -765,10 +774,13 @@ impl MailApp {
                 } else {
                     (t.danger, t.danger.alpha(0.10), t.danger.alpha(0.28))
                 };
-                let title = if is_auth {
-                    "登录凭据已失效"
-                } else {
-                    "同步失败"
+                let relay = current_account
+                    .as_ref()
+                    .is_some_and(|a| !a.source.is_direct());
+                let title = match (is_auth, relay) {
+                    (true, true) => "需要重新配对邮件服务器",
+                    (true, false) => "登录凭据已失效",
+                    (false, _) => "同步失败",
                 };
                 ui.row()
                     .w_fill()
@@ -798,7 +810,7 @@ impl MailApp {
                                                 false,
                                                 reduced,
                                                 |ui| {
-                                                    ui.button("重新授权")
+                                                    ui.button(crate::relay_ui::reauth_label(relay))
                                                         .small()
                                                         .outline()
                                                         .response()
@@ -832,6 +844,12 @@ impl MailApp {
                                     .text_color(tone)
                                     .w_fill()
                                     .selectable();
+                                if relay && crate::relay_ui::is_remote_mailbox_auth_error(msg) {
+                                    ui.text(crate::relay_ui::REMOTE_AUTH_HINT)
+                                        .text_size(12)
+                                        .muted()
+                                        .w_fill();
+                                }
                             });
                     });
             }

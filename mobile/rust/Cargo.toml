@@ -1,0 +1,51 @@
+[package]
+name = "mini_mail_mobile"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "Mini Mail 手机版的 Rust 桥接层：把 mail-core 经 flutter_rust_bridge 暴露给 Flutter"
+
+[lib]
+# cdylib：Android 加载的 .so；staticlib：以后做 iOS 时由 cargokit 把 .a 经 -force_load 链进 framework
+# （rust_builder/ios/mini_mail_mobile.podspec）。Android 的 cargokit 只拷 .so（多出的 .a 不进 APK）
+# 不要为了集成测试加 rlib：crate-type 里混进 rlib 后 Cargo 不再给 cdylib / staticlib 传 `-C lto=thin`，
+# release 的 .so 会变大。集成测试的做法见 tests/e2e_wsl.rs 开头的说明
+crate-type = ["cdylib", "staticlib"]
+
+# 独立的 Cargo 工程，不进根目录的桌面端 workspace：桌面端的 CI 不必编 flutter_rust_bridge。
+# Cargo.lock 与根目录的锁文件保持同版本（mail-core 的依赖变了要同步更新），不要随手 `cargo update`
+[workspace]
+
+[dependencies]
+# 版本必须与 pubspec.yaml 的 flutter_rust_bridge 以及 flutter_rust_bridge_codegen 完全一致
+flutter_rust_bridge = "=2.13.0"
+# 邮件内核：同步引擎、本地库、凭据、IMAP / SMTP、MIME 全在这里，桥接层只做类型转换与线程切换
+mail-core = { path = "../../crates/mail-core" }
+log = "0.4"
+# HTML 正文里的 `cid:` 内嵌图片转成 data: URI。与 mail-core 同一个版本，锁文件里已有
+base64 = "0.23"
+# 只给冒烟诊断（api/diagnostics.rs）用：与 mail-core 同一个版本，锁文件里已有
+tokio = { version = "1", features = ["rt", "net", "io-util", "time"] }
+rustls-pki-types = "1"
+# 配对错误按类别归类（`downcast_ref::<PairingError>()` / `RelayError`）。与 mail-core 同一个版本，锁文件里已有
+anyhow = "1"
+
+[target.'cfg(target_os = "android")'.dependencies]
+# mail-core 与桥接层的 log 输出到 logcat（tag mini-mail）
+android_logger = "0.15"
+
+[dev-dependencies]
+tempfile = "3"
+# 测试里的本机回环假邮件服务器（mail-server v1 接口）序列化应答。与 mail-core 同一个版本，锁文件里已有
+serde_json = "1"
+
+[profile.release]
+# 移动端优先压缩 .so 体积（保留默认 unwind，确保 flutter_rust_bridge 仍能把意外 panic 转为 Dart 异常而非直接闪退）
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }

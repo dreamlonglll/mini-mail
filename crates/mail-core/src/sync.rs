@@ -4,6 +4,11 @@
 //! 本模块运行在 `mail-core` 自持的轻量 tokio 运行时上，不依赖任何界面库；
 //! 所有 SQLite 访问经账户级长期连接与 `spawn_blocking` 执行，不阻塞异步工作线程；
 //! 有状态变化时通过调用方传入的 `wake` 回调唤醒界面线程读取事件队列。
+//!
+//! 直连账户每个账户一个 `account_worker`（IMAP）；经服务器（mail-server）收发的账户每台服务器一个
+//! `server_worker`（见 [`server_worker`] 子模块），界面发给账户的指令由 coordinator 按账户来源转发。
+
+mod server_worker;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -15,15 +20,17 @@ use anyhow::{Result, anyhow};
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::sync::{Notify, mpsc as tokio_mpsc};
 
-use crate::imap::{self, IdleOutcome, ImapAuth, ImapClient};
+use self::server_worker::{ServerCmd, server_worker};
+use crate::account_auth::{self, CredentialError, provider_auto_saves_sent};
+use crate::imap::{self, IdleOutcome, ImapClient};
 use crate::mime;
-use crate::model::{Account, AccountId, Folder, FolderId, FolderRole, MessageId, MessageSummary};
-use crate::oauth::{
-    OAuthConfig, is_oauth_reauth_required, is_token_expiring, refresh_access_token,
+use crate::model::{
+    Account, AccountId, Address, Folder, FolderId, FolderRole, MailServerId, MessageId,
+    MessageSummary,
 };
 use crate::security::evaluate_sender_auth;
 use crate::store::{PendingOp, PendingOpKind, Store};
-use crate::vault::{Credential, Vault};
+use crate::vault::Credential;
 
 /// 同步引擎参数（默认值面向真实邮箱；单元测试可缩短超时与轮询间隔）。
 #[derive(Clone, Debug)]
@@ -43,6 +50,8 @@ pub struct SyncConfig {
     pub backoff_reset_after: Duration,
     /// 首次同步一个大文件夹时最多拉取最近多少封信头（默认 100 封）。
     pub initial_fetch_limit: usize,
+    /// 经服务器的账户长轮询变更流时，服务器最多挂住多久（默认 55 秒，按整秒取、截到 1～60 秒）。
+    pub relay_poll_wait: Duration,
 }
 
 impl SyncConfig {
@@ -56,6 +65,7 @@ impl SyncConfig {
             backoff_max: Duration::from_secs(120),
             backoff_reset_after: Duration::from_secs(60),
             initial_fetch_limit: 100,
+            relay_poll_wait: Duration::from_secs(55),
         }
     }
 }
@@ -206,6 +216,125 @@ enum EngineCommand {
     Shutdown,
 }
 
+impl EngineCommand {
+    /// 指向单个账户的指令拆成 `(账户 id, 账户指令)`；广播类指令返回 `None`。
+    fn into_account_cmd(self) -> Option<(AccountId, AccountCmd)> {
+        let routed = match self {
+            EngineCommand::ReloadAccounts
+            | EngineCommand::ReconnectAll
+            | EngineCommand::Shutdown
+            | EngineCommand::SyncNow { account_id: None } => return None,
+            EngineCommand::ReconnectAccount { account_id } => (account_id, AccountCmd::Reconnect),
+            EngineCommand::SyncNow {
+                account_id: Some(account_id),
+            } => (account_id, AccountCmd::SyncAll),
+            EngineCommand::SyncFolder {
+                account_id,
+                folder_id,
+            } => (account_id, AccountCmd::SyncFolder(folder_id)),
+            EngineCommand::FlushPendingOps { account_id } => {
+                (account_id, AccountCmd::FlushPendingOps)
+            }
+            EngineCommand::LoadOlder {
+                account_id,
+                folder_id,
+                limit,
+            } => (account_id, AccountCmd::LoadOlder { folder_id, limit }),
+            EngineCommand::SearchRemote {
+                account_id,
+                folder_id,
+                query,
+            } => (account_id, AccountCmd::SearchRemote { folder_id, query }),
+            EngineCommand::FetchBody {
+                account_id,
+                folder_id,
+                message_id,
+                uid,
+            } => (
+                account_id,
+                AccountCmd::FetchBody {
+                    folder_id,
+                    message_id,
+                    uid,
+                },
+            ),
+            EngineCommand::SetSeen {
+                account_id,
+                folder_id,
+                uid,
+                seen,
+            } => (
+                account_id,
+                AccountCmd::SetSeen {
+                    folder_id,
+                    uid,
+                    seen,
+                },
+            ),
+            EngineCommand::SetFlagged {
+                account_id,
+                folder_id,
+                uid,
+                flagged,
+            } => (
+                account_id,
+                AccountCmd::SetFlagged {
+                    folder_id,
+                    uid,
+                    flagged,
+                },
+            ),
+            EngineCommand::SetAnswered {
+                account_id,
+                folder_id,
+                uid,
+                answered,
+            } => (
+                account_id,
+                AccountCmd::SetAnswered {
+                    folder_id,
+                    uid,
+                    answered,
+                },
+            ),
+            EngineCommand::AppendSent {
+                account_id,
+                raw_rfc5322,
+            } => (account_id, AccountCmd::AppendSent { raw_rfc5322 }),
+            EngineCommand::MoveMessage {
+                account_id,
+                from_folder_id,
+                to_folder_id,
+                uid,
+            } => (
+                account_id,
+                AccountCmd::MoveMessage {
+                    from_folder_id,
+                    to_folder_id,
+                    uid,
+                },
+            ),
+            EngineCommand::DeleteMessage {
+                account_id,
+                folder_id,
+                uid,
+            } => (account_id, AccountCmd::DeleteMessage { folder_id, uid }),
+            EngineCommand::CreateFolder { account_id, path } => {
+                (account_id, AccountCmd::CreateFolder { path })
+            }
+            EngineCommand::RenameFolder {
+                account_id,
+                old_path,
+                new_path,
+            } => (account_id, AccountCmd::RenameFolder { old_path, new_path }),
+            EngineCommand::DeleteFolder { account_id, path } => {
+                (account_id, AccountCmd::DeleteFolder { path })
+            }
+        };
+        Some(routed)
+    }
+}
+
 #[derive(Debug)]
 enum AccountCmd {
     SyncAll,
@@ -267,6 +396,12 @@ enum AccountCmd {
 struct WorkerHandle {
     tx: tokio_mpsc::UnboundedSender<AccountCmd>,
     wake: Arc<Notify>,
+    abort: tokio::task::AbortHandle,
+}
+
+/// 一台邮件服务器的 `server_worker` 句柄（名下全部经服务器的账户共用）。
+struct ServerHandle {
+    tx: tokio_mpsc::UnboundedSender<ServerCmd>,
     abort: tokio::task::AbortHandle,
 }
 
@@ -544,6 +679,10 @@ async fn coordinator(
     emitter: EventEmitter,
 ) {
     let mut workers: HashMap<AccountId, WorkerHandle> = HashMap::new();
+    // 经服务器收发的账户 → 所属服务器：它们不走 IMAP，指令转给该服务器的 server_worker。
+    let mut relay_accounts: HashMap<AccountId, MailServerId> = HashMap::new();
+    // 每台至少有一个经服务器账户的服务器一个 server_worker。
+    let mut servers: HashMap<MailServerId, ServerHandle> = HashMap::new();
 
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
@@ -551,16 +690,20 @@ async fn coordinator(
                 for (_, w) in workers.drain() {
                     w.abort.abort();
                 }
+                for (_, s) in servers.drain() {
+                    s.abort.abort();
+                }
                 break;
             }
             EngineCommand::ReloadAccounts => {
                 let db_path = config.data_dir.join("mail.db");
-                let accounts_res = tokio::task::spawn_blocking(move || {
-                    Store::open(&db_path).and_then(|s| s.list_accounts())
+                let loaded = tokio::task::spawn_blocking(move || {
+                    let store = Store::open(&db_path)?;
+                    Ok::<_, anyhow::Error>((store.list_accounts()?, store.list_mail_servers()?))
                 })
                 .await;
-                let accounts = match accounts_res {
-                    Ok(Ok(list)) => list,
+                let (accounts, mail_servers) = match loaded {
+                    Ok(Ok(loaded)) => loaded,
                     Ok(Err(err)) => {
                         log::warn!("同步引擎读取账户列表失败：{err:#}");
                         continue;
@@ -570,7 +713,17 @@ async fn coordinator(
                         continue;
                     }
                 };
-                let live_ids: HashSet<AccountId> = accounts.iter().map(|a| a.id).collect();
+                // 直连账户各起一个 IMAP account_worker；经服务器的账户按服务器分组，交给 server_worker。
+                let (direct, relay): (Vec<Account>, Vec<Account>) =
+                    accounts.into_iter().partition(|a| a.source.is_direct());
+                let known_servers: HashSet<MailServerId> =
+                    mail_servers.iter().map(|s| s.id).collect();
+                relay_accounts = relay
+                    .iter()
+                    .filter_map(|a| a.source.server_id().map(|sid| (a.id, sid)))
+                    .filter(|(_, sid)| known_servers.contains(sid))
+                    .collect();
+                let live_ids: HashSet<AccountId> = direct.iter().map(|a| a.id).collect();
                 workers.retain(|id, handle| {
                     if !live_ids.contains(id) {
                         handle.abort.abort();
@@ -579,7 +732,7 @@ async fn coordinator(
                         true
                     }
                 });
-                for account in accounts {
+                for account in direct {
                     if let Some(existing) = workers.get(&account.id) {
                         // 已有账户可能是刚更新完密码/重新授权，唤醒它立即重连。
                         existing.wake.notify_one();
@@ -603,145 +756,67 @@ async fn coordinator(
                         },
                     );
                 }
+
+                let live_servers: HashSet<MailServerId> =
+                    relay_accounts.values().copied().collect();
+                servers.retain(|id, handle| {
+                    if !live_servers.contains(id) {
+                        handle.abort.abort();
+                        false
+                    } else {
+                        true
+                    }
+                });
+                for server_id in live_servers {
+                    if let Some(existing) = servers.get(&server_id) {
+                        // 名下账户或设备令牌可能刚变过（新增账户、重新配对），让它重新核对。
+                        let _ = existing.tx.send(ServerCmd::Reload);
+                        continue;
+                    }
+                    let (tx, rx) = tokio_mpsc::unbounded_channel();
+                    let handle = tokio::spawn(server_worker(
+                        server_id,
+                        config.clone(),
+                        rx,
+                        emitter.clone(),
+                    ));
+                    servers.insert(
+                        server_id,
+                        ServerHandle {
+                            tx,
+                            abort: handle.abort_handle(),
+                        },
+                    );
+                }
             }
             EngineCommand::ReconnectAll => {
                 for id in workers.keys().copied().collect::<Vec<_>>() {
                     dispatch(&workers, id, AccountCmd::Reconnect);
                 }
-            }
-            EngineCommand::ReconnectAccount { account_id } => {
-                dispatch(&workers, account_id, AccountCmd::Reconnect);
-            }
-            EngineCommand::SyncNow { account_id } => match account_id {
-                Some(id) => dispatch(&workers, id, AccountCmd::SyncAll),
-                None => {
-                    for id in workers.keys().copied().collect::<Vec<_>>() {
-                        dispatch(&workers, id, AccountCmd::SyncAll);
-                    }
+                for server in servers.values() {
+                    let _ = server.tx.send(ServerCmd::Reconnect);
                 }
-            },
-            EngineCommand::SyncFolder {
-                account_id,
-                folder_id,
-            } => dispatch(&workers, account_id, AccountCmd::SyncFolder(folder_id)),
-            EngineCommand::FlushPendingOps { account_id } => {
-                dispatch(&workers, account_id, AccountCmd::FlushPendingOps);
             }
-            EngineCommand::LoadOlder {
-                account_id,
-                folder_id,
-                limit,
-            } => dispatch(
-                &workers,
-                account_id,
-                AccountCmd::LoadOlder { folder_id, limit },
-            ),
-            EngineCommand::SearchRemote {
-                account_id,
-                folder_id,
-                query,
-            } => dispatch(
-                &workers,
-                account_id,
-                AccountCmd::SearchRemote { folder_id, query },
-            ),
-            EngineCommand::FetchBody {
-                account_id,
-                folder_id,
-                message_id,
-                uid,
-            } => dispatch(
-                &workers,
-                account_id,
-                AccountCmd::FetchBody {
-                    folder_id,
-                    message_id,
-                    uid,
-                },
-            ),
-            EngineCommand::SetSeen {
-                account_id,
-                folder_id,
-                uid,
-                seen,
-            } => dispatch(
-                &workers,
-                account_id,
-                AccountCmd::SetSeen {
-                    folder_id,
-                    uid,
-                    seen,
-                },
-            ),
-            EngineCommand::SetFlagged {
-                account_id,
-                folder_id,
-                uid,
-                flagged,
-            } => dispatch(
-                &workers,
-                account_id,
-                AccountCmd::SetFlagged {
-                    folder_id,
-                    uid,
-                    flagged,
-                },
-            ),
-            EngineCommand::SetAnswered {
-                account_id,
-                folder_id,
-                uid,
-                answered,
-            } => dispatch(
-                &workers,
-                account_id,
-                AccountCmd::SetAnswered {
-                    folder_id,
-                    uid,
-                    answered,
-                },
-            ),
-            EngineCommand::AppendSent {
-                account_id,
-                raw_rfc5322,
-            } => dispatch(&workers, account_id, AccountCmd::AppendSent { raw_rfc5322 }),
-            EngineCommand::MoveMessage {
-                account_id,
-                from_folder_id,
-                to_folder_id,
-                uid,
-            } => dispatch(
-                &workers,
-                account_id,
-                AccountCmd::MoveMessage {
-                    from_folder_id,
-                    to_folder_id,
-                    uid,
-                },
-            ),
-            EngineCommand::DeleteMessage {
-                account_id,
-                folder_id,
-                uid,
-            } => dispatch(
-                &workers,
-                account_id,
-                AccountCmd::DeleteMessage { folder_id, uid },
-            ),
-            EngineCommand::CreateFolder { account_id, path } => {
-                dispatch(&workers, account_id, AccountCmd::CreateFolder { path });
+            EngineCommand::SyncNow { account_id: None } => {
+                for id in workers.keys().copied().collect::<Vec<_>>() {
+                    dispatch(&workers, id, AccountCmd::SyncAll);
+                }
+                for server in servers.values() {
+                    let _ = server.tx.send(ServerCmd::SyncAll);
+                }
             }
-            EngineCommand::RenameFolder {
-                account_id,
-                old_path,
-                new_path,
-            } => dispatch(
-                &workers,
-                account_id,
-                AccountCmd::RenameFolder { old_path, new_path },
-            ),
-            EngineCommand::DeleteFolder { account_id, path } => {
-                dispatch(&workers, account_id, AccountCmd::DeleteFolder { path });
+            other => {
+                let Some((account_id, cmd)) = other.into_account_cmd() else {
+                    continue;
+                };
+                match relay_accounts.get(&account_id) {
+                    Some(server_id) => {
+                        if let Some(server) = servers.get(server_id) {
+                            let _ = server.tx.send(ServerCmd::Account { account_id, cmd });
+                        }
+                    }
+                    None => dispatch(&workers, account_id, cmd),
+                }
             }
         }
     }
@@ -799,17 +874,10 @@ async fn account_worker(
                     state: AccountSyncState::Syncing("正在连接…".into()),
                 });
 
-                let auth = match &credential {
-                    Credential::Password { secret } => ImapAuth::Password(secret.as_str()),
-                    Credential::OAuth2 { access_token, .. } => {
-                        ImapAuth::XOAuth2(access_token.as_str())
-                    }
-                };
-
                 let mut client = match ImapClient::connect_with_auth(
                     &account.imap,
                     &account.login,
-                    auth,
+                    account_auth::imap_auth(&credential),
                     config.io_timeout,
                 )
                 .await
@@ -979,6 +1047,16 @@ async fn run_connected_session(
 ) -> Result<SessionExit> {
     // 1. 先排空离线或之前尚未回写的持久化 pending_ops，确保用户操作优先于远端同步，避免旧标记覆盖本地操作。
     absorb_channel_cmds(account.id, store, cmd_rx, queued_cmds).await?;
+    run_queued_folder_creates(
+        account,
+        config,
+        store,
+        client,
+        queued_cmds,
+        emitter,
+        active_folder,
+    )
+    .await?;
     drain_pending_ops(account, config, store, client, emitter).await?;
 
     // 2. 同步文件夹与收件箱。
@@ -987,6 +1065,16 @@ async fn run_connected_session(
     loop {
         // 3. 把通道里新到达的指令吸收进来（写操作统一先落盘 pending_ops），再依次重放与执行。
         absorb_channel_cmds(account.id, store, cmd_rx, queued_cmds).await?;
+        run_queued_folder_creates(
+            account,
+            config,
+            store,
+            client,
+            queued_cmds,
+            emitter,
+            active_folder,
+        )
+        .await?;
         drain_pending_ops(account, config, store, client, emitter).await?;
 
         while let Some(cmd) = queued_cmds.pop_front() {
@@ -996,6 +1084,16 @@ async fn run_connected_session(
             handle_account_cmd(account, config, store, client, cmd, emitter, active_folder).await?;
             // 每条即时命令完成后再顺手吸收并刷一遍可能新产生的待办写操作。
             absorb_channel_cmds(account.id, store, cmd_rx, queued_cmds).await?;
+            run_queued_folder_creates(
+                account,
+                config,
+                store,
+                client,
+                queued_cmds,
+                emitter,
+                active_folder,
+            )
+            .await?;
             drain_pending_ops(account, config, store, client, emitter).await?;
         }
 
@@ -1072,6 +1170,44 @@ async fn run_connected_session(
     }
 }
 
+/// 在重放 pending_ops 之前，先执行内存队列里可以提前的「新建文件夹」指令。
+///
+/// 写操作一到就落盘为 pending_ops，新建文件夹却排在内存队列里；同一窗口里先建文件夹、再把邮件移进去
+/// （经服务器的一批操作就是这样提交的）时，若先重放 pending_ops，MOVE 会因目标文件夹还不存在被拒并回滚。
+/// 只提前排在第一条改名、删除文件夹或重连指令之前的新建：新建先执行不会丢数据，改名、删除仍按原顺序，
+/// 避免在待移出的邮件回写之前就删掉它所在的文件夹。
+#[allow(clippy::too_many_arguments)]
+async fn run_queued_folder_creates(
+    account: &Account,
+    config: &SyncConfig,
+    store: &AsyncStore,
+    client: &mut ImapClient,
+    queued_cmds: &mut VecDeque<AccountCmd>,
+    emitter: &EventEmitter,
+    active_folder: &mut Option<FolderId>,
+) -> Result<()> {
+    while let Some(cmd) = take_hoistable_folder_create(queued_cmds) {
+        handle_account_cmd(account, config, store, client, cmd, emitter, active_folder).await?;
+    }
+    Ok(())
+}
+
+/// 取出队列里排在第一条改名、删除文件夹或重连指令之前的第一条「新建文件夹」指令。
+fn take_hoistable_folder_create(queued_cmds: &mut VecDeque<AccountCmd>) -> Option<AccountCmd> {
+    let index = queued_cmds
+        .iter()
+        .take_while(|cmd| {
+            !matches!(
+                cmd,
+                AccountCmd::RenameFolder { .. }
+                    | AccountCmd::DeleteFolder { .. }
+                    | AccountCmd::Reconnect
+            )
+        })
+        .position(|cmd| matches!(cmd, AccountCmd::CreateFolder { .. }))?;
+    queued_cmds.remove(index)
+}
+
 /// 将通道里到达的指令归类吸收：
 /// - 写操作（SetSeen/SetFlagged/SetAnswered/Move/Delete/AppendSent）立刻持久化到 `pending_ops`；
 /// - 读/同步指令推入内存 `queued_cmds`，确保任何单条失败或断线都不会静默丢弃指令。
@@ -1082,100 +1218,92 @@ async fn absorb_channel_cmds(
     queued_cmds: &mut VecDeque<AccountCmd>,
 ) -> Result<()> {
     while let Ok(cmd) = cmd_rx.try_recv() {
-        match cmd {
-            AccountCmd::FlushPendingOps => {}
-            AccountCmd::SetSeen {
-                folder_id,
-                uid,
-                seen,
-            } => {
-                let kind = PendingOpKind::SetSeen {
-                    folder_id,
-                    uid,
-                    uidvalidity: None,
-                    seen,
-                    prev_seen: !seen,
-                };
-                store
-                    .run(move |s| s.enqueue_remote_op(account_id, None, &kind).map(|_| ()))
-                    .await?;
-            }
-            AccountCmd::SetFlagged {
-                folder_id,
-                uid,
-                flagged,
-            } => {
-                let kind = PendingOpKind::SetFlagged {
-                    folder_id,
-                    uid,
-                    uidvalidity: None,
-                    flagged,
-                    prev_flagged: !flagged,
-                };
-                store
-                    .run(move |s| s.enqueue_remote_op(account_id, None, &kind).map(|_| ()))
-                    .await?;
-            }
-            AccountCmd::SetAnswered {
-                folder_id,
-                uid,
-                answered,
-            } => {
-                let kind = PendingOpKind::SetAnswered {
-                    folder_id,
-                    uid,
-                    uidvalidity: None,
-                    answered,
-                    prev_answered: !answered,
-                };
-                store
-                    .run(move |s| s.enqueue_remote_op(account_id, None, &kind).map(|_| ()))
-                    .await?;
-            }
-            AccountCmd::MoveMessage {
-                from_folder_id,
-                to_folder_id,
-                uid,
-            } => {
-                let kind = PendingOpKind::Move {
-                    from_folder_id,
-                    dest_folder_id: to_folder_id,
-                    uid,
-                    uidvalidity: None,
-                };
-                store
-                    .run(move |s| s.enqueue_remote_op(account_id, None, &kind).map(|_| ()))
-                    .await?;
-            }
-            AccountCmd::DeleteMessage { folder_id, uid } => {
-                let trash_id = find_role(store, account_id, FolderRole::Trash)
-                    .await?
-                    .filter(|t| t.id != folder_id)
-                    .map(|t| t.id);
-                let kind = PendingOpKind::Delete {
-                    folder_id,
-                    dest_trash_id: trash_id,
-                    uid,
-                    uidvalidity: None,
-                };
-                store
-                    .run(move |s| s.enqueue_remote_op(account_id, None, &kind).map(|_| ()))
-                    .await?;
-            }
-            AccountCmd::AppendSent { raw_rfc5322 } => {
-                let msg_id_hdr = mime::parse_headers(&raw_rfc5322).message_id;
-                let kind = PendingOpKind::AppendSent {
-                    raw_rfc5322,
-                    message_id_hdr: msg_id_hdr,
-                };
-                store
-                    .run(move |s| s.enqueue_remote_op(account_id, None, &kind).map(|_| ()))
-                    .await?;
-            }
-            other => queued_cmds.push_back(other),
+        if let Some(other) = persist_write_cmd(account_id, store, cmd).await? {
+            queued_cmds.push_back(other);
         }
     }
     Ok(())
+}
+
+/// 写操作（SetSeen/SetFlagged/SetAnswered/Move/Delete/AppendSent）立刻持久化到 `pending_ops` 并返回 `None`；
+/// `FlushPendingOps` 只是提醒重放，同样返回 `None`；其余指令原样返回，由调用方排队执行。
+///
+/// 直连的 account_worker 与经服务器的 server_worker 共用（后者在调用前自行丢弃 `AppendSent`）。
+async fn persist_write_cmd(
+    account_id: AccountId,
+    store: &AsyncStore,
+    cmd: AccountCmd,
+) -> Result<Option<AccountCmd>> {
+    let kind = match cmd {
+        AccountCmd::FlushPendingOps => return Ok(None),
+        AccountCmd::SetSeen {
+            folder_id,
+            uid,
+            seen,
+        } => PendingOpKind::SetSeen {
+            folder_id,
+            uid,
+            uidvalidity: None,
+            seen,
+            prev_seen: !seen,
+        },
+        AccountCmd::SetFlagged {
+            folder_id,
+            uid,
+            flagged,
+        } => PendingOpKind::SetFlagged {
+            folder_id,
+            uid,
+            uidvalidity: None,
+            flagged,
+            prev_flagged: !flagged,
+        },
+        AccountCmd::SetAnswered {
+            folder_id,
+            uid,
+            answered,
+        } => PendingOpKind::SetAnswered {
+            folder_id,
+            uid,
+            uidvalidity: None,
+            answered,
+            prev_answered: !answered,
+        },
+        AccountCmd::MoveMessage {
+            from_folder_id,
+            to_folder_id,
+            uid,
+        } => PendingOpKind::Move {
+            from_folder_id,
+            dest_folder_id: to_folder_id,
+            uid,
+            uidvalidity: None,
+        },
+        AccountCmd::DeleteMessage { folder_id, uid } => {
+            let trash_id = find_role(store, account_id, FolderRole::Trash)
+                .await?
+                .filter(|t| t.id != folder_id)
+                .map(|t| t.id);
+            PendingOpKind::Delete {
+                folder_id,
+                dest_trash_id: trash_id,
+                uid,
+                uidvalidity: None,
+            }
+        }
+        AccountCmd::AppendSent { raw_rfc5322 } => {
+            let msg_id_hdr = mime::parse_headers(&raw_rfc5322).message_id;
+            PendingOpKind::AppendSent {
+                raw_rfc5322,
+                message_id_hdr: msg_id_hdr,
+            }
+        }
+        other => return Ok(Some(other)),
+    };
+    store
+        .run(move |s| s.enqueue_remote_op(account_id, None, &kind).map(|_| ()))
+        .await?;
+    Ok(None)
 }
 
 /// 断线或连接失败时处理通道中积压的指令：
@@ -1670,18 +1798,6 @@ async fn execute_single_pending_op(
     Ok(completed)
 }
 
-/// 识别 SMTP 发信后服务端会自动在“已发送”文件夹留档的主流邮箱服务商。
-fn provider_auto_saves_sent(imap_host: &str) -> bool {
-    let host = imap_host.trim().to_ascii_lowercase();
-    host.ends_with("gmail.com")
-        || host.ends_with("googlemail.com")
-        || host.ends_with("office365.com")
-        || host.ends_with("outlook.com")
-        || host.ends_with("hotmail.com")
-        || host.ends_with("live.com")
-        || host.ends_with("qq.com")
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn handle_account_cmd(
     account: &Account,
@@ -1830,32 +1946,7 @@ async fn handle_account_cmd(
             }
             match client.fetch_body(uid).await {
                 Ok(Some((raw, _flags))) => {
-                    // MIME 解析与完整单事务写库全部在 blocking 线程池完成，不阻塞异步 worker。
-                    let parsed =
-                        tokio::task::spawn_blocking(move || mime::parse_message_full(&raw))
-                            .await
-                            .map_err(|e| anyhow!("解析邮件正文任务异常：{e}"))?;
-                    let (headers, body, attachments, preview) = parsed;
-                    let auth_status = headers.from.as_ref().map(|a| {
-                        evaluate_sender_auth(
-                            &headers.auth_results,
-                            &a.email,
-                            Some(&account.imap.host),
-                        )
-                    });
-                    let bcc = headers.bcc;
-                    store
-                        .run(move |s| {
-                            s.save_message_content(
-                                message_id,
-                                &body,
-                                &attachments,
-                                &preview,
-                                auth_status,
-                            )?;
-                            s.save_message_bcc(message_id, &bcc)
-                        })
-                        .await?;
+                    store_raw_message(store, account, message_id, raw).await?;
                     emitter.send(SyncEvent::BodyReady { message_id });
                     emitter.send(SyncEvent::MessagesUpdated {
                         account_id: account.id,
@@ -2223,13 +2314,11 @@ async fn sync_single_folder(
             let prefetch_meta: Vec<(u32, u32, bool)> = new_summaries
                 .iter()
                 .map(|s| {
-                    let otp_hint = crate::otp::extract_from_subject(&s.subject).is_none()
-                        && crate::otp::looks_like_otp_header(
-                            &s.subject,
-                            s.from.as_ref().map(|a| a.email.as_str()),
-                            s.from.as_ref().and_then(|a| a.name.as_deref()),
-                        );
-                    (s.uid, s.size, otp_hint)
+                    (
+                        s.uid,
+                        s.size,
+                        otp_prefetch_hint(&s.subject, s.from.as_ref()),
+                    )
                 })
                 .collect();
             let uv = selected.uidvalidity;
@@ -2311,9 +2400,37 @@ async fn prefetch_new_mail_bodies(
     client: &mut ImapClient,
     candidates: &[(MessageId, u32, u32, bool)],
 ) {
+    for (message_id, uid) in pick_prefetch_candidates(candidates) {
+        if store
+            .run(move |s| s.has_body(message_id))
+            .await
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        match client.fetch_body(uid).await {
+            Ok(Some((raw, _flags))) => {
+                if let Err(err) = store_raw_message(store, account, message_id, raw).await {
+                    log::debug!("静默预取正文解析或落库失败（id={message_id}）：{err:#}");
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                log::debug!("静默预取新邮件正文失败（uid={uid}）：{err:#}");
+                if !imap::is_command_rejected(&err) {
+                    // 传输层错误不再继续预取，留待下次重连或按需下载。
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// 从新到的未读邮件 `(本地 id, UID, 大小, 疑似验证码)` 里挑出要静默预取正文的（直连与经服务器共用）：
+/// 优先主题/发件人疑似验证码的，再在新邮件不多时补充少量小体积邮件，最多 [`MAX_NEW_MAIL_PREFETCH`] 封。
+fn pick_prefetch_candidates(candidates: &[(MessageId, u32, u32, bool)]) -> Vec<(MessageId, u32)> {
     let small_batch = candidates.len() <= MAX_NEW_MAIL_PREFETCH;
     let mut picked: Vec<(MessageId, u32)> = Vec::new();
-    // 优先预取主题/发件人疑似验证码的邮件，再补充少量小体积新邮件。
     for &(id, uid, size, otp_hint) in candidates {
         if otp_hint && size <= MAX_OTP_PREFETCH_BYTES {
             picked.push((id, uid));
@@ -2332,57 +2449,43 @@ async fn prefetch_new_mail_bodies(
             }
         }
     }
+    picked
+}
 
-    for (message_id, uid) in picked {
-        if store
-            .run(move |s| s.has_body(message_id))
+/// 主题里没有现成验证码、但主题或发件人看起来像验证码邮件：值得预取正文找验证码。
+fn otp_prefetch_hint(subject: &str, from: Option<&Address>) -> bool {
+    crate::otp::extract_from_subject(subject).is_none()
+        && crate::otp::looks_like_otp_header(
+            subject,
+            from.map(|a| a.email.as_str()),
+            from.and_then(|a| a.name.as_deref()),
+        )
+}
+
+/// 解析一封原始邮件，在同一事务里写入正文、附件与内嵌资源、发件人认证结果，并记下密送
+/// （直连与经服务器的按需下载、静默预取共用）。
+async fn store_raw_message(
+    store: &AsyncStore,
+    account: &Account,
+    message_id: MessageId,
+    raw: Vec<u8>,
+) -> Result<()> {
+    // MIME 解析与完整单事务写库全部在 blocking 线程池完成，不阻塞异步 worker。
+    let (headers, body, attachments, preview) =
+        tokio::task::spawn_blocking(move || mime::parse_message_full(&raw))
             .await
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        match client.fetch_body(uid).await {
-            Ok(Some((raw, _flags))) => {
-                let parsed =
-                    match tokio::task::spawn_blocking(move || mime::parse_message_full(&raw)).await
-                    {
-                        Ok(p) => p,
-                        Err(err) => {
-                            log::debug!("静默预取正文解析异常（uid={uid}）：{err}");
-                            continue;
-                        }
-                    };
-                let (headers, body, attachments, preview) = parsed;
-                let auth_status = headers.from.as_ref().map(|a| {
-                    evaluate_sender_auth(&headers.auth_results, &a.email, Some(&account.imap.host))
-                });
-                let bcc = headers.bcc;
-                if let Err(err) = store
-                    .run(move |s| {
-                        s.save_message_content(
-                            message_id,
-                            &body,
-                            &attachments,
-                            &preview,
-                            auth_status,
-                        )?;
-                        s.save_message_bcc(message_id, &bcc)
-                    })
-                    .await
-                {
-                    log::debug!("静默预取正文落库失败（id={message_id}）：{err:#}");
-                }
-            }
-            Ok(None) => {}
-            Err(err) => {
-                log::debug!("静默预取新邮件正文失败（uid={uid}）：{err:#}");
-                if !imap::is_command_rejected(&err) {
-                    // 传输层错误不再继续预取，留待下次重连或按需下载。
-                    break;
-                }
-            }
-        }
-    }
+            .map_err(|e| anyhow!("解析邮件正文任务异常：{e}"))?;
+    let auth_status = headers
+        .from
+        .as_ref()
+        .map(|a| evaluate_sender_auth(&headers.auth_results, &a.email, Some(&account.imap.host)));
+    let bcc = headers.bcc;
+    store
+        .run(move |s| {
+            s.save_message_content(message_id, &body, &attachments, &preview, auth_status)?;
+            s.save_message_bcc(message_id, &bcc)
+        })
+        .await
 }
 
 /// 分页加载早于当前本地最小 UID 的历史邮件。
@@ -2574,6 +2677,8 @@ async fn find_role(
         .await
 }
 
+/// 读出账户配置与凭据。凭据的读取与 OAuth2 令牌刷新（快过期时先刷新并写回 vault）复用
+/// [`account_auth::load_fresh_credential`]，与 mail-server 按需连 IMAP / SMTP 的规则一致。
 async fn load_account_credential(
     store: &AsyncStore,
     data_dir: &Path,
@@ -2586,105 +2691,16 @@ async fn load_account_credential(
             return CredentialLoadOutcome::TransientError(format!("读取账户配置失败：{err:#}"));
         }
     };
-
-    let vault_path = data_dir.join("vault.bin");
-    let vault_path_open = vault_path.clone();
-    let cred_res = tokio::task::spawn_blocking(move || {
-        let vault = Vault::open(&vault_path_open)?;
-        Ok::<Option<Credential>, anyhow::Error>(vault.get(account_id).cloned())
-    })
-    .await;
-
-    let cred = match cred_res {
-        Ok(Ok(Some(c))) => c,
-        Ok(Ok(None)) => {
-            return CredentialLoadOutcome::AuthFailed(
-                "未找到该账户的凭据，请重新输入密码或授权".into(),
-            );
-        }
-        Ok(Err(err)) => {
-            return CredentialLoadOutcome::AuthFailed(format!("读取加密凭据失败：{err:#}"));
-        }
-        Err(err) => {
-            return CredentialLoadOutcome::TransientError(format!("凭据读取任务失败：{err}"));
-        }
-    };
-
-    if let Credential::OAuth2 {
-        provider,
-        client_id,
-        client_secret,
-        refresh_token,
-        expires_at: Some(exp),
-        graph_access_token,
-        graph_expires_at,
-        ..
-    } = &cred
-        && is_token_expiring(*exp)
-    {
-        let cid = if !client_id.trim().is_empty() {
-            client_id.clone()
-        } else {
-            OAuthConfig::env_client_id(*provider)
-        };
-        let cfg = OAuthConfig::for_provider_with_secret(*provider, &cid, client_secret.as_deref());
-        let effective_secret = cfg.client_secret.clone();
-        match refresh_access_token(&cfg, refresh_token).await {
-            Ok(new_tok) => {
-                let mut updated = new_tok.into_credential_with_secret(cid, effective_secret);
-                if let Credential::OAuth2 {
-                    graph_access_token: dst_gt,
-                    graph_expires_at: dst_ge,
-                    ..
-                } = &mut updated
-                {
-                    *dst_gt = graph_access_token.clone();
-                    *dst_ge = *graph_expires_at;
-                }
-                let updated_save = updated.clone();
-                let save_res = tokio::task::spawn_blocking(move || {
-                    let mut vault = Vault::open(&vault_path)?;
-                    vault.set(account_id, updated_save)
-                })
-                .await;
-                match save_res {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => {
-                        log::error!("保存刷新后的 OAuth2 令牌到 vault 失败：{err:#}");
-                    }
-                    Err(err) => {
-                        log::error!("保存 OAuth2 令牌任务异常：{err}");
-                    }
-                }
-                return CredentialLoadOutcome::Ready(Box::new((account, updated)));
-            }
-            Err(err) => {
-                let detail = format!("刷新账户 {} 的 OAuth2 令牌失败：{err:#}", account.email);
-                log::warn!("{detail}");
-                if is_oauth_reauth_required(&err) {
-                    return CredentialLoadOutcome::AuthFailed(detail);
-                }
-                return CredentialLoadOutcome::TransientError(detail);
-            }
-        }
+    match account_auth::load_fresh_credential(&data_dir.join("vault.bin"), &account).await {
+        Ok(credential) => CredentialLoadOutcome::Ready(Box::new((account, credential))),
+        Err(CredentialError::AuthFailed(reason)) => CredentialLoadOutcome::AuthFailed(reason),
+        Err(CredentialError::Transient(reason)) => CredentialLoadOutcome::TransientError(reason),
     }
-
-    CredentialLoadOutcome::Ready(Box::new((account, cred)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn provider_auto_save_detection_covers_gmail_outlook_and_qq() {
-        assert!(provider_auto_saves_sent("imap.gmail.com"));
-        assert!(provider_auto_saves_sent("outlook.office365.com"));
-        assert!(provider_auto_saves_sent("imap.qq.com"));
-        assert!(provider_auto_saves_sent("imap.exmail.qq.com"));
-        assert!(!provider_auto_saves_sent("imap.163.com"));
-        assert!(!provider_auto_saves_sent("127.0.0.1"));
-    }
 
     #[test]
     fn jittered_duration_stays_within_expected_bounds() {
@@ -2694,5 +2710,198 @@ mod tests {
             assert!(j >= Duration::from_millis(7500));
             assert!(j <= Duration::from_millis(12500));
         }
+    }
+
+    #[test]
+    fn folder_creates_run_before_pending_ops_but_never_jump_rename_or_delete() {
+        let create = |path: &str| AccountCmd::CreateFolder { path: path.into() };
+        let created = |cmd: Option<AccountCmd>| match cmd {
+            Some(AccountCmd::CreateFolder { path }) => Some(path),
+            Some(_) => panic!("只应取出新建文件夹指令"),
+            None => None,
+        };
+
+        // 排在同步类指令后面的新建可以提前，且按原顺序逐条取出。
+        let mut queue = VecDeque::from([AccountCmd::SyncAll, create("收纳"), create("归档/2026")]);
+        assert_eq!(
+            created(take_hoistable_folder_create(&mut queue)).as_deref(),
+            Some("收纳")
+        );
+        assert_eq!(
+            created(take_hoistable_folder_create(&mut queue)).as_deref(),
+            Some("归档/2026")
+        );
+        assert_eq!(created(take_hoistable_folder_create(&mut queue)), None);
+        assert!(matches!(queue.pop_front(), Some(AccountCmd::SyncAll)));
+        assert!(queue.is_empty());
+
+        // 改名、删除文件夹与重连之后的新建保持原位，不越过它们。
+        for barrier in [
+            AccountCmd::RenameFolder {
+                old_path: "旧".into(),
+                new_path: "新".into(),
+            },
+            AccountCmd::DeleteFolder { path: "旧".into() },
+            AccountCmd::Reconnect,
+        ] {
+            let mut queue = VecDeque::from([create("前"), barrier, create("后")]);
+            assert_eq!(
+                created(take_hoistable_folder_create(&mut queue)).as_deref(),
+                Some("前")
+            );
+            assert_eq!(created(take_hoistable_folder_create(&mut queue)), None);
+            assert_eq!(queue.len(), 2);
+        }
+    }
+
+    #[test]
+    fn relay_accounts_go_to_server_worker_and_writes_survive_missing_token() {
+        use crate::model::{AccountSource, AuthMethod, MailServer, Security, ServerConfig};
+
+        let account = |email: &str, source: AccountSource| Account {
+            id: 0,
+            display_name: "测试".into(),
+            email: email.into(),
+            login: email.into(),
+            imap: ServerConfig {
+                host: "127.0.0.1".into(),
+                port: 1,
+                security: Security::None,
+            },
+            smtp: ServerConfig {
+                host: "127.0.0.1".into(),
+                port: 1,
+                security: Security::None,
+            },
+            auth: AuthMethod::Password,
+            signature: String::new(),
+            note: String::new(),
+            group_id: None,
+            sort_order: 0,
+            source,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (direct_id, relay_id, inbox, trash) = {
+            let mut store = Store::open(dir.path().join("mail.db")).unwrap();
+            let server = store
+                .add_mail_server(&MailServer {
+                    id: 0,
+                    name: "中转".into(),
+                    base_url: "https://relay.example.com".into(),
+                    tls_pin: None,
+                    device_id: "dev".into(),
+                    server_epoch: "epoch".into(),
+                    change_cursor: 0,
+                    sort_order: 0,
+                    created_at: 0,
+                })
+                .unwrap();
+            let direct = store
+                .add_account(&account("direct@ex.com", AccountSource::Direct))
+                .unwrap();
+            let relay = store
+                .add_account(&account(
+                    "relay@ex.com",
+                    AccountSource::Relay {
+                        server_id: server.id,
+                        remote_account_id: 1,
+                    },
+                ))
+                .unwrap();
+            let folders = store.folders_of(relay.id).unwrap();
+            let role = |role: FolderRole| folders.iter().find(|f| f.role == role).unwrap().id;
+            (
+                direct.id,
+                relay.id,
+                role(FolderRole::Inbox),
+                role(FolderRole::Trash),
+            )
+        };
+
+        let engine =
+            SyncEngine::start_with_config(SyncConfig::new(dir.path()), Arc::new(|| {})).unwrap();
+        // 本地没有这台服务器的设备令牌：server_worker 报授权失效、不再重试，
+        // 但写操作照样落进 pending_ops，下载正文立即回报失败，界面不会一直转圈。
+        engine.reconnect_account(relay_id);
+        engine.sync_now(Some(relay_id));
+        engine.fetch_body(relay_id, inbox, 1, 1);
+        engine.set_seen(relay_id, inbox, 1, true);
+        engine.append_sent(relay_id, b"Subject: x\r\n\r\nbody".to_vec());
+        engine.move_message(relay_id, inbox, trash, 2);
+        engine.create_folder(relay_id, "新文件夹".into());
+        engine.sync_now(None);
+
+        let state_of = |events: &[SyncEvent], id: AccountId| {
+            events.iter().rev().find_map(|ev| match ev {
+                SyncEvent::AccountState { account_id, state } if *account_id == id => {
+                    Some(state.clone())
+                }
+                _ => None,
+            })
+        };
+        let body_failed = |events: &[SyncEvent]| {
+            events
+                .iter()
+                .any(|ev| matches!(ev, SyncEvent::BodyFailed { message_id: 1, .. }))
+        };
+        let mut events = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline
+            && !(state_of(&events, direct_id).is_some()
+                && state_of(&events, relay_id).is_some()
+                && body_failed(&events))
+        {
+            events.extend(engine.drain_events());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // 直连账户照常起 IMAP account_worker（本地没有凭据，很快报出账户状态）。
+        assert!(
+            state_of(&events, direct_id).is_some(),
+            "直连账户应启动 worker"
+        );
+        assert_eq!(
+            state_of(&events, relay_id),
+            Some(AccountSyncState::AuthFailed(
+                "没有邮件服务器「中转」的设备令牌（令牌已失效或被清除），请重新配对。".to_owned()
+            ))
+        );
+        assert!(body_failed(&events), "下载正文应立即回报失败");
+
+        let store = Store::open(dir.path().join("mail.db")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let ops = store.list_pending_ops(relay_id).unwrap();
+            let folder_ops = store.list_relay_folder_ops(relay_id).unwrap();
+            if (ops.len() >= 2 && !folder_ops.is_empty()) || Instant::now() > deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let ops = store.list_pending_ops(relay_id).unwrap();
+        assert!(
+            ops.iter()
+                .any(|op| matches!(op.kind, PendingOpKind::SetSeen { seen: true, .. })),
+            "{ops:?}"
+        );
+        assert!(
+            ops.iter()
+                .any(|op| matches!(op.kind, PendingOpKind::Move { .. })),
+            "{ops:?}"
+        );
+        // 服务器发信时已追加到「已发送」，经服务器账户的 AppendSent 直接丢弃。
+        assert!(
+            !ops.iter()
+                .any(|op| matches!(op.kind, PendingOpKind::AppendSent { .. })),
+            "{ops:?}"
+        );
+        let folder_ops = store.list_relay_folder_ops(relay_id).unwrap();
+        assert_eq!(folder_ops.len(), 1);
+        assert_eq!(
+            folder_ops[0].op,
+            crate::store::RelayFolderOp::Create {
+                path: "新文件夹".into()
+            }
+        );
+        drop(engine);
     }
 }

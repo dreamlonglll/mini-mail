@@ -1,0 +1,53 @@
+name: mini_mail
+description: "Mini Mail 手机版"
+# The following line prevents the package from being accidentally published to
+# pub.dev using `flutter pub publish`. This is preferred for private packages.
+publish_to: 'none' # Remove this line if you wish to publish to pub.dev
+
+# 只用于开发构建（flutter run / 直接 flutter build）。手机版的版本号文件与发版脚本以后再做
+version: 0.0.0+1
+
+environment:
+  sdk: ^3.14.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  # Flutter 3.50 起 Material 组件在这个包里（package:flutter/material.dart 已废弃）
+  material_ui: ^1.1.0
+
+  # Rust 桥接层（mobile/rust，经 rust_builder 里的 cargokit 在 gradle 构建时编译）
+  mini_mail_mobile:
+    path: rust_builder
+  # 版本必须与 mobile/rust/Cargo.toml 的 flutter_rust_bridge 以及 flutter_rust_bridge_codegen 完全一致
+  flutter_rust_bridge: 2.13.0
+  path_provider: ^2.1.6
+  provider: ^6.1.5+1
+  # HTML 正文（禁用 JS、拦截全部导航、CSP 拦截远程资源）。精确钉版本：正文的安全边界依赖插件的导航拦截细节
+  # （主框架导航同步返回 true 再交给 Dart 决定、新窗口也走同一个回调），升级时要重新核对
+  webview_flutter: 4.14.1
+  # 取原生 WebView 的标识（量正文高度，见 android/app/src/main/kotlin/.../WebViewMetricsPlugin.kt）、
+  # 用 Hybrid Composition 显示（正文按内容高度整页展开，纹理方式放不下很高的视图）。与 webview_flutter 同步升级
+  webview_flutter_android: 4.14.1
+  # 正文链接经二次确认后用系统浏览器打开
+  url_launcher: ^6.3.3
+  # 附件：写到缓存目录后经系统分享面板交给其它应用打开。精确钉版本：插件自带 FileProvider（只开放它自己的缓存子目录），
+  # 升级时要核对。没用 open_filex：它把 compileSdk 写死成 34（本机 SDK 只有 30 / 31 / 35 / 36，装新平台要管理员权限），
+  # 清单还带存储 / 媒体读取权限和开放整个文件系统的 FileProvider
+  share_plus: 13.3.1
+  # 新邮件通知。钉 22.x（与 mini-todo 一致）：23.0 起插件要求 compileSdk 37，本机 Android SDK 没有 platform 37。
+  # 22.3.3 用 compileSdk 36，Dart API 与 23 相同（命名参数）
+  flutter_local_notifications: 22.3.3
+  # 后台收信（Android WorkManager 周期任务）。精确钉版本（与 mini-todo 一致）：后台任务的引擎 / 握手细节随版本变过，
+  # 升级时要在真机上重测
+  workmanager: 0.10.10
+  # 本机设置：后台收信开关与间隔、是否请求过通知权限（设备本地，不进邮件库）
+  shared_preferences: ^2.5.6
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true

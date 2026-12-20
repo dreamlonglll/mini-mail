@@ -1,0 +1,745 @@
+// 阅读页：打开时与桌面端一致——未读的标为已读，本地没有正文就请求下载，等 BodyReady / BodyFailed 事件。
+//
+// 正文：有 HTML 时用 WebView 显示 Rust 侧整理好的文档（CSP 禁止脚本、框架、表单，远程图片默认拦截，`cid:` 内嵌图片，
+// 链接改写成序号），WebView 禁用 JavaScript、拦下全部导航。点链接：先经 Rust 的反钓鱼检查（mail-core `inspect_link`），
+// 再弹二次确认显示真实地址，确认后才用系统浏览器打开（`mailto:` 打开写信页）。纯文本邮件（或选了「显示纯文本」）照旧显示文字。
+//
+// 远程图片：默认拦截并提示「已拦截 N 个远程图片」，可以只对本封显示，或「始终信任该发件人」（写入与桌面端共用的信任列表；
+// 与桌面端一样，只有通过 DMARC / DKIM 对齐认证的邮件才按信任列表自动显示）。经服务器收发的账户放行后，图片由 Rust 经
+// 邮件服务器的图片代理下载并内嵌（WebView 仍不直连图床）：先显示正文，再换成带图片的版本。
+//
+// 附件：点击后二次确认（危险类型醒目警告，安装包直接拒绝），确认后由 Rust 把附件写到缓存目录（文件名已消毒），
+// 再经系统分享面板交给用户选择的应用打开。
+
+import 'dart:async';
+
+import 'package:material_ui/material_ui.dart';
+import 'package:provider/provider.dart';
+
+import '../data/repository.dart';
+import '../platform/device_services.dart';
+import '../state/app_state.dart';
+import 'compose_page.dart';
+import 'format.dart';
+import 'open_confirm.dart';
+
+class ReaderPage extends StatefulWidget {
+  const ReaderPage({super.key, required this.messageId});
+
+  final int messageId;
+
+  @override
+  State<ReaderPage> createState() => _ReaderPageState();
+}
+
+class _ReaderPageState extends State<ReaderPage> {
+  MessageDetail? _detail;
+  BodyInfo? _body;
+  HtmlBody? _html;
+  bool _loading = true;
+  bool _bodyLoading = false;
+  String? _error;
+  String? _bodyError;
+  String? _htmlError;
+
+  /// 经邮件服务器加载远程图片失败的原因（正文照常显示）
+  String? _proxyError;
+
+  /// 用户对这封邮件选了「显示远程图片」（只对本封、本次阅读有效）
+  bool _allowRemote = false;
+
+  /// 用户选了「显示纯文本」
+  bool _preferPlain = false;
+
+  /// 正在处理一次链接点击（检查 + 确认框）：期间到来的其它导航忽略
+  bool _handlingLink = false;
+  int _htmlRequest = 0;
+  StreamSubscription<MailEvent>? _subscription;
+
+  MailRepository get _repo => context.read<AppState>().repo;
+
+  DeviceServices get _services => context.read<DeviceServices>();
+
+  @override
+  void initState() {
+    super.initState();
+    _subscription = context.read<AppState>().events.listen(_onEvent);
+    _open();
+  }
+
+  @override
+  void dispose() {
+    _subscription?.cancel();
+    super.dispose();
+  }
+
+  static bool _hasHtml(BodyInfo? body) =>
+      body?.html?.trim().isNotEmpty ?? false;
+
+  bool get _showHtml => _hasHtml(_body) && !_preferPlain;
+
+  Future<void> _open() async {
+    try {
+      final opened = await _repo.openMessage(widget.messageId);
+      if (!mounted) return;
+      final hadBody = _body != null;
+      setState(() {
+        _detail = opened.detail;
+        // BodyReady 可能比这里先到（已经读到正文），不要用空值盖掉
+        _body = opened.body ?? _body;
+        _bodyLoading =
+            _body == null && _bodyError == null && opened.bodyRequested;
+        _loading = false;
+      });
+      if (!hadBody && _showHtml) _loadHtml();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _error = errorText(e);
+        _loading = false;
+      });
+    }
+  }
+
+  void _onEvent(MailEvent event) {
+    if (event.messageId != widget.messageId) return;
+    if (event.kind == MailEventKind.bodyReady) {
+      _loadBody();
+    } else if (event.kind == MailEventKind.bodyFailed) {
+      setState(() {
+        _bodyLoading = false;
+        _bodyError = event.error ?? '未知错误';
+      });
+    }
+  }
+
+  Future<void> _loadBody() async {
+    try {
+      final body = await _repo.getBody(widget.messageId);
+      if (!mounted) return;
+      setState(() {
+        _body = body;
+        _bodyLoading = false;
+        _bodyError = null;
+      });
+      if (_showHtml) _loadHtml();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _bodyLoading = false;
+        _bodyError = errorText(e);
+      });
+    }
+  }
+
+  /// 读取（或按新的远程图片选择重新读取）HTML 正文。
+  /// 经服务器收发的账户放行了远程图片时分两步：先显示拦截着图片的正文，再经服务器的图片代理取已内嵌图片的版本
+  Future<void> _loadHtml() async {
+    final request = ++_htmlRequest;
+    _proxyError = null;
+    HtmlBody? html;
+    try {
+      html = await _repo.getHtmlBody(
+        widget.messageId,
+        allowRemote: _allowRemote,
+      );
+      if (!mounted || request != _htmlRequest) return;
+      setState(() {
+        _html = html;
+        _htmlError = null;
+      });
+    } catch (e) {
+      if (!mounted || request != _htmlRequest) return;
+      setState(() => _htmlError = errorText(e));
+      return;
+    }
+    if (html == null || !html.proxyPending) return;
+    try {
+      final proxied = await _repo.getHtmlBody(
+        widget.messageId,
+        allowRemote: _allowRemote,
+        loadProxied: true,
+      );
+      if (!mounted || request != _htmlRequest) return;
+      setState(() => _html = proxied ?? html);
+    } catch (e) {
+      // 第二步失败：保留已显示的正文，只说明图片没加载出来
+      if (!mounted || request != _htmlRequest) return;
+      setState(() => _proxyError = errorText(e));
+    }
+  }
+
+  Future<void> _retryBody() async {
+    setState(() {
+      _bodyError = null;
+      _bodyLoading = true;
+    });
+    try {
+      await _repo.fetchBody(widget.messageId);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _bodyLoading = false;
+        _bodyError = errorText(e);
+      });
+    }
+  }
+
+  Future<void> _refreshDetail() async {
+    final detail = await _repo.getMessage(widget.messageId);
+    if (mounted && detail != null) setState(() => _detail = detail);
+  }
+
+  void _snack(String text) =>
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+
+  Future<void> _run(Future<void> Function() action, String failPrefix) async {
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      await action();
+    } catch (e) {
+      messenger.showSnackBar(
+        SnackBar(content: Text('$failPrefix：${errorText(e)}')),
+      );
+    }
+  }
+
+  // ---- 远程图片 ----
+
+  void _showRemoteOnce() {
+    setState(() => _allowRemote = true);
+    _loadHtml();
+  }
+
+  /// 「始终信任该发件人」：写入信任列表，并立即显示本封（与桌面端一致）
+  Future<void> _trustSender(String email) => _run(() async {
+    await _repo.setSenderTrusted(email, true);
+    if (!mounted) return;
+    setState(() => _allowRemote = true);
+    await _loadHtml();
+    if (!mounted) return;
+    _snack(
+      _html?.senderTrustedUnverified ?? false
+          ? '已信任 $email 并显示本封图片（没有通过身份认证的邮件仍需手动确认）'
+          : '已信任 $email，今后将自动显示其远程图片',
+    );
+  }, '保存信任发件人失败');
+
+  Future<void> _untrustSender(String email) => _run(() async {
+    await _repo.setSenderTrusted(email, false);
+    if (!mounted) return;
+    setState(() => _allowRemote = false);
+    await _loadHtml();
+    if (mounted) _snack('已取消信任 $email');
+  }, '取消信任失败');
+
+  // ---- 链接 ----
+
+  /// WebView 拦下的导航：正文里的链接是 `linkPrefix` + 序号，按序号取真实地址与链接文字
+  Future<void> _onNavigate(String url) async {
+    if (_handlingLink) return;
+    final html = _html;
+    var href = url;
+    String? text;
+    if (html != null && url.startsWith(html.linkPrefix)) {
+      final index = int.tryParse(url.substring(html.linkPrefix.length));
+      if (index == null || index < 0 || index >= html.links.length) return;
+      href = html.links[index].href;
+      text = html.links[index].text;
+    } else if (url.startsWith('about:') || url.startsWith('data:')) {
+      return;
+    }
+    _handlingLink = true;
+    try {
+      final LinkCheck link;
+      try {
+        link = await _repo.inspectLink(href, text);
+      } catch (e) {
+        if (mounted) _snack(errorText(e));
+        return;
+      }
+      if (!mounted) return;
+      final confirmed = await confirmOpenLink(context, link);
+      if (!confirmed || !mounted) return;
+      if (link.isMailto) {
+        await Navigator.of(context).push(
+          MaterialPageRoute<void>(
+            builder: (_) => ComposePage(
+              initialAccountId: _detail?.item.accountId,
+              initialTo: link.mailtoAddress,
+            ),
+          ),
+        );
+      } else if (!await _services.openExternalUrl(link.url) && mounted) {
+        _snack('没有可以打开这个链接的应用');
+      }
+    } finally {
+      _handlingLink = false;
+    }
+  }
+
+  // ---- 附件 ----
+
+  Future<void> _openAttachment(AttachmentInfo attachment) async {
+    if (attachment.openBlocked) {
+      _snack('出于安全考虑，不允许直接打开安装包「${attachment.safeName}」');
+      return;
+    }
+    final services = _services;
+    final confirmed = await confirmOpenAttachment(context, attachment);
+    if (!confirmed || !mounted) return;
+    await _run(() async {
+      final dir = await services.attachmentCacheDir();
+      final exported = await _repo.exportAttachment(
+        widget.messageId,
+        attachment.index,
+        dir,
+      );
+      final error = await services.openFile(exported.path);
+      if (error != null && mounted) _snack(error);
+    }, '打开附件失败');
+  }
+
+  // ---- 标记、删除、移动 ----
+
+  Future<void> _toggleFlag() => _run(() async {
+    await _repo.setFlagged(widget.messageId, !_detail!.item.flagged);
+    await _refreshDetail();
+  }, '修改星标失败');
+
+  Future<void> _markUnread() => _run(() async {
+    await _repo.setSeen(widget.messageId, false);
+    if (mounted) Navigator.of(context).pop();
+  }, '标为未读失败');
+
+  Future<void> _delete() async {
+    final detail = _detail!;
+    if (detail.deleteIsPermanent) {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('彻底删除'),
+          content: const Text('这封邮件将被彻底删除，无法恢复。'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('删除'),
+            ),
+          ],
+        ),
+      );
+      if (ok != true || !mounted) return;
+    }
+    final navigator = Navigator.of(context);
+    final messenger = ScaffoldMessenger.of(context);
+    await _run(() async {
+      final permanent = await _repo.deleteMessage(widget.messageId);
+      messenger.showSnackBar(
+        SnackBar(content: Text(permanent ? '已彻底删除' : '已移至「已删除」')),
+      );
+      navigator.pop();
+    }, '删除失败');
+  }
+
+  Future<void> _move() async {
+    final detail = _detail!;
+    final navigator = Navigator.of(context);
+    final messenger = ScaffoldMessenger.of(context);
+    final folders = await _repo.listFolders(detail.item.accountId);
+    if (!mounted) return;
+    final targets = folders
+        .where((f) => f.selectable && f.id != detail.item.folderId)
+        .toList();
+    final dest = await showModalBottomSheet<FolderInfo>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          children: [
+            const ListTile(title: Text('移动到')),
+            for (final f in targets)
+              ListTile(title: Text(f.name), onTap: () => Navigator.pop(ctx, f)),
+          ],
+        ),
+      ),
+    );
+    if (dest == null) return;
+    await _run(() async {
+      await _repo.moveMessage(widget.messageId, dest.id);
+      messenger.showSnackBar(SnackBar(content: Text('已移动到「${dest.name}」')));
+      navigator.pop();
+    }, '移动失败');
+  }
+
+  void _togglePlain() {
+    setState(() => _preferPlain = !_preferPlain);
+    if (_showHtml && _html == null) _loadHtml();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final detail = _detail;
+    return Scaffold(
+      appBar: AppBar(
+        actions: detail == null
+            ? null
+            : [
+                IconButton(
+                  tooltip: detail.item.flagged ? '取消星标' : '加星标',
+                  icon: Icon(
+                    detail.item.flagged ? Icons.star : Icons.star_border,
+                  ),
+                  onPressed: _toggleFlag,
+                ),
+                IconButton(
+                  tooltip: '删除',
+                  icon: const Icon(Icons.delete_outline),
+                  onPressed: _delete,
+                ),
+                PopupMenuButton<String>(
+                  tooltip: '更多',
+                  onSelected: (value) {
+                    if (value == 'unread') _markUnread();
+                    if (value == 'move') _move();
+                    if (value == 'plain') _togglePlain();
+                  },
+                  itemBuilder: (_) => [
+                    const PopupMenuItem(value: 'unread', child: Text('标为未读')),
+                    const PopupMenuItem(value: 'move', child: Text('移动到…')),
+                    if (_hasHtml(_body))
+                      PopupMenuItem(
+                        value: 'plain',
+                        child: Text(_preferPlain ? '显示原始排版' : '显示纯文本'),
+                      ),
+                  ],
+                ),
+              ],
+      ),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : _error != null
+          ? Center(child: Text(_error!))
+          : _content(context, detail!),
+    );
+  }
+
+  Widget _content(BuildContext context, MessageDetail detail) {
+    final theme = Theme.of(context);
+    final item = detail.item;
+    // 不用 ListView：WebView 滚出屏幕时不能被回收重建（那样会重新加载、重新量高度）
+    return SingleChildScrollView(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SelectableText(
+                  subjectOrPlaceholder(item.subject),
+                  style: theme.textTheme.titleLarge,
+                ),
+                const SizedBox(height: 12),
+                Text(item.from == null ? '（未知发件人）' : fullAddress(item.from!)),
+                if (detail.to.isNotEmpty)
+                  Text(
+                    '收件人：${detail.to.map(fullAddress).join('，')}',
+                    style: theme.textTheme.bodySmall,
+                  ),
+                if (detail.cc.isNotEmpty)
+                  Text(
+                    '抄送：${detail.cc.map(fullAddress).join('，')}',
+                    style: theme.textTheme.bodySmall,
+                  ),
+                Text(fullTime(item.date), style: theme.textTheme.bodySmall),
+                if (detail.senderAuthFailed) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    '注意：发件人身份验证未通过，可能是冒充的邮件，请谨慎核实链接与附件。',
+                    style: TextStyle(color: theme.colorScheme.error),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          const Divider(height: 32),
+          _bodyView(context),
+          _attachments(context),
+          const SizedBox(height: 24),
+        ],
+      ),
+    );
+  }
+
+  Widget _padded(Widget child) => Padding(
+    padding: const EdgeInsets.symmetric(horizontal: 16),
+    child: child,
+  );
+
+  Widget _bodyView(BuildContext context) {
+    final body = _body;
+    if (body != null) {
+      if (_showHtml) return _htmlView(context, body);
+      return _padded(SelectableText(body.text.isEmpty ? '（没有正文）' : body.text));
+    }
+    if (_bodyError != null) {
+      return _padded(
+        Column(
+          children: [
+            Text(
+              '正文下载失败：$_bodyError',
+              style: TextStyle(color: Theme.of(context).colorScheme.error),
+            ),
+            const SizedBox(height: 8),
+            OutlinedButton(onPressed: _retryBody, child: const Text('重试下载')),
+          ],
+        ),
+      );
+    }
+    if (_bodyLoading) {
+      return _padded(
+        const Row(
+          children: [
+            SizedBox.square(
+              dimension: 18,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            ),
+            SizedBox(width: 12),
+            Text('正在从服务器下载正文…'),
+          ],
+        ),
+      );
+    }
+    return _padded(
+      Align(
+        alignment: Alignment.centerLeft,
+        child: OutlinedButton(onPressed: _retryBody, child: const Text('下载正文')),
+      ),
+    );
+  }
+
+  Widget _htmlView(BuildContext context, BodyInfo body) {
+    final html = _html;
+    if (html == null) {
+      if (_htmlError != null) {
+        // 整理 HTML 失败：退回纯文本，并说明原因
+        return _padded(
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '无法显示原始排版（$_htmlError），以下是纯文本：',
+                style: TextStyle(color: Theme.of(context).colorScheme.error),
+              ),
+              const SizedBox(height: 8),
+              SelectableText(body.text.isEmpty ? '（没有正文）' : body.text),
+            ],
+          ),
+        );
+      }
+      return const Padding(
+        padding: EdgeInsets.all(16),
+        child: Center(child: CircularProgressIndicator()),
+      );
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        ..._remoteNotice(context, html),
+        if (html.inlineOmitted > 0)
+          _padded(
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Text(
+                '有 ${html.inlineOmitted} 张内嵌图片太大，没有显示',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ),
+          ),
+        // 正文保持白底原样显示（深色模式下也不反色）。TODO(深色适配)：桌面端的三态配色以后再做
+        ColoredBox(
+          color: Colors.white,
+          child: _services.htmlBodyView(
+            html,
+            key: ValueKey('html-body-${widget.messageId}'),
+            onNavigate: _onNavigate,
+          ),
+        ),
+      ],
+    );
+  }
+
+  List<Widget> _remoteNotice(BuildContext context, HtmlBody html) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final count = html.remoteImages;
+    final sender = html.senderEmail;
+    if (count == 0) return const [];
+    if (!html.remoteAllowed) {
+      return [
+        _padded(
+          Card(
+            margin: const EdgeInsets.only(bottom: 12),
+            color: scheme.secondaryContainer,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 12, 12, 4),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Icon(
+                        Icons.shield_outlined,
+                        color: scheme.onSecondaryContainer,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          html.senderTrustedUnverified
+                              ? '已拦截 $count 个远程图片（这封邮件没有通过发件人身份认证，暂不自动显示）'
+                              : '已拦截 $count 个远程图片，保护你的隐私',
+                          style: TextStyle(color: scheme.onSecondaryContainer),
+                        ),
+                      ),
+                    ],
+                  ),
+                  Wrap(
+                    spacing: 8,
+                    children: [
+                      TextButton.icon(
+                        icon: const Icon(Icons.image_outlined),
+                        label: const Text('显示远程图片'),
+                        onPressed: _showRemoteOnce,
+                      ),
+                      if (sender != null && !html.senderTrusted)
+                        TextButton.icon(
+                          icon: const Icon(Icons.verified_user_outlined),
+                          label: const Text('始终信任该发件人'),
+                          onPressed: () => _trustSender(sender),
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ];
+    }
+    final relay = html.remoteViaServer
+        ? _relayImagesNotice(context, html)
+        : null;
+    if (sender != null && html.senderTrusted && !html.senderTrustedUnverified) {
+      return [
+        ?relay,
+        _padded(
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Row(
+              children: [
+                Icon(Icons.verified_user, size: 18, color: scheme.primary),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '已按信任列表自动显示来自 $sender 的远程图片',
+                    style: theme.textTheme.bodySmall,
+                  ),
+                ),
+                TextButton(
+                  onPressed: () => _untrustSender(sender),
+                  child: const Text('取消信任'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ];
+    }
+    return [?relay];
+  }
+
+  /// 经服务器收发的账户放行远程图片后：正在经邮件服务器的图片代理加载，或加载失败的图片数
+  Widget? _relayImagesNotice(BuildContext context, HtmlBody html) {
+    final theme = Theme.of(context);
+    final String text;
+    Widget leading;
+    if (_proxyError != null) {
+      text = '经邮件服务器加载远程图片失败：$_proxyError';
+      leading = Icon(
+        Icons.error_outline,
+        size: 18,
+        color: theme.colorScheme.error,
+      );
+    } else if (html.proxyPending) {
+      text = '正在经邮件服务器加载远程图片…';
+      leading = const SizedBox.square(
+        dimension: 16,
+        child: CircularProgressIndicator(strokeWidth: 2),
+      );
+    } else if (html.remoteFailed > 0) {
+      text = '有 ${html.remoteFailed} 个远程图片没能经邮件服务器加载出来';
+      leading = Icon(Icons.image_not_supported_outlined, size: 18);
+    } else {
+      return null;
+    }
+    return _padded(
+      Padding(
+        padding: const EdgeInsets.only(bottom: 8),
+        child: Row(
+          children: [
+            leading,
+            const SizedBox(width: 8),
+            Expanded(child: Text(text, style: theme.textTheme.bodySmall)),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _attachments(BuildContext context) {
+    final body = _body;
+    final list = body?.attachments.where((a) => !a.inline).toList() ?? const [];
+    if (list.isEmpty) return const SizedBox.shrink();
+    final theme = Theme.of(context);
+    return _padded(
+      Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Divider(height: 32),
+          Text('附件', style: theme.textTheme.titleSmall),
+          for (final att in list)
+            ListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              leading: Icon(
+                att.dangerous || att.openBlocked
+                    ? Icons.warning_amber_rounded
+                    : Icons.attach_file,
+                color: att.dangerous || att.openBlocked
+                    ? theme.colorScheme.error
+                    : null,
+              ),
+              title: Text(att.safeName),
+              subtitle: Text(
+                [
+                  att.mimeType,
+                  sizeText(att.size),
+                  if (att.openBlocked)
+                    '安装包，不能直接打开'
+                  else if (att.dangerous)
+                    '高风险类型',
+                ].join(' · '),
+              ),
+              onTap: () => _openAttachment(att),
+            ),
+        ],
+      ),
+    );
+  }
+}

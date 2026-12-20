@@ -17,13 +17,16 @@ use mail_core::markdown::{
     build_composed_html, extract_referenced_cids, markdown_to_email_html, markdown_to_plain_text,
 };
 use mail_core::model::{
-    Account, AccountId, Address, AttachmentData, ComposeFormat, MessageBody, MessageId, SavedDraft,
+    Account, AccountId, AccountSource, Address, AttachmentData, ComposeFormat, MailServerId,
+    MessageBody, MessageId, SavedDraft,
 };
 use mail_core::oauth::{OAuthConfig, is_token_expiring, refresh_access_token_blocking};
+use mail_core::relay::send::{RelaySendError, RelaySendTarget, send_outgoing_via_server_blocking};
 use mail_core::smtp::{
     OutgoingAttachment, OutgoingMessage, SmtpAuth, build_reply_html, guess_mime_type,
     parse_recipient_input, sanitize_quoted_html, send_mail_blocking_with_auth,
 };
+use mail_core::store::Store;
 use mail_core::vault::{Credential, Vault};
 use mail_html::Appearance as BodyAppearance;
 
@@ -270,6 +273,8 @@ pub enum ComposeAction {
         account_id: AccountId,
         outgoing: Box<OutgoingMessage>,
     },
+    /// 经服务器发信时令牌失效或证书变化：到主窗口重新配对这台服务器。
+    RepairServer(MailServerId),
 }
 
 /// Markdown 写信视图模式：仅编辑、左右分栏实时预览、或仅看 Blitz 预览。
@@ -317,6 +322,55 @@ pub struct SendOutcome {
     pub raw_rfc5322: Vec<u8>,
     pub draft_id: Option<MessageId>,
     pub reply_to_message: Option<MessageId>,
+    /// 经邮件服务器发出：「已发送」由服务器追加，本机不再排 `AppendSent`。
+    pub via_server: bool,
+}
+
+/// 发信走哪条路：直连账户用本机凭据连 SMTP；经服务器的账户交给所属的邮件服务器发出。
+pub enum SendRoute {
+    Direct(Credential),
+    Relay(RelaySendTarget),
+}
+
+/// 发信失败：错误文字，以及需要重新配对时所属的服务器（令牌失效或证书变化）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SendFailure {
+    pub message: String,
+    pub repair_server: Option<MailServerId>,
+}
+
+impl SendFailure {
+    pub fn new(message: impl Into<String>) -> SendFailure {
+        SendFailure {
+            message: message.into(),
+            repair_server: None,
+        }
+    }
+
+    fn relay(err: &RelaySendError, server_id: MailServerId) -> SendFailure {
+        SendFailure {
+            message: err.to_string(),
+            repair_server: err.needs_repair().then_some(server_id),
+        }
+    }
+}
+
+/// 按账户来源选择发信路线：直连账户取本机凭据，经服务器的账户取服务器地址与设备令牌。
+pub fn select_send_route(
+    store: &Store,
+    vault: &Vault,
+    account: &Account,
+) -> Result<SendRoute, SendFailure> {
+    match account.source {
+        AccountSource::Direct => vault
+            .get(account.id)
+            .cloned()
+            .map(SendRoute::Direct)
+            .ok_or_else(|| SendFailure::new("未找到该账户的发信凭据，请重新添加账户")),
+        AccountSource::Relay { server_id, .. } => RelaySendTarget::resolve(store, vault, account)
+            .map(SendRoute::Relay)
+            .map_err(|e| SendFailure::relay(&e, server_id)),
+    }
 }
 
 /// 写信窗口状态。
@@ -382,7 +436,9 @@ pub struct ComposeState {
     pending_empty_subject_send: Option<(AccountId, Box<OutgoingMessage>)>,
     error: Option<String>,
     error_seq: u64,
-    sending: Option<Receiver<Result<SendOutcome, String>>>,
+    /// 经服务器发信因令牌失效或证书变化失败：错误提示旁给出「重新配对服务器」。
+    repair_server: Option<MailServerId>,
+    sending: Option<Receiver<Result<SendOutcome, SendFailure>>>,
     #[cfg(test)]
     last_body_rect: Rect,
     #[cfg(test)]
@@ -436,6 +492,7 @@ impl Default for ComposeState {
             pending_empty_subject_send: None,
             error: None,
             error_seq: 0,
+            repair_server: None,
             sending: None,
             #[cfg(test)]
             last_body_rect: Rect::default(),
@@ -632,10 +689,24 @@ impl ComposeState {
     pub fn set_error(&mut self, msg: impl Into<String>) {
         self.error = Some(msg.into());
         self.error_seq = self.error_seq.wrapping_add(1);
+        self.repair_server = None;
+    }
+
+    /// 显示发信失败；需要重新配对时在错误提示旁给出入口。
+    pub fn set_send_failure(&mut self, failure: SendFailure) {
+        self.set_error(format!("发送失败：{}", failure.message));
+        self.repair_server = failure.repair_server;
+    }
+
+    /// 发信前就取不到发信路线（缺凭据、缺设备令牌）：原样显示原因。
+    pub fn set_route_failure(&mut self, failure: SendFailure) {
+        self.set_error(failure.message);
+        self.repair_server = failure.repair_server;
     }
 
     pub fn clear_error(&mut self) {
         self.error = None;
+        self.repair_server = None;
     }
 
     /// 复制一份不含后台发送句柄的写信状态快照，供发信撤回缓冲或发送失败后无损还原继续编辑。
@@ -678,19 +749,20 @@ impl ComposeState {
         }
     }
 
-    /// 在后台线程启动真实的 SMTP 发信（支持密码与 OAuth2 `XOAUTH2`，令牌临期自动刷新并写回 Vault）。
-    pub fn start_smtp_send(
+    /// 在后台线程启动真实发信：直连账户走 SMTP（支持密码与 OAuth2 `XOAUTH2`，令牌临期自动刷新并写回 Vault），
+    /// 经服务器的账户交给所属的邮件服务器发出。
+    pub fn start_send(
         &mut self,
         account: Account,
-        credential: Credential,
+        route: SendRoute,
         data_dir: Option<PathBuf>,
         outgoing: OutgoingMessage,
         waker: Waker,
     ) {
-        self.error = None;
-        self.sending = Some(spawn_smtp_send(
+        self.clear_error();
+        self.sending = Some(spawn_send(
             account,
-            credential,
+            route,
             data_dir,
             outgoing,
             self.draft_id,
@@ -699,18 +771,18 @@ impl ComposeState {
         ));
     }
 
-    /// 轮询后台 SMTP 发信结果；成功返回 `Some(SendOutcome)`，失败写入窗口错误提示。
+    /// 轮询后台发信结果；成功返回 `Some(SendOutcome)`，失败写入窗口错误提示。
     pub fn poll_send(&mut self) -> Option<SendOutcome> {
         let rx = self.sending.as_ref()?;
         match rx.try_recv() {
             Ok(Ok(outcome)) => {
                 self.sending = None;
-                self.error = None;
+                self.clear_error();
                 Some(outcome)
             }
-            Ok(Err(err)) => {
+            Ok(Err(failure)) => {
                 self.sending = None;
-                self.set_error(format!("发送失败：{err}"));
+                self.set_send_failure(failure);
                 None
             }
             Err(TryRecvError::Empty) => None,
@@ -1484,8 +1556,22 @@ impl ComposeState {
                         .pb(10)
                         .opacity(reveal)
                         .offset(0.0, dy)
+                        .gap(6)
                         .children(|ui| {
                             ui.alert(error).danger();
+                            if let Some(server_id) = self.repair_server {
+                                ui.row().w_fill().justify_end().children(|ui| {
+                                    if ui
+                                        .button("重新配对服务器")
+                                        .icon(IconName::Link)
+                                        .small()
+                                        .outline()
+                                        .clicked()
+                                    {
+                                        action = ComposeAction::RepairServer(server_id);
+                                    }
+                                });
+                            }
                         });
                 }
 
@@ -2668,23 +2754,23 @@ fn compute_markdown_edit(
     }
 }
 
-/// 在后台线程执行一次真实 SMTP 发信并返回结果通道（供直发与发信撤回缓冲到期投递共用）。
-pub fn spawn_smtp_send(
+/// 在后台线程执行一次真实发信并返回结果通道（供直发、发信撤回缓冲到期投递与会议回复共用）。
+pub fn spawn_send(
     account: Account,
-    credential: Credential,
+    route: SendRoute,
     data_dir: Option<PathBuf>,
     outgoing: OutgoingMessage,
     draft_id: Option<MessageId>,
     reply_to_message: Option<MessageId>,
     waker: Waker,
-) -> Receiver<Result<SendOutcome, String>> {
+) -> Receiver<Result<SendOutcome, SendFailure>> {
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
         .name("mini-mail-smtp".into())
         .spawn(move || {
-            let res = send_with_credential(
+            let res = send_with_route(
                 &account,
-                credential,
+                route,
                 data_dir.as_deref(),
                 outgoing,
                 draft_id,
@@ -2695,6 +2781,41 @@ pub fn spawn_smtp_send(
         })
         .ok();
     rx
+}
+
+/// 按发信路线发出邮件：直连账户走 SMTP，经服务器的账户调用 `POST /v1/send`（同一幂等键自动重试）。
+fn send_with_route(
+    account: &Account,
+    route: SendRoute,
+    data_dir: Option<&std::path::Path>,
+    outgoing: OutgoingMessage,
+    draft_id: Option<MessageId>,
+    reply_to_message: Option<MessageId>,
+) -> Result<SendOutcome, SendFailure> {
+    match route {
+        SendRoute::Direct(credential) => send_with_credential(
+            account,
+            credential,
+            data_dir,
+            outgoing,
+            draft_id,
+            reply_to_message,
+        )
+        .map_err(SendFailure::new),
+        SendRoute::Relay(target) => {
+            let receipt = send_outgoing_via_server_blocking(&target, &outgoing)
+                .map_err(|e| SendFailure::relay(&e, target.server.id))?;
+            Ok(SendOutcome {
+                account_id: account.id,
+                outgoing,
+                message_id_hdr: receipt.message_id,
+                raw_rfc5322: receipt.raw_rfc5322,
+                draft_id,
+                reply_to_message,
+                via_server: true,
+            })
+        }
+    }
 }
 
 fn send_with_credential(
@@ -2780,6 +2901,7 @@ fn send_with_credential(
         raw_rfc5322: receipt.raw_rfc5322,
         draft_id,
         reply_to_message,
+        via_server: false,
     })
 }
 
@@ -2810,6 +2932,118 @@ fn quote_preview_parts<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn send_route_follows_account_source_and_flags_repair() {
+        use mail_core::model::{AuthMethod, MailServer, Security, ServerConfig};
+
+        let mut store = Store::open_in_memory().unwrap();
+        let mut vault = Vault::in_memory();
+        let config = |host: &str| ServerConfig {
+            host: host.into(),
+            port: 993,
+            security: Security::Tls,
+        };
+        let account = |email: &str, source: AccountSource| Account {
+            id: 0,
+            display_name: String::new(),
+            email: email.into(),
+            login: email.into(),
+            imap: config("imap.example.test"),
+            smtp: config("smtp.example.test"),
+            auth: AuthMethod::Password,
+            signature: String::new(),
+            note: String::new(),
+            group_id: None,
+            sort_order: 0,
+            source,
+        };
+
+        // 直连账户：有凭据走本机 SMTP，没有凭据给出提示且不要求重新配对。
+        let direct = store
+            .add_account(&account("lilei@example.test", AccountSource::Direct))
+            .unwrap();
+        let missing = select_send_route(&store, &vault, &direct)
+            .err()
+            .expect("没有凭据时不能发信");
+        assert!(missing.message.contains("未找到该账户的发信凭据"));
+        assert_eq!(missing.repair_server, None);
+        vault
+            .set(
+                direct.id,
+                Credential::Password {
+                    secret: "app-password".into(),
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            select_send_route(&store, &vault, &direct),
+            Ok(SendRoute::Direct(Credential::Password { .. }))
+        ));
+
+        // 经服务器的账户：有设备令牌就交给服务器发出。
+        let server = store
+            .add_mail_server(&MailServer {
+                id: 0,
+                name: "家里的服务器".into(),
+                base_url: "https://relay.example.test:8443".into(),
+                tls_pin: None,
+                device_id: "device".into(),
+                server_epoch: "epoch".into(),
+                change_cursor: 0,
+                sort_order: 0,
+                created_at: 0,
+            })
+            .unwrap();
+        let relay = store
+            .add_account(&account(
+                "alice@example.test",
+                AccountSource::Relay {
+                    server_id: server.id,
+                    remote_account_id: 7,
+                },
+            ))
+            .unwrap();
+        let no_token = select_send_route(&store, &vault, &relay)
+            .err()
+            .expect("没有设备令牌时不能经服务器发信");
+        assert_eq!(
+            no_token.repair_server,
+            Some(server.id),
+            "令牌缺失应提示重新配对这台服务器"
+        );
+        assert!(no_token.message.contains("重新配对"));
+
+        vault
+            .set_server_token(server.id, "device-token".into())
+            .unwrap();
+        match select_send_route(&store, &vault, &relay) {
+            Ok(SendRoute::Relay(target)) => {
+                assert_eq!(target.server.id, server.id);
+                assert_eq!(target.remote_account_id, 7);
+            }
+            Ok(SendRoute::Direct(_)) => panic!("经服务器的账户不能走直连"),
+            Err(err) => panic!("应能经服务器发信：{}", err.message),
+        }
+
+        // 所属服务器不存在：说明原因，但重新配对也无从谈起。
+        let orphan = Account {
+            source: AccountSource::Relay {
+                server_id: server.id + 100,
+                remote_account_id: 7,
+            },
+            ..relay.clone()
+        };
+        let missing_server = select_send_route(&store, &vault, &orphan)
+            .err()
+            .expect("服务器不存在时不能发信");
+        assert_eq!(missing_server.repair_server, None);
+        assert!(
+            missing_server
+                .message
+                .contains("未找到该账户所属的邮件服务器")
+        );
+    }
 
     #[test]
     fn compose_dirty_and_close_confirm_ignore_default_signature() {
@@ -3021,6 +3255,7 @@ mod tests {
             note: String::new(),
             group_id: None,
             sort_order: 0,
+            source: mail_core::model::AccountSource::Direct,
         };
         let mut compose = ComposeState {
             format: ComposeFormat::Markdown,

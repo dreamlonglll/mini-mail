@@ -1,3 +1,4 @@
+pub mod account_auth;
 pub mod calendar;
 pub mod content;
 pub(crate) mod http_client;
@@ -11,6 +12,7 @@ pub mod otp;
 pub mod preset;
 pub mod probe;
 pub(crate) mod proxy;
+pub mod relay;
 pub mod remote_fetch;
 pub mod search;
 pub mod security;

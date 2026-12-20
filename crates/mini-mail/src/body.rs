@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use cpui::{Color, Frame, IconName, Rect, Ui, Waker};
 use mail_core::content::{Block, BlockKind, Document, Span};
 use mail_core::model::{MessageBody, MessageId};
+use mail_core::relay::client::RelayClient;
 use mail_core::remote_fetch::RemoteImageLoader;
 use mail_core::search::match_ranges;
 use mail_html::{
@@ -46,8 +47,21 @@ pub struct RemoteLoadStatus {
     pub last_error: Option<String>,
 }
 
+/// 远程图片从哪里取：直连下载，或经邮件服务器的图片代理（经服务器收发的账户；
+/// 国内网络直连不了的图床由服务器代取）。
+#[derive(Clone)]
+pub enum RemoteImageSource {
+    Direct(Arc<RemoteImageLoader>),
+    Relay {
+        loader: Arc<RemoteImageLoader>,
+        client: RelayClient,
+    },
+    /// 经服务器收发的账户却连不上服务器（例如缺设备令牌）：每张图都以这个原因失败，不改走直连。
+    Unavailable(String),
+}
+
 struct WakerRemoteFetcher {
-    loader: Arc<RemoteImageLoader>,
+    source: RemoteImageSource,
     dirty: Arc<AtomicBool>,
     stats: Arc<Mutex<RemoteLoadStatus>>,
     waker: Waker,
@@ -63,30 +77,38 @@ impl RemoteFetcher for WakerRemoteFetcher {
         let waker = self.waker.clone();
         let url_owned = url.to_owned();
         let url_for_log = url_owned.clone();
-        self.loader.fetch(
-            url_owned,
-            Box::new(move |result| {
-                match &result {
-                    Ok(_) => {
-                        if let Ok(mut s) = stats.lock() {
-                            s.pending = s.pending.saturating_sub(1);
-                            s.loaded += 1;
-                        }
-                    }
-                    Err(err) => {
-                        log::warn!("加载邮件远程图片失败（{url_for_log}）：{err}");
-                        if let Ok(mut s) = stats.lock() {
-                            s.pending = s.pending.saturating_sub(1);
-                            s.failed += 1;
-                            s.last_error = Some(err.clone());
-                        }
+        let finish: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send> = Box::new(move |result| {
+            match &result {
+                Ok(_) => {
+                    if let Ok(mut s) = stats.lock() {
+                        s.pending = s.pending.saturating_sub(1);
+                        s.loaded += 1;
                     }
                 }
-                done(result);
-                dirty.store(true, Ordering::Release);
-                waker.wake();
-            }),
-        );
+                Err(err) => {
+                    log::warn!("加载邮件远程图片失败（{url_for_log}）：{err}");
+                    if let Ok(mut s) = stats.lock() {
+                        s.pending = s.pending.saturating_sub(1);
+                        s.failed += 1;
+                        s.last_error = Some(err.clone());
+                    }
+                }
+            }
+            done(result);
+            dirty.store(true, Ordering::Release);
+            waker.wake();
+        });
+        match &self.source {
+            RemoteImageSource::Direct(loader) => loader.fetch(url_owned, finish),
+            RemoteImageSource::Relay { loader, client } => {
+                loader.fetch_via_relay(client.clone(), url_owned, finish);
+            }
+            RemoteImageSource::Unavailable(reason) => {
+                // 不在 Blitz 的调用栈里同步回调，放到后台线程交回失败。
+                let reason = reason.clone();
+                std::thread::spawn(move || finish(Err(reason)));
+            }
+        }
     }
 }
 
@@ -117,7 +139,7 @@ impl BodyView {
         message: MessageId,
         body: &MessageBody,
         inline_resources: &[(String, Vec<u8>)],
-        remote_loader: Option<Arc<RemoteImageLoader>>,
+        remote_source: Option<RemoteImageSource>,
         waker: Option<Waker>,
         width: f32,
         scale: f32,
@@ -135,9 +157,9 @@ impl BodyView {
         for (cid, bytes) in inline_resources {
             resources = resources.with_inline(cid, bytes.clone());
         }
-        let allow_remote = if let (Some(loader), Some(waker)) = (remote_loader, waker) {
+        let allow_remote = if let (Some(source), Some(waker)) = (remote_source, waker) {
             let fetcher = Arc::new(WakerRemoteFetcher {
-                loader,
+                source,
                 dirty: Arc::clone(&remote_dirty),
                 stats: Arc::clone(&remote_stats),
                 waker,

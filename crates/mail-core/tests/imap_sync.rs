@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use mail_core::imap::{decode_mutf7, encode_mutf7};
-use mail_core::model::{Account, AuthMethod, FolderRole, Security, ServerConfig};
+use mail_core::model::{Account, AccountSource, AuthMethod, FolderRole, Security, ServerConfig};
 use mail_core::store::Store;
 use mail_core::sync::{AccountSyncState, SyncConfig, SyncEngine, SyncEvent};
 use mail_core::vault::{Credential, Vault};
@@ -773,6 +773,7 @@ fn setup_account(dir: &std::path::Path, port: u16) -> Account {
             note: String::new(),
             group_id: None,
             sort_order: 0,
+            source: AccountSource::Direct,
         })
         .unwrap();
     let mut vault = Vault::open(dir.join("vault.bin")).unwrap();
