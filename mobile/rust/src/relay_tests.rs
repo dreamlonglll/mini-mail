@@ -24,11 +24,12 @@ use mail_core::store::PendingOpKind;
 use mail_core::vault::{Credential, Vault};
 
 use crate::api::models::{
-    AccountSourceKind, MailEvent, MailEventKind, PairFailureKind, PairInput,
-    RemoteAccountStateKind, SendRequest, ServerHealthKind,
+    AccountSourceKind, ComposeAttachment, ComposeDraft, MailEvent, MailEventKind, PairFailureKind,
+    PairInput, RemoteAccountStateKind, ServerHealthKind,
 };
 use crate::background::RoundTiming;
-use crate::service::{MailService, SendRoute, vault_path};
+use crate::compose::SendRoute;
+use crate::service::{MailService, vault_path};
 
 // ---------------------------------------------------------------------------
 // 假服务器
@@ -386,15 +387,30 @@ fn seed_inbox(service: &MailService, account_id: i64, uid: u32, subject: &str) -
         .unwrap()
 }
 
-fn request(account_id: i64, to: &str) -> SendRequest {
-    SendRequest {
-        account_id,
+/// 一封新邮件：收件人 `to`，密送 secret@example.com。
+fn draft(service: &MailService, account_id: i64, to: &str) -> ComposeDraft {
+    ComposeDraft {
         to: to.into(),
-        cc: String::new(),
         bcc: "secret@example.com".into(),
         subject: "周报".into(),
         body: "本周进展".into(),
-        reply_to_message_id: None,
+        ..service.new_draft(account_id).unwrap()
+    }
+}
+
+/// 准备发送（存进草稿箱）并立即发出，返回发信结果；准备没通过时返回准备阶段的错误。
+fn prepare_and_send(
+    service: &MailService,
+    draft: &ComposeDraft,
+) -> crate::api::models::SendOutcome {
+    let prepared = service.prepare_send(draft);
+    match prepared.draft {
+        Some(saved) => service.send_draft(saved.draft_id.unwrap()),
+        None => crate::api::models::SendOutcome {
+            sent: None,
+            error: prepared.error,
+            repair_server_id: prepared.repair_server_id,
+        },
     }
 }
 
@@ -563,14 +579,32 @@ fn send_goes_through_server_for_relay_accounts() {
     let account = service.store().account(account_id).unwrap().unwrap();
     assert_eq!(SendRoute::of(&account), SendRoute::Relay { server_id });
 
-    // 回复收件箱里的一封信：带回复头，发出后原邮件标为已回复并回写
+    // 回复收件箱里的一封信，再带一个附件：带回复头，发出后原邮件标为已回复并回写
     let original = seed_inbox(&service, account_id, 40, "原邮件");
-    let mut req = request(account_id, "boss@example.com");
-    req.reply_to_message_id = Some(original);
-    let outcome = service.send_message(&req);
+    let mut reply = service.reply_draft(original, false).unwrap();
+    assert_eq!(reply.to, "zhang@example.com");
+    reply.to = "boss@example.com".into();
+    reply.bcc = "secret@example.com".into();
+    reply.body = format!("本周进展{}", reply.body);
+    let file = dir.path().join("picked-report");
+    std::fs::write(&file, b"%PDF-1.4").unwrap();
+    reply.attachments.push(ComposeAttachment {
+        filename: "周报.pdf".into(),
+        mime_type: "application/pdf".into(),
+        size: 8,
+        path: Some(file.display().to_string()),
+        message_id: None,
+        index: None,
+    });
+    let prepared = service.prepare_send(&reply);
+    assert_eq!(prepared.error, None);
+    let draft_id = prepared.draft.unwrap().draft_id.unwrap();
+    assert!(fake.lock().sends.is_empty(), "准备阶段不联网、不发信");
+    let outcome = service.send_draft(draft_id);
     assert_eq!(outcome.error, None);
     let sent = outcome.sent.unwrap();
     assert!(sent.local_message_id.is_some(), "照样写入本地「已发送」");
+    assert!(service.load_draft(draft_id).is_err(), "发出后删掉草稿");
 
     let sends = &fake.lock().sends;
     assert_eq!(sends.len(), 1);
@@ -590,6 +624,8 @@ fn send_goes_through_server_for_relay_accounts() {
     assert!(raw.contains("In-Reply-To: <orig-40@example.com>"), "{raw}");
     assert!(raw.contains("References: <root@example.com> <orig-40@example.com>"));
     assert!(!raw.contains("secret@example.com"), "密送不进邮件头");
+    assert!(raw.contains("Content-Type: application/pdf"), "{raw}");
+    assert!(raw.contains("Content-Disposition: attachment"), "{raw}");
 
     // 经服务器的不排 AppendSent；回复的原邮件排了已回复标记
     let kinds = pending_kinds(&service, account_id);
@@ -619,36 +655,44 @@ fn relay_send_failures_point_to_repair() {
     fake.add_account(5, "me@gmail.com");
     let (server_id, account_id) = pair_and_add(&service, &fake, 5);
 
-    // 令牌被吊销：提示重新配对，不写本地「已发送」
+    // 令牌被吊销：准备阶段不联网，照常存进草稿箱；发信时服务器拒绝，提示重新配对，草稿留着、不写本地「已发送」
     fake.lock().revoked = true;
-    let outcome = service.send_message(&request(account_id, "a@example.com"));
+    let prepared = service.prepare_send(&draft(&service, account_id, "a@example.com"));
+    let draft_id = prepared.draft.unwrap().draft_id.unwrap();
+    let outcome = service.send_draft(draft_id);
     assert!(outcome.sent.is_none());
     assert_eq!(outcome.repair_server_id, Some(server_id));
     assert!(outcome.error.unwrap().contains("重新配对"));
     assert!(fake.lock().sends.is_empty());
+    assert!(service.load_draft(draft_id).is_ok(), "发送失败时草稿留着");
 
-    // 本机没有令牌
+    // 本机没有令牌：准备阶段就拦下（不进撤销等待），什么也不存
     Vault::open(vault_path(dir.path()))
         .unwrap()
         .remove_server_token(server_id)
         .unwrap();
-    let outcome = service.send_message(&request(account_id, "a@example.com"));
+    let prepared = service.prepare_send(&draft(&service, account_id, "b@example.com"));
+    assert!(prepared.draft.is_none());
+    assert_eq!(prepared.repair_server_id, Some(server_id));
+    assert!(prepared.error.unwrap().contains("重新配对"));
+    // 草稿箱里重新发同样会被拦下
+    let outcome = service.send_draft(draft_id);
     assert_eq!(outcome.repair_server_id, Some(server_id));
     let info = service.server_info(server_id).unwrap();
     assert_eq!(info.health, ServerHealthKind::NeedsRepair);
     assert_eq!(info.health_label, "需要重新配对");
 
     // 没有收件人：不是配对问题，发信前就拦下
-    let mut empty = request(account_id, "");
+    let mut empty = draft(&service, account_id, "");
     empty.bcc.clear();
-    let outcome = service.send_message(&empty);
+    let outcome = prepare_and_send(&service, &empty);
     assert_eq!(outcome.repair_server_id, None);
     assert_eq!(outcome.error.as_deref(), Some("请至少填写一位收件人"));
 
     // 直连账户走 SMTP：连不上时报错，不碰服务器
     let direct = direct_account(&service, "me@qq.com");
     assert_eq!(SendRoute::of(&direct), SendRoute::Smtp);
-    let outcome = service.send_message(&request(direct.id, "a@example.com"));
+    let outcome = prepare_and_send(&service, &draft(&service, direct.id, "a@example.com"));
     assert!(outcome.sent.is_none());
     assert_eq!(outcome.repair_server_id, None);
     assert!(pending_kinds(&service, direct.id).is_empty());

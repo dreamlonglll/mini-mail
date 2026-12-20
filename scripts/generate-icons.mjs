@@ -1,14 +1,19 @@
 #!/usr/bin/env node
-// 从主品牌图标 resources/icon.png 生成 Windows 多尺寸图标 resources/icon.ico：
+// 从主品牌图标 resources/icon.png 生成 Windows 多尺寸图标与 Android 手机版的启动器图标：
 //   - 输入：resources/icon.png  (512x512 8-bit RGBA PNG，同步供 macOS .icns 与 Linux .deb 桌面图标用)
 //   - 输出：resources/icon.ico  (16/32/48/64/128/256 多尺寸 PNG-in-ICO，供 Windows exe 资源、NSIS 安装器与运行时托盘/窗口图标共用)
+//   - 输出：mobile/android/app/src/main/res/mipmap-*/ic_launcher.png（48dp：48/72/96/144/192，透明底，
+//           与 PC 端图标一致，Android 7.x 的启动器直接显示）
+//   - 输出：mobile/android/app/src/main/res/mipmap-*/ic_launcher_foreground.png（108dp 画布：108/162/216/324/432，
+//           Android 8.0+ 自适应图标的前景层：按离中心最远的不透明像素整体缩放进直径 66dp 的安全区，
+//           圆形、圆角方形等任何遮罩都裁不到；白色背景层与 mipmap-anydpi-v26/ic_launcher.xml 是手写的）
 //
 // 纯 Node.js 零外部依赖实现：使用全代数 IEEE-754 预乘 Alpha Catmull-Rom 双三次降采样与小尺寸轻度锐化，
 // 不依赖任何可能随平台 libm 波动的超越函数，保证 Windows / macOS / Linux 下输出逐字节一致。
 //
 // 用法：
-//   node scripts/generate-icons.mjs          # 从 resources/icon.png 生成/覆盖 resources/icon.ico
-//   node scripts/generate-icons.mjs --check  # CI 校验：检查 resources/icon.png 规格与 resources/icon.ico 逐字节一致
+//   node scripts/generate-icons.mjs          # 从 resources/icon.png 生成/覆盖上面全部图标
+//   node scripts/generate-icons.mjs --check  # CI 校验：检查 resources/icon.png 规格，以及上面全部图标与生成结果逐字节一致
 
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -24,6 +29,19 @@ const ICO_PATH = path.join(OUT_DIR, 'icon.ico');
 const MASTER_SIZE = 512;
 const ICO_SIZES = [16, 32, 48, 64, 128, 256];
 const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+
+// Android 启动器图标：[密度目录, 48dp 图标边长, 108dp 自适应前景画布边长]（单位 px）
+const ANDROID_RES_DIR = path.join(ROOT, 'mobile', 'android', 'app', 'src', 'main', 'res');
+const ANDROID_DENSITIES = [
+  ['mdpi', 48, 108],
+  ['hdpi', 72, 162],
+  ['xhdpi', 96, 216],
+  ['xxhdpi', 144, 324],
+  ['xxxhdpi', 192, 432],
+];
+// 自适应图标画布 108dp，安全区是居中、直径 66dp 的圆
+const ADAPTIVE_CANVAS_DP = 108;
+const ADAPTIVE_SAFE_DIAMETER_DP = 66;
 
 // ── 极简 PNG 解码器（支持 8-bit RGBA、全部 5 种滤波类型、非交错） ──
 
@@ -429,6 +447,70 @@ function encodeIco(entries) {
   return Buffer.concat([header, ...dirEntries, ...entries.map((e) => e.png)]);
 }
 
+// 主图标降采样到 size x size，小尺寸再轻度锐化（ICO 各帧与 Android 图标共用）
+function resizedIcon(master, size) {
+  const resized = downsampleRgba(master.rgba, MASTER_SIZE, size);
+  return sharpenSmallIcon(resized, size, sharpenAmountForSize(size));
+}
+
+// ── Android 启动器图标 ──
+
+// 离画布中心最远的不透明像素，到中心距离平方的 4 倍：用像素中心的半像素坐标乘 2，
+// (2x+1-size)^2 + (2y+1-size)^2 = 4 * r^2，全程整数
+function farthestOpaqueRadius4(rgba, size) {
+  let max = 0;
+  for (let y = 0; y < size; y++) {
+    const dy = 2 * y + 1 - size;
+    for (let x = 0; x < size; x++) {
+      if (rgba[(y * size + x) * 4 + 3] === 0) continue;
+      const dx = 2 * x + 1 - size;
+      const d = dx * dx + dy * dy;
+      if (d > max) max = d;
+    }
+  }
+  return max;
+}
+
+// 主图标缩到多大（边长 px），最远的不透明像素才落在 canvas 画布的安全区里：
+// sqrt(r4) / 2 * c / MASTER_SIZE <= canvas * (66 / 2) / 108，两边同乘 2 * 108 * MASTER_SIZE 再平方，
+// 变成 2^53 以内的整数比较，不用开方
+function adaptiveContentSize(r4, canvas) {
+  const limit = ADAPTIVE_SAFE_DIAMETER_DP * canvas * MASTER_SIZE;
+  const dp2 = ADAPTIVE_CANVAS_DP * ADAPTIVE_CANVAS_DP;
+  let c = canvas;
+  while (c > 1 && r4 * c * c * dp2 > limit * limit) c--;
+  return c;
+}
+
+// 把 size x size 的图放到 canvas x canvas 透明画布正中
+function placeCentered(rgba, size, canvas) {
+  const out = Buffer.alloc(canvas * canvas * 4);
+  const offset = (canvas - size) >> 1;
+  for (let y = 0; y < size; y++) {
+    const src = y * size * 4;
+    rgba.copy(out, ((y + offset) * canvas + offset) * 4, src, src + size * 4);
+  }
+  return out;
+}
+
+function androidIcons(master) {
+  const r4 = farthestOpaqueRadius4(master.rgba, MASTER_SIZE);
+  const outputs = [];
+  for (const [density, legacy, canvas] of ANDROID_DENSITIES) {
+    const dir = path.join(ANDROID_RES_DIR, `mipmap-${density}`);
+    outputs.push({
+      file: path.join(dir, 'ic_launcher.png'),
+      data: encodePng(legacy, legacy, resizedIcon(master, legacy)),
+    });
+    const size = adaptiveContentSize(r4, canvas);
+    outputs.push({
+      file: path.join(dir, 'ic_launcher_foreground.png'),
+      data: encodePng(canvas, canvas, placeCentered(resizedIcon(master, size), size, canvas)),
+    });
+  }
+  return outputs;
+}
+
 // ── 主流程 ──
 
 const checkMode = process.argv.includes('--check');
@@ -457,32 +539,41 @@ if (master.width !== MASTER_SIZE || master.height !== MASTER_SIZE) {
 }
 
 const icoBuf = encodeIco(
-  ICO_SIZES.map((size) => {
-    const resized = downsampleRgba(master.rgba, MASTER_SIZE, size);
-    const sharpened = sharpenSmallIcon(resized, size, sharpenAmountForSize(size));
-    return { size, png: encodePng(size, size, sharpened) };
-  }),
+  ICO_SIZES.map((size) => ({ size, png: encodePng(size, size, resizedIcon(master, size)) })),
 );
+const outputs = [{ file: ICO_PATH, data: icoBuf }, ...androidIcons(master)];
+const androidCount = outputs.length - 1;
+const rel = (file) => path.relative(ROOT, file).split(path.sep).join('/');
 
 if (checkMode) {
-  let actual;
-  try {
-    actual = readFileSync(ICO_PATH);
-  } catch {
-    console.error('图标校验失败：\n- resources/icon.ico 缺失\n请运行: node scripts/generate-icons.mjs');
-    process.exit(1);
+  const problems = [];
+  for (const { file, data } of outputs) {
+    let actual;
+    try {
+      actual = readFileSync(file);
+    } catch {
+      problems.push(`${rel(file)} 缺失`);
+      continue;
+    }
+    if (!actual.equals(data)) {
+      problems.push(`${rel(file)} 与 resources/icon.png 生成结果不一致`);
+    }
   }
-  if (!actual.equals(icoBuf)) {
+  if (problems.length > 0) {
     console.error(
-      '图标校验失败：\n- resources/icon.ico 与 resources/icon.png 生成结果不一致\n请运行: node scripts/generate-icons.mjs',
+      `图标校验失败：\n${problems.map((p) => `- ${p}`).join('\n')}\n请运行: node scripts/generate-icons.mjs`,
     );
     process.exit(1);
   }
-  console.log('图标资源校验通过（resources/icon.png 512x512 RGBA, resources/icon.ico）');
-} else {
-  mkdirSync(OUT_DIR, { recursive: true });
-  writeFileSync(ICO_PATH, icoBuf);
   console.log(
-    `已从 resources/icon.png (${masterPngBuf.length} bytes) 生成 resources/icon.ico (${icoBuf.length} bytes)`,
+    `图标资源校验通过（resources/icon.png 512x512 RGBA, resources/icon.ico, ${androidCount} 个 Android 启动器图标）`,
+  );
+} else {
+  for (const { file, data } of outputs) {
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, data);
+  }
+  console.log(
+    `已从 resources/icon.png (${masterPngBuf.length} bytes) 生成 resources/icon.ico (${icoBuf.length} bytes) 与 ${androidCount} 个 Android 启动器图标`,
   );
 }

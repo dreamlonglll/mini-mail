@@ -29,19 +29,15 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use mail_core::model::{
-    Account, AccountId, AccountSource, Address, AuthMethod, FolderId, FolderRole, MailServerId,
-    MessageBody, MessageId, ServerConfig,
+    Account, AccountId, AccountSource, AuthMethod, FolderId, FolderRole, MailServerId, MessageBody,
+    MessageId, ServerConfig,
 };
 use mail_core::preset::{ProviderId, detect_preset_by_email, normalize_secret_for_provider};
 use mail_core::probe::{ProbeConfig, probe_account_blocking};
-use mail_core::relay::send::{RelaySendTarget, send_outgoing_via_server_blocking};
 use mail_core::relay::setup::relay_client_for;
 use mail_core::remote_fetch::RemoteImageLoader;
 use mail_core::security::{
     inspect_link, is_dangerous_attachment_ext, sanitize_attachment_filename,
-};
-use mail_core::smtp::{
-    OutgoingMessage, SentReceipt, SmtpAuth, parse_recipient_input, send_mail_blocking_with_auth,
 };
 use mail_core::store::Store;
 use mail_core::sync::{SyncConfig, SyncEngine, SyncEvent};
@@ -50,15 +46,13 @@ use mail_core::vault::{Credential, Vault};
 use crate::api::models::{
     AccountInfo, AccountStatus, AddAccountOutcome, BodyInfo, BodyLink, ExportedAttachment,
     FolderInfo, HtmlBody, LinkCheck, MailEvent, MailEventKind, ManualAccountRequest, MessageDetail,
-    MessagePage, OpenedMessage, ProviderInfo, SendOutcome, SendRequest, SentInfo, ServerSettings,
+    MessagePage, OpenedMessage, ProviderInfo, ServerSettings,
 };
 use crate::body_html::{self, InlineImage, RemoteImages};
 use crate::convert;
 
 /// 连接测试超时（与桌面端添加账户向导一致）。
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-/// SMTP 发信超时（与桌面端 `compose.rs` 的 `SEND_TIMEOUT` 一致）。
-const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// 还没有人订阅事件流时最多暂存多少条事件（启动瞬间的账户状态等），订阅时一次补发。
 const EVENT_BACKLOG_LIMIT: usize = 256;
 /// 数据目录的引擎锁被占用时最多等多久（后台任务刚关闭引擎、界面紧接着打开时，上一个引擎可能还没完全释放）。
@@ -220,39 +214,6 @@ impl ProxyCache {
             if let Some(old) = self.entries.remove(&oldest) {
                 self.bytes -= old.len();
             }
-        }
-    }
-}
-
-/// 发信失败：提示文字，以及要重新配对的服务器。
-struct SendFailure {
-    message: String,
-    repair_server_id: Option<MailServerId>,
-}
-
-impl From<String> for SendFailure {
-    fn from(message: String) -> Self {
-        SendFailure {
-            message,
-            repair_server_id: None,
-        }
-    }
-}
-
-/// 一封信按账户来源走哪条路发出。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SendRoute {
-    /// 直连：用本机凭据连 SMTP，发出后排 `AppendSent` 保存到服务器的「已发送」
-    Smtp,
-    /// 经服务器：`POST /v1/send`，服务器负责追加到「已发送」
-    Relay { server_id: MailServerId },
-}
-
-impl SendRoute {
-    pub(crate) fn of(account: &Account) -> SendRoute {
-        match account.source {
-            AccountSource::Direct => SendRoute::Smtp,
-            AccountSource::Relay { server_id, .. } => SendRoute::Relay { server_id },
         }
     }
 }
@@ -491,6 +452,29 @@ impl MailService {
         }
         self.engine().reload_accounts();
         Ok(saved)
+    }
+
+    /// 改发件人名称与邮件签名（桌面端设置「账户与签名」，两项都不校验：名称为空时发信只显示邮箱），返回更新后的账户。
+    pub(crate) fn update_account_profile(
+        &self,
+        account_id: AccountId,
+        display_name: &str,
+        signature: &str,
+    ) -> Result<AccountInfo, String> {
+        let account = {
+            let mut store = self.store();
+            store
+                .update_account_profile(account_id, display_name, signature)
+                .map_err(|e| format!("保存发件人名称与签名失败：{e:#}"))?;
+            store
+                .account(account_id)
+                .map_err(text)?
+                .ok_or_else(|| "账户已不存在".to_owned())?
+        };
+        Ok(convert::account_info(
+            &account,
+            self.hub.status_of(account.id),
+        ))
     }
 
     /// 删除账户及其本地缓存、凭据，并通知同步引擎停掉它的后台任务（桌面端 `remove_account`）。
@@ -888,7 +872,7 @@ impl MailService {
     ///
     /// 不能只等同步事件：回写成功后本地早已是新状态，引擎再同步源文件夹时发现没有变化，
     /// 不会发 `MessagesUpdated`，列表就会一直显示已经移走的邮件。
-    fn notify_local_change(&self, account_id: AccountId, folders: &[FolderId]) {
+    pub(crate) fn notify_local_change(&self, account_id: AccountId, folders: &[FolderId]) {
         let updated = folders
             .iter()
             .map(|&folder_id| SyncEvent::MessagesUpdated {
@@ -1013,177 +997,6 @@ impl MailService {
             .load_older(folder.account_id, folder.id, limit.max(1) as usize);
         Ok(())
     }
-
-    // ------------------------------------------------------------------
-    // 发信
-    // ------------------------------------------------------------------
-
-    /// 发送纯文本邮件并保存到「已发送」，按账户来源选路（见模块说明）。阻塞到发送完成（由 flutter_rust_bridge 的线程池执行）。
-    ///
-    /// 经服务器发信失败且要重新配对（令牌缺失、失效或证书变化，`RelaySendError::needs_repair`）时，
-    /// 结果带上所属服务器，界面给出「重新配对」入口。
-    pub(crate) fn send_message(&self, req: &SendRequest) -> SendOutcome {
-        match self.try_send(req) {
-            Ok(sent) => SendOutcome {
-                sent: Some(sent),
-                error: None,
-                repair_server_id: None,
-            },
-            Err(failure) => SendOutcome {
-                sent: None,
-                error: Some(failure.message),
-                repair_server_id: failure.repair_server_id,
-            },
-        }
-    }
-
-    fn try_send(&self, req: &SendRequest) -> Result<SentInfo, SendFailure> {
-        let (account, original) = {
-            let store = self.store();
-            let account = store
-                .account(req.account_id)
-                .map_err(text)?
-                .ok_or_else(|| "请先选择有效的发件账户".to_owned())?;
-            let original = match req.reply_to_message_id {
-                Some(id) => store.message(id).map_err(text)?,
-                None => None,
-            };
-            (account, original)
-        };
-        let mut outgoing = build_plain_outgoing(&account, req)?;
-        if let Some(original) = &original {
-            set_reply_headers(&mut outgoing, original);
-        }
-        let route = SendRoute::of(&account);
-        let receipt = match route {
-            SendRoute::Smtp => self.send_via_smtp(&account, &outgoing)?,
-            SendRoute::Relay { server_id } => {
-                self.send_via_relay(&account, server_id, &outgoing)?
-            }
-        };
-        Ok(self.finish_sent(&account, route, &outgoing, receipt, original.as_ref()))
-    }
-
-    /// 直连：每次发信前重新读取凭据文件（与桌面端一致，拿到同步引擎可能刚刷新过的内容）。
-    fn send_via_smtp(
-        &self,
-        account: &Account,
-        outgoing: &OutgoingMessage,
-    ) -> Result<SentReceipt, SendFailure> {
-        let vault = self.open_vault()?;
-        match vault.get(account.id) {
-            Some(Credential::Password { secret }) => Ok(send_mail_blocking_with_auth(
-                &account.smtp,
-                &account.login,
-                SmtpAuth::Password(secret),
-                outgoing,
-                SEND_TIMEOUT,
-            )
-            .map_err(text)?),
-            // 手机端只能添加密码 / 授权码账户；OAuth2（含令牌刷新）留给后续任务
-            Some(Credential::OAuth2 { .. }) => {
-                Err("该账户使用浏览器授权登录，手机端暂不支持用它发信"
-                    .to_owned()
-                    .into())
-            }
-            None => Err("未找到该账户的发信凭据，请重新添加账户".to_owned().into()),
-        }
-    }
-
-    /// 经服务器：在持锁时取出发信目标（服务器、令牌、服务器上的账户 id），放锁后再发。
-    fn send_via_relay(
-        &self,
-        account: &Account,
-        server_id: MailServerId,
-        outgoing: &OutgoingMessage,
-    ) -> Result<SentReceipt, SendFailure> {
-        let failure = |err: mail_core::relay::send::RelaySendError| SendFailure {
-            repair_server_id: err.needs_repair().then_some(server_id),
-            message: err.to_string(),
-        };
-        let target = {
-            let store = self.store();
-            let vault = self.open_vault()?;
-            RelaySendTarget::resolve(&store, &vault, account).map_err(failure)?
-        };
-        send_outgoing_via_server_blocking(&target, outgoing).map_err(failure)
-    }
-
-    /// 发出后（桌面端 `finish_sent_mail`）：先写本地「已发送」让用户立即可见（记下密送）；直连再把 IMAP APPEND
-    /// 持久化进 pending_ops（经服务器的不排，服务器已追加）；回复的原邮件标为已回复并回写。
-    fn finish_sent(
-        &self,
-        account: &Account,
-        route: SendRoute,
-        outgoing: &OutgoingMessage,
-        receipt: SentReceipt,
-        original: Option<&mail_core::model::MessageSummary>,
-    ) -> SentInfo {
-        let mut store = self.store();
-        let local_message_id =
-            match store.record_sent_message(account.id, outgoing, &receipt.message_id) {
-                Ok(id) => Some(id),
-                Err(err) => {
-                    log::warn!("写入本地已发送失败：{err:#}");
-                    None
-                }
-            };
-        let mut flush = Vec::new();
-        if route == SendRoute::Smtp {
-            match store.queue_append_sent(
-                account.id,
-                local_message_id,
-                Some(&receipt.message_id),
-                &receipt.raw_rfc5322,
-            ) {
-                Ok(_) => flush.push(account.id),
-                Err(err) => log::error!("持久化已发送 APPEND 任务失败：{err:#}"),
-            }
-        }
-        if let Some(original) = original {
-            match store.queue_set_answered(original.id, true) {
-                Ok(true) => flush.push(original.account_id),
-                Ok(false) => {}
-                Err(err) => log::warn!("标记原邮件已回复失败：{err:#}"),
-            }
-        }
-        drop(store);
-        flush.dedup();
-        let engine = self.engine();
-        for account_id in flush {
-            engine.flush_pending_ops(account_id);
-        }
-        SentInfo {
-            message_id_header: receipt.message_id,
-            local_message_id,
-        }
-    }
-}
-
-/// 回复：In-Reply-To 是原邮件的 Message-ID，References 在原邮件的 References 后面接上它（RFC 5322 §3.6.4）。
-fn set_reply_headers(outgoing: &mut OutgoingMessage, original: &mail_core::model::MessageSummary) {
-    let Some(id) = original
-        .message_id
-        .as_deref()
-        .map(|id| id.trim().trim_start_matches('<').trim_end_matches('>'))
-        .filter(|id| !id.is_empty())
-    else {
-        return;
-    };
-    outgoing.in_reply_to = Some(id.to_owned());
-    let mut references = original
-        .references
-        .as_deref()
-        .map(str::trim)
-        .unwrap_or_default()
-        .to_owned();
-    if !references.contains(&format!("<{id}>")) {
-        if !references.is_empty() {
-            references.push(' ');
-        }
-        references.push_str(&format!("<{id}>"));
-    }
-    outgoing.references = Some(references);
 }
 
 /// 后台线程：同步引擎每产出事件就唤醒一次，取出全部事件转换后分发。服务释放或引擎停止后退出。
@@ -1308,36 +1121,14 @@ fn inline_images(
         .collect())
 }
 
-/// 纯文本写信 → 待发邮件（桌面端 `ComposeState::build_outgoing` 的纯文本、无引用分支）。
-fn build_plain_outgoing(account: &Account, req: &SendRequest) -> Result<OutgoingMessage, String> {
-    let to = parse_recipient_input(&req.to).map_err(|e| format!("收件人格式有误：{e}"))?;
-    let cc = parse_recipient_input(&req.cc).map_err(|e| format!("抄送格式有误：{e}"))?;
-    let bcc = parse_recipient_input(&req.bcc).map_err(|e| format!("密送格式有误：{e}"))?;
-    if to.is_empty() && cc.is_empty() && bcc.is_empty() {
-        return Err("请至少填写一位收件人".into());
-    }
-    Ok(OutgoingMessage {
-        from: Address::new(&account.display_name, &account.email),
-        to,
-        cc,
-        bcc,
-        subject: req.subject.trim().to_owned(),
-        body_text: req.body.clone(),
-        body_html: None,
-        in_reply_to: None,
-        references: None,
-        attachments: Vec::new(),
-        calendar_part: None,
-    })
-}
-
+/// 门面测试；`compose.rs` 的测试也用这里的辅助函数。
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::net::TcpListener;
     use std::sync::mpsc::Sender;
     use std::time::Instant;
 
-    use mail_core::model::{AttachmentData, Flags, MessageSummary, Security};
+    use mail_core::model::{Address, AttachmentData, Flags, MessageSummary, Security};
 
     use super::*;
     use crate::api::models::{ServerSecurity, SyncStateKind};
@@ -1348,7 +1139,8 @@ mod tests {
         listener.local_addr().unwrap().port()
     }
 
-    fn local_account(email: &str) -> Account {
+    /// 收发信都指向没有进程监听的本机端口的直连账户（还没保存）。
+    pub(crate) fn local_account(email: &str) -> Account {
         let port = closed_port();
         let server = ServerConfig {
             host: "127.0.0.1".into(),
@@ -1371,7 +1163,7 @@ mod tests {
         }
     }
 
-    fn channel_sink() -> (EventSink, Receiver<MailEvent>) {
+    pub(crate) fn channel_sink() -> (EventSink, Receiver<MailEvent>) {
         let (tx, rx) = mpsc::channel::<MailEvent>();
         let tx: Mutex<Sender<MailEvent>> = Mutex::new(tx);
         let sink: EventSink = Arc::new(move |ev| tx.lock().unwrap().send(ev).is_ok());
@@ -1391,7 +1183,7 @@ mod tests {
     }
 
     /// 在本地库里放一个账户（不启动网络）和收件箱里的几封邮件，返回（账户、收件箱、已删除、邮件 id 新→旧）。
-    fn seed_messages(
+    pub(crate) fn seed_messages(
         service: &MailService,
         count: usize,
     ) -> (Account, FolderId, FolderId, Vec<i64>) {
@@ -1626,29 +1418,6 @@ mod tests {
             .map(|m| m.id)
             .collect();
         assert_eq!(left, ids[..2]);
-    }
-
-    fn send_request(account_id: AccountId, to: &str) -> SendRequest {
-        SendRequest {
-            account_id,
-            to: to.into(),
-            cc: String::new(),
-            bcc: String::new(),
-            subject: "主题".into(),
-            body: "正文".into(),
-            reply_to_message_id: None,
-        }
-    }
-
-    #[test]
-    fn send_rejects_missing_recipients() {
-        let dir = tempfile::tempdir().unwrap();
-        let service = MailService::open(dir.path()).unwrap();
-        let (account, ..) = seed_messages(&service, 0);
-        let outcome = service.send_message(&send_request(account.id, ""));
-        assert!(outcome.sent.is_none());
-        assert_eq!(outcome.error.as_deref(), Some("请至少填写一位收件人"));
-        assert_eq!(outcome.repair_server_id, None);
     }
 
     #[test]

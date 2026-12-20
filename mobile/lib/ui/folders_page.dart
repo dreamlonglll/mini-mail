@@ -8,7 +8,7 @@ import 'package:provider/provider.dart';
 
 import '../data/repository.dart';
 import '../state/app_state.dart';
-import 'compose_page.dart';
+import 'compose/open_compose.dart';
 import 'message_list_page.dart';
 
 class FoldersPage extends StatefulWidget {
@@ -76,11 +76,7 @@ class _FoldersPageState extends State<FoldersPage> {
           IconButton(
             tooltip: '写邮件',
             icon: const Icon(Icons.edit_outlined),
-            onPressed: () => Navigator.of(context).push(
-              MaterialPageRoute<void>(
-                builder: (_) => ComposePage(initialAccountId: widget.accountId),
-              ),
-            ),
+            onPressed: () => openNewMail(context, accountId: widget.accountId),
           ),
         ],
       ),

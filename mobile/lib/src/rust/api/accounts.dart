@@ -44,6 +44,18 @@ Future<AddAccountOutcome> addManualAccount({
   skipProbe: skipProbe,
 );
 
+/// 改发件人名称（发信时显示的名字）与邮件签名（纯文本，新邮件、回复、转发时自动加在正文开头），返回更新后的账户。
+/// 只改本机：经服务器收发的账户也一样，发信时由本机按这里的名称写进邮件。
+Future<AccountInfo> updateAccountProfile({
+  required PlatformInt64 accountId,
+  required String displayName,
+  required String signature,
+}) => RustLib.instance.api.crateApiAccountsUpdateAccountProfile(
+  accountId: accountId,
+  displayName: displayName,
+  signature: signature,
+);
+
 /// 删除账户及其本地缓存的文件夹、邮件、待回写操作与凭据（不影响服务器上的邮件）。
 Future<void> removeAccount({required PlatformInt64 accountId}) =>
     RustLib.instance.api.crateApiAccountsRemoveAccount(accountId: accountId);

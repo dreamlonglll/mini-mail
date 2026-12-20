@@ -1,5 +1,5 @@
 // [DeviceServices] 的真实实现：WebView 显示正文、url_launcher 打开链接、share_plus 把附件交给其它应用、
-// path_provider 取缓存目录、MainActivity 的方法通道取设备型号、系统剪贴板。
+// path_provider 取缓存目录、MainActivity 的方法通道取设备型号、系统剪贴板、ComposeFilesPlugin 选附件。
 //
 // 附件用 share_plus（系统分享面板，ACTION_SEND）而不是 open_filex（ACTION_VIEW「打开方式」）：
 // - open_filex 把 compileSdk 写死成 34，本机 Android SDK 只装了 30 / 31 / 35 / 36（SDK 在 Program Files 下，装新平台要管理员权限），
@@ -82,5 +82,43 @@ class PluginDeviceServices implements DeviceServices {
     // Android 上是 Context.getCacheDir()：App 私有，其它应用只能经 FileProvider 临时授权读取单个文件
     final dir = await getTemporaryDirectory();
     return '${dir.path}${Platform.pathSeparator}attachments';
+  }
+
+  /// MainActivity 注册的 ComposeFilesPlugin：系统文件选择器（ACTION_OPEN_DOCUMENT，不需要存储权限），
+  /// 选中的文件复制到缓存目录下的 `compose`
+  static const MethodChannel _files = MethodChannel('com.minimail.app/files');
+
+  @override
+  Future<AttachmentPick> pickAttachments({required int maxBytes}) async {
+    final result = await _files.invokeMapMethod<String, Object?>('pick', {
+      'maxBytes': maxBytes,
+    });
+    if (result == null) return const AttachmentPick();
+    List<String> names(Object? list) => [
+      for (final item in (list as List<Object?>? ?? const [])) '$item',
+    ];
+    return AttachmentPick(
+      files: [
+        for (final item in (result['files'] as List<Object?>? ?? const []))
+          if (item is Map)
+            PickedFile(
+              path: item['path'] as String,
+              name: item['name'] as String,
+              mimeType: item['mimeType'] as String,
+              size: (item['size'] as num).toInt(),
+            ),
+      ],
+      tooLarge: names(result['tooLarge']),
+      failed: names(result['failed']),
+    );
+  }
+
+  @override
+  Future<void> deletePickedFile(String path) async {
+    try {
+      await _files.invokeMethod<bool>('delete', {'path': path});
+    } on PlatformException catch (e) {
+      debugPrint('删除附件副本失败：$e');
+    }
   }
 }

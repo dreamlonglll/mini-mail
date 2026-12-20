@@ -10,6 +10,8 @@
 //
 // 附件：点击后二次确认（危险类型醒目警告，安装包直接拒绝），确认后由 Rust 把附件写到缓存目录（文件名已消毒），
 // 再经系统分享面板交给用户选择的应用打开。
+//
+// 回复：标题栏的「回复」，菜单里的「全部回复」「转发」，正文末尾也有一排同样的按钮（看完就能接着回）。
 
 import 'dart:async';
 
@@ -19,7 +21,7 @@ import 'package:provider/provider.dart';
 import '../data/repository.dart';
 import '../platform/device_services.dart';
 import '../state/app_state.dart';
-import 'compose_page.dart';
+import 'compose/open_compose.dart';
 import 'format.dart';
 import 'motion.dart';
 import 'open_confirm.dart';
@@ -263,13 +265,10 @@ class _ReaderPageState extends State<ReaderPage> {
       final confirmed = await confirmOpenLink(context, link);
       if (!confirmed || !mounted) return;
       if (link.isMailto) {
-        await Navigator.of(context).push(
-          MaterialPageRoute<void>(
-            builder: (_) => ComposePage(
-              initialAccountId: _detail?.item.accountId,
-              initialTo: link.mailtoAddress,
-            ),
-          ),
+        await openNewMail(
+          context,
+          accountId: _detail!.item.accountId,
+          to: link.mailtoAddress,
         );
       } else if (!await _services.openExternalUrl(link.url) && mounted) {
         _snack('没有可以打开这个链接的应用');
@@ -390,6 +389,11 @@ class _ReaderPageState extends State<ReaderPage> {
             ? null
             : [
                 IconButton(
+                  tooltip: '回复',
+                  icon: const Icon(Icons.reply),
+                  onPressed: () => openReply(context, widget.messageId),
+                ),
+                IconButton(
                   tooltip: detail.item.flagged ? '取消星标' : '加星标',
                   icon: IconSwap(
                     child: Icon(
@@ -407,11 +411,23 @@ class _ReaderPageState extends State<ReaderPage> {
                 PopupMenuButton<String>(
                   tooltip: '更多',
                   onSelected: (value) {
-                    if (value == 'unread') _markUnread();
-                    if (value == 'move') _move();
-                    if (value == 'plain') _togglePlain();
+                    switch (value) {
+                      case 'replyAll':
+                        openReply(context, widget.messageId, all: true);
+                      case 'forward':
+                        openForward(context, widget.messageId);
+                      case 'unread':
+                        _markUnread();
+                      case 'move':
+                        _move();
+                      case 'plain':
+                        _togglePlain();
+                    }
                   },
                   itemBuilder: (_) => [
+                    const PopupMenuItem(value: 'replyAll', child: Text('全部回复')),
+                    const PopupMenuItem(value: 'forward', child: Text('转发')),
+                    const PopupMenuDivider(),
                     const PopupMenuItem(value: 'unread', child: Text('标为未读')),
                     const PopupMenuItem(value: 'move', child: Text('移动到…')),
                     if (_hasHtml(_body))
@@ -475,6 +491,43 @@ class _ReaderPageState extends State<ReaderPage> {
           _bodyView(context),
           _attachments(context),
           const SizedBox(height: 24),
+          _replyActions(context),
+          const SizedBox(height: 24),
+        ],
+      ),
+    );
+  }
+
+  /// 正文末尾的回复、全部回复、转发
+  Widget _replyActions(BuildContext context) {
+    final style = OutlinedButton.styleFrom(
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+    );
+    Widget action(IconData icon, String label, VoidCallback onPressed) =>
+        Expanded(
+          child: OutlinedButton.icon(
+            style: style,
+            onPressed: onPressed,
+            icon: Icon(icon, size: 18),
+            label: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
+          ),
+        );
+    return _padded(
+      Row(
+        children: [
+          action(Icons.reply, '回复', () => openReply(context, widget.messageId)),
+          const SizedBox(width: 8),
+          action(
+            Icons.reply_all,
+            '全部回复',
+            () => openReply(context, widget.messageId, all: true),
+          ),
+          const SizedBox(width: 8),
+          action(
+            Icons.forward,
+            '转发',
+            () => openForward(context, widget.messageId),
+          ),
         ],
       ),
     );

@@ -8,12 +8,14 @@ Flutter 3.50 + flutter_rust_bridge 2.13.0。邮件内核（同步引擎、本地
 | 路径 | 内容 |
 |---|---|
 | `lib/` | 界面（`ui/`，邮件服务器的配对与管理在 `ui/servers/`）、状态（`state/`，provider）、`MailRepository`（`data/`，界面与 Rust 绑定之间的一层）、`DeviceServices`（`platform/`，WebView、系统浏览器、打开附件、设备型号、剪贴板等原生能力，测试换成假实现） |
-| `lib/services/` | 后台收信（WorkManager）、两个 isolate 的协调、新邮件通知（flutter_local_notifications）、收信设置（shared_preferences）、界面一侧的收信协调 |
+| `lib/services/` | 后台收信（WorkManager）、两个 isolate 的协调、新邮件通知（flutter_local_notifications）、本机设置（shared_preferences：收信、撤销发送）、界面一侧的收信协调、发件箱（`outbox.dart`，撤销发送） |
+| `lib/ui/compose/` | 写信页、收件人补全、打开写信页的入口（新邮件 / 回复 / 转发 / 草稿）、发件箱的底部提示条 |
 | `lib/src/rust/` | flutter_rust_bridge 生成的绑定（不要手改） |
 | `lib/main_smoke.dart` | 冒烟入口：打开内核、读账户、预设匹配、TLS 握手（验证 Android 上的 rustls / 网络权限，不登录任何邮箱） |
 | `rust/` | 桥接 crate `mini_mail_mobile`（独立 Cargo 工程，path 依赖 `../../crates/mail-core`；`Cargo.lock` 与根目录的锁文件保持同版本，不要随手 `cargo update`） |
-| `rust/src/api/` | 暴露给 Dart 的函数与类型；`service.rs` 是门面实现（调用顺序照搬桌面端），同在 `rust/src/` 下的 `servers.rs`（邮件服务器）、`background.rs`（同步一轮、新邮件通知内容）同样不依赖 flutter_rust_bridge，可单独测试；`relay_tests.rs` 是回环假服务器上的测试 |
-| `android/app/src/main/kotlin/com/minimail/app/` | `WebViewMetricsPlugin`：正文 WebView 禁用了 JavaScript，由原生侧读内容高度（阅读页整页展开正文）；`MainActivity` 提供设备型号（配对时登记的设备名） |
+| `rust/src/api/` | 暴露给 Dart 的函数与类型；`service.rs` 是门面实现（调用顺序照搬桌面端），同在 `rust/src/` 下的 `servers.rs`（邮件服务器）、`compose.rs`（写信：预填、草稿、准备发送与发出）、`background.rs`（同步一轮、新邮件通知内容）同样不依赖 flutter_rust_bridge，可单独测试；`relay_tests.rs` 是回环假服务器上的测试 |
+| `android/app/src/main/kotlin/com/minimail/app/` | `WebViewMetricsPlugin`：正文 WebView 禁用了 JavaScript，由原生侧读内容高度（阅读页整页展开正文）；`ComposeFilesPlugin`：写信时用系统文件选择器选附件、复制到缓存目录；`MainActivity` 提供设备型号（配对时登记的设备名） |
+| `android/app/src/main/res/mipmap-*/` | 启动器图标，与 PC 端同一张图：`ic_launcher.png` 是透明底原图（Android 7.x），`ic_launcher_foreground.png` 是 8.0+ 自适应图标的前景（缩放进 66dp 安全区，背景是白色，见 `mipmap-anydpi-v26/ic_launcher.xml`）。两者都由仓库根目录的 `node scripts/generate-icons.mjs` 从 `resources/icon.png` 生成，CI 会逐字节校验，不要手改 |
 | `rust_builder/` | cargokit（取自 mini-todo）：gradle 构建时按 ABI 编译 `rust/`；`run_build_tool.cmd` 已修成会把 Rust 编译失败的退出码带出来 |
 | `test/` | widget / 逻辑测试（假 Repository，不需要 Rust 动态库） |
 
@@ -56,11 +58,31 @@ Rust 的 Android 目标、`flutter_rust_bridge_codegen 2.13.0`（与 pubspec 里
 
 - 配对、服务器列表、服务器上的账户、添加、改名、重新配对、移除都在 `rust/src/servers.rs`，配对失败按 mail-core 的
   `PairingError` 分类给出标题与处理建议（与桌面端 `relay_ui` 一致）；配对、添加、移除、重新配对后都会让同步引擎 `reload_accounts`；
-- 发信按账户来源选路（`service.rs` 的 `SendRoute`）：直连走 SMTP 并排队保存到「已发送」；经服务器走
+- 发信按账户来源选路（`compose.rs` 的 `SendRoute`）：直连走 SMTP 并排队保存到「已发送」；经服务器走
   `send_outgoing_via_server`（不排 AppendSent，服务器负责），令牌失效或证书变化时把服务器 id 带回界面给出「重新配对」；
 - 经服务器账户的远程图片只经服务器的图片代理（`RemoteImageLoader::fetch_via_relay`）下载并内嵌成 data: URI，CSP 仍不放行
   http(s)，WebView 从不直连图床；阅读页分两步取（先正文、再带图片的版本）；
 - 扫码配对还没做（`lib/ui/servers/pair_form.dart` 里的 TODO），目前粘贴配对链接或分别填写。
+
+## 写信
+
+- 入口：账户页、文件夹页、邮件列表的「写邮件」；阅读页的「回复」与菜单里的「全部回复」「转发」（正文末尾也有一排）；
+  点草稿箱里的草稿接着写；正文里的 `mailto:` 链接。打开前先在 Rust 侧准备好草稿（`compose.rs`），页面里没有加载状态；
+- 回复 / 全部回复 / 转发与桌面端共用 mail-core 的 `reply` 模块：有 Reply-To 时回复它，全部回复去掉自己、合并抄送，
+  主题加 `Re:` / `Fwd:`，带 In-Reply-To / References，发出后原邮件标为已回复；原邮件有 HTML 时保留原排版引用
+  （写信页只显示抬头，可以改为纯文本引用），引用里的内嵌图片（`cid:`）随信作为内嵌部分发出，本机没有数据的图片从引用里
+  去掉；转发带上原邮件本地有数据的附件；
+- 草稿只存本机：停止输入 3 秒后自动保存，App 退到后台时也存一次；返回时这次新写的邮件问「保存为草稿 / 丢弃」，
+  草稿箱里点开的直接保存修改。保留排版的引用以注释标记（引用抬头、纯文本引用）存进草稿的 `body_html`，与桌面端同一种写法
+  （mail-core `reply::encode_draft_quote`），读回时还原；引用用到的图片也存进草稿（排在普通附件后面，写信页不显示）；
+  别的客户端存到服务器上、正文还没下载的草稿先下载再打开；
+- 附件：`ComposeFilesPlugin` 用 ACTION_OPEN_DOCUMENT（不需要存储权限），选中的文件复制到 `cacheDir/compose/`，
+  单个超过 25 MB 不复制；存进草稿箱后附件数据进本地库、删掉副本，没删掉的副本下次选文件时清理超过一天的；
+- 发送：主题为空先提醒；`prepare_send` 检查收件人与发信路线（不联网）并存进草稿箱，通过后关闭写信页交给发件箱
+  （`lib/services/outbox.dart`），等撤销时间（设置里关闭 / 5 / 10 / 15 / 30 秒，默认 5 秒）过后 `send_draft` 从草稿箱发出，
+  成功后删草稿；撤销回到写信页，失败的留在草稿箱、提示条里可以「重新编辑」；App 退到后台时等着的立即发出；
+- 收件人按往来联系人补全（规则与桌面端一致）；账户菜单「发件人与签名」里设置发信名称与纯文本签名，新邮件、回复、
+  转发自动带上，换发件账户时换成新账户的签名。
 
 ## 后台收信与新邮件通知
 

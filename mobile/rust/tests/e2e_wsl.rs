@@ -5,7 +5,9 @@
 //! 初始化临时数据目录 → 配对服务器 A、B → 添加 alice、bob（A）与 carol（B）→ 等三个账户的收件箱同步到种子邮件、
 //! 进入实时接收 → 列收件箱 → 打开一封已读的 HTML 邮件、取正文与交给 WebView 的文档 → 经服务器 A 用 bob 发信给 carol
 //! → 在 carol 的收件箱（经服务器 B 同步到本机）等到这封信、下载正文核对 → bob 的「已发送」里服务器追加的副本与
-//! 本地占位行合并成一封 → 移除两台服务器 → 关闭内核、删除临时目录。
+//! 本地占位行合并成一封 → 添加直连账户 dave（假服务商，不加密）→ dave 把一封带附件的种子邮件连同本机选的文件
+//! 转发给 carol（直连 SMTP）→ carol 收到转发、核对三个附件 → carol 回复（经服务器 B，引用原文），原邮件标为已回复
+//! → dave 收到回复 → 删除 dave、移除两台服务器 → 关闭内核、删除临时目录。
 //!
 //! 运行（环境用 `scripts/e2e/wsl-up.sh` 拉起，它输出的 summary.json 里 `pair_a_mobile` / `pair_b_mobile` 是给手机端的
 //! 一次性配对链接）：
@@ -29,6 +31,8 @@ pub mod api;
 mod background;
 #[path = "../src/body_html.rs"]
 mod body_html;
+#[path = "../src/compose.rs"]
+mod compose;
 #[path = "../src/convert.rs"]
 mod convert;
 #[path = "../src/frb_generated.rs"]
@@ -46,9 +50,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use api::models::{
-    AccountInfo, AccountSourceKind, BodyInfo, FolderInfo, FolderRoleKind, MailServerInfo,
-    MessageItem, PairFailureKind, PairInput, RemoteAccountStateKind, SendRequest, ServerHealthKind,
-    SyncStateKind,
+    AccountInfo, AccountSourceKind, BodyInfo, ComposeAttachment, FolderInfo, FolderRoleKind,
+    MailServerInfo, ManualAccountRequest, MessageItem, PairFailureKind, PairInput,
+    RemoteAccountStateKind, ServerHealthKind, ServerSecurity, ServerSettings, SyncStateKind,
 };
 
 /// 指向 summary.json 的环境变量。
@@ -76,9 +80,17 @@ const SEED_SUBJECT: &str = "您的登录验证码";
 const HTML_SUBJECT: &str = "本周精选：冬季新品 5 折起";
 const HTML_SENDER: &str = "news@shop.example.com";
 
+/// 种子里带两个附件（PDF + CSV）的纯文本邮件。
+const CONTRACT_SUBJECT: &str = "合同草案与报价单，请审阅";
+/// 转发的抬头（mail-core `reply::forward`）。
+const FORWARD_HEADER: &str = "---------- 转发的邮件 ----------";
+
 const ALICE: &str = "alice@example.test";
 const BOB: &str = "bob@example.test";
 const CAROL: &str = "carol@example.test";
+/// 直连账户：假服务商上的 dave（IMAP 1143 / SMTP 1025，不加密，密码是 wsl-up.sh 设的测试密码）。
+const DAVE: &str = "dave@example.test";
+const DAVE_SECRET: &str = "dave-e2e-pass";
 
 #[test]
 #[ignore = "需要 WSL 里的 e2e 环境（scripts/e2e/wsl-up.sh）：设置 MINI_MAIL_E2E_SUMMARY 后带 --ignored 运行"]
@@ -329,19 +341,23 @@ fn mobile_bridge_against_wsl_mail_servers() {
     let stamp = format!("{}-{}", unix_now(), std::process::id());
     let subject = format!("手机端 e2e {stamp}");
     let marker = format!("mobile-e2e-marker-{stamp}");
-    let outcome = api::compose::send_message(SendRequest {
-        account_id: bob.id,
-        to: format!("Carol <{CAROL}>"),
-        cc: String::new(),
-        bcc: String::new(),
-        subject: subject.clone(),
-        body: format!(
-            "这封信由 mobile/rust/tests/e2e_wsl.rs 经服务器 A 发出（bob → carol）。\n标记：{marker}\n"
-        ),
-        reply_to_message_id: None,
-    })
-    .unwrap();
+    let mut draft = api::compose::new_draft(bob.id).unwrap();
+    draft.to = format!("Carol <{CAROL}>");
+    draft.subject = subject.clone();
+    draft.body = format!(
+        "这封信由 mobile/rust/tests/e2e_wsl.rs 经服务器 A 发出（bob → carol）。\n标记：{marker}\n{}",
+        draft.body
+    );
+    // 与界面一样：先存进草稿箱（检查收件人与发信路线），再从草稿箱发出
+    let prepared = api::compose::prepare_send(draft).unwrap();
+    assert_eq!(prepared.error, None, "准备发送失败");
+    let draft_id = prepared.draft.expect("准备通过时有草稿").draft_id.unwrap();
+    let outcome = api::compose::send_draft(draft_id).unwrap();
     assert_eq!(outcome.error, None, "发信失败");
+    assert!(
+        api::compose::load_draft(draft_id).is_err(),
+        "发出后草稿应已删除"
+    );
     assert_eq!(outcome.repair_server_id, None);
     let sent = outcome.sent.expect("发信成功时有 sent");
     assert!(!sent.message_id_header.is_empty());
@@ -449,14 +465,171 @@ fn mobile_bridge_against_wsl_mail_servers() {
         merged.size
     ));
 
-    // 10. 移除两台服务器：名下账户与本机缓存一并删除（不通知服务器吊销本设备）
+    // 10. 直连账户 dave 转发一封带附件的种子邮件给 carol：原邮件的两个附件 + 本机选的文件，经直连 SMTP 发出
+    let dave = add_dave();
+    let dave_inbox = wait_for(
+        "dave 的收件箱同步到种子邮件",
+        SYNC_TIMEOUT,
+        || {
+            folder_of(dave.id, FolderRoleKind::Inbox)
+                .filter(|inbox| find_subject(inbox.id, CONTRACT_SUBJECT).is_some())
+                .ok_or_else(|| format!("dave：{}", status_of(dave.id)))
+        },
+    );
+    let contract = find_subject(dave_inbox.id, CONTRACT_SUBJECT).unwrap();
+    // 与在阅读页看过一样先有正文（附件数据随正文存进本地库，转发才带得上）；只下载、不标已读
+    if !api::mailbox::get_message(contract.id)
+        .unwrap()
+        .unwrap()
+        .has_body
+    {
+        api::mailbox::fetch_body(contract.id).unwrap();
+    }
+    let contract_body = wait_body("下载带附件的种子邮件", contract.id);
+    let mut expected_names = attachment_names(&contract_body);
+    assert_eq!(expected_names.len(), 2, "{:?}", contract_body.attachments);
+
+    // Flutter 侧选文件后复制到缓存目录，再把路径交给 Rust
+    let picked = data.path.join("picked-attachment");
+    let picked_text = "手机端 e2e：用系统文件选择器选的附件\n";
+    std::fs::write(&picked, picked_text).unwrap();
+    let fwd_marker = format!("mobile-e2e-forward-{stamp}");
+    let fwd_subject = format!("Fwd: {CONTRACT_SUBJECT}");
+    let mut forward = api::compose::forward_draft(contract.id).unwrap();
+    assert_eq!(forward.subject, fwd_subject);
+    assert_eq!(forward.account_id, dave.id, "用原邮件所属的账户转发");
+    assert_eq!(forward.skipped_attachments, 0);
+    assert_eq!(forward.attachments.len(), 2, "带上原邮件的两个附件");
+    assert!(
+        forward.body.contains(FORWARD_HEADER),
+        "原邮件没有 HTML：转发的引用接在正文里：{}",
+        forward.body
+    );
+    forward.to = CAROL.to_owned();
+    forward.body = format!("转给你看看。\n标记：{fwd_marker}\n{}", forward.body);
+    forward.attachments.push(ComposeAttachment {
+        filename: "会议纪要.txt".to_owned(),
+        mime_type: "text/plain".to_owned(),
+        size: picked_text.len() as i64,
+        path: Some(picked.display().to_string()),
+        message_id: None,
+        index: None,
+    });
+    expected_names.push("会议纪要.txt".to_owned());
+    let prepared = api::compose::prepare_send(forward).unwrap();
+    assert_eq!(prepared.error, None, "准备发送转发失败");
+    let fwd_draft = prepared.draft.expect("准备通过时有草稿");
+    let fwd_id = fwd_draft.draft_id.unwrap();
+    assert!(
+        fwd_draft.attachments.len() == 3
+            && fwd_draft
+                .attachments
+                .iter()
+                .all(|a| a.path.is_none() && a.message_id == Some(fwd_id)),
+        "存进草稿箱后附件都是草稿自己的：{:?}",
+        fwd_draft.attachments
+    );
+    let outcome = api::compose::send_draft(fwd_id).unwrap();
+    assert_eq!(outcome.error, None, "直连 SMTP 发信失败");
+    assert!(
+        api::compose::load_draft(fwd_id).is_err(),
+        "发出后草稿应已删除"
+    );
+    let fwd_sent = outcome.sent.expect("发信成功时有 sent");
+    let dave_sent = folder_of(dave.id, FolderRoleKind::Sent).expect("dave 有「已发送」");
+    let local_fwd = api::mailbox::get_message(
+        fwd_sent
+            .local_message_id
+            .expect("发出后应写进本地「已发送」"),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(local_fwd.item.folder_id, dave_sent.id);
+    assert_eq!(local_fwd.item.subject, fwd_subject);
+    step(format!(
+        "dave → carol 转发已发出（直连 SMTP，3 个附件），Message-ID {}",
+        fwd_sent.message_id_header
+    ));
+
+    // carol（经服务器 B）收到转发：原邮件的两个附件 + 选的文件
+    let received_fwd = wait_delivery(
+        "carol 收到 dave 的转发",
+        carol.id,
+        carol_inbox.id,
+        &fwd_subject,
+        &fwd_sent.message_id_header,
+    );
+    let fwd_body = wait_body("下载 carol 收到的转发", received_fwd.id);
+    assert!(fwd_body.text.contains(&fwd_marker), "{}", fwd_body.text);
+    assert!(fwd_body.text.contains(FORWARD_HEADER), "{}", fwd_body.text);
+    let mut names = attachment_names(&fwd_body);
+    names.sort();
+    expected_names.sort();
+    assert_eq!(names, expected_names, "转发带上原邮件的附件与选的文件");
+    step(format!("carol 收到转发，附件：{}", names.join("、")));
+
+    // 11. carol 回复（经服务器 B）：收件人是 dave、主题加 Re:、带 In-Reply-To，纯文本原邮件的引用接在正文里；
+    //     发出后 carol 收到的那封标为已回复，dave（直连 IMAP）收到回复
+    let reply_marker = format!("mobile-e2e-reply-{stamp}");
+    let mut reply = api::compose::reply_draft(received_fwd.id, false).unwrap();
+    assert!(reply.to.contains(DAVE), "回复给发件人：{}", reply.to);
+    assert_eq!(reply.subject, format!("Re: {fwd_subject}"));
+    assert_eq!(reply.reply_to_message_id, Some(received_fwd.id));
+    assert!(
+        reply
+            .in_reply_to
+            .as_deref()
+            .is_some_and(|v| v.contains(&fwd_sent.message_id_header)),
+        "In-Reply-To：{:?}",
+        reply.in_reply_to
+    );
+    assert!(reply.quote.is_none(), "原邮件没有 HTML");
+    assert!(reply.body.contains("写道："), "{}", reply.body);
+    reply.body = format!("收到，谢谢。\n标记：{reply_marker}\n{}", reply.body);
+    let prepared = api::compose::prepare_send(reply).unwrap();
+    assert_eq!(prepared.error, None, "准备发送回复失败");
+    let reply_id = prepared.draft.expect("准备通过时有草稿").draft_id.unwrap();
+    let outcome = api::compose::send_draft(reply_id).unwrap();
+    assert_eq!(outcome.error, None, "经服务器回复失败");
+    let reply_sent = outcome.sent.expect("发信成功时有 sent");
+    assert!(
+        api::mailbox::get_message(received_fwd.id)
+            .unwrap()
+            .unwrap()
+            .item
+            .answered,
+        "回复后原邮件标为已回复"
+    );
+    let reply_subject = format!("Re: {fwd_subject}");
+    let got_reply = wait_delivery(
+        "dave 收到 carol 的回复",
+        dave.id,
+        dave_inbox.id,
+        &reply_subject,
+        &reply_sent.message_id_header,
+    );
+    let reply_body = wait_body("下载 dave 收到的回复", got_reply.id);
+    assert!(
+        reply_body.text.contains(&reply_marker),
+        "{}",
+        reply_body.text
+    );
+    assert!(
+        reply_body.text.contains(&fwd_marker),
+        "回复里引用了原文：{}",
+        reply_body.text
+    );
+    step("dave 收到 carol 的回复，正文里有引用的原文");
+    api::accounts::remove_account(dave.id).unwrap();
+
+    // 12. 移除两台服务器：名下账户与本机缓存一并删除（不通知服务器吊销本设备）
     api::servers::remove_server(server_a.id).unwrap();
     api::servers::remove_server(server_b.id).unwrap();
     assert!(api::servers::list_servers().unwrap().is_empty());
     assert!(api::accounts::list_accounts().unwrap().is_empty());
     assert!(api::mailbox::list_folders(bob.id).unwrap().is_empty());
 
-    // 11. 关闭内核、删除临时目录
+    // 13. 关闭内核、删除临时目录
     data.cleanup().unwrap_or_else(|err| panic!("{err}"));
     assert!(!data.path.exists());
     step(format!(
@@ -588,6 +761,77 @@ fn add_accounts(server: &MailServerInfo, emails: &[&str]) -> Vec<AccountInfo> {
             .join("、")
     ));
     added
+}
+
+/// 添加直连账户 dave（手动填写假服务商的地址，不加密），先做连接测试。
+fn add_dave() -> AccountInfo {
+    let server = |port| ServerSettings {
+        host: "127.0.0.1".to_owned(),
+        port,
+        security: ServerSecurity::None,
+    };
+    let outcome = api::accounts::add_manual_account(
+        ManualAccountRequest {
+            email: DAVE.to_owned(),
+            login: None,
+            secret: DAVE_SECRET.to_owned(),
+            display_name: Some("Dave".to_owned()),
+            imap: server(1143),
+            smtp: server(1025),
+        },
+        false,
+    )
+    .unwrap();
+    let account = outcome
+        .account
+        .unwrap_or_else(|| panic!("添加 dave 没通过连接测试：{:?}", outcome.probe));
+    assert_eq!(account.source, AccountSourceKind::Direct);
+    step(format!("添加直连账户 {DAVE}（本地 id {}）", account.id));
+    account
+}
+
+/// 等一封按 Message-ID 认出的信同步到收件箱（期间定时「立即同步」打断长轮询），再请求下载正文（不标已读）。
+fn wait_delivery(
+    what: &str,
+    account_id: i64,
+    inbox_id: i64,
+    subject: &str,
+    message_id_header: &str,
+) -> MessageItem {
+    let mut kicked = Instant::now();
+    let item = wait_for(what, DELIVERY_TIMEOUT, || {
+        if kicked.elapsed() >= KICK_EVERY {
+            api::mailbox::sync_now(Some(account_id)).map_err(|e| e.to_string())?;
+            kicked = Instant::now();
+        }
+        with_subject(inbox_id, subject)
+            .into_iter()
+            .find(|m| {
+                api::mailbox::get_message(m.id)
+                    .ok()
+                    .flatten()
+                    .and_then(|d| d.message_id_header)
+                    .is_some_and(|id| id == message_id_header)
+            })
+            .ok_or_else(|| status_of(account_id))
+    });
+    if !api::mailbox::get_message(item.id)
+        .unwrap()
+        .unwrap()
+        .has_body
+    {
+        api::mailbox::fetch_body(item.id).unwrap();
+    }
+    item
+}
+
+/// 正文里的普通附件（不含 cid 内嵌资源）的文件名。
+fn attachment_names(body: &BodyInfo) -> Vec<String> {
+    body.attachments
+        .iter()
+        .filter(|a| !a.inline)
+        .map(|a| a.safe_name.clone())
+        .collect()
 }
 
 /// 等正文下载完（`open_message` / `fetch_body` 之后），超时失败。

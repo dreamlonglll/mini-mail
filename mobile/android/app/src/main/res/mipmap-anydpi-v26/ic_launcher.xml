@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 8.0+ 的自适应图标：白色背景层 + 与 PC 端同一张图的前景层。
+     前景 PNG 由 scripts/generate-icons.mjs 从 resources/icon.png 生成（缩放在 66dp 安全区内），不要手改 -->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/ic_launcher_background" />
+    <foreground android:drawable="@mipmap/ic_launcher_foreground" />
+</adaptive-icon>

@@ -25,6 +25,8 @@ mail-core = { path = "../../crates/mail-core" }
 log = "0.4"
 # HTML 正文里的 `cid:` 内嵌图片转成 data: URI。与 mail-core 同一个版本，锁文件里已有
 base64 = "0.23"
+# 回复 / 转发的引用抬头按本地时区写时间（与桌面端同一写法）。与根目录工作区同样的特性，锁文件里已有
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # 只给冒烟诊断（api/diagnostics.rs）用：与 mail-core 同一个版本，锁文件里已有
 tokio = { version = "1", features = ["rt", "net", "io-util", "time"] }
 rustls-pki-types = "1"
