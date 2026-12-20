@@ -9,6 +9,7 @@ import 'package:provider/provider.dart';
 import '../services/sync_coordinator.dart';
 import '../services/sync_settings.dart';
 import '../state/app_state.dart';
+import 'motion.dart';
 import 'servers/server_pages.dart';
 
 class SettingsPage extends StatefulWidget {
@@ -73,37 +74,40 @@ class _SettingsPageState extends State<SettingsPage> {
             onChanged: (value) =>
                 sync.updateSettings(settings.copyWith(enabled: value)),
           ),
-          if (settings.enabled)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('检查间隔', style: theme.textTheme.bodyMedium),
-                  const SizedBox(height: 8),
-                  SegmentedButton<int>(
-                    showSelectedIcon: false,
-                    segments: [
-                      for (final minutes in kBackgroundIntervals)
-                        ButtonSegment(
-                          value: minutes,
-                          label: Text(intervalLabel(minutes)),
+          Reveal(
+            child: settings.enabled
+                ? Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('检查间隔', style: theme.textTheme.bodyMedium),
+                        const SizedBox(height: 8),
+                        SegmentedButton<int>(
+                          showSelectedIcon: false,
+                          segments: [
+                            for (final minutes in kBackgroundIntervals)
+                              ButtonSegment(
+                                value: minutes,
+                                label: Text(intervalLabel(minutes)),
+                              ),
+                          ],
+                          selected: {settings.intervalMinutes},
+                          onSelectionChanged: (value) => sync.updateSettings(
+                            settings.copyWith(intervalMinutes: value.first),
+                          ),
                         ),
-                    ],
-                    selected: {settings.intervalMinutes},
-                    onSelectionChanged: (value) => sync.updateSettings(
-                      settings.copyWith(intervalMinutes: value.first),
+                        const SizedBox(height: 8),
+                        Text(
+                          '实际间隔由系统安排，可能更长。部分手机需要在系统设置里允许 Mini Mail 自启动、'
+                          '后台运行或关闭电池优化，后台收信才能按时执行。',
+                          style: theme.textTheme.bodySmall,
+                        ),
+                      ],
                     ),
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    '实际间隔由系统安排，可能更长。部分手机需要在系统设置里允许 Mini Mail 自启动、'
-                    '后台运行或关闭电池优化，后台收信才能按时执行。',
-                    style: theme.textTheme.bodySmall,
-                  ),
-                ],
-              ),
-            ),
+                  )
+                : null,
+          ),
           if (notifications != null)
             ListTile(
               leading: Icon(

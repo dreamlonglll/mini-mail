@@ -13,6 +13,7 @@ import 'package:provider/provider.dart';
 import '../../data/repository.dart';
 import '../../platform/device_services.dart';
 import '../../state/app_state.dart';
+import '../motion.dart';
 
 class PairForm extends StatefulWidget {
   const PairForm({
@@ -168,7 +169,16 @@ class _PairFormState extends State<PairForm> {
       children: [
         Text(widget.intro),
         const SizedBox(height: 12),
-        if (_manual) ..._manualFields() else ..._linkFields(),
+        // 两种填法高度不同，下面还有按钮：淡入并过渡高度
+        FadeSwitch(
+          animateSize: true,
+          child: Column(
+            key: ValueKey(_manual),
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: _manual ? _manualFields() : _linkFields(),
+          ),
+        ),
         const SizedBox(height: 8),
         // 服务器以 `mail-server pair --name` 指定的名字登记本机，本机自报的名字只在 --name 留空时才用
         if (_deviceName.isNotEmpty)
@@ -177,10 +187,14 @@ class _PairFormState extends State<PairForm> {
             style: theme.textTheme.bodySmall,
           ),
         const SizedBox(height: 12),
-        if (_failure != null) ...[
-          PairFailureCard(_failure!),
-          const SizedBox(height: 12),
-        ],
+        Reveal(
+          child: _failure == null
+              ? null
+              : Padding(
+                  padding: const EdgeInsets.only(bottom: 12),
+                  child: PairFailureCard(_failure!),
+                ),
+        ),
         FilledButton.icon(
           onPressed: _busy ? null : _submit,
           icon: _busy

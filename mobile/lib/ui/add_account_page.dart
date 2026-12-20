@@ -15,6 +15,7 @@ import 'package:provider/provider.dart';
 
 import '../data/repository.dart';
 import '../state/app_state.dart';
+import 'motion.dart';
 import 'servers/pair_form.dart';
 import 'servers/remote_account_picker.dart';
 
@@ -267,10 +268,19 @@ class _AddAccountPageState extends State<AddAccountPage> {
                   : (value) => setState(() => _source = value.first),
             ),
             const SizedBox(height: 16),
-            if (_source == _Source.direct)
-              ..._directForm(context)
-            else
-              _serverForm(context),
+            FadeSwitch(
+              child: _source == _Source.direct
+                  ? Column(
+                      key: const ValueKey(_Source.direct),
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: _directForm(context),
+                    )
+                  : KeyedSubtree(
+                      key: const ValueKey(_Source.server),
+                      child: _serverForm(context),
+                    ),
+            ),
           ],
         ),
       ),
@@ -297,37 +307,49 @@ class _AddAccountPageState extends State<AddAccountPage> {
         onChanged: _onEmailChanged,
       ),
       const SizedBox(height: 12),
-      if (provider != null && !_manualChosen)
-        Card(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(12, 12, 12, 4),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  '已识别：${provider.name}',
-                  style: Theme.of(context).textTheme.titleSmall,
-                ),
-                const SizedBox(height: 4),
-                Text('收信 ${provider.imapHost} · 发信 ${provider.smtpHost}'),
-                const SizedBox(height: 4),
-                Text(provider.secretHint),
-                if (provider.guideUrl != null) ...[
-                  const SizedBox(height: 4),
-                  SelectableText('申请地址：${provider.guideUrl}'),
-                ],
-                Align(
-                  alignment: Alignment.centerRight,
-                  child: TextButton(
-                    onPressed: _busy ? null : _chooseManual,
-                    child: const Text('手动设置服务器'),
+      // 识别结果在输入邮箱后异步出现、手动设置段落随选择展开：都展开出现，不把下面的输入框一下顶开
+      Reveal(
+        child: provider != null && !_manualChosen
+            ? Card(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 12, 12, 4),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '已识别：${provider.name}',
+                        style: Theme.of(context).textTheme.titleSmall,
+                      ),
+                      const SizedBox(height: 4),
+                      Text('收信 ${provider.imapHost} · 发信 ${provider.smtpHost}'),
+                      const SizedBox(height: 4),
+                      Text(provider.secretHint),
+                      if (provider.guideUrl != null) ...[
+                        const SizedBox(height: 4),
+                        SelectableText('申请地址：${provider.guideUrl}'),
+                      ],
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: TextButton(
+                          onPressed: _busy ? null : _chooseManual,
+                          child: const Text('手动设置服务器'),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
-              ],
-            ),
-          ),
-        ),
-      if (manual) ..._manualFields(context),
+              )
+            : null,
+      ),
+      Reveal(
+        child: manual
+            ? Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: _manualFields(context),
+              )
+            : null,
+      ),
       const SizedBox(height: 12),
       TextField(
         controller: _secret,
@@ -355,17 +377,25 @@ class _AddAccountPageState extends State<AddAccountPage> {
         ),
       ),
       const SizedBox(height: 16),
-      if (_error != null) ...[
-        Text(
-          _error!,
-          style: TextStyle(color: Theme.of(context).colorScheme.error),
-        ),
-        const SizedBox(height: 12),
-      ],
-      if (_failedProbe != null) ...[
-        _ProbeResultCard(_failedProbe!),
-        const SizedBox(height: 12),
-      ],
+      Reveal(
+        child: _error == null
+            ? null
+            : Padding(
+                padding: const EdgeInsets.only(bottom: 12),
+                child: Text(
+                  _error!,
+                  style: TextStyle(color: Theme.of(context).colorScheme.error),
+                ),
+              ),
+      ),
+      Reveal(
+        child: _failedProbe == null
+            ? null
+            : Padding(
+                padding: const EdgeInsets.only(bottom: 12),
+                child: _ProbeResultCard(_failedProbe!),
+              ),
+      ),
       FilledButton.icon(
         onPressed: _busy ? null : () => _submit(),
         icon: _busy
@@ -376,13 +406,17 @@ class _AddAccountPageState extends State<AddAccountPage> {
             : const Icon(Icons.check),
         label: Text(_busy ? '正在测试连接…' : '测试连接并添加'),
       ),
-      if (_failedProbe != null && !_busy) ...[
-        const SizedBox(height: 8),
-        OutlinedButton(
-          onPressed: () => _submit(skipProbe: true),
-          child: const Text('仍然保存'),
-        ),
-      ],
+      Reveal(
+        child: _failedProbe != null && !_busy
+            ? Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: OutlinedButton(
+                  onPressed: () => _submit(skipProbe: true),
+                  child: const Text('仍然保存'),
+                ),
+              )
+            : null,
+      ),
     ];
   }
 
@@ -450,14 +484,19 @@ class _AddAccountPageState extends State<AddAccountPage> {
         onSecurityChanged: _setSmtpSecurity,
         onEdited: _invalidateProbe,
       ),
-      if (_imapSecurity == ServerSecurity.none ||
-          _smtpSecurity == ServerSecurity.none) ...[
-        const SizedBox(height: 8),
-        Text(
-          '不加密时密码与邮件会以明文在网络上传输，只建议用于本机测试服务器。',
-          style: TextStyle(color: theme.colorScheme.error),
-        ),
-      ],
+      Reveal(
+        child:
+            _imapSecurity == ServerSecurity.none ||
+                _smtpSecurity == ServerSecurity.none
+            ? Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Text(
+                  '不加密时密码与邮件会以明文在网络上传输，只建议用于本机测试服务器。',
+                  style: TextStyle(color: theme.colorScheme.error),
+                ),
+              )
+            : null,
+      ),
     ];
   }
 
@@ -465,19 +504,27 @@ class _AddAccountPageState extends State<AddAccountPage> {
   Widget _serverForm(BuildContext context) {
     final state = context.read<AppState>();
     final paired = _paired;
-    if (paired == null) {
-      return PairForm(
-        intro:
-            '在服务器上执行 mail-server pair，把输出的配对链接粘贴到下面；'
-            '也可以分别填写服务器地址和配对码。收发都由服务器完成，本机不保存邮箱密码。',
-        submitLabel: '开始配对',
-        onSubmit: (input, deviceName) =>
-            state.pairServer(input, deviceName: deviceName),
-        onPaired: (server) => setState(() => _paired = server),
-      );
-    }
+    // 配对成功后换成「已配对 + 勾选账户」，淡入
+    return FadeSwitch(
+      child: paired == null
+          ? PairForm(
+              key: const ValueKey('pair-form'),
+              intro:
+                  '在服务器上执行 mail-server pair，把输出的配对链接粘贴到下面；'
+                  '也可以分别填写服务器地址和配对码。收发都由服务器完成，本机不保存邮箱密码。',
+              submitLabel: '开始配对',
+              onSubmit: (input, deviceName) =>
+                  state.pairServer(input, deviceName: deviceName),
+              onPaired: (server) => setState(() => _paired = server),
+            )
+          : _pairedView(context, paired),
+    );
+  }
+
+  Widget _pairedView(BuildContext context, MailServerInfo paired) {
     final navigator = Navigator.of(context);
     return Column(
+      key: ValueKey('paired-${paired.id}'),
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Card(
