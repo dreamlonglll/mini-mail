@@ -1,11 +1,11 @@
 //! 「发现新版本」弹窗与在线更新状态块（与设置 →「关于」页共享渲染）。
 //!
-//! 根据当前下载/校验阶段动态切换状态条与底部按钮：
-//! - `Idle`（匹配当前平台安装包）：忽略此版本 / 前往 GitHub / 稍后 / 下载更新（含体积）；
+//! 根据当前下载/校验阶段动态切换状态条与底部按钮（右上角常驻「前往 GitHub」链接）：
+//! - `Idle`（匹配当前平台安装包）：忽略此版本 / 稍后 / 下载更新（含体积）；
 //! - `Idle`（无匹配安装包）：忽略此版本 / 稍后 / 前往下载；
 //! - `FetchingChecksum | Downloading | Verifying`：取消下载 / 后台下载；
 //! - `Ready`：稍后 / 打开所在文件夹 / 重启并更新（或运行安装程序 / 打开安装包）；
-//! - `Failed`：忽略此版本 / 前往 GitHub / 稍后 / 重试下载。
+//! - `Failed`：忽略此版本 / 稍后 / 重试下载。
 
 use cpui::{IconName, Ui};
 use mail_core::update::{ReleaseInfo, format_published_at, format_size, match_asset};
@@ -54,6 +54,12 @@ pub fn show(
                         if snap.prerelease {
                             ui.badge("预览版").warning();
                         }
+                        ui.spacer();
+                        let _ = ui
+                            .button("前往 GitHub")
+                            .icon(IconName::ExternalLink)
+                            .small()
+                            .ghost();
                     });
                     render_release_notes_box(ui, &snap.notes, 240.0);
                     ui.separator();
@@ -83,11 +89,23 @@ pub fn show(
     ui.key(DIALOG_KEY, |ui| {
         ui.dialog(DIALOG_KEY).title(&title).children(|ui| {
             ui.column().w_fill().gap(12).children(|ui| {
-                // 发布日期 + 预览版徽标
+                // 发布日期 + 预览版徽标 + 右侧常驻「前往 GitHub」（避免底部操作栏挤满 4 个按钮溢出）
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
                     ui.text(&published).text_sm().muted();
                     if release.is_prerelease() {
                         ui.badge("预览版").warning();
+                    }
+                    ui.spacer();
+                    if motion::animated_action(ui, "upd-github", false, reduced_motion, |ui| {
+                        ui.button("前往 GitHub")
+                            .icon(IconName::ExternalLink)
+                            .small()
+                            .ghost()
+                            .response()
+                    })
+                    .clicked()
+                    {
+                        action = UpdateDialogAction::OpenUrl(release.url.clone());
                     }
                 });
 
@@ -144,22 +162,6 @@ pub fn show(
                                 close = true;
                             }
                             if let Some(asset) = matched_asset.as_ref() {
-                                if motion::animated_action(
-                                    ui,
-                                    "upd-github",
-                                    false,
-                                    reduced_motion,
-                                    |ui| {
-                                        ui.button("前往 GitHub")
-                                            .icon(IconName::ExternalLink)
-                                            .ghost()
-                                            .response()
-                                    },
-                                )
-                                .clicked()
-                                {
-                                    action = UpdateDialogAction::OpenUrl(release.url.clone());
-                                }
                                 ui.spacer();
                                 if motion::animated_action(
                                     ui,
@@ -309,22 +311,6 @@ pub fn show(
                                 action = UpdateDialogAction::IgnoreVersion(release.version.clone());
                                 close = true;
                             }
-                            if motion::animated_action(
-                                ui,
-                                "upd-github",
-                                false,
-                                reduced_motion,
-                                |ui| {
-                                    ui.button("前往 GitHub")
-                                        .icon(IconName::ExternalLink)
-                                        .ghost()
-                                        .response()
-                                },
-                            )
-                            .clicked()
-                            {
-                                action = UpdateDialogAction::OpenUrl(release.url.clone());
-                            }
                             ui.spacer();
                             if motion::animated_action(
                                 ui,
@@ -394,7 +380,10 @@ pub fn render_release_notes_box(ui: &mut Ui<'_>, notes: &str, max_h: f32) {
         .gap(6)
         .children(|ui| {
             if notes.trim().is_empty() {
-                ui.text("该版本未提供详细更新说明。").text_sm().muted();
+                ui.text("该版本未提供详细更新说明。")
+                    .text_sm()
+                    .muted()
+                    .w_fill();
             } else {
                 for line in notes.lines() {
                     let trimmed = line.trim_end();
@@ -405,9 +394,12 @@ pub fn render_release_notes_box(ui: &mut Ui<'_>, notes: &str, max_h: f32) {
                         .or_else(|| trimmed.strip_prefix("## "))
                         .or_else(|| trimmed.strip_prefix("# "))
                     {
-                        ui.text(heading.trim()).font_semibold().selectable();
+                        ui.text(heading.trim())
+                            .font_semibold()
+                            .w_fill()
+                            .selectable();
                     } else {
-                        ui.text(trimmed).text_sm().selectable();
+                        ui.text(trimmed).text_sm().w_fill().selectable();
                     }
                 }
             }
@@ -548,6 +540,121 @@ pub fn sanitize_release_notes(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cpui::{App, Context, Offscreen, Theme, accesskit::Role};
+    use mail_core::update::{ReleaseAsset, UpdateError, current_target, expected_asset_name};
+    use std::path::PathBuf;
+
+    struct DialogHarness {
+        release: ReleaseInfo,
+        stage: UpdateStage,
+        opened: bool,
+    }
+
+    impl App for DialogHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            if !self.opened {
+                self.opened = true;
+                ui.open_dialog(DIALOG_KEY);
+            }
+            let _ = show(ui, Some(&self.release), &self.stage, true);
+        }
+    }
+
+    fn release_with_current_asset(body: &str, size: u64, prerelease: bool) -> ReleaseInfo {
+        let version = if prerelease {
+            "v0.6.0-beta.1"
+        } else {
+            "v0.5.0"
+        };
+        let assets = current_target()
+            .map(|target| {
+                let name = expected_asset_name(version, target);
+                vec![ReleaseAsset {
+                    download_url: format!(
+                        "https://github.com/dreamlonglll/mini-mail/releases/download/{version}/{name}"
+                    ),
+                    name,
+                    size,
+                    sha256: None,
+                }]
+            })
+            .unwrap_or_default();
+        ReleaseInfo {
+            version: version.into(),
+            body: body.into(),
+            url: format!("https://github.com/dreamlonglll/mini-mail/releases/tag/{version}"),
+            published_at: "2026-12-20T10:00:00Z".into(),
+            prerelease,
+            assets,
+        }
+    }
+
+    fn render_dialog(
+        release: ReleaseInfo,
+        stage: UpdateStage,
+        size: (f32, f32),
+        theme: Theme,
+    ) -> Context {
+        let mut harness = DialogHarness {
+            release,
+            stage,
+            opened: false,
+        };
+        let mut target = Offscreen::new(size.0, size.1, 1.0).expect("创建离屏目标失败");
+        let mut ctx = Context::new(Theme {
+            motion: 0.0,
+            ..theme
+        });
+        for _ in 0..3 {
+            ctx.frame(&mut target, &mut harness);
+        }
+        ctx
+    }
+
+    fn assert_dialog_controls_within_padding(label: &str, ctx: &Context) {
+        let tree = ctx.accessibility();
+        let dialog_bounds = tree
+            .nodes
+            .iter()
+            .find_map(|(_, n)| (n.role() == Role::Dialog).then(|| n.bounds()).flatten())
+            .expect("应存在发现新版本弹窗节点");
+
+        let min_pad = 16.0;
+        let mut buttons: Vec<(String, cpui::accesskit::Rect)> = Vec::new();
+        for (_, node) in &tree.nodes {
+            if node.role() == Role::Button
+                && let Some(b) = node.bounds()
+            {
+                let name = node.label().unwrap_or("").to_owned();
+                assert!(
+                    b.x0 >= dialog_bounds.x0 + min_pad - 0.5,
+                    "{label}: 按钮「{name}」超出弹窗左内边距：btn={b:?}, dialog={dialog_bounds:?}"
+                );
+                assert!(
+                    b.x1 <= dialog_bounds.x1 - min_pad + 0.5,
+                    "{label}: 按钮「{name}」溢出并顶格到弹窗右边界：btn={b:?}, dialog={dialog_bounds:?}"
+                );
+                buttons.push((name, b));
+            }
+        }
+        assert!(!buttons.is_empty(), "{label}: 弹窗内应渲染操作按钮");
+
+        // 同行按钮之间不得重叠
+        for i in 0..buttons.len() {
+            for j in (i + 1)..buttons.len() {
+                let (ref na, ba) = buttons[i];
+                let (ref nb, bb) = buttons[j];
+                let same_row = (ba.y0 < bb.y1 - 2.0) && (bb.y0 < ba.y1 - 2.0);
+                if same_row {
+                    let overlap_x = (ba.x0 < bb.x1 - 0.5) && (bb.x0 < ba.x1 - 0.5);
+                    assert!(
+                        !overlap_x,
+                        "{label}: 同行按钮「{na}」与「{nb}」重叠：{ba:?} vs {bb:?}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn sanitize_release_notes_strips_markdown_images_and_normalizes_crlf() {
@@ -557,5 +664,96 @@ mod tests {
         assert!(clean.contains("## 更新内容"));
         assert!(clean.contains("[图片：截图]"));
         assert!(!clean.contains("https://example.com/a.png"));
+    }
+
+    #[test]
+    fn update_dialog_buttons_stay_within_dialog_padding_across_all_stages() {
+        let rel = release_with_current_asset("## 新功能\n- 修复多项问题", 10_485_760, false);
+        let rel_large = release_with_current_asset("## 新功能\n- 预览版说明", 128_974_848, true);
+        let rel_no_asset = ReleaseInfo {
+            assets: vec![],
+            ..rel.clone()
+        };
+
+        let stages = [
+            ("idle-10mb", rel.clone(), UpdateStage::Idle),
+            ("idle-123mb-pre", rel_large.clone(), UpdateStage::Idle),
+            ("idle-no-asset", rel_no_asset, UpdateStage::Idle),
+            (
+                "downloading",
+                rel.clone(),
+                UpdateStage::Downloading {
+                    received: 5_242_880,
+                    total: 10_485_760,
+                },
+            ),
+            (
+                "ready-silent",
+                rel.clone(),
+                UpdateStage::Ready {
+                    path: PathBuf::from("Mini-Mail_0.5.0_x64-setup.exe"),
+                    mode: updater::InstallMode::WindowsSilent,
+                },
+            ),
+            (
+                "ready-interactive",
+                rel.clone(),
+                UpdateStage::Ready {
+                    path: PathBuf::from("Mini-Mail_0.5.0_x64-setup.exe"),
+                    mode: updater::InstallMode::WindowsInteractive,
+                },
+            ),
+            (
+                "failed",
+                rel.clone(),
+                UpdateStage::Failed(UpdateError::Connect("connection reset".into())),
+            ),
+        ];
+
+        let configs = [
+            ("default-1x", (1240.0, 780.0), Theme::light()),
+            (
+                "textscale-1.25x",
+                (1240.0, 780.0),
+                Theme::light().with_text_scale(1.25),
+            ),
+            ("narrow-860", (860.0, 520.0), Theme::light()),
+        ];
+
+        for (cfg_name, win_size, theme) in configs {
+            for (stage_name, release, stage) in &stages {
+                let ctx = render_dialog(release.clone(), stage.clone(), win_size, theme);
+                assert_dialog_controls_within_padding(&format!("{cfg_name}/{stage_name}"), &ctx);
+            }
+        }
+    }
+
+    #[test]
+    fn release_notes_unbreakable_line_stays_within_dialog_padding() {
+        let long_token = "superlongunbreakabletoken_".to_owned() + &"a".repeat(80);
+        let rel = release_with_current_asset(&format!("## 说明\n{long_token}"), 10_485_760, false);
+        let ctx = render_dialog(rel, UpdateStage::Idle, (1240.0, 780.0), Theme::light());
+        let tree = ctx.accessibility();
+        let dialog_bounds = tree
+            .nodes
+            .iter()
+            .find_map(|(_, n)| (n.role() == Role::Dialog).then(|| n.bounds()).flatten())
+            .expect("应存在发现新版本弹窗节点");
+        let token_bounds = tree
+            .nodes
+            .iter()
+            .find_map(|(_, n)| {
+                let matches = n
+                    .value()
+                    .is_some_and(|v| v.contains("superlongunbreakabletoken_"))
+                    || n.label()
+                        .is_some_and(|v| v.contains("superlongunbreakabletoken_"));
+                matches.then(|| n.bounds()).flatten()
+            })
+            .expect("应存在超长发布说明文本节点");
+        assert!(
+            token_bounds.x1 <= dialog_bounds.x1 - 28.0,
+            "发布说明超长文本不应冲破内边距贴到右边框：text={token_bounds:?}, dialog={dialog_bounds:?}"
+        );
     }
 }
