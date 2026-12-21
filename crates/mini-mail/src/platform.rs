@@ -111,6 +111,28 @@ pub fn normalize_save_dialog_path(chosen: &Path, initial_file_name: &str) -> Pat
     imp::normalize_save_dialog_path(chosen, initial_file_name)
 }
 
+/// 判断本地路径的扩展名是否属于写信正文支持的内嵌图片格式。
+pub fn is_supported_inline_image_path(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    matches!(
+        ext.as_deref(),
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp")
+    )
+}
+
+/// 读取系统剪贴板中的本地图片文件路径（Windows `CF_HDROP`：在文件资源管理器或微信/QQ 中
+/// 复制图片文件时，剪贴板可能只带文件路径而不带位图）。仅返回存在且受支持的图片文件。
+#[cfg_attr(test, allow(dead_code))]
+pub fn clipboard_image_files() -> Vec<PathBuf> {
+    imp::clipboard_image_files()
+        .into_iter()
+        .filter(|path| path.is_file() && is_supported_inline_image_path(path))
+        .collect()
+}
+
 /// 开机自启的注册表值名。
 #[cfg(windows)]
 const RUN_VALUE: &str = "mini-mail";
@@ -206,13 +228,16 @@ mod imp {
     use windows_sys::Win32::Graphics::Gdi::{
         ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow,
     };
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, OpenClipboard,
+    };
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegCloseKey,
         RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     };
     use windows_sys::Win32::UI::Shell::{
-        QUERY_USER_NOTIFICATION_STATE, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
-        SHQueryUserNotificationState, ShellExecuteW,
+        DragQueryFileW, HDROP, QUERY_USER_NOTIFICATION_STATE, QUNS_PRESENTATION_MODE,
+        QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState, ShellExecuteW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetClassNameW, GetClientRect, GetDesktopWindow, GetForegroundWindow, GetShellWindow,
@@ -405,6 +430,52 @@ mod imp {
         } else {
             chosen.to_path_buf()
         }
+    }
+
+    pub fn clipboard_image_files() -> Vec<PathBuf> {
+        // CF_HDROP：文件资源管理器或微信/QQ 复制本地图片文件时写入剪贴板的文件列表格式。
+        const CF_HDROP: u32 = 15;
+        const OPEN_ATTEMPTS: u32 = 5;
+        const MAX_FILES: u32 = 32;
+
+        let mut opened = false;
+        for attempt in 0..OPEN_ATTEMPTS {
+            // SAFETY: 不绑定窗口句柄打开剪贴板；打开成功后在函数退出前必定成对 CloseClipboard。
+            if unsafe { OpenClipboard(null_mut()) } != 0 {
+                opened = true;
+                break;
+            }
+            if attempt + 1 < OPEN_ATTEMPTS {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        if !opened {
+            return Vec::new();
+        }
+
+        let mut paths = Vec::new();
+        // SAFETY: 剪贴板已打开；GetClipboardData 返回的句柄归系统剪贴板所有，只读不释放。
+        let handle = unsafe { GetClipboardData(CF_HDROP) };
+        if !handle.is_null() {
+            let hdrop = handle as HDROP;
+            // SAFETY: hdrop 是剪贴板持有的有效 CF_HDROP 句柄；先查数量，再按每个路径长度分配缓冲区读取。
+            let count = unsafe { DragQueryFileW(hdrop, u32::MAX, null_mut(), 0) }.min(MAX_FILES);
+            for idx in 0..count {
+                let len = unsafe { DragQueryFileW(hdrop, idx, null_mut(), 0) };
+                if len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u16; len as usize + 1];
+                let written =
+                    unsafe { DragQueryFileW(hdrop, idx, buf.as_mut_ptr(), buf.len() as u32) };
+                if written > 0 {
+                    paths.push(PathBuf::from(OsString::from_wide(&buf[..written as usize])));
+                }
+            }
+        }
+        // SAFETY: 与前面成功的 OpenClipboard 成对关闭。
+        unsafe { CloseClipboard() };
+        paths
     }
 
     fn open_run_key(access: u32) -> Result<HKEY, String> {
@@ -622,6 +693,10 @@ mod imp {
         chosen.to_path_buf()
     }
 
+    pub fn clipboard_image_files() -> Vec<PathBuf> {
+        Vec::new()
+    }
+
     #[cfg(target_os = "macos")]
     fn autostart_file_path() -> Option<PathBuf> {
         std::env::var_os("HOME")
@@ -694,6 +769,28 @@ mod tests {
         assert!(!is_safe_to_open_directly(Path::new("invoice.exe")));
         assert!(!is_safe_to_open_directly(Path::new("script.PS1")));
         assert!(!is_safe_to_open_directly(Path::new("run.bat")));
+    }
+
+    #[test]
+    fn inline_image_path_filter_matches_supported_formats_case_insensitively() {
+        for ok in [
+            "shot.png",
+            "photo.JPG",
+            "pic.jpeg",
+            "anim.Gif",
+            "banner.webp",
+        ] {
+            assert!(
+                is_supported_inline_image_path(Path::new(ok)),
+                "{ok} 应识别为支持的内嵌图片格式"
+            );
+        }
+        for bad in ["doc.pdf", "note.txt", "archive.zip", "no_ext", "icon.svg"] {
+            assert!(
+                !is_supported_inline_image_path(Path::new(bad)),
+                "{bad} 不应视为正文内嵌图片"
+            );
+        }
     }
 
     #[test]
