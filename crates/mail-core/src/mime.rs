@@ -395,6 +395,8 @@ pub fn decode_rfc2047(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     let mut pending: Option<(String, Vec<u8>)> = None;
+    // 后文已经没有 `?=`：剩下的 `=?` 都不会是编码词，不用每个再扫到末尾（否则大量 `=?a?Q?` 是平方级）。
+    let mut unterminated = false;
 
     let flush_pending = |out: &mut String, pending: &mut Option<(String, Vec<u8>)>| {
         if let Some((charset, bytes)) = pending.take() {
@@ -405,7 +407,8 @@ pub fn decode_rfc2047(input: &str) -> String {
     while let Some(start) = rest.find("=?") {
         let before = &rest[..start];
         let after_start = &rest[start + 2..];
-        if let Some((charset, bytes, consumed)) = parse_encoded_word(after_start) {
+        if let Some((charset, bytes, consumed)) = parse_encoded_word(after_start, &mut unterminated)
+        {
             let only_ws = before.chars().all(char::is_whitespace);
             if let Some((prev_cs, prev_bytes)) = &mut pending {
                 if only_ws {
@@ -452,7 +455,11 @@ fn same_charset_family(a: &str, b: &str) -> bool {
     }
 }
 
-fn parse_encoded_word(s: &str) -> Option<(String, Vec<u8>, usize)> {
+/// `unterminated` 在找不到结尾 `?=` 时置为真；调用方从左到右解析，之后的编码词也一定没有结尾。
+fn parse_encoded_word(s: &str, unterminated: &mut bool) -> Option<(String, Vec<u8>, usize)> {
+    if *unterminated {
+        return None;
+    }
     let q1 = s.find('?')?;
     let charset = &s[..q1];
     if charset.is_empty() || charset.contains(char::is_whitespace) {
@@ -461,17 +468,21 @@ fn parse_encoded_word(s: &str) -> Option<(String, Vec<u8>, usize)> {
     let after_q1 = &s[q1 + 1..];
     let q2 = after_q1.find('?')?;
     let encoding = &after_q1[..q2];
-    if encoding.len() != 1 {
+    // 编码方式先查：不认识的不必去找结尾。
+    if !matches!(encoding, "B" | "b" | "Q" | "q") {
         return None;
     }
     let after_q2 = &after_q1[q2 + 1..];
-    let end = after_q2.find("?=")?;
+    let Some(end) = after_q2.find("?=") else {
+        *unterminated = true;
+        return None;
+    };
     let payload = &after_q2[..end];
 
-    let bytes = match encoding.as_bytes()[0].to_ascii_uppercase() {
-        b'B' => decode_base64_lenient(payload.as_bytes()),
-        b'Q' => decode_q_encoding(payload.as_bytes()),
-        _ => return None,
+    let bytes = if encoding.eq_ignore_ascii_case("B") {
+        decode_base64_lenient(payload.as_bytes())
+    } else {
+        decode_q_encoding(payload.as_bytes())
     };
     let consumed = q1 + 1 + q2 + 1 + end + 2;
     Some((charset.to_owned(), bytes, consumed))
@@ -1020,6 +1031,27 @@ mod tests {
         );
         assert_eq!(headers.cc, vec![Address::new("", "b@example.com")]);
         assert!(parse_headers(b"From: a@example.com\r\n\r\n").bcc.is_empty());
+    }
+
+    #[test]
+    fn malformed_encoded_words_stay_text_and_linear() {
+        assert_eq!(
+            decode_rfc2047("=?utf-8?X?a?= =?utf-8?q?b?= =?utf-8?Q?c"),
+            "=?utf-8?X?a?= b =?utf-8?Q?c",
+            "编码方式不认识、没有结尾的原样保留，不影响中间正常的编码词"
+        );
+        for tail in ["", "?="] {
+            let unit = if tail.is_empty() {
+                "=?a?Q? "
+            } else {
+                "=?a?X? "
+            };
+            let input = unit.repeat(200_000) + tail;
+            let start = std::time::Instant::now();
+            assert_eq!(decode_rfc2047(&input), input);
+            // 平方级的旧实现在这个长度要几十秒以上
+            assert!(start.elapsed().as_secs() < 20, "耗时 {:?}", start.elapsed());
+        }
     }
 
     #[test]

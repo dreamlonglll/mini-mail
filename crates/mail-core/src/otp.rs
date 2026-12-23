@@ -8,6 +8,9 @@
 //! 所有规则完全本地离线执行，结合上下文关键词、孤立大字行特征与负样本过滤（日期、时间、
 //! URL、邮箱、金额、色值、版本号、订单号、优惠码、发件人名称等）严格控制误报。
 
+use std::cell::OnceCell;
+use std::collections::HashSet;
+
 use crate::content::Document;
 
 /// 从邮件中识别出的验证码。
@@ -126,18 +129,19 @@ pub fn extract_from_message_with_sender(
 
     // 合并主题与正文候选：若两者提取到同一个规整验证码（例如主题 `041 305` 与正文 `041305`），
     // 说明交叉印证，给予显著加分。
+    // 正文可以有几万行候选，用集合查而不是逐对比较。
+    let codes = |list: &[ScoredCandidate]| -> HashSet<String> {
+        list.iter().map(|c| c.code.to_ascii_uppercase()).collect()
+    };
+    let subject_codes = codes(&subject_candidates);
+    let body_codes = codes(&body_candidates);
     let mut best: Option<ScoredCandidate> = None;
-    let mut all = subject_candidates.clone();
-    all.extend(body_candidates.iter().cloned());
+    let mut all = subject_candidates;
+    all.extend(body_candidates);
 
     for cand in &mut all {
-        let in_subj = subject_candidates
-            .iter()
-            .any(|s| s.code.eq_ignore_ascii_case(&cand.code));
-        let in_body = body_candidates
-            .iter()
-            .any(|b| b.code.eq_ignore_ascii_case(&cand.code));
-        if in_subj && in_body {
+        let code = cand.code.to_ascii_uppercase();
+        if subject_codes.contains(&code) && body_codes.contains(&code) {
             cand.score += 25;
         }
     }
@@ -201,12 +205,12 @@ impl ScoredCandidate {
     }
 }
 
-fn collect_sender_tokens(name: Option<&str>, email: Option<&str>) -> Vec<String> {
-    let mut out = Vec::new();
+fn collect_sender_tokens(name: Option<&str>, email: Option<&str>) -> HashSet<String> {
+    let mut out = HashSet::new();
     for raw in [name, email].into_iter().flatten() {
         for part in raw.split(|c: char| !c.is_ascii_alphanumeric()) {
             if part.len() >= 3 {
-                out.push(part.to_ascii_uppercase());
+                out.insert(part.to_ascii_uppercase());
             }
         }
     }
@@ -232,7 +236,7 @@ fn normalize_unicode_spaces(input: &str) -> String {
 fn score_lines(
     lines: &[&str],
     doc_has_otp: bool,
-    sender_tokens: &[String],
+    sender_tokens: &HashSet<String>,
     is_subject: bool,
 ) -> Vec<ScoredCandidate> {
     let mut results = Vec::new();
@@ -271,6 +275,7 @@ fn score_lines(
         let nearby_has_otp =
             (idx.saturating_sub(6)..=(idx + 6).min(lines.len() - 1)).any(|j| line_otp_flags[j]);
         let prev_ends_with_label = idx > 0 && line_ends_with_otp_prompt(lines[idx - 1]);
+        let context = LineContext::new(&masked);
 
         for cand in candidates {
             let before = &masked[..cand.start];
@@ -281,8 +286,8 @@ fn score_lines(
             }
 
             // 检查是否是一行中仅包含该验证码本身（允许少量包裹标点，如 `[041305]`、`041305`）。
-            let standalone = !is_subject && is_standalone_span(&masked, cand.start, cand.end);
-            let direct_after_label = is_direct_label_before(before);
+            let standalone = !is_subject && context.is_standalone(cand.start, cand.end);
+            let direct_after_label = context.is_direct_label_before(cand.start);
             let direct_before_label = is_direct_label_after(after);
 
             // 4 位年份（1990..=2099）若非紧跟显式标签或孤立行（且上行是验证码提示），直接排除。
@@ -591,7 +596,7 @@ fn match_time_at(bytes: &[u8], start: usize) -> Option<usize> {
 }
 
 /// 从单行（已做噪声掩码）中抽取所有合法的验证码候选片段。
-fn extract_line_candidates(line: &str, sender_tokens: &[String]) -> Vec<Candidate> {
+fn extract_line_candidates(line: &str, sender_tokens: &HashSet<String>) -> Vec<Candidate> {
     let bytes = line.as_bytes();
     let len = bytes.len();
     let mut tokens: Vec<(usize, usize)> = Vec::new();
@@ -641,9 +646,15 @@ fn extract_line_candidates(line: &str, sender_tokens: &[String]) -> Vec<Candidat
     }
 
     // 2. 再处理单个词元（含带连字符形式，如 `041305`、`041-305`、`G-583920`、`A7K9M2`、`X7K9-P2M4`、`KMPQRT`、`WDJB-MJHT`）。
+    let groups = out.len();
+    let mut group = 0usize;
     for (start, end) in tokens {
         // 如果已经被某个空格分组候选覆盖，避免把半截（例如 `041` 与 `305`）重复当成独立候选。
-        if out.iter().any(|c| start >= c.start && end <= c.end) {
+        // 词元与分组都从左到右排好且互不重叠，只需看第一个结束位置不早于本词元的分组。
+        while group < groups && out[group].end < end {
+            group += 1;
+        }
+        if group < groups && out[group].start <= start {
             continue;
         }
         let raw = &line[start..end];
@@ -658,7 +669,7 @@ fn extract_line_candidates(line: &str, sender_tokens: &[String]) -> Vec<Candidat
 fn try_match_spaced_group(
     line: &str,
     tokens: &[(usize, usize)],
-    sender_tokens: &[String],
+    sender_tokens: &HashSet<String>,
 ) -> Option<(Candidate, usize)> {
     if tokens.len() < 2 {
         return None;
@@ -827,7 +838,7 @@ fn classify_single_token(
     start: usize,
     end: usize,
     raw: &str,
-    sender_tokens: &[String],
+    sender_tokens: &HashSet<String>,
 ) -> Option<Candidate> {
     if raw.contains('-') {
         let parts: Vec<&str> = raw.split('-').collect();
@@ -977,77 +988,131 @@ fn is_plausible_year(digits: &str) -> bool {
         .is_ok_and(|y| (1990..=2099).contains(&y))
 }
 
-fn is_standalone_span(line: &str, start: usize, end: usize) -> bool {
-    let before = line[..start].trim();
-    let after = line[end..].trim();
-    let trim_wrap = |s: &str| {
-        s.chars().all(|c| {
-            matches!(
-                c,
-                '[' | ']'
-                    | '【'
-                    | '】'
-                    | '('
-                    | ')'
-                    | '（'
-                    | '）'
-                    | '"'
-                    | '\''
-                    | '`'
-                    | '*'
-                    | '—'
-                    | '-'
-                    | '·'
-            )
-        })
-    };
-    trim_wrap(before) && trim_wrap(after)
+/// 一行（已做噪声掩码）里所有候选共用的上下文。
+///
+/// 一行能塞下几万个候选，每个候选都对它前面的全文转小写、查词就是平方级；这里整行只算一次，候选只比较位置。
+struct LineContext<'a> {
+    line: &'a str,
+    lower: String,
+    /// 候选起点不超过它，说明前面只有包裹标点与空白。
+    wrap_head: usize,
+    /// 候选终点不小于它，说明后面只有包裹标点与空白。
+    wrap_tail: usize,
+    /// 负面词最早在哪里结束（没有则为 `usize::MAX`）：不短于它的前缀就含有负面词。用到才算。
+    negative_end: OnceCell<usize>,
+    /// 同上，[`CODE_ACTION_WORDS`]。
+    action_end: OnceCell<usize>,
 }
 
-/// 候选前是否紧跟验证码标签与分隔符（例如 `verification code: `、`code is `、`验证码：`、`验证码为 `）。
-fn is_direct_label_before(before: &str) -> bool {
-    let trimmed = before.trim_end_matches(|c: char| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                ':' | '：' | '-' | '—' | '–' | '[' | '【' | '(' | '（' | '"' | '\'' | '`' | '*'
-            )
-    });
-    if trimmed.is_empty() {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    // 去掉紧贴在后面的系动词（`is` / `为` / `是` / `:`），再查标签尾部。
-    let stripped = strip_trailing_copula(&lower, trimmed);
-    let stripped_lower = stripped.to_ascii_lowercase();
-    let has_separator = before.len() > trimmed.len()
-        || lower.ends_with(" is")
-        || trimmed.ends_with('为')
-        || trimmed.ends_with('是')
-        || trimmed.ends_with("如下");
-    if !has_separator {
-        return false;
+impl<'a> LineContext<'a> {
+    fn new(line: &'a str) -> Self {
+        let head = line.trim_start().trim_start_matches(is_wrap_punct);
+        let tail = line.trim_end().trim_end_matches(is_wrap_punct);
+        LineContext {
+            line,
+            lower: line.to_ascii_lowercase(),
+            wrap_head: line.len() - head.trim_start().len(),
+            wrap_tail: tail.trim_end().len(),
+            negative_end: OnceCell::new(),
+            action_end: OnceCell::new(),
+        }
     }
 
-    if CN_DIRECT_SUFFIXES.iter().any(|s| stripped.ends_with(s)) {
-        return true;
+    /// 这一行除了候选只有包裹标点（如 `[041305]`）。
+    fn is_standalone(&self, start: usize, end: usize) -> bool {
+        start <= self.wrap_head && end >= self.wrap_tail
     }
-    if EN_DIRECT_SUFFIXES
+
+    /// 行首起 `len` 字节里有没有负面词，等价于对这段前缀调用 [`has_negative_code_context`]。
+    fn prefix_has_negative(&self, len: usize) -> bool {
+        *self.negative_end.get_or_init(|| {
+            first_match_end(self.line, CN_NEGATIVE_CODE_WORDS)
+                .min(first_match_end(&self.lower, EN_NEGATIVE_CODE_WORDS))
+        }) <= len
+    }
+
+    fn prefix_has_action(&self, len: usize) -> bool {
+        *self
+            .action_end
+            .get_or_init(|| first_match_end(&self.lower, CODE_ACTION_WORDS))
+            <= len
+    }
+
+    /// 候选前是否紧跟验证码标签与分隔符（例如 `verification code: `、`code is `、`验证码：`、`验证码为 `）。
+    fn is_direct_label_before(&self, start: usize) -> bool {
+        let before = &self.line[..start];
+        let trimmed = before.trim_end_matches(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    ':' | '：' | '-' | '—' | '–' | '[' | '【' | '(' | '（' | '"' | '\'' | '`' | '*'
+                )
+        });
+        if trimmed.is_empty() {
+            return false;
+        }
+        // 转小写只动 ASCII，不改变长度，前缀可以直接按位置从整行的小写里取。
+        let lower = &self.lower[..trimmed.len()];
+        // 去掉紧贴在后面的系动词（`is` / `为` / `是` / `:`），再查标签尾部。
+        let stripped = strip_trailing_copula(lower, trimmed);
+        let stripped_lower = &self.lower[..stripped.len()];
+        let separator = &before[trimmed.len()..];
+        let has_separator = !separator.is_empty()
+            || lower.ends_with(" is")
+            || trimmed.ends_with('为')
+            || trimmed.ends_with('是')
+            || trimmed.ends_with("如下");
+        if !has_separator {
+            return false;
+        }
+
+        if CN_DIRECT_SUFFIXES.iter().any(|s| stripped.ends_with(s)) {
+            return true;
+        }
+        if EN_DIRECT_SUFFIXES
+            .iter()
+            .any(|s| ends_with_ascii_phrase(stripped_lower, s))
+        {
+            return !self.prefix_has_negative(stripped.len());
+        }
+        // 例如 `Use code 041305` / `Enter code 041305` / `Your code: 041305`
+        if ends_with_ascii_phrase(stripped_lower, "code")
+            || ends_with_ascii_phrase(stripped_lower, "pin")
+        {
+            return !self.prefix_has_negative(stripped.len())
+                && (separator.contains([':', '：']) || self.prefix_has_action(stripped.len()));
+        }
+        false
+    }
+}
+
+/// `words` 里任一词在 `text` 中最早的结束位置；都没有时为 `usize::MAX`。
+fn first_match_end(text: &str, words: &[&str]) -> usize {
+    words
         .iter()
-        .any(|s| ends_with_ascii_phrase(&stripped_lower, s))
-    {
-        return !has_negative_code_context(&stripped_lower, stripped);
-    }
-    // 例如 `Use code 041305` / `Enter code 041305` / `Your code: 041305`
-    if ends_with_ascii_phrase(&stripped_lower, "code")
-        || ends_with_ascii_phrase(&stripped_lower, "pin")
-    {
-        return !has_negative_code_context(&stripped_lower, stripped)
-            && (before[trimmed.len()..].contains(':')
-                || before[trimmed.len()..].contains('：')
-                || contains_code_action_prefix(&stripped_lower));
-    }
-    false
+        .filter_map(|w| text.find(w).map(|at| at + w.len()))
+        .min()
+        .unwrap_or(usize::MAX)
+}
+
+fn is_wrap_punct(c: char) -> bool {
+    matches!(
+        c,
+        '[' | ']'
+            | '【'
+            | '】'
+            | '('
+            | ')'
+            | '（'
+            | '）'
+            | '"'
+            | '\''
+            | '`'
+            | '*'
+            | '—'
+            | '-'
+            | '·'
+    )
 }
 
 fn strip_trailing_copula<'a>(lower: &str, orig: &'a str) -> &'a str {
@@ -1062,37 +1127,6 @@ fn strip_trailing_copula<'a>(lower: &str, orig: &'a str) -> &'a str {
         }
     }
     orig
-}
-
-fn contains_code_action_prefix(lower: &str) -> bool {
-    [
-        "your",
-        "this",
-        "the",
-        "use",
-        "enter",
-        "following",
-        "one-time",
-        "one time",
-        "single-use",
-        "single use",
-        "temporary",
-        "verify",
-        "verification",
-        "login",
-        "sign-in",
-        "sign in",
-        "security",
-        "confirm",
-        "confirmation",
-        "auth",
-        "launch",
-        "device",
-        "access",
-        "activation",
-    ]
-    .iter()
-    .any(|w| lower.contains(w))
 }
 
 /// 候选后是否紧跟前置验证码句式（例如 `041305 is your verification code`、`839201 是您的验证码`）。
@@ -1246,49 +1280,8 @@ fn contains_generic_code_word(lower: &str) -> bool {
 }
 
 fn has_negative_code_context(lower: &str, orig: &str) -> bool {
-    let cn_neg = [
-        "优惠码",
-        "折扣码",
-        "兑换码",
-        "邀请码",
-        "推荐码",
-        "福利码",
-        "邮政编码",
-        "邮编",
-        "错误码",
-        "状态码",
-        "源代码",
-        "代码审查",
-        "二维码",
-        "条形码",
-    ];
-    if cn_neg.iter().any(|k| orig.contains(k)) {
-        return true;
-    }
-    let en_neg = [
-        "promo code",
-        "coupon code",
-        "discount code",
-        "referral code",
-        "invite code",
-        "voucher code",
-        "gift code",
-        "postal code",
-        "zip code",
-        "area code",
-        "country code",
-        "error code",
-        "status code",
-        "exit code",
-        "source code",
-        "code review",
-        "code of conduct",
-        "qr code",
-        "bar code",
-        "barcode",
-        "color code",
-    ];
-    en_neg.iter().any(|k| lower.contains(k))
+    CN_NEGATIVE_CODE_WORDS.iter().any(|k| orig.contains(k))
+        || EN_NEGATIVE_CODE_WORDS.iter().any(|k| lower.contains(k))
 }
 
 fn has_negative_prefix(before: &str) -> bool {
@@ -1469,13 +1462,83 @@ fn is_tech_non_otp(token: &str) -> bool {
     )
 }
 
-fn is_rejected_letter_word(token: &str, sender_tokens: &[String]) -> bool {
+fn is_rejected_letter_word(token: &str, sender_tokens: &HashSet<String>) -> bool {
     let upper = token.to_ascii_uppercase();
-    if sender_tokens.iter().any(|s| s == &upper) {
+    if sender_tokens.contains(&upper) {
         return true;
     }
     ENGLISH_STOPLIST.contains(&upper.as_str())
 }
+
+/// 「…码」「… code」但不是验证码的说法。
+const CN_NEGATIVE_CODE_WORDS: &[&str] = &[
+    "优惠码",
+    "折扣码",
+    "兑换码",
+    "邀请码",
+    "推荐码",
+    "福利码",
+    "邮政编码",
+    "邮编",
+    "错误码",
+    "状态码",
+    "源代码",
+    "代码审查",
+    "二维码",
+    "条形码",
+];
+
+const EN_NEGATIVE_CODE_WORDS: &[&str] = &[
+    "promo code",
+    "coupon code",
+    "discount code",
+    "referral code",
+    "invite code",
+    "voucher code",
+    "gift code",
+    "postal code",
+    "zip code",
+    "area code",
+    "country code",
+    "error code",
+    "status code",
+    "exit code",
+    "source code",
+    "code review",
+    "code of conduct",
+    "qr code",
+    "bar code",
+    "barcode",
+    "color code",
+];
+
+/// 单独一个 `code` / `pin` 前面要出现这些词之一，才算验证码标签。
+const CODE_ACTION_WORDS: &[&str] = &[
+    "your",
+    "this",
+    "the",
+    "use",
+    "enter",
+    "following",
+    "one-time",
+    "one time",
+    "single-use",
+    "single use",
+    "temporary",
+    "verify",
+    "verification",
+    "login",
+    "sign-in",
+    "sign in",
+    "security",
+    "confirm",
+    "confirmation",
+    "auth",
+    "launch",
+    "device",
+    "access",
+    "activation",
+];
 
 const CN_STRONG_KEYWORDS: &[&str] = &[
     "验证码",
@@ -1923,6 +1986,118 @@ mod tests {
                 None,
                 "不应误识别为验证码：subject={subject:?}"
             );
+        }
+    }
+
+    /// 整行只算一次的上下文，必须和「每个候选只看自己前后那段」的结果一致。
+    #[test]
+    fn line_context_matches_per_candidate_checks() {
+        let parts = [
+            "your code",
+            "security code",
+            "Verification Code",
+            "验证码",
+            "pin",
+            "promo code",
+            "BARCODE",
+            "优惠码",
+            "use",
+            " is",
+            "为",
+            "如下",
+            ":",
+            "：",
+            "[",
+            "】",
+            "-",
+            "·",
+            " ",
+            " ",
+            "\u{3000}",
+            "x",
+            "123456",
+        ];
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        for case in 0..4000 {
+            let mut line = String::new();
+            let mut cuts = vec![0];
+            for _ in 0..case % 12 + 1 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                line.push_str(parts[(seed >> 11) as usize % parts.len()]);
+                cuts.push(line.len());
+            }
+            let context = LineContext::new(&line);
+            for &cut in &cuts {
+                let before = &line[..cut];
+                assert_eq!(
+                    context.is_direct_label_before(cut),
+                    LineContext::new(before).is_direct_label_before(cut),
+                    "{line:?} 前 {cut} 字节"
+                );
+                assert_eq!(
+                    context.prefix_has_negative(cut),
+                    has_negative_code_context(&before.to_ascii_lowercase(), before),
+                    "{line:?} 前 {cut} 字节"
+                );
+                for &end in cuts.iter().filter(|&&end| end >= cut) {
+                    let only_wrap = |s: &str| s.trim().chars().all(is_wrap_punct);
+                    assert_eq!(
+                        context.is_standalone(cut, end),
+                        only_wrap(before) && only_wrap(&line[end..]),
+                        "{line:?} {cut}..{end}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spaced_groups_hide_their_own_segments_only() {
+        let codes: Vec<String> =
+            extract_line_candidates("987654 041 305, 1 2 3 4 A7K9M2 041", &HashSet::new())
+                .into_iter()
+                .map(|c| c.code)
+                .collect();
+        assert_eq!(codes, ["041305", "1234", "987654", "A7K9M2"]);
+    }
+
+    /// 单行或多行塞满候选的邮件会被自动预取并识别，耗时必须随长度线性增长。
+    ///
+    /// 上限按调试编译给足余量；平方级的旧实现在同样的输入上每一例都要几十秒以上。
+    #[test]
+    fn hostile_bodies_stay_linear() {
+        const LEN: usize = 256 * 1024;
+        let numbered = |f: &dyn Fn(usize) -> String| {
+            let mut out = String::from("otp\n");
+            for i in 0.. {
+                if out.len() >= LEN {
+                    return out;
+                }
+                out.push_str(&f(i));
+            }
+            unreachable!()
+        };
+        let cases = [
+            (
+                "一行全是带标签的候选",
+                numbered(&|i| format!("your code {i:06} ")),
+            ),
+            (
+                "每行一个候选",
+                numbered(&|i| format!("{}{i:06}\n", if i % 8 == 0 { "otp\n" } else { "" })),
+            ),
+            (
+                "长串包裹标点后全是候选",
+                format!("otp\n{}{}", "[".repeat(LEN / 2), "123456]".repeat(LEN / 14)),
+            ),
+        ];
+        for (name, body) in &cases {
+            let start = std::time::Instant::now();
+            let _ = extract_from_message("Your verification code", Some(body), None);
+            let elapsed = start.elapsed();
+            assert!(elapsed.as_secs() < 20, "{name}：耗时 {elapsed:?}");
         }
     }
 
