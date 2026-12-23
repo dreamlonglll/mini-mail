@@ -13,6 +13,15 @@ use std::time::Instant;
 use mail_html::{Appearance, HtmlView, Pixels, Resources};
 
 fn main() -> anyhow::Result<()> {
+    // 嵌套上限按 8 MB 栈定，Windows 上示例程序的主线程只有 1 MB。
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(run)?
+        .join()
+        .expect("渲染线程异常退出")
+}
+
+fn run() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
     let out_dir = PathBuf::from(args.next().unwrap_or_else(|| ".scratch/out".into()));
     let width: f32 = args.next().and_then(|a| a.parse().ok()).unwrap_or(720.0);
@@ -31,7 +40,7 @@ fn main() -> anyhow::Result<()> {
         let resources = Arc::new(Resources::new().with_inline("logo@mini-mail", logo_png()));
 
         let t = Instant::now();
-        let mut view = HtmlView::new(&html, resources, width, scale, appearance);
+        let mut view = HtmlView::new(&html, resources, width, scale, appearance)?;
         let parse_layout = t.elapsed();
         if appearance != Appearance::Light {
             println!("{}: 深色主题下配色 {:?}", path.display(), view.scheme());

@@ -3,8 +3,17 @@
 //! 没有这一步时，Windows 资源管理器、任务栏与 NSIS 安装器创建的快捷方式都会显示系统默认白板图标。
 //! 两道闸：`cfg(windows)` 判宿主（macOS / Linux 宿主完全不编译 `winresource`），
 //! `CARGO_CFG_TARGET_OS` 判目标平台，两者均为 Windows 才嵌入。
+//!
+//! 另外把 Windows 主程序的主线程栈提到 8 MB。
 
 fn main() {
+    // 正文排版沿 DOM 递归，`mail-html` 的嵌套上限按 8 MB 栈定（Linux / macOS 主线程就是这么大），
+    // 而 MSVC 链接器默认只给 1 MB。这里只是预留地址空间，用到的部分才占内存。
+    let target = |key: &str| std::env::var(key).unwrap_or_default();
+    if target("CARGO_CFG_TARGET_OS") == "windows" && target("CARGO_CFG_TARGET_ENV") == "msvc" {
+        println!("cargo:rustc-link-arg-bins=/STACK:8388608");
+    }
+
     #[cfg(windows)]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         // FILEVERSION / PRODUCTVERSION 资源只接受纯数字四段（u16 × 4），

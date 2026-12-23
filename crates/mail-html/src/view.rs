@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use anyhow::Result;
 use anyrender::{AntiAliasing, ImageRenderer, PaintScene};
 use anyrender_vello_cpu::VelloCpuImageRenderer;
 use blitz_dom::traversal::TreeTraverser;
@@ -13,6 +14,7 @@ use peniko::kurbo::{Affine, Rect};
 use peniko::{Color, Fill};
 
 use crate::dark::{self, Appearance, BodyScheme, Palette};
+use crate::nesting;
 use crate::resources::{MailNetProvider, Resources};
 
 /// 叠在 Blitz 默认 UA 样式表之后的邮件默认样式。作者样式（邮件自己的 CSS）仍然优先。
@@ -104,13 +106,17 @@ impl HtmlView {
     /// 解析 `html` 并按 `width`（逻辑像素）排版；超宽固定模板自动缩小以适应宽度。
     ///
     /// `appearance` 为深色时按邮件内容决定配色，见 [`BodyScheme`]。
+    ///
+    /// 嵌套太深时返回错误：继续排版会栈溢出，整个进程直接退出。上限按 8 MB 栈定，
+    /// 要在栈更小的线程里排版，就别拿外来的 HTML 直接调。
     pub fn new(
         html: &str,
         resources: Arc<Resources>,
         width: f32,
         scale: f32,
         appearance: Appearance,
-    ) -> HtmlView {
+    ) -> Result<HtmlView> {
+        nesting::check_source(html)?;
         let width = width.max(1.0);
         let scale = scale.max(0.1);
         let net = Arc::new(MailNetProvider {
@@ -125,7 +131,12 @@ impl HtmlView {
             net_provider: Some(net),
             ..DocumentConfig::default()
         };
-        let mut doc = HtmlDocument::from_html(html, config);
+        // Blitz 见到 XHTML 的 DOCTYPE 或命名空间就改用 XML 解析，而营销邮件大多带着这种 DOCTYPE、
+        // 正文却是普通 HTML：没闭合的 `<br>`、`<img>` 会一层套一层，后面的文字全部丢失。
+        // 前面垫一个空注释，让它始终按 HTML 解析，与浏览器一致。
+        let html = html.trim_start_matches('\u{feff}');
+        let mut doc = HtmlDocument::from_html(&format!("<!---->{html}"), config);
+        nesting::check_tree(&doc)?;
 
         let mut scheme = BodyScheme::Original;
         let mut color_scheme = ColorScheme::Light;
@@ -160,7 +171,7 @@ impl HtmlView {
             renderer: None,
         };
         view.settle_and_fit();
-        view
+        Ok(view)
     }
 
     /// 处理已到达的资源并重新排版。内嵌资源同步送达，几轮就稳定；远程图片异步到达，
@@ -637,7 +648,8 @@ mod tests {
             400.0,
             1.0,
             Appearance::Light,
-        );
+        )
+        .unwrap();
         assert!(narrow.is_shrunk(), "fit_scale={}", narrow.fit_scale());
         assert!(narrow.fit_scale() < 0.7 && narrow.fit_scale() > 0.5);
         let pixels = narrow.render(0.0, 60.0);
@@ -664,7 +676,8 @@ mod tests {
             480.0,
             1.0,
             Appearance::Light,
-        );
+        )
+        .unwrap();
         let base_h = view.content_height();
         assert_eq!(
             view.link_at(60.0, 20.0).as_deref(),
@@ -690,6 +703,7 @@ mod tests {
             1.0,
             Appearance::Dark { canvas: CANVAS },
         )
+        .unwrap()
     }
 
     /// 渲染结果里最亮的像素的平均通道值（找文字的颜色）。
@@ -748,7 +762,8 @@ mod tests {
             320.0,
             1.0,
             Appearance::Light,
-        );
+        )
+        .unwrap();
         assert_eq!(view.scheme(), BodyScheme::Original);
         let pixels = view.render(0.0, 40.0);
         assert_eq!(&pixels.rgba[..3], &[0xff, 0xff, 0xff]);
@@ -772,7 +787,7 @@ mod tests {
         </body></html>"#;
 
         let resources = Arc::new(Resources::new().with_inline("inline@mini-mail", b"PNG".to_vec()));
-        let mut view = HtmlView::new(html, resources, 600.0, 1.0, Appearance::Light);
+        let mut view = HtmlView::new(html, resources, 600.0, 1.0, Appearance::Light).unwrap();
         let _ = view.render(0.0, 120.0);
         assert!(
             view.blocked_remote() >= 2,
@@ -786,7 +801,8 @@ mod tests {
             400.0,
             1.0,
             Appearance::Light,
-        );
+        )
+        .unwrap();
         assert_eq!(safe_only.blocked_remote(), 0);
     }
 
@@ -825,7 +841,7 @@ mod tests {
         </body></html>"#;
 
         let resources = Arc::new(Resources::new().allow_remote(fetcher.clone()));
-        let mut view = HtmlView::new(html, resources, 200.0, 1.0, Appearance::Light);
+        let mut view = HtmlView::new(html, resources, 200.0, 1.0, Appearance::Light).unwrap();
         let before = view.render(0.0, 120.0);
         let count_red = |px: &Pixels| -> usize {
             let (rgba, _) = px.rgba.as_chunks::<4>();
@@ -867,7 +883,8 @@ mod tests {
             480.0,
             1.0,
             Appearance::Light,
-        );
+        )
+        .unwrap();
 
         let en = view.find_matches("hello");
         assert_eq!(en.len(), 2, "英文查找应忽略大小写");
@@ -904,7 +921,8 @@ mod tests {
             260.0,
             1.0,
             Appearance::Light,
-        );
+        )
+        .unwrap();
         for zoom in [1.0, 1.5] {
             view.set_zoom(zoom);
             // 先渲染靠下的一段：渲染会滚动视口，区域不能跟着偏移。
@@ -965,7 +983,8 @@ mod tests {
             400.0,
             1.0,
             Appearance::Light,
-        );
+        )
+        .unwrap();
         let (width, height) = (view.width(), view.content_height());
         for area in view.link_areas() {
             assert_eq!(area.hit.href, "https://evil.example/huge");
@@ -973,6 +992,126 @@ mod tests {
                 assert!(x >= 0.0 && y >= 0.0, "({x}, {y})");
                 assert!(x + w <= width + 0.01 && y + h <= height + 0.01);
             }
+        }
+    }
+
+    /// 在 8 MB 栈（与各平台主线程一致）的线程里跑：测试线程默认只有 2 MB，而且栈溢出会直接结束测试进程。
+    fn with_main_thread_stack(test: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(test)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn try_view(html: &str, appearance: Appearance) -> Result<HtmlView> {
+        HtmlView::new(html, Arc::new(Resources::new()), 600.0, 1.0, appearance)
+    }
+
+    #[test]
+    fn nesting_up_to_the_limit_lays_out_and_renders() {
+        with_main_thread_stack(|| {
+            // `<html>`、`<body>` 占两层。
+            let depth = nesting::MAX_DEPTH - 2;
+            for (open, close, per_level) in [
+                ("<div>", "</div>", 1),
+                ("<blockquote>", "</blockquote>", 1),
+                ("<span>", "</span>", 1),
+                ("<div style='display:flex'>", "</div>", 1),
+                ("<ul><li>", "</li></ul>", 2),
+                ("<table><tr><td>", "</td></tr></table>", 4),
+                // 实测最费栈的一种：每层都是文字、块、行内块混排。
+                ("<div style='display:inline-block'>x", "<p></p></div>", 1),
+            ] {
+                let build = |n: usize| format!("{}最里层{}", open.repeat(n), close.repeat(n));
+                for appearance in [Appearance::Light, Appearance::Dark { canvas: CANVAS }] {
+                    let mut view = try_view(&build(depth / per_level - 1), appearance).unwrap();
+                    view.resize(420.0, 1.25);
+                    view.set_zoom(1.5);
+                    let pixels = view.render(0.0, 200.0);
+                    assert_eq!(pixels.width, 525);
+                    assert_eq!(view.find_matches("最里层").len(), 1, "{open}");
+                    assert!(view.plain_text().contains("最里层"));
+                    view.link_areas();
+                    view.link_hit_at(100.0, 100.0);
+                }
+                assert!(
+                    try_view(&build(depth / per_level + 1), Appearance::Light).is_err(),
+                    "{open} 超过上限应当拒绝"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn absurd_nesting_is_rejected_without_overflowing() {
+        // 测试线程只有 2 MB 栈，能跑完就说明没有往下递归。
+        for html in [
+            "<div>".repeat(5000),
+            format!(
+                "{}x{}",
+                "<blockquote>".repeat(5000),
+                "</blockquote>".repeat(5000)
+            ),
+            "<table><tr><td>".repeat(5000),
+            "<div>".repeat(1000),
+            // 错位的格式标签会让解析器整棵搬动子树，或者在每个块里重建一遍。
+            format!("<b><div>{}x</b>", "<span>".repeat(50_000)),
+            (0..5000).map(|i| format!("<p><b id={i}>")).collect(),
+            // 结束标签对不上，不能把层数抵消掉。
+            "<div title='</div>'><!--</div>--></span>".repeat(5000),
+        ] {
+            for appearance in [Appearance::Light, Appearance::Dark { canvas: CANVAS }] {
+                assert!(try_view(&html, appearance).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn long_reply_chains_and_nested_tables_are_not_rejected() {
+        with_main_thread_stack(|| {
+            let gmail = format!(
+                "{}最早的一封{}",
+                "<div class=\"gmail_quote\"><div>某人写道：<br></div><blockquote style=\"margin:0 0 0 .8ex;\
+                 border-left:1px solid #ccc;padding-left:1ex\"><div dir=\"ltr\">回复正文<br>"
+                    .repeat(60),
+                "</div></blockquote></div>".repeat(60),
+            );
+            let marketing = format!(
+                "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\" \"x.dtd\"><html><body>\
+                 <center>{}<p>正文<br><img src=a.png>{}</center></body></html>",
+                "<table width=\"100%\"><tbody><tr><td align=center><div>".repeat(25),
+                "</div></td></tr></tbody></table>".repeat(25),
+            );
+            let plain = crate::plain_text_to_html(&format!("{} 引用\n正文", ">".repeat(80)));
+            // 标签多、写法松散，但嵌套不深。
+            let sloppy = format!("<table>{}</table>", "<tr><td><p>甲<td>乙<br>".repeat(1500));
+            for html in [gmail, marketing, plain, sloppy] {
+                let mut view = try_view(&html, Appearance::Light).unwrap();
+                assert!(view.content_height() > 20.0);
+                view.render(0.0, 300.0);
+            }
+        });
+    }
+
+    #[test]
+    fn xhtml_doctype_mail_is_parsed_as_html() {
+        let body = "<head><meta charset=utf-8></head><body>第一行<br>第二行<br>\
+                    <img src=a.png>图后文字<p>段落一<p>段落二</body></html>";
+        let height = |prefix: &str| {
+            let view = try_view(&format!("{prefix}{body}"), Appearance::Light).unwrap();
+            assert_eq!(view.find_matches("第二行").len(), 1, "{prefix}");
+            assert_eq!(view.find_matches("图后文字").len(), 1, "{prefix}");
+            view.content_height()
+        };
+        let expected = height("<!DOCTYPE html><html>");
+        for prefix in [
+            "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\" \"x.dtd\">\n<html>",
+            "\u{feff}<html xmlns=\"http://www.w3.org/1999/xhtml\">",
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><html>",
+        ] {
+            assert_eq!(height(prefix), expected, "{prefix}");
         }
     }
 }

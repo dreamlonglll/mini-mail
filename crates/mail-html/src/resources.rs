@@ -3,6 +3,8 @@
 //! Blitz 通过 [`NetProvider`] 取图片、样式表、字体。邮件客户端不能像浏览器那样
 //! 放开取：远程资源会暴露“已读”和 IP，默认一律拦截，只记个数，界面据此提示
 //! “显示远程图片”。
+//!
+//! 字体不管从哪来一律不要，见 [`is_font`]。
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -66,6 +68,51 @@ fn normalize_cid(cid: &str) -> String {
     cid.to_ascii_lowercase()
 }
 
+/// 内容是不是字体。只看文件头，不信 MIME 与扩展名：Blitz 自己也是按文件头认的。
+///
+/// 邮件自带的字体不能用：SVG 图片里的文字会选到它，而字体里的 SVG 字形由 usvg 用默认解析器解析，
+/// 会把里面的 `href` 当本地或网络共享路径去读，绕过远程图片拦截。
+///
+/// Blitz 只解压 WOFF / WOFF2，解压器只认各自的文件头；其余原样交给 fontique，它只认 OpenType、
+/// TrueType（含苹果的 `true`）和字体集。`typ1` 目前没人认，一并拦掉。
+fn is_font(bytes: &[u8]) -> bool {
+    const MAGIC: [&[u8; 4]; 7] = [
+        b"OTTO",
+        &[0, 1, 0, 0],
+        b"true",
+        b"typ1",
+        b"ttcf",
+        b"wOFF",
+        b"wOF2",
+    ];
+    MAGIC.iter().any(|magic| bytes.starts_with(*magic))
+}
+
+/// 把取到的内容交给 Blitz；是字体就按取不到处理，正文退回系统字体。
+fn deliver(handler: Box<dyn NetHandler>, url: String, bytes: Bytes) {
+    if is_font(&bytes) {
+        handler.error(url, "不使用邮件自带的字体".to_owned());
+    } else {
+        handler.bytes(url, bytes);
+    }
+}
+
+/// 在 8 MB 栈（与主线程一致）的线程里交付，等它处理完。
+///
+/// 下载完成的回调跑在后台线程上，默认只有 2 MB 栈，而 usvg 解析 SVG 是递归的：
+/// 实测嵌套约 600 层就溢出，它自己却允许 1024 层，一张远程 SVG 就能让进程退出。
+fn deliver_from_worker(handler: Box<dyn NetHandler>, url: String, bytes: Bytes) {
+    let spawned = std::thread::Builder::new()
+        .name("mail-html-resource".to_owned())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || deliver(handler, url, bytes));
+    match spawned {
+        // 解析时 panic 只损失这一个资源。
+        Ok(thread) => drop(thread.join()),
+        Err(error) => log::warn!("无法创建资源解析线程：{error}"),
+    }
+}
+
 /// 把 [`Resources`] 接到 Blitz 上。
 pub(crate) struct MailNetProvider {
     pub(crate) resources: Arc<Resources>,
@@ -80,12 +127,12 @@ impl NetProvider for MailNetProvider {
                 let raw = &url["cid:".len()..];
                 let cid = percent_decode(raw);
                 match self.resources.inline.get(&normalize_cid(&cid)) {
-                    Some(bytes) => handler.bytes(url, bytes.clone()),
+                    Some(bytes) => deliver(handler, url, bytes.clone()),
                     None => handler.error(url, format!("没有 Content-ID 为 {cid} 的内嵌资源")),
                 }
             }
             "data" => match decode_data_url(&url) {
-                Some(bytes) => handler.bytes(url, Bytes::from(bytes)),
+                Some(bytes) => deliver(handler, url, Bytes::from(bytes)),
                 None => handler.error(url, "data: URL 无法解码".to_owned()),
             },
             "http" | "https" => match &self.resources.remote {
@@ -94,7 +141,7 @@ impl NetProvider for MailNetProvider {
                     fetcher.fetch(
                         &url,
                         Box::new(move |result| match result {
-                            Ok(bytes) => handler.bytes(resolved, Bytes::from(bytes)),
+                            Ok(bytes) => deliver_from_worker(handler, resolved, Bytes::from(bytes)),
                             Err(error) => handler.error(resolved, error),
                         }),
                     );
@@ -138,6 +185,172 @@ fn percent_decode(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    use blitz_traits::net::Url;
+
+    use crate::{Appearance, HtmlView};
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\0";
+
+    /// 各种字体的文件头加占位字节。
+    fn fonts() -> Vec<Vec<u8>> {
+        [
+            b"OTTO",
+            b"\0\x01\0\0",
+            b"true",
+            b"typ1",
+            b"ttcf",
+            b"wOFF",
+            b"wOF2",
+        ]
+        .into_iter()
+        .map(|magic| [magic.as_slice(), &[0; 60]].concat())
+        .collect()
+    }
+
+    /// 立即把固定内容交回去的下载器。
+    struct FixedFetcher(Vec<u8>);
+
+    impl RemoteFetcher for FixedFetcher {
+        fn fetch(&self, _url: &str, done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>) {
+            done(Ok(self.0.clone()));
+        }
+    }
+
+    type Fetched = Result<Vec<u8>, String>;
+
+    /// 记下 Blitz 那一侧收到的是内容还是失败。
+    struct Recorder(Arc<Mutex<Vec<Fetched>>>);
+
+    impl NetHandler for Recorder {
+        fn bytes(self: Box<Self>, _url: String, bytes: Bytes) {
+            self.0.lock().unwrap().push(Ok(bytes.to_vec()));
+        }
+
+        fn error(self: Box<Self>, _url: String, error: String) {
+            self.0.lock().unwrap().push(Err(error));
+        }
+    }
+
+    /// 取一个地址，返回交给 Blitz 的结果；必须恰好回应一次，否则 Blitz 会一直等。
+    fn fetch(resources: Resources, url: &str) -> Fetched {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let provider = MailNetProvider {
+            resources: Arc::new(resources),
+        };
+        provider.fetch(
+            0,
+            Request::get(Url::parse(url).unwrap()),
+            Box::new(Recorder(Arc::clone(&seen))),
+        );
+        let mut seen = std::mem::take(&mut *seen.lock().unwrap());
+        assert_eq!(seen.len(), 1, "{url}");
+        seen.remove(0)
+    }
+
+    fn data_url(mime: &str, bytes: &[u8]) -> String {
+        let hex: String = bytes.iter().map(|b| format!("%{b:02x}")).collect();
+        format!("data:{mime},{hex}")
+    }
+
+    #[test]
+    fn inline_fonts_are_refused_and_images_pass() {
+        let get = |bytes: &[u8]| {
+            fetch(
+                Resources::new().with_inline("x@mail", bytes.to_vec()),
+                "cid:x@mail",
+            )
+        };
+        for font in fonts() {
+            assert!(get(&font).is_err(), "{:?}", &font[..4]);
+        }
+        assert_eq!(get(PNG).unwrap(), PNG);
+        assert_eq!(get(b"p{color:red}").unwrap(), b"p{color:red}");
+    }
+
+    #[test]
+    fn data_url_fonts_are_refused_and_images_pass() {
+        // 谎报 MIME 也拦得住。
+        for mime in ["font/woff2", "image/png", "text/plain"] {
+            for font in fonts() {
+                let result = fetch(Resources::new(), &data_url(mime, &font));
+                assert!(result.is_err(), "{mime} {:?}", &font[..4]);
+            }
+        }
+        let image = fetch(Resources::new(), &data_url("image/png", PNG));
+        assert_eq!(image.unwrap(), PNG);
+    }
+
+    #[test]
+    fn remote_fonts_are_refused_and_images_pass() {
+        let get = |bytes: &[u8]| {
+            let fetcher = Arc::new(FixedFetcher(bytes.to_vec()));
+            fetch(
+                Resources::new().allow_remote(fetcher),
+                "https://img.example/logo.png",
+            )
+        };
+        for font in fonts() {
+            assert!(get(&font).is_err(), "{:?}", &font[..4]);
+        }
+        assert_eq!(get(PNG).unwrap(), PNG);
+    }
+
+    /// 收到内容时占用 3 MB 栈：留在下载线程上（测试线程同样是 2 MB）就会溢出。
+    struct StackHungry;
+
+    impl NetHandler for StackHungry {
+        fn bytes(self: Box<Self>, _url: String, _bytes: Bytes) {
+            // 按引用传：按值传在 debug 版里会再复制一份，占用就不止 3 MB 了。
+            let buffer = [1_u8; 3 * 1024 * 1024];
+            std::hint::black_box(&buffer);
+        }
+    }
+
+    #[test]
+    fn remote_content_is_parsed_on_a_large_stack() {
+        let fetcher = Arc::new(FixedFetcher(PNG.to_vec()));
+        MailNetProvider {
+            resources: Arc::new(Resources::new().allow_remote(fetcher)),
+        }
+        .fetch(
+            0,
+            Request::get(Url::parse("https://img.example/deep.svg").unwrap()),
+            Box::new(StackHungry),
+        );
+    }
+
+    #[test]
+    fn mail_with_font_face_still_lays_out() {
+        let font = &fonts()[0];
+        let html = format!(
+            r#"<html><head>
+            <link rel="stylesheet" href="{}">
+            <link rel="stylesheet" href="cid:font@mail">
+            <style>
+            @font-face {{ font-family: A; src: url("cid:font@mail"); }}
+            @font-face {{ font-family: B; src: url("{}") format("opentype"); }}
+            @font-face {{ font-family: C; src: url("https://f.example/c.woff2") format("woff2"); }}
+            </style></head>
+            <body style="font-family:A,B,C">正文 Body <b style="font-family:C">粗体</b></body></html>"#,
+            data_url(
+                "text/css",
+                b"@font-face{font-family:D;src:url(cid:font@mail)} b{display:block;height:200px}"
+            ),
+            data_url("font/otf", font),
+        );
+        let resources = Resources::new()
+            .with_inline("font@mail", font.clone())
+            .allow_remote(Arc::new(FixedFetcher(fonts()[6].clone())));
+        let mut view =
+            HtmlView::new(&html, Arc::new(resources), 320.0, 1.0, Appearance::Light).unwrap();
+        // 外链样式表里的高度生效，说明没有卡在等资源上。
+        assert!(view.content_height() > 200.0);
+        let pixels = view.render(0.0, 60.0);
+        let (rgba, _) = pixels.rgba.as_chunks::<4>();
+        assert!(rgba.iter().any(|p| p[0] < 80), "应当用系统字体画出文字");
+    }
 
     #[test]
     fn cid_is_normalized() {

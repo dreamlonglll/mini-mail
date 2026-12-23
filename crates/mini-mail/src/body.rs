@@ -4,7 +4,8 @@
 //! - 超宽固定模板（如 600px 营销邮件）在窄阅读区自动等比缩小以适应宽度；
 //! - `cid:` 内嵌图片直接从本地缓存喂入 Blitz；远程图片仅在用户放行或发件人受信任时异步加载；
 //! - 深色主题下按邮件内容选配色（见 [`mail_html::BodyScheme`]），普通邮件转成深底浅字；
-//! - Blitz 若对异常 HTML 发生 panic，自动捕获并回落到 CPUI `rich_text` 后备视图。
+//! - Blitz 若对异常 HTML 发生 panic，自动捕获并回落到 CPUI `rich_text` 后备视图；
+//!   嵌套太深会栈溢出、捕获不了，由 [`HtmlView::new`] 提前拒绝，同样回落。
 
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
@@ -30,6 +31,8 @@ pub const COMPOSE_PREVIEW_TAG: u32 = 3;
 const TILE: f32 = 512.0;
 /// 可见范围之外，上下各多保留几块。
 const MARGIN_TILES: u32 = 1;
+/// 后备视图里列表最多缩进几级：再深就把文字挤出阅读区了。
+const MAX_LIST_INDENT: u8 = 8;
 
 /// 全局单调递增的 `custom_area` 版本号，确保重建 `BodyView` 后一定触发 CPUI 重绘。
 static NEXT_BODY_REVISION: AtomicU64 = AtomicU64::new(1);
@@ -114,7 +117,7 @@ impl RemoteFetcher for WakerRemoteFetcher {
 
 pub struct BodyView {
     pub message: MessageId,
-    /// Blitz 视图；若解析或渲染异常则为 `None`，自动回落到 `fallback`。
+    /// Blitz 视图；嵌套太深，或解析、渲染异常时为 `None`，自动回落到 `fallback`。
     view: Option<HtmlView>,
     tiles: HashMap<u32, Pixels>,
     /// 内容或像素变化时递增，作为 `custom_area` 的 revision。
@@ -174,7 +177,11 @@ impl BodyView {
         let view = match std::panic::catch_unwind(AssertUnwindSafe(|| {
             HtmlView::new(&html, Arc::new(resources), width, scale, appearance)
         })) {
-            Ok(v) => Some(v),
+            Ok(Ok(view)) => Some(view),
+            Ok(Err(reason)) => {
+                log::warn!("邮件正文改用后备纯文本视图（message_id={message}）：{reason}");
+                None
+            }
             Err(_) => {
                 log::error!("Blitz 解析邮件正文失败（message_id={message}），已切换后备纯文本视图");
                 None
@@ -574,7 +581,7 @@ fn render_block_kind(ui: &mut Ui<'_>, kind: &BlockKind, terms: &[String]) -> Opt
             let mut clicked = None;
             ui.row()
                 .w_fill()
-                .pl(*depth as f32 * 16.0)
+                .pl(f32::from((*depth).min(MAX_LIST_INDENT)) * 16.0)
                 .gap(8)
                 .items_start()
                 .children(|ui| {
@@ -784,4 +791,65 @@ fn render_spans(
     })
     .selectable()
     .clicked_key()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn body_view(html: String) -> BodyView {
+        let body = MessageBody {
+            html: Some(html),
+            ..MessageBody::default()
+        };
+        BodyView::new(1, &body, &[], None, None, 400.0, 1.0, Appearance::Light)
+    }
+
+    /// 只画后备视图的界面。
+    struct FallbackOnly(BodyView);
+
+    impl cpui::App for FallbackOnly {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            render_fallback_body(ui, self.0.fallback_doc(), None);
+        }
+    }
+
+    #[test]
+    fn absurdly_nested_mail_falls_back_and_stays_readable() {
+        // 真往下排版的话，5000 层会溢出测试线程的栈，整个测试进程直接退出。
+        for (open, close) in [
+            ("<div>", "</div>"),
+            ("<blockquote>", "</blockquote>"),
+            ("<ul><li>", "</li></ul>"),
+            ("<table><tr><td>", "</td></tr></table>"),
+        ] {
+            let html = format!("{}最里层{}", open.repeat(5000), close.repeat(5000));
+            let mut view = body_view(html);
+            assert!(view.is_blitz_failed(), "{open}");
+            assert!(view.plain_text().contains("最里层"), "{open}");
+            view.layout(300.0, 1.25, 1.5);
+            view.ensure_visible(0.0, 500.0);
+            assert!(view.link_areas().is_empty());
+
+            let mut target = cpui::Offscreen::new(400.0, 300.0, 1.0).expect("创建离屏画布失败");
+            let mut ctx = cpui::Context::new(cpui::Theme::light());
+            let mut app = FallbackOnly(view);
+            for _ in 0..3 {
+                ctx.frame(&mut target, &mut app);
+            }
+            let pixels = &target.snapshot().pixels;
+            let inked = pixels.iter().filter(|&&p| p != pixels[0]).count();
+            assert!(inked > 50, "{open} 的文字被挤出了画面，只有 {inked} 个像素");
+        }
+    }
+
+    #[test]
+    fn ordinary_reply_chain_keeps_html_view() {
+        let html = format!(
+            "{}最早的一封{}",
+            "<div>回复<blockquote>".repeat(30),
+            "</blockquote></div>".repeat(30)
+        );
+        assert!(!body_view(html).is_blitz_failed());
+    }
 }
