@@ -616,6 +616,12 @@ impl ComposeState {
         self.force_close_confirmed = false;
     }
 
+    /// 当前内容在草稿箱里没有对应的草稿：清掉基线，换信或关窗前才会先保存 / 提醒。
+    pub fn mark_unsaved(&mut self) {
+        self.draft_id = None;
+        self.saved_snapshot = ComposeSnapshot::default();
+    }
+
     /// 标记草稿保存成功并刷新底部“已保存 HH:MM”提示。
     pub fn mark_saved(&mut self, draft_id: MessageId) {
         self.draft_id = Some(draft_id);
@@ -698,6 +704,16 @@ impl ComposeState {
 
     pub fn is_sending(&self) -> bool {
         self.sending.is_some()
+    }
+
+    /// 测试用：进入「正在发送」状态。返回的发送端要留着，丢掉就等于发信线程中止。
+    #[cfg(test)]
+    pub(crate) fn simulate_sending(
+        &mut self,
+    ) -> std::sync::mpsc::Sender<Result<SendOutcome, SendFailure>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.sending = Some(rx);
+        tx
     }
 
     pub fn set_error(&mut self, msg: impl Into<String>) {

@@ -2557,6 +2557,181 @@ fn undo_send_queues_restores_dispatches_and_protects_on_quit() {
     );
 }
 
+/// 在真实的一帧里调用需要 `Ui` 的操作。
+fn run_in_frame<R: 'static>(
+    app: MailApp,
+    action: impl FnOnce(&mut MailApp, &mut Ui<'_>) -> R + 'static,
+) -> (MailApp, R) {
+    struct Harness<F, R> {
+        app: MailApp,
+        action: Option<F>,
+        result: Option<R>,
+    }
+    impl<F, R> cpui::App for Harness<F, R>
+    where
+        F: FnOnce(&mut MailApp, &mut Ui<'_>) -> R + 'static,
+        R: 'static,
+    {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.app.main_window(ui);
+            if let Some(action) = self.action.take() {
+                self.result = Some(action(&mut self.app, ui));
+            }
+        }
+    }
+    let mut harness = Harness {
+        app,
+        action: Some(action),
+        result: None,
+    };
+    let mut target = cpui::Offscreen::new(1240.0, 780.0, 1.0).expect("创建离屏画布失败");
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    ctx.set_keymap(keymap());
+    ctx.frame(&mut target, &mut harness);
+    (harness.app, harness.result.expect("这一帧没有执行操作"))
+}
+
+fn draft_with_subject(app: &MailApp, subject: &str) -> Option<SavedDraft> {
+    app.store
+        .list_messages_by_role_limited(FolderRole::Drafts, None)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.subject == subject)
+        .and_then(|m| app.store.load_draft(m.id).unwrap())
+}
+
+fn letter(account_id: AccountId, subject: &str) -> ComposeState {
+    let mut state = ComposeState::default();
+    state.account_id = Some(account_id);
+    state.to.set_raw("hanmeimei@example.com");
+    state.subject = subject.into();
+    state.body = format!("{subject}的正文");
+    state
+}
+
+fn enqueue_letter(app: &mut MailApp, snapshot: &ComposeState) -> u64 {
+    let account_id = snapshot.account_id.unwrap();
+    app.enqueue_pending_send(
+        account_id,
+        OutgoingMessage {
+            subject: snapshot.subject.clone(),
+            ..OutgoingMessage::default()
+        },
+        snapshot.clone_for_restore(),
+        Duration::from_secs(60),
+    );
+    app.pending_sends.last().unwrap().id
+}
+
+#[test]
+fn undo_send_keeps_the_letter_being_written_in_drafts() {
+    let mut app = MailApp::new(None, false, true);
+    let acc_id = app.accounts[0].id;
+    let first = enqueue_letter(&mut app, &letter(acc_id, "第一封"));
+    let second = enqueue_letter(&mut app, &letter(acc_id, "第二封"));
+    app.compose = letter(acc_id, "正在写的信");
+    app.compose_open = true;
+
+    let (app, undone) = run_in_frame(app, move |app, ui| {
+        app.cancel_pending_send_and_restore(ui, second)
+    });
+    assert!(undone);
+    assert_eq!(app.compose.subject, "第二封");
+    let parked = draft_with_subject(&app, "正在写的信").expect("正在写的信应存进草稿箱");
+    assert_eq!(parked.body, "正在写的信的正文");
+    assert_eq!(parked.to, "hanmeimei@example.com");
+
+    // 刚恢复、一个字没改的信也只存在于写信窗口里，再撤销一封时同样要保住。
+    assert!(app.compose.should_confirm_close());
+    let (app, undone) = run_in_frame(app, move |app, ui| {
+        app.cancel_pending_send_and_restore(ui, first)
+    });
+    assert!(undone);
+    assert_eq!(app.compose.subject, "第一封");
+    assert!(draft_with_subject(&app, "第二封").is_some());
+    assert!(app.pending_sends.is_empty());
+}
+
+#[test]
+fn undo_send_does_not_overwrite_newer_edits_of_the_same_draft() {
+    // 新改动可能还没保存，也可能已经被自动保存进这份草稿。
+    for auto_saved in [false, true] {
+        undo_send_after_editing_the_same_draft(auto_saved);
+    }
+}
+
+fn undo_send_after_editing_the_same_draft(auto_saved: bool) {
+    let mut app = MailApp::new(None, false, true);
+    let acc_id = app.accounts[0].id;
+    let mut sent = letter(acc_id, "发出的版本");
+    let draft_id = app.store.save_draft(&sent.to_saved_draft(acc_id)).unwrap();
+    sent.mark_saved(draft_id);
+    let pending = enqueue_letter(&mut app, &sent);
+    // 撤销之前又从草稿箱打开同一份草稿改了内容。
+    app.compose = letter(acc_id, "后来改的版本");
+    app.compose.draft_id = Some(draft_id);
+    app.compose_open = true;
+    if auto_saved {
+        app.save_compose_draft_silently().unwrap();
+    }
+
+    let (mut app, undone) = run_in_frame(app, move |app, ui| {
+        app.cancel_pending_send_and_restore(ui, pending)
+    });
+    assert!(undone);
+    assert_eq!(app.compose.subject, "发出的版本");
+    app.save_compose_draft_silently().unwrap();
+    assert!(draft_with_subject(&app, "后来改的版本").is_some());
+    assert!(draft_with_subject(&app, "发出的版本").is_some());
+}
+
+#[test]
+fn undo_send_while_another_letter_is_sending_moves_the_recalled_one_to_drafts() {
+    let mut app = MailApp::new(None, false, true);
+    let acc_id = app.accounts[0].id;
+    let pending = enqueue_letter(&mut app, &letter(acc_id, "撤回的信"));
+    app.compose = letter(acc_id, "正在发送的信");
+    app.compose_open = true;
+    let _sending = app.compose.simulate_sending();
+
+    let (app, undone) = run_in_frame(app, move |app, ui| {
+        app.cancel_pending_send_and_restore(ui, pending)
+    });
+    assert!(undone);
+    assert!(app.pending_sends.is_empty(), "撤回后不能再到点发出");
+    assert_eq!(app.compose.subject, "正在发送的信");
+    assert!(app.compose.is_sending());
+    let recalled = draft_with_subject(&app, "撤回的信").expect("撤回的信应存进草稿箱");
+    assert_eq!(recalled.body, "撤回的信的正文");
+}
+
+#[test]
+fn reopening_a_failed_send_protects_the_current_letter() {
+    let mut app = MailApp::new(None, false, true);
+    let acc_id = app.accounts[0].id;
+    app.failed_send = Some(FailedSend {
+        subject: "失败的信".into(),
+        error: "550".into(),
+        compose_snapshot: Box::new(letter(acc_id, "失败的信")),
+        repair_server: None,
+    });
+    app.compose = letter(acc_id, "正在写的信");
+    app.compose_open = true;
+    let sending = app.compose.simulate_sending();
+
+    let (mut app, ()) = run_in_frame(app, move |app, ui| app.reopen_failed_send(ui));
+    assert_eq!(app.compose.subject, "正在写的信");
+    assert!(app.failed_send.is_some(), "腾不出写信窗口时失败条要留着");
+
+    // 发信线程中止后窗口恢复可编辑，这时再点就能换过来。
+    drop(sending);
+    assert!(app.compose.poll_send().is_none());
+    let (app, ()) = run_in_frame(app, move |app, ui| app.reopen_failed_send(ui));
+    assert_eq!(app.compose.subject, "失败的信");
+    assert!(app.failed_send.is_none());
+    assert!(draft_with_subject(&app, "正在写的信").is_some());
+}
+
 #[test]
 fn inbox_hover_activates_every_adjacent_row_across_idle_boundaries() {
     for reduced in [false, true] {

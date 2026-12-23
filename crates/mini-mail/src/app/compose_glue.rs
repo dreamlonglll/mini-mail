@@ -2,6 +2,12 @@ use mail_core::reply::QuotedDraft;
 
 use super::*;
 
+/// 写信窗口暂时不能换成另一封信的原因。
+enum ComposeOccupied {
+    Sending,
+    SaveFailed(String),
+}
+
 impl MailApp {
     pub(super) fn original_html_for(&self, message: &MessageSummary) -> Option<String> {
         self.store
@@ -249,13 +255,19 @@ impl MailApp {
 
     pub(super) fn save_compose_draft_silently(&mut self) -> Result<MessageId, String> {
         let fallback = self.accounts.first().map_or(0, |a| a.id);
-        if fallback == 0 {
+        let saved = self.compose.to_saved_draft(fallback);
+        let id = self.store_draft(&saved)?;
+        self.compose.mark_saved(id);
+        Ok(id)
+    }
+
+    /// 存进草稿箱，并刷新文件夹计数与正在看的草稿列表。
+    fn store_draft(&mut self, draft: &SavedDraft) -> Result<MessageId, String> {
+        if self.accounts.is_empty() {
             return Err("请先添加邮箱账户再保存草稿".into());
         }
-        let saved = self.compose.to_saved_draft(fallback);
-        match self.store.save_draft(&saved) {
+        match self.store.save_draft(draft) {
             Ok(id) => {
-                self.compose.mark_saved(id);
                 self.refresh_folders_and_unread();
                 let viewing_drafts = self
                     .folder
@@ -270,23 +282,37 @@ impl MailApp {
         }
     }
 
+    /// 换掉写信窗口的内容之前，先安置正在写的那封：有未保存的改动就存进草稿箱。
+    /// 返回那封信对应的草稿（没有就是 `None`）；返回 `Err` 时写信窗口不能动，调用方不得覆盖 `self.compose`。
+    fn park_current_compose(
+        &mut self,
+        ui: &mut Ui<'_>,
+    ) -> Result<Option<MessageId>, ComposeOccupied> {
+        if self.compose.is_sending() {
+            return Err(ComposeOccupied::Sending);
+        }
+        if !self.compose_open {
+            return Ok(None);
+        }
+        if self.compose.is_dirty() && self.compose.has_meaningful_content() {
+            self.save_compose_draft_silently()
+                .map_err(ComposeOccupied::SaveFailed)?;
+            ui.toast("原写信内容已自动保存到「草稿箱」");
+        }
+        Ok(self.compose.draft_id)
+    }
+
     pub(super) fn open_compose(&mut self, ui: &mut Ui<'_>, mut draft: ComposeState) {
-        if self.compose_open {
-            if self.compose.is_sending() {
+        match self.park_current_compose(ui) {
+            Ok(_) => {}
+            Err(ComposeOccupied::Sending) => {
                 ui.toast("上一封邮件正在发送中，请稍候完成后再新建或回复")
                     .warning();
                 return;
             }
-            if self.compose.is_dirty() && self.compose.has_meaningful_content() {
-                match self.save_compose_draft_silently() {
-                    Ok(_) => {
-                        ui.toast("原写信内容已自动保存到「草稿箱」");
-                    }
-                    Err(err) => {
-                        ui.toast(format!("保护原草稿失败：{err}")).danger();
-                        return;
-                    }
-                }
+            Err(ComposeOccupied::SaveFailed(err)) => {
+                ui.toast(format!("保护原草稿失败：{err}")).danger();
+                return;
             }
         }
         if draft.account_id.is_none() {
@@ -305,7 +331,18 @@ impl MailApp {
         ui.open_window(compose_window(), options);
     }
 
-    pub(super) fn open_compose_restored(&mut self, ui: &mut Ui<'_>, mut draft: ComposeState) {
+    /// 用撤回或发送失败的邮件重开写信窗口。调用前先 [`Self::park_current_compose`]，`parked` 是它返回的草稿。
+    fn open_compose_restored(
+        &mut self,
+        ui: &mut Ui<'_>,
+        mut draft: ComposeState,
+        parked: Option<MessageId>,
+    ) {
+        // 恢复的邮件若没有自己的草稿（或那份草稿正被写信窗口里更新的内容占用），就当作还没保存过：
+        // 否则一字未改时关窗、再换别的信都会悄悄丢掉它，或者把更新的草稿盖掉。
+        if draft.draft_id.is_none() || draft.draft_id == parked {
+            draft.mark_unsaved();
+        }
         if draft.account_id.is_none() {
             draft.account_id = self.new_draft().account_id;
         }
@@ -557,14 +594,59 @@ impl MailApp {
     }
 
     /// 撤销指定缓冲中的发信，并无损重新打开写信窗口供用户继续修改。
+    ///
+    /// 写信窗口里若有另一封正在写的信，先把它存进草稿箱；窗口实在腾不出来，就把撤回的这封存进草稿箱。
     pub(super) fn cancel_pending_send_and_restore(&mut self, ui: &mut Ui<'_>, id: u64) -> bool {
         let Some(pos) = self.pending_sends.iter().position(|p| p.id == id) else {
             return false;
         };
-        let item = self.pending_sends.remove(pos);
-        self.open_compose_restored(ui, *item.compose_snapshot);
-        ui.toast("已撤回发送，可继续编辑邮件").success();
-        true
+        if let Ok(parked) = self.park_current_compose(ui) {
+            let item = self.pending_sends.remove(pos);
+            self.open_compose_restored(ui, *item.compose_snapshot, parked);
+            ui.toast("已撤回发送，可继续编辑邮件").success();
+            return true;
+        }
+        let fallback = self.accounts.first().map_or(0, |a| a.id);
+        let mut saved = self.pending_sends[pos]
+            .compose_snapshot
+            .to_saved_draft(fallback);
+        if saved.message_id == self.compose.draft_id {
+            // 写信窗口里的信用着同一份草稿，发完会把它删掉，撤回的内容要另存一份。
+            saved.message_id = None;
+        }
+        match self.store_draft(&saved) {
+            Ok(_) => {
+                self.pending_sends.remove(pos);
+                ui.toast("已撤回发送，邮件已保存到「草稿箱」").success();
+                true
+            }
+            Err(err) => {
+                ui.toast(format!("撤回失败，邮件仍会按时发出：{err}"))
+                    .danger();
+                false
+            }
+        }
+    }
+
+    /// 重新编辑发送失败的邮件；写信窗口腾不出来时保留失败条，稍后可以再点。
+    pub(super) fn reopen_failed_send(&mut self, ui: &mut Ui<'_>) {
+        if self.failed_send.is_none() {
+            return;
+        }
+        match self.park_current_compose(ui) {
+            Ok(parked) => {
+                if let Some(fail) = self.failed_send.take() {
+                    self.open_compose_restored(ui, *fail.compose_snapshot, parked);
+                }
+            }
+            Err(ComposeOccupied::Sending) => {
+                ui.toast("写信窗口里的邮件正在发送，请稍候再重新编辑")
+                    .warning();
+            }
+            Err(ComposeOccupied::SaveFailed(err)) => {
+                ui.toast(format!("保护原草稿失败：{err}")).danger();
+            }
+        }
     }
 
     /// 退出应用前将尚未到期的缓冲发信落盘为本地草稿，避免静默丢失。
@@ -729,8 +811,8 @@ impl MailApp {
             let item = self.pending_sends.remove(pos);
             self.dispatch_pending_send(item);
         }
-        if reopen_failed && let Some(fail) = self.failed_send.take() {
-            self.open_compose_restored(ui, *fail.compose_snapshot);
+        if reopen_failed {
+            self.reopen_failed_send(ui);
         } else if dismiss_failed {
             self.failed_send = None;
         } else if let Some(server_id) = repair_failed {

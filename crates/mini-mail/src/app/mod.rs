@@ -30,7 +30,7 @@ use mail_core::mcp::{McpEvent, McpHttpHandle, McpServerStatus, generate_mcp_toke
 use mail_core::model::{
     Account, AccountGroup, AccountGroupId, AccountId, Address, AppSettings, Attachment, Folder,
     FolderId, FolderRole, MailServer, MailServerId, MessageId, MessageSummary, MotionPreference,
-    ThemeMode,
+    SavedDraft, ThemeMode,
 };
 use mail_core::otp::{self, DetectedOtp};
 use mail_core::remote_fetch::RemoteImageLoader;
