@@ -514,6 +514,10 @@ impl CalendarUiState {
     }
 }
 
+/// 时间轴里一个日程块至少占多少分钟的高度，再短就放不下标题。
+const MIN_BLOCK_MINS: f32 = 24.0;
+const DAY_MINS: f32 = 1440.0;
+
 /// 一条在时间轴里完成并发分列排版的日程块。
 #[derive(Clone, Debug)]
 pub struct LaidOutEvent {
@@ -534,8 +538,12 @@ pub fn layout_day_timed_events(day: NaiveDate, events: &[EventOccurrence]) -> Ve
         .iter()
         .filter(|o| !o.all_day && o.start_ts < day_end && o.end_ts.max(o.start_ts + 1) > day_start)
         .map(|o| {
-            let s = ((o.start_ts.max(day_start) - day_start) as f32 / 60.0).clamp(0.0, 1439.0);
-            let e = ((o.end_ts.min(day_end) - day_start) as f32 / 60.0).clamp(s + 24.0, 1440.0);
+            // 临近午夜才开始的日程整块往上挪：起点留在原处的话，下限会超过一天的末尾
+            // （`clamp` 直接 panic），块也几乎全被裁在时间轴外面。
+            let s = ((o.start_ts.max(day_start) - day_start) as f32 / 60.0)
+                .clamp(0.0, DAY_MINS - MIN_BLOCK_MINS);
+            let e = ((o.end_ts.min(day_end) - day_start) as f32 / 60.0)
+                .clamp(s + MIN_BLOCK_MINS, DAY_MINS);
             (o.clone(), s, e)
         })
         .collect();
@@ -778,18 +786,16 @@ mod tests {
     use super::*;
     use mail_core::calendar::model::{EventStatus, ParticipationStatus};
 
-    #[test]
-    fn lays_out_overlapping_day_events_into_non_colliding_columns() {
-        let day = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
-        let mk = |id: i64, sh: u32, eh: u32| EventOccurrence {
+    fn occurrence(id: i64, start: NaiveDateTime, end: NaiveDateTime) -> EventOccurrence {
+        EventOccurrence {
             event_id: id,
             calendar_id: 1,
             uid: format!("u{id}"),
             title: format!("E{id}"),
             location: String::new(),
             meeting_url: None,
-            start_ts: local_naive_to_utc_ts(day.and_hms_opt(sh, 0, 0).unwrap()),
-            end_ts: local_naive_to_utc_ts(day.and_hms_opt(eh, 0, 0).unwrap()),
+            start_ts: local_naive_to_utc_ts(start),
+            end_ts: local_naive_to_utc_ts(end),
             all_day: false,
             is_recurring: false,
             color: 0x2563EB,
@@ -798,6 +804,18 @@ mod tests {
             my_status: ParticipationStatus::Accepted,
             reminder_mins: None,
             source_message_id: None,
+        }
+    }
+
+    #[test]
+    fn lays_out_overlapping_day_events_into_non_colliding_columns() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        let mk = |id: i64, sh: u32, eh: u32| {
+            occurrence(
+                id,
+                day.and_hms_opt(sh, 0, 0).unwrap(),
+                day.and_hms_opt(eh, 0, 0).unwrap(),
+            )
         };
         let laid = layout_day_timed_events(day, &[mk(1, 9, 11), mk(2, 10, 12), mk(3, 14, 15)]);
         assert_eq!(laid.len(), 3);
@@ -805,5 +823,46 @@ mod tests {
         assert_eq!(laid[1].total_cols, 2);
         assert_ne!(laid[0].col, laid[1].col);
         assert_eq!(laid[2].total_cols, 1);
+    }
+
+    #[test]
+    fn events_starting_just_before_midnight_stay_fully_inside_the_day() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        let next = add_days_signed(day, 1);
+        for (h, m) in [(23, 30), (23, 36), (23, 37), (23, 45), (23, 59)] {
+            for end in [
+                day.and_hms_opt(23, 59, 59).unwrap(),
+                next.and_hms_opt(0, 0, 0).unwrap(),
+                next.and_hms_opt(1, 30, 0).unwrap(),
+            ] {
+                let event = occurrence(1, day.and_hms_opt(h, m, 0).unwrap(), end);
+                let laid = layout_day_timed_events(day, &[event]);
+                assert_eq!(laid.len(), 1);
+                let (start, stop) = (laid[0].start_mins, laid[0].end_mins);
+                assert!(
+                    start >= 0.0 && stop <= DAY_MINS && stop - start >= MIN_BLOCK_MINS,
+                    "{h}:{m:02} 的日程块越出当天：{start}..{stop}"
+                );
+            }
+        }
+
+        // 挪上来的块与前一条在画面上重叠时要分列，不能互相盖住。
+        let laid = layout_day_timed_events(
+            day,
+            &[
+                occurrence(
+                    1,
+                    day.and_hms_opt(23, 0, 0).unwrap(),
+                    day.and_hms_opt(23, 50, 0).unwrap(),
+                ),
+                occurrence(
+                    2,
+                    day.and_hms_opt(23, 55, 0).unwrap(),
+                    next.and_hms_opt(0, 0, 0).unwrap(),
+                ),
+            ],
+        );
+        assert_eq!(laid[0].total_cols, 2);
+        assert_ne!(laid[0].col, laid[1].col);
     }
 }
