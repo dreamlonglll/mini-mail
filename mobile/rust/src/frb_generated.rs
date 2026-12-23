@@ -249,10 +249,12 @@ fn wire__crate__api__mailbox__delete_message_impl(
             let mut deserializer =
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
             let api_message_id = <i64>::sse_decode(&mut deserializer);
+            let api_allow_permanent = <bool>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| {
                 transform_result_sse::<_, String>((move || {
-                    let output_ok = crate::api::mailbox::delete_message(api_message_id)?;
+                    let output_ok =
+                        crate::api::mailbox::delete_message(api_message_id, api_allow_permanent)?;
                     std::result::Result::Ok(output_ok)
                 })())
             }

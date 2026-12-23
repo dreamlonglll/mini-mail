@@ -184,6 +184,15 @@ class FakeRepository implements MailRepository {
   /// 读不出来的附件文件（保存草稿时报错）
   final Set<String> unreadableFiles = {};
 
+  /// 在「已删除」里的邮件：再删就是彻底删除（删除成功的邮件也会加进来）
+  final Set<int> trashed = {};
+
+  /// 不为空时，删除、移动、标已读、星标等它完成才返回（测试操作进行中的界面）
+  Completer<void>? writeGate;
+
+  /// 删除、移动、标已读、星标的失败原因（null = 成功）
+  String? writeError;
+
   /// 经服务器图片代理加载后的正文（`loadProxied: true` 时返回）
   final Map<int, HtmlBody> proxiedBodies = {};
 
@@ -341,7 +350,7 @@ class FakeRepository implements MailRepository {
     replyTo: const [],
     size: 1024,
     hasBody: bodies.containsKey(m.id),
-    deleteIsPermanent: false,
+    deleteIsPermanent: trashed.contains(m.id),
     senderAuthFailed: false,
   );
 
@@ -465,26 +474,36 @@ class FakeRepository implements MailRepository {
     );
   }
 
-  @override
-  Future<void> setSeen(int messageId, bool seen) async {
-    calls.add('setSeen($messageId, $seen)');
+  Future<void> _write(String call) async {
+    calls.add(call);
+    await writeGate?.future;
+    final error = writeError;
+    if (error != null) throw error;
   }
 
   @override
-  Future<void> setFlagged(int messageId, bool flagged) async {
-    calls.add('setFlagged($messageId, $flagged)');
+  Future<void> setSeen(int messageId, bool seen) =>
+      _write('setSeen($messageId, $seen)');
+
+  @override
+  Future<void> setFlagged(int messageId, bool flagged) =>
+      _write('setFlagged($messageId, $flagged)');
+
+  @override
+  Future<bool> deleteMessage(
+    int messageId, {
+    required bool allowPermanent,
+  }) async {
+    await _write('deleteMessage($messageId, allowPermanent=$allowPermanent)');
+    // 与 Rust 侧一样按当前位置判断，没确认过就不彻底删除
+    if (trashed.add(messageId)) return false;
+    if (!allowPermanent) throw '这次会彻底删除邮件，请再点一次「删除」并确认';
+    return true;
   }
 
   @override
-  Future<bool> deleteMessage(int messageId) async {
-    calls.add('deleteMessage($messageId)');
-    return false;
-  }
-
-  @override
-  Future<void> moveMessage(int messageId, int destFolderId) async {
-    calls.add('moveMessage($messageId, $destFolderId)');
-  }
+  Future<void> moveMessage(int messageId, int destFolderId) =>
+      _write('moveMessage($messageId, $destFolderId)');
 
   @override
   Future<void> syncNow([int? accountId]) async {

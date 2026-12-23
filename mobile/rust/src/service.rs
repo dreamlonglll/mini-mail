@@ -533,14 +533,8 @@ impl MailService {
         };
         let bcc = store.message_bcc(id).map_err(text)?;
         let has_body = store.has_body(id).map_err(text)?;
-        let trash = store
-            .folders_of(msg.account_id)
-            .map_err(text)?
-            .into_iter()
-            .find(|f| f.role == FolderRole::Trash)
-            .map(|f| f.id);
-        // 与桌面端 `delete_with_feedback` 相同：已在「已删除」里，或账户没有「已删除」时，删除即彻底删除
-        let delete_is_permanent = trash.is_none_or(|tid| tid == msg.folder_id);
+        let delete_is_permanent =
+            trash_destination(&store, msg.account_id, msg.folder_id)?.is_none();
         Ok(Some(MessageDetail {
             item: convert::message_item(&msg),
             to: convert::addresses(&msg.to),
@@ -920,17 +914,43 @@ impl MailService {
     }
 
     /// 删除邮件：不在「已删除」里时移进去，已在其中（或没有「已删除」）则彻底删除。返回是否彻底删除。
-    pub(crate) fn delete_message(&self, id: MessageId) -> Result<bool, String> {
-        let Some(detail) = self.message_detail(id)? else {
-            return Ok(false);
+    ///
+    /// `allow_permanent`：用户确认过彻底删除。没确认过而这次会是彻底删除时不删，返回错误。
+    pub(crate) fn delete_message(
+        &self,
+        id: MessageId,
+        allow_permanent: bool,
+    ) -> Result<bool, String> {
+        let (msg, queued, permanent) = {
+            // 判断和执行用同一把锁，界面同时发来的几次删除一个个做完，后一次看得到前一次的结果
+            let mut store = self.store();
+            let Some(msg) = store.message(id).map_err(text)? else {
+                return Ok(false);
+            };
+            match trash_destination(&store, msg.account_id, msg.folder_id)? {
+                // 同步引擎用自己的数据库连接，这把锁拦不住它：判断完它仍可能把邮件挪进「已删除」。
+                // `queue_delete_message` 会重新查位置，那时就成了彻底删除；移动则无论如何都不会删掉邮件
+                Some(trash) => {
+                    let queued = store.queue_move_message(id, trash).map_err(text)?;
+                    (msg, queued, false)
+                }
+                None if allow_permanent => {
+                    let queued = store.queue_delete_message(id).map_err(text)?;
+                    (msg, queued, true)
+                }
+                None => {
+                    return Err(
+                        "这次会彻底删除邮件、无法恢复，还没有执行，请再点一次「删除」并确认".into(),
+                    );
+                }
+            }
         };
-        let queued = self.store().queue_delete_message(id).map_err(text)?;
         if queued {
-            self.engine().flush_pending_ops(detail.item.account_id);
+            self.engine().flush_pending_ops(msg.account_id);
         }
         // 「已删除」里的列表此时不在屏幕上，它的计数随 FoldersUpdated 刷新。
-        self.notify_local_change(detail.item.account_id, &[detail.item.folder_id]);
-        Ok(detail.delete_is_permanent)
+        self.notify_local_change(msg.account_id, &[msg.folder_id]);
+        Ok(permanent)
     }
 
     /// 移动到同账户的另一个文件夹（桌面端 `batch_move_to` 的校验与顺序）。
@@ -1015,6 +1035,21 @@ fn spawn_event_forwarder(service: Weak<MailService>, wake_rx: Receiver<()>) -> R
         })
         .map(|_| ())
         .map_err(|e| format!("启动事件转发线程失败：{e}"))
+}
+
+/// `folder_id` 里的邮件删除时会移进哪个文件夹；`None` 表示会彻底删除：已在「已删除」里，或账户没有「已删除」。
+/// 与桌面端 `delete_with_feedback`、mail-core `queue_delete_message` 的判断相同。
+fn trash_destination(
+    store: &Store,
+    account_id: AccountId,
+    folder_id: FolderId,
+) -> Result<Option<FolderId>, String> {
+    let folders = store.folders_of(account_id).map_err(text)?;
+    Ok(folders
+        .into_iter()
+        .find(|f| f.role == FolderRole::Trash)
+        .map(|f| f.id)
+        .filter(|&trash| trash != folder_id))
 }
 
 /// 校验邮箱地址（与桌面端添加账户向导的提示一致）。
@@ -1338,7 +1373,7 @@ pub(crate) mod tests {
         assert_eq!(pending(&service).len(), 2);
 
         // 删除：从收件箱移进「已删除」
-        assert!(!service.delete_message(ids[2]).unwrap());
+        assert!(!service.delete_message(ids[2], false).unwrap());
         let moved = service.message_detail(ids[2]).unwrap().unwrap();
         assert_eq!(moved.item.folder_id, trash);
         assert!(moved.delete_is_permanent);
@@ -1356,6 +1391,83 @@ pub(crate) mod tests {
             trash
         );
         assert_eq!(service.list_messages(inbox, 0, 10).unwrap().items.len(), 1);
+    }
+
+    /// 连点两次「删除」：第一次移进「已删除」，第二次没有经过用户确认，不能变成彻底删除。
+    #[test]
+    fn repeated_delete_never_becomes_permanent_without_consent() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = MailService::open(dir.path()).unwrap();
+        let (account, _, trash, ids) = seed_messages(&service, 1);
+        let pending = || -> Vec<(i64, i64)> {
+            let ops = service.store().list_pending_ops(account.id).unwrap();
+            ops.iter().map(|op| (op.id, op.version)).collect()
+        };
+
+        assert!(!service.delete_message(ids[0], false).unwrap());
+        let queued = pending();
+        assert_eq!(queued.len(), 1);
+
+        let (sink, rx) = channel_sink();
+        service.set_event_sink(sink);
+        // 清掉订阅时补发的旧事件（第一次删除的）
+        while rx.try_recv().is_ok() {}
+        let err = service.delete_message(ids[0], false).unwrap_err();
+        assert!(err.contains("彻底删除"), "{err}");
+        let kept = service.message_detail(ids[0]).unwrap().unwrap();
+        assert_eq!(kept.item.folder_id, trash, "邮件仍在「已删除」里");
+        assert!(kept.delete_is_permanent, "刷新详情后界面会先弹确认");
+        assert_eq!(pending(), queued, "拒绝时不排回写任务");
+        assert!(
+            rx.try_iter()
+                .all(|ev| ev.kind == MailEventKind::AccountState),
+            "拒绝时本地没有变化，不通知界面重读"
+        );
+
+        // 判断之后、执行之前邮件被同步引擎挪进「已删除」时，走到的就是这一步：移动到原地，邮件还在
+        assert!(!service.store().queue_move_message(ids[0], trash).unwrap());
+        assert!(service.message_detail(ids[0]).unwrap().is_some());
+
+        assert!(service.delete_message(ids[0], true).unwrap());
+        assert!(service.message_detail(ids[0]).unwrap().is_none());
+        // 邮件已经不在了：没有可删的，也不报错
+        assert!(!service.delete_message(ids[0], false).unwrap());
+    }
+
+    /// 允许彻底删除只是用户确认过，不是要求彻底删除：确认期间邮件被移出「已删除」的话，照常移回「已删除」。
+    #[test]
+    fn consent_does_not_force_permanent_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = MailService::open(dir.path()).unwrap();
+        let (_, _, trash, ids) = seed_messages(&service, 1);
+
+        assert!(!service.delete_message(ids[0], true).unwrap());
+        let moved = service.message_detail(ids[0]).unwrap().unwrap();
+        assert_eq!(moved.item.folder_id, trash);
+    }
+
+    /// 账户没有「已删除」文件夹：第一次删除就是彻底删除，同样要确认过才执行。
+    #[test]
+    fn delete_without_trash_folder_requires_consent() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = MailService::open(dir.path()).unwrap();
+        let (_, inbox, trash, ids) = seed_messages(&service, 1);
+        {
+            let mut store = service.store();
+            let mut folder = store.folder(trash).unwrap().unwrap();
+            folder.role = FolderRole::Other;
+            store.upsert_folder(&folder, None, None).unwrap();
+        }
+
+        let detail = service.message_detail(ids[0]).unwrap().unwrap();
+        assert!(detail.delete_is_permanent);
+        let err = service.delete_message(ids[0], false).unwrap_err();
+        assert!(err.contains("彻底删除"), "{err}");
+        let kept = service.message_detail(ids[0]).unwrap().unwrap();
+        assert_eq!(kept.item.folder_id, inbox);
+
+        assert!(service.delete_message(ids[0], true).unwrap());
+        assert!(service.message_detail(ids[0]).unwrap().is_none());
     }
 
     /// 本地写操作马上通知界面重读受影响的文件夹：移动、删除后回写成功时引擎不会再为源文件夹发事件，
@@ -1407,7 +1519,7 @@ pub(crate) mod tests {
             ]
         );
 
-        assert!(!service.delete_message(ids[3]).unwrap());
+        assert!(!service.delete_message(ids[3], false).unwrap());
         assert_eq!(local_events(), inbox_changed);
         // 列表重读时，移走和删掉的邮件都不在收件箱里了
         let left: Vec<i64> = service

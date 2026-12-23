@@ -53,9 +53,16 @@ Future<void> setFlagged({
   flagged: flagged,
 );
 
-/// 删除：不在「已删除」里时移进去，已在其中则彻底删除。返回是否彻底删除。
-Future<bool> deleteMessage({required PlatformInt64 messageId}) =>
-    RustLib.instance.api.crateApiMailboxDeleteMessage(messageId: messageId);
+/// 删除：不在「已删除」里时移进去，已在其中（或账户没有「已删除」）则彻底删除。返回是否彻底删除。
+///
+/// `allow_permanent` 只在用户确认过「彻底删除」后传 `true`；为 `false` 而这次会是彻底删除时不删，返回错误。
+Future<bool> deleteMessage({
+  required PlatformInt64 messageId,
+  required bool allowPermanent,
+}) => RustLib.instance.api.crateApiMailboxDeleteMessage(
+  messageId: messageId,
+  allowPermanent: allowPermanent,
+);
 
 /// 移动到同一账户的另一个文件夹。
 Future<void> moveMessage({

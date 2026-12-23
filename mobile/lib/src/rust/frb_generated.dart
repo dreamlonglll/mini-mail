@@ -113,7 +113,10 @@ abstract class RustLibApi extends BaseApi {
 
   Future<void> crateApiComposeDeleteDraft({required PlatformInt64 draftId});
 
-  Future<bool> crateApiMailboxDeleteMessage({required PlatformInt64 messageId});
+  Future<bool> crateApiMailboxDeleteMessage({
+    required PlatformInt64 messageId,
+    required bool allowPermanent,
+  });
 
   Future<ProviderInfo?> crateApiAccountsDetectProvider({required String email});
 
@@ -454,12 +457,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   @override
   Future<bool> crateApiMailboxDeleteMessage({
     required PlatformInt64 messageId,
+    required bool allowPermanent,
   }) {
     return handler.executeNormal(
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_i_64(messageId, serializer);
+          sse_encode_bool(allowPermanent, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
@@ -472,14 +477,17 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_String,
         ),
         constMeta: kCrateApiMailboxDeleteMessageConstMeta,
-        argValues: [messageId],
+        argValues: [messageId, allowPermanent],
         apiImpl: this,
       ),
     );
   }
 
   TaskConstMeta get kCrateApiMailboxDeleteMessageConstMeta =>
-      const TaskConstMeta(debugName: "delete_message", argNames: ["messageId"]);
+      const TaskConstMeta(
+        debugName: "delete_message",
+        argNames: ["messageId", "allowPermanent"],
+      );
 
   @override
   Future<ProviderInfo?> crateApiAccountsDetectProvider({

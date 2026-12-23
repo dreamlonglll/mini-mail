@@ -131,8 +131,11 @@ class RustMailRepository implements MailRepository {
       rust_mailbox.setFlagged(messageId: messageId, flagged: flagged);
 
   @override
-  Future<bool> deleteMessage(int messageId) =>
-      rust_mailbox.deleteMessage(messageId: messageId);
+  Future<bool> deleteMessage(int messageId, {required bool allowPermanent}) =>
+      rust_mailbox.deleteMessage(
+        messageId: messageId,
+        allowPermanent: allowPermanent,
+      );
 
   @override
   Future<void> moveMessage(int messageId, int destFolderId) => rust_mailbox

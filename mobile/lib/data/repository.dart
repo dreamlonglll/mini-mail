@@ -100,8 +100,9 @@ abstract class MailRepository {
 
   Future<void> setFlagged(int messageId, bool flagged);
 
-  /// 删除，返回是否彻底删除
-  Future<bool> deleteMessage(int messageId);
+  /// 删除，返回是否彻底删除。[allowPermanent] 只在用户确认过「彻底删除」后传 true：
+  /// 为 false 而这次会是彻底删除时不删，抛出提示文字
+  Future<bool> deleteMessage(int messageId, {required bool allowPermanent});
 
   Future<void> moveMessage(int messageId, int destFolderId);
 

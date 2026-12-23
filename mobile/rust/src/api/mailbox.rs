@@ -49,9 +49,11 @@ pub fn set_flagged(message_id: i64, flagged: bool) -> Result<(), String> {
     state::service()?.set_flagged(message_id, flagged)
 }
 
-/// 删除：不在「已删除」里时移进去，已在其中则彻底删除。返回是否彻底删除。
-pub fn delete_message(message_id: i64) -> Result<bool, String> {
-    state::service()?.delete_message(message_id)
+/// 删除：不在「已删除」里时移进去，已在其中（或账户没有「已删除」）则彻底删除。返回是否彻底删除。
+///
+/// `allow_permanent` 只在用户确认过「彻底删除」后传 `true`；为 `false` 而这次会是彻底删除时不删，返回错误。
+pub fn delete_message(message_id: i64, allow_permanent: bool) -> Result<bool, String> {
+    state::service()?.delete_message(message_id, allow_permanent)
 }
 
 /// 移动到同一账户的另一个文件夹。

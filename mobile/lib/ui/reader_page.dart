@@ -56,6 +56,12 @@ class _ReaderPageState extends State<ReaderPage> {
 
   /// 正在处理一次链接点击（检查 + 确认框）：期间到来的其它导航忽略
   bool _handlingLink = false;
+
+  /// 正在处理删除、移动、标为未读或星标（从点下到结束，含确认框与选文件夹），或页面正在退出：期间再点不重复触发
+  bool _acting = false;
+
+  /// 删除、移动或标为未读已经开始执行：相关按钮禁用。等用户确认时不禁用，免得取消后按钮颜色闪一下
+  bool _busy = false;
   int _htmlRequest = 0;
   StreamSubscription<MailEvent>? _subscription;
 
@@ -196,15 +202,55 @@ class _ReaderPageState extends State<ReaderPage> {
   void _snack(String text) =>
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
 
-  Future<void> _run(Future<void> Function() action, String failPrefix) async {
+  /// 执行 [action]，失败时提示原因。返回是否成功
+  Future<bool> _run(Future<void> Function() action, String failPrefix) async {
     final messenger = ScaffoldMessenger.of(context);
     try {
       await action();
+      return true;
     } catch (e) {
       messenger.showSnackBar(
         SnackBar(content: Text('$failPrefix：${errorText(e)}')),
       );
+      return false;
     }
+  }
+
+  /// 改动邮件或会关闭页面的操作都经这里，同一时间只做一个：连点两次删除，第二次就成了彻底删除
+  Future<void> _exclusive(Future<void> Function() flow) async {
+    if (_acting) return;
+    _acting = true;
+    try {
+      await flow();
+    } finally {
+      // 页面正在退出时不恢复，按钮在退场动画里保持禁用
+      if (_activeRoute != null) {
+        setState(() {
+          _acting = false;
+          _busy = false;
+        });
+      }
+    }
+  }
+
+  /// [_exclusive] 里真正开始执行的一步：禁用按钮，再执行 [action]
+  Future<bool> _apply(Future<void> Function() action, String failPrefix) {
+    setState(() => _busy = true);
+    return _run(action, failPrefix);
+  }
+
+  /// 阅读页所在的路由；页面已经退出（包括正在播退场动画）时为 null
+  ModalRoute<Object?>? get _activeRoute {
+    final route = mounted ? ModalRoute.of(context) : null;
+    return route != null && route.isActive ? route : null;
+  }
+
+  /// 操作成功后关掉阅读页本身。执行期间用户可能已经按返回退出，或在上面打开了回复，直接 pop 会关掉别的页面
+  void _close() {
+    final route = _activeRoute;
+    if (route == null) return;
+    final navigator = Navigator.of(context);
+    route.isCurrent ? navigator.pop() : navigator.removeRoute(route);
   }
 
   // ---- 远程图片 ----
@@ -302,19 +348,24 @@ class _ReaderPageState extends State<ReaderPage> {
 
   // ---- 标记、删除、移动 ----
 
-  Future<void> _toggleFlag() => _run(() async {
-    await _repo.setFlagged(widget.messageId, !_detail!.item.flagged);
-    await _refreshDetail();
-  }, '修改星标失败');
+  // 只防重复触发，不禁用按钮：本机写库很快就完成，变灰只会让图标闪一下
+  Future<void> _toggleFlag() => _exclusive(
+    () => _run(() async {
+      await _repo.setFlagged(widget.messageId, !_detail!.item.flagged);
+      await _refreshDetail();
+    }, '修改星标失败'),
+  );
 
-  Future<void> _markUnread() => _run(() async {
-    await _repo.setSeen(widget.messageId, false);
-    if (mounted) Navigator.of(context).pop();
-  }, '标为未读失败');
+  Future<void> _markUnread() => _exclusive(
+    () => _apply(() async {
+      await _repo.setSeen(widget.messageId, false);
+      _close();
+    }, '标为未读失败'),
+  );
 
-  Future<void> _delete() async {
-    final detail = _detail!;
-    if (detail.deleteIsPermanent) {
+  Future<void> _delete() => _exclusive(() async {
+    final permanent = _detail!.deleteIsPermanent;
+    if (permanent) {
       final ok = await showDialog<bool>(
         context: context,
         builder: (ctx) => AlertDialog(
@@ -334,20 +385,24 @@ class _ReaderPageState extends State<ReaderPage> {
       );
       if (ok != true || !mounted) return;
     }
-    final navigator = Navigator.of(context);
     final messenger = ScaffoldMessenger.of(context);
-    await _run(() async {
-      final permanent = await _repo.deleteMessage(widget.messageId);
-      messenger.showSnackBar(
-        SnackBar(content: Text(permanent ? '已彻底删除' : '已移至「已删除」')),
+    final deleted = await _apply(() async {
+      final gone = await _repo.deleteMessage(
+        widget.messageId,
+        // 走到这里时，彻底删除一定已经过上面的确认
+        allowPermanent: permanent,
       );
-      navigator.pop();
+      messenger.showSnackBar(
+        SnackBar(content: Text(gone ? '已彻底删除' : '已移至「已删除」')),
+      );
+      _close();
     }, '删除失败');
-  }
+    // 邮件可能刚被别处移进「已删除」（没确认过，Rust 侧不删）：重读详情，再点删除就会先弹确认
+    if (!deleted && mounted) await _run(_refreshDetail, '刷新邮件失败');
+  });
 
-  Future<void> _move() async {
+  Future<void> _move() => _exclusive(() async {
     final detail = _detail!;
-    final navigator = Navigator.of(context);
     final messenger = ScaffoldMessenger.of(context);
     final folders = await _repo.listFolders(detail.item.accountId);
     if (!mounted) return;
@@ -367,13 +422,13 @@ class _ReaderPageState extends State<ReaderPage> {
         ),
       ),
     );
-    if (dest == null) return;
-    await _run(() async {
+    if (dest == null || !mounted) return;
+    await _apply(() async {
       await _repo.moveMessage(widget.messageId, dest.id);
       messenger.showSnackBar(SnackBar(content: Text('已移动到「${dest.name}」')));
-      navigator.pop();
+      _close();
     }, '移动失败');
-  }
+  });
 
   void _togglePlain() {
     setState(() => _preferPlain = !_preferPlain);
@@ -401,15 +456,16 @@ class _ReaderPageState extends State<ReaderPage> {
                       key: ValueKey(detail.item.flagged),
                     ),
                   ),
-                  onPressed: _toggleFlag,
+                  onPressed: _busy ? null : _toggleFlag,
                 ),
                 IconButton(
                   tooltip: '删除',
                   icon: const Icon(Icons.delete_outline),
-                  onPressed: _delete,
+                  onPressed: _busy ? null : _delete,
                 ),
                 PopupMenuButton<String>(
                   tooltip: '更多',
+                  enabled: !_busy,
                   onSelected: (value) {
                     switch (value) {
                       case 'replyAll':
