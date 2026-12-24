@@ -377,3 +377,5 @@ docs/            plan.md：开发计划、关键决定与已知问题
 ## 许可证
 
 本项目使用 [MIT 许可证](LICENSE)。
+
+学 AI，上 L 站 — [LinuxDO](https://linux.do/)
