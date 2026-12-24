@@ -1,7 +1,7 @@
-// 列表里划掉的邮件：先从列表里收起来，等几秒撤销时间再真正删除（移到「已删除」）。
+// 列表里划掉的、阅读页里删除的邮件：先从列表里收起来，等几秒撤销时间再真正删除（移到「已删除」）。
 //
-// 放在 App 级而不是列表页里：划掉后马上返回上一页，撤销提示条还在屏幕上，仍然要能撤销、到时间仍然要删。
-// 同一时间只有一封在等撤销，又划掉一封时前一封立即执行。App 退到后台时等着的也立即执行（离开了就没法再撤销）。
+// 放在 App 级而不是某个页面里：阅读页删完就关了，列表里划掉后也可能马上返回上一页，撤销提示条还在屏幕上，仍然要能撤销、到时间仍然要删。
+// 同一时间只有一封在等撤销，又删一封时前一封立即执行。App 退到后台时等着的也立即执行（离开了就没法再撤销）。
 // 等撤销期间进程被杀掉时这封不会被删，下次打开还在原处。
 //
 // 彻底删除（已经在「已删除」里的邮件）不走撤销：由界面先弹确认，确认后用 [deleteNow]。
@@ -21,12 +21,19 @@ class PendingDeletes extends ChangeNotifier {
 
   /// 邮件 id → 到时间就执行的删除；正在执行时为 null
   final Map<int, _Waiting?> _entries = {};
+  // 同步通知：列表要在重读之前知道哪封是撤销回来的，才能让它展开出现
+  final StreamController<int> _restored = StreamController.broadcast(
+    sync: true,
+  );
   bool _disposed = false;
+
+  /// 撤销了删除、马上回到列表的邮件
+  Stream<int> get restored => _restored.stream;
 
   /// 已经从列表里收起来的邮件（等撤销或正在删除）
   Set<int> get hidden => _entries.keys.toSet();
 
-  /// 划掉一封：[undoWindow] 之后删除，期间可以 [undo]。[onFailed] 在删除失败、邮件回到列表时调用
+  /// 删除一封：[undoWindow] 之后删除，期间可以 [undo]。[onFailed] 在删除失败、邮件回到列表时调用
   void schedule(int messageId, {required ValueChanged<String> onFailed}) {
     if (_entries.containsKey(messageId)) return;
     flush();
@@ -54,6 +61,7 @@ class PendingDeletes extends ChangeNotifier {
     if (waiting == null) return false;
     waiting.timer.cancel();
     _entries.remove(messageId);
+    _restored.add(messageId);
     notifyListeners();
     return true;
   }
@@ -92,6 +100,7 @@ class PendingDeletes extends ChangeNotifier {
     for (final waiting in _entries.values) {
       waiting?.timer.cancel();
     }
+    _restored.close();
     super.dispose();
   }
 }

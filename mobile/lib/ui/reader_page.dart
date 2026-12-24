@@ -13,6 +13,8 @@
 //
 // 发件人一行默认只显示名字、地址和时间，点一下展开收件人、抄送等完整信息。
 //
+// 删除后立即退回列表，几秒内可以在底部提示条撤销（ui/delete_message.dart，与列表左滑共用）。
+//
 // 回复、全部回复、转发固定在屏幕底部：读到哪里都够得着；放在正文后面的话，正文量出高度时会把它们一下顶下去。
 
 import 'dart:async';
@@ -22,11 +24,13 @@ import 'package:provider/provider.dart';
 
 import '../data/repository.dart';
 import '../platform/device_services.dart';
+import '../services/outbox.dart';
+import '../services/pending_deletes.dart';
 import '../state/app_state.dart';
 import 'compose/open_compose.dart';
+import 'delete_message.dart';
 import 'folders_page.dart';
 import 'format.dart';
-import 'message_list_page.dart';
 import 'motion.dart';
 import 'open_confirm.dart';
 import 'theme.dart';
@@ -379,25 +383,29 @@ class _ReaderPageState extends State<ReaderPage> {
   );
 
   Future<void> _delete() => _exclusive(() async {
-    final permanent = _detail!.deleteIsPermanent;
-    if (permanent) {
-      final ok = await confirmPermanentDelete(context);
-      if (!ok || !mounted) return;
-    }
+    final deletes = context.read<PendingDeletes>();
+    final outbox = context.read<Outbox>();
     final messenger = ScaffoldMessenger.of(context);
-    final deleted = await _apply(() async {
-      final gone = await _repo.deleteMessage(
+    // 打开之后邮件可能刚被别处移进「已删除」：按现在的位置判断，会彻底删除的先确认
+    if (!await _run(_refreshDetail, '删除失败')) return;
+    if (!_detail!.deleteIsPermanent) {
+      // 退场动画期间按钮保持禁用
+      if (mounted) setState(() => _busy = true);
+      deleteWithUndo(
         widget.messageId,
-        // 走到这里时，彻底删除一定已经过上面的确认
-        allowPermanent: permanent,
-      );
-      messenger.showSnackBar(
-        SnackBar(content: Text(gone ? '已彻底删除' : '已移至「已删除」')),
+        deletes: deletes,
+        outbox: outbox,
+        messenger: messenger,
       );
       _close();
+      return;
+    }
+    if (!mounted || !await confirmPermanentDelete(context) || !mounted) return;
+    await _apply(() async {
+      await _repo.deleteMessage(widget.messageId, allowPermanent: true);
+      messenger.showSnackBar(const SnackBar(content: Text('已彻底删除')));
+      _close();
     }, '删除失败');
-    // 邮件可能刚被别处移进「已删除」（没确认过，Rust 侧不删）：重读详情，再点删除就会先弹确认
-    if (!deleted && mounted) await _run(_refreshDetail, '刷新邮件失败');
   });
 
   Future<void> _move() => _exclusive(() async {

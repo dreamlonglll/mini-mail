@@ -8,7 +8,7 @@
 // 发信（见 services/outbox.dart）：写信页交来的邮件在发件箱里等撤销时间再发出，底部提示条由 ui/compose/outbox_snackbars.dart
 // 经根 ScaffoldMessenger 显示（跟着当前页面）；App 退到后台时等着的立即发出。
 //
-// 列表里划掉的邮件（见 services/pending_deletes.dart）等几秒撤销时间再删，App 退到后台时立即执行。
+// 列表里划掉的、阅读页里删除的邮件（见 services/pending_deletes.dart）等几秒撤销时间再删，App 退到后台时立即执行。
 //
 // 检查更新（见 services/app_updater.dart）：启动时静默查一次，有新版时账户页给出提示条。
 

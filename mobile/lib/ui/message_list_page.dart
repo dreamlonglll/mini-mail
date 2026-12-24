@@ -1,11 +1,12 @@
 // 文件夹的邮件列表：按日期分组，下拉刷新（立即同步账户）、滚到底加载更多（本地翻完后从服务器回填更早的邮件）。
 // 点草稿（草稿箱里的）进写信页接着写，其它邮件进阅读页。
 //
-// 右滑标为已读 / 未读，左滑删除（ui/swipe_actions.dart）。删除先从列表收起，几秒内可以在底部提示条撤销，之后才真正删
-// （services/pending_deletes.dart）；已经在「已删除」里的邮件再删就是彻底删除，先弹确认，不走撤销。草稿不能滑动：
-// 草稿的删除在写信页里（「丢弃草稿」）。
+// 右滑标为已读 / 未读，左滑删除（ui/swipe_actions.dart）。删除的撤销与确认和阅读页共用（ui/delete_message.dart）。
+// 草稿不能滑动：草稿的删除在写信页里（「丢弃草稿」）。
 //
 // 动效：列表本身没有入场动画（一天看几十次）；滑动跟手，撤销后那封邮件展开回到原处，未读圆点淡入淡出。
+
+import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
@@ -16,6 +17,7 @@ import '../services/pending_deletes.dart';
 import '../state/app_state.dart';
 import '../state/message_list_controller.dart';
 import 'compose/open_compose.dart';
+import 'delete_message.dart';
 import 'format.dart';
 import 'motion.dart';
 import 'reader_page.dart';
@@ -97,6 +99,7 @@ class _MessageListState extends State<_MessageList> {
 
   /// 刚撤销删除的邮件：回到列表时展开出现
   int? _restoredId;
+  late final StreamSubscription<int> _restored;
 
   /// 用户已确认要彻底删除、还在收起的邮件
   final Set<int> _permanent = {};
@@ -105,10 +108,14 @@ class _MessageListState extends State<_MessageList> {
   void initState() {
     super.initState();
     _scroll.addListener(_onScroll);
+    _restored = context.read<PendingDeletes>().restored.listen(
+      (id) => setState(() => _restoredId = id),
+    );
   }
 
   @override
   void dispose() {
+    _restored.cancel();
     _scroll.dispose();
     super.dispose();
   }
@@ -156,38 +163,21 @@ class _MessageListState extends State<_MessageList> {
     final deletes = context.read<PendingDeletes>();
     final outbox = context.read<Outbox>();
     final messenger = ScaffoldMessenger.of(context);
-    void onFailed(String error) =>
-        messenger.showSnackBar(SnackBar(content: Text('删除失败：$error')));
 
     Future<void> delete() async {
-      if (_permanent.remove(message.id)) {
-        if (await deletes.deleteNow(message.id, onFailed: onFailed)) {
-          messenger.showSnackBar(const SnackBar(content: Text('已彻底删除')));
-        }
-        return;
+      if (!_permanent.remove(message.id)) {
+        deleteWithUndo(
+          message.id,
+          deletes: deletes,
+          outbox: outbox,
+          messenger: messenger,
+        );
+      } else if (await deletes.deleteNow(
+        message.id,
+        onFailed: (error) => showDeleteFailed(messenger, error),
+      )) {
+        messenger.showSnackBar(const SnackBar(content: Text('已彻底删除')));
       }
-      deletes.schedule(message.id, onFailed: onFailed);
-      // 马上显示，不排在别的提示后面，撤销只有几秒；正在等撤销发送的那条除外，不能把它挤掉
-      if (!outbox.waiting) messenger.clearSnackBars();
-      messenger.showSnackBar(
-        SnackBar(
-          content: const Text('已移至「已删除」'),
-          duration: PendingDeletes.undoWindow,
-          persist: false,
-          action: SnackBarAction(
-            label: '撤销',
-            onPressed: () {
-              if (!deletes.undo(message.id)) {
-                messenger.showSnackBar(
-                  const SnackBar(content: Text('已经删除，可以在「已删除」里找到')),
-                );
-              } else if (mounted) {
-                setState(() => _restoredId = message.id);
-              }
-            },
-          ),
-        ),
-      );
     }
 
     return SwipeActions(
@@ -259,33 +249,6 @@ class _MessageListState extends State<_MessageList> {
       ),
     );
   }
-}
-
-/// 彻底删除前的确认（列表与阅读页共用）
-Future<bool> confirmPermanentDelete(BuildContext context) async {
-  final scheme = Theme.of(context).colorScheme;
-  final ok = await showDialog<bool>(
-    context: context,
-    builder: (ctx) => AlertDialog(
-      title: const Text('彻底删除'),
-      content: const Text('这封邮件将被彻底删除，无法恢复。'),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(ctx, false),
-          child: const Text('取消'),
-        ),
-        FilledButton(
-          style: FilledButton.styleFrom(
-            backgroundColor: scheme.error,
-            foregroundColor: scheme.onError,
-          ),
-          onPressed: () => Navigator.pop(ctx, true),
-          child: const Text('删除'),
-        ),
-      ],
-    ),
-  );
-  return ok ?? false;
 }
 
 class _DateHeader extends StatelessWidget {

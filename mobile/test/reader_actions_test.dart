@@ -1,5 +1,5 @@
 // 阅读页里改动邮件、会关闭页面的操作（删除、移动、标为未读、星标）：执行期间不能重复触发，成功只退出阅读页这一页，
-// 失败后可以再点；彻底删除一定先经用户确认。
+// 失败后可以再点；普通删除可以撤销，彻底删除一定先经用户确认。
 
 import 'dart:async';
 
@@ -102,26 +102,65 @@ void _expectBackToList() {
 }
 
 void main() {
-  testWidgets('连点删除：只删一次，只退出一页', (tester) async {
+  testWidgets('连点删除：只退出一页，撤销时间过后才删，只删一次', (tester) async {
     final repo = _repo();
     await _openReader(tester, repo);
 
-    final gate = repo.writeGate = Completer();
     // 界面还没来得及变成禁用就又点了一下
     await tester.tap(_delete);
     await tester.tap(_delete);
-    await tester.pumpAndSettle();
-    const write = 'deleteMessage(100, allowPermanent=false)';
-    await _expectBusy(tester, repo, write);
-
-    gate.complete();
     await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
     // 退场动画期间按钮保持禁用
     _expectActionsEnabled(tester, false);
     await tester.pumpAndSettle();
-    expect(_writes(repo), [write]);
-    expect(find.text('已移至「已删除」'), findsOneWidget);
     _expectBackToList();
+    expect(find.text('已移至「已删除」'), findsOneWidget);
+    expect(find.text('本周新闻'), findsNothing, reason: '已经从列表收起');
+    expect(_writes(repo), isEmpty, reason: '还在等撤销');
+
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
+    expect(_writes(repo), ['deleteMessage(100, allowPermanent=false)']);
+    expect(find.text('撤销'), findsNothing);
+  });
+
+  testWidgets('删除后撤销：邮件在列表里展开出现，不会真的删', (tester) async {
+    final repo = _repo();
+    await _openReader(tester, repo);
+    await tester.tap(_delete);
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('撤销'));
+    final heights = <double>[];
+    for (var i = 0; i < 20; i++) {
+      await tester.pump(const Duration(milliseconds: 16));
+      final row = find.ancestor(
+        of: find.text('本周新闻', skipOffstage: false),
+        matching: find.byType(SizeTransition),
+      );
+      if (row.evaluate().isNotEmpty) {
+        heights.add(tester.getSize(row.last).height);
+      }
+    }
+    await tester.pumpAndSettle();
+    expect(find.text('本周新闻'), findsOneWidget);
+    expect(heights.first, lessThan(heights.last), reason: '展开，不是突然出现');
+
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    expect(_writes(repo), isEmpty);
+  });
+
+  testWidgets('到时间删除失败：提示原因，邮件回到列表', (tester) async {
+    final repo = _repo()..writeError = '数据库忙';
+    await _openReader(tester, repo);
+    await tester.tap(_delete);
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
+    expect(find.text('删除失败：数据库忙'), findsOneWidget);
+    expect(find.text('本周新闻'), findsOneWidget);
   });
 
   testWidgets('彻底删除：用户确认后才允许，取消就不删', (tester) async {
@@ -149,25 +188,18 @@ void main() {
     _expectBackToList();
   });
 
-  testWidgets('邮件刚被别处移进「已删除」：不会直接彻底删除，提示后再点先弹确认', (tester) async {
+  testWidgets('邮件刚被别处移进「已删除」：不会直接彻底删除，先弹确认', (tester) async {
     final repo = _repo();
     await _openReader(tester, repo);
     repo.trashed.add(100);
 
     await tester.tap(_delete);
     await tester.pumpAndSettle();
-    expect(find.text('删除失败：这次会彻底删除邮件，请再点一次「删除」并确认'), findsOneWidget);
-    expect(find.byType(ReaderPage), findsOneWidget);
-
-    await tester.tap(_delete);
-    await tester.pumpAndSettle();
     expect(find.text('这封邮件将被彻底删除，无法恢复。'), findsOneWidget);
+    expect(_writes(repo), isEmpty);
     await tester.tap(find.widgetWithText(FilledButton, '删除'));
     await tester.pumpAndSettle();
-    expect(_writes(repo), [
-      'deleteMessage(100, allowPermanent=false)',
-      'deleteMessage(100, allowPermanent=true)',
-    ]);
+    expect(_writes(repo), ['deleteMessage(100, allowPermanent=true)']);
     _expectBackToList();
   });
 
@@ -214,12 +246,20 @@ void main() {
   });
 
   testWidgets('失败后留在阅读页，按钮恢复可点', (tester) async {
-    final repo = _repo()..writeError = '数据库忙';
+    final repo = _repo()
+      ..trashed.add(100)
+      ..writeError = '数据库忙';
     await _openReader(tester, repo);
 
+    Future<void> confirmDelete() async {
+      await tester.tap(_delete);
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, '删除'));
+      await tester.pumpAndSettle();
+    }
+
     final gate = repo.writeGate = Completer();
-    await tester.tap(_delete);
-    await tester.pumpAndSettle();
+    await confirmDelete();
     _expectActionsEnabled(tester, false);
     gate.complete();
     await tester.pumpAndSettle();
@@ -234,13 +274,12 @@ void main() {
     expect(find.byType(ReaderPage), findsOneWidget);
 
     repo.writeError = null;
-    await tester.tap(_delete);
-    await tester.pumpAndSettle();
+    await confirmDelete();
     expect(_writes(repo), [
-      'deleteMessage(100, allowPermanent=false)',
+      'deleteMessage(100, allowPermanent=true)',
       'setSeen(100, false)',
       'moveMessage(100, 11)',
-      'deleteMessage(100, allowPermanent=false)',
+      'deleteMessage(100, allowPermanent=true)',
     ]);
     _expectBackToList();
   });
@@ -250,10 +289,9 @@ void main() {
     await _openReader(tester, repo);
 
     final gate = repo.writeGate = Completer();
-    await tester.tap(_delete);
-    await tester.pump();
+    await _tapMenu(tester, '标为未读');
     await tester.binding.handlePopRoute();
-    // 退场动画放到一半时删除完成
+    // 退场动画放到一半时写库完成
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 50));
     gate.complete();
@@ -266,8 +304,7 @@ void main() {
     await _openReader(tester, repo);
 
     final gate = repo.writeGate = Completer();
-    await tester.tap(_delete);
-    await tester.pump();
+    await _tapMenu(tester, '标为未读');
     await tester.tap(find.text('回复'));
     await tester.pumpAndSettle();
     gate.complete();
