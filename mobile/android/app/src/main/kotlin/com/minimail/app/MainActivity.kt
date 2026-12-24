@@ -12,6 +12,8 @@ class MainActivity : FlutterActivity() {
         flutterEngine.plugins.add(WebViewMetricsPlugin())
         // 写信时选附件（系统文件选择器，不需要存储权限）
         flutterEngine.plugins.add(ComposeFilesPlugin())
+        // 应用内更新：把下载好的安装包交给系统安装器
+        flutterEngine.plugins.add(UpdateInstallerPlugin())
         // 设备型号：配对邮件服务器时作为设备名登记（lib/platform/plugin_services.dart 的 deviceName）。
         // 只在界面的引擎上注册，后台收信的引擎（WorkManager）用不到
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, DEVICE_CHANNEL)

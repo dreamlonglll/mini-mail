@@ -6,7 +6,7 @@
 //!   mail-core 的 `*_blocking` / `block_on`；不要改成 `async fn`，那样会跑在 frb 的 tokio 运行时里），Dart 侧是 `Future`，
 //!   不会卡住界面线程；
 //! - 错误一律是面向用户的中文 `String`（来自 mail-core，与桌面端的提示一致），Dart 侧收到的是异常；
-//! - 除 `app::init_app` 外，调用任何函数前都要先 `app::init(数据目录)`。
+//! - 除 `app::init_app` 和 `update` 模块外，调用任何函数前都要先 `app::init(数据目录)`。
 
 pub mod accounts;
 pub mod app;
@@ -17,3 +17,4 @@ pub mod mailbox;
 pub mod models;
 pub mod reader;
 pub mod servers;
+pub mod update;

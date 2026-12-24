@@ -7,6 +7,7 @@
 //! - `compose`：写信（新邮件、回复、转发、草稿、发送前检查与发出、往来联系人），同样是门面的一部分
 //! - `servers`：邮件服务器（mail-server）的配对与管理；`background`：一轮同步与新邮件通知（后台收信）
 //! - `state`：进程级门面单例
+//! - `update`：检查更新、下载并校验安装包（mail-core `update`，与桌面端同一套），不依赖邮件内核
 //! - `convert`：mail-core 模型与同步事件 → Dart 侧数据类型
 //! - `body_html`：HTML 正文整理成交给 WebView 的文档（CSP、`cid:` 内嵌图片、链接改写）
 //!
@@ -24,3 +25,4 @@ mod relay_tests;
 mod servers;
 mod service;
 mod state;
+mod update;

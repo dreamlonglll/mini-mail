@@ -7,7 +7,7 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
 class AccountInfo {
   final PlatformInt64 id;
@@ -1576,4 +1576,124 @@ enum SyncStateKind {
 
   /// 连接或同步出错，引擎会按退避自动重试；`detail` 是错误信息
   error,
+}
+
+/// 检查更新的结果（`update::check_update`）。
+class UpdateCheck {
+  /// 正在运行的版本，如 `0.5.2`
+  final String currentVersion;
+
+  /// GitHub 上的最新版，如 `0.6.0`
+  final String latestVersion;
+
+  /// 最新版比正在运行的新
+  final bool newer;
+
+  /// 发布日期，如 `2026/12/24`
+  final String publishedAt;
+
+  /// 更新说明：`## ` 开头是小标题，`- ` 开头是列表项，其余是段落；不含「下载」一节
+  final String notes;
+
+  /// 适合这台手机的安装包大小；为空表示这个版本没有适合的安装包
+  final PlatformInt64? size;
+
+  /// 安装包已经下载过（安装前仍会再校验一次）
+  final bool downloaded;
+
+  const UpdateCheck({
+    required this.currentVersion,
+    required this.latestVersion,
+    required this.newer,
+    required this.publishedAt,
+    required this.notes,
+    this.size,
+    required this.downloaded,
+  });
+
+  @override
+  int get hashCode =>
+      currentVersion.hashCode ^
+      latestVersion.hashCode ^
+      newer.hashCode ^
+      publishedAt.hashCode ^
+      notes.hashCode ^
+      size.hashCode ^
+      downloaded.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is UpdateCheck &&
+          runtimeType == other.runtimeType &&
+          currentVersion == other.currentVersion &&
+          latestVersion == other.latestVersion &&
+          newer == other.newer &&
+          publishedAt == other.publishedAt &&
+          notes == other.notes &&
+          size == other.size &&
+          downloaded == other.downloaded;
+}
+
+/// 下载安装包的进度。各阶段用到的字段见 [`UpdateStageKind`]，没用到的为 0 / 空。
+class UpdateProgress {
+  final UpdateStageKind kind;
+
+  /// 已下载的字节数
+  final PlatformInt64 received;
+
+  /// 安装包的字节数
+  final PlatformInt64 total;
+
+  /// 校验通过的安装包（绝对路径）
+  final String? path;
+  final String? error;
+
+  const UpdateProgress({
+    required this.kind,
+    required this.received,
+    required this.total,
+    this.path,
+    this.error,
+  });
+
+  @override
+  int get hashCode =>
+      kind.hashCode ^
+      received.hashCode ^
+      total.hashCode ^
+      path.hashCode ^
+      error.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is UpdateProgress &&
+          runtimeType == other.runtimeType &&
+          kind == other.kind &&
+          received == other.received &&
+          total == other.total &&
+          path == other.path &&
+          error == other.error;
+}
+
+/// 下载安装包的阶段。
+enum UpdateStageKind {
+  /// 正在取官方校验值
+  preparing,
+
+  /// 正在下载：`received`、`total`
+  downloading,
+
+  /// 正在校验
+  verifying,
+
+  /// 校验通过，可以安装：`path`
+  ready,
+
+  /// 已取消
+  cancelled,
+
+  /// 失败：`error`
+  failed,
 }

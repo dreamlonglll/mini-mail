@@ -1,5 +1,5 @@
 // 依赖原生平台的能力：显示 HTML 正文的 WebView、用系统浏览器打开链接、用其它应用打开附件、附件缓存目录、
-// 设备型号（配对时登记到邮件服务器）、读剪贴板（粘贴配对链接）、写信时选附件。
+// 设备型号（配对时登记到邮件服务器）、读剪贴板（粘贴配对链接）、写信时选附件、安装下载好的新版。
 //
 // 界面经 Provider 取 [DeviceServices]：真实实现是 plugin_services.dart（webview_flutter、url_launcher、share_plus、
 // path_provider，选文件走 MainActivity 注册的 ComposeFilesPlugin），widget 测试换成 test/support 里的假实现，
@@ -71,4 +71,10 @@ abstract class DeviceServices {
 
   /// 删掉 [pickAttachments] 复制出来的文件（已存进草稿箱，或附件被移除）；只删缓存目录里的
   Future<void> deletePickedFile(String path);
+
+  /// 新版安装包目录：App 缓存目录下的 `updates`（绝对路径，系统空间不足时可能被清理）
+  Future<String> updatesDir();
+
+  /// 把 [updatesDir] 里下载好的安装包交给系统安装器，由用户在系统界面里确认；打不开时返回提示文字
+  Future<String?> installUpdate(String path);
 }

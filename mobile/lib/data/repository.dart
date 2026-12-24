@@ -185,6 +185,24 @@ abstract class MailRepository {
 
   /// 移除服务器：名下账户及其本地缓存一并删除
   Future<void> removeServer(int serverId);
+
+  // ---- 检查更新 ----
+
+  /// 正在运行的版本号，如 `0.5.2`
+  Future<String> appVersion();
+
+  /// 查 GitHub 上的最新版（联网）。`updatesDir` 是安装包目录（[DeviceServices.updatesDir]，不在这里取是为了不依赖插件）
+  Future<UpdateCheck> checkUpdate(String updatesDir);
+
+  /// 下载并校验最近一次 [checkUpdate] 查到的版本；最后一条是 `ready` / `cancelled` / `failed`。
+  /// 已经下载过的直接校验
+  Stream<UpdateProgress> downloadUpdate(String updatesDir);
+
+  /// 取消正在进行的下载
+  Future<void> cancelUpdateDownload();
+
+  /// 清理不高于当前版本的安装包和没下完的临时文件
+  Future<void> cleanupUpdates(String updatesDir);
 }
 
 /// 发信失败。经服务器发信因令牌失效、证书变化或本机没有令牌失败时，[repairServerId] 是要重新配对的服务器

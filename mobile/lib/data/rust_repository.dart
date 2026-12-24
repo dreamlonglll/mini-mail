@@ -12,7 +12,12 @@ import '../src/rust/api/compose.dart' as rust_compose;
 import '../src/rust/api/mailbox.dart' as rust_mailbox;
 import '../src/rust/api/reader.dart' as rust_reader;
 import '../src/rust/api/servers.dart' as rust_servers;
+import '../src/rust/api/update.dart' as rust_update;
 import 'repository.dart';
+
+/// 只给测试构建用：`--dart-define=MINI_MAIL_UPDATE_API=http://127.0.0.1:8099/releases` 把检查更新指到本机的假服务器。
+/// 正式打包（scripts/build_release.py）不传，为空时用 GitHub 官方地址
+const String _updateApi = String.fromEnvironment('MINI_MAIL_UPDATE_API');
 
 class RustMailRepository implements MailRepository {
   RustMailRepository();
@@ -260,4 +265,24 @@ class RustMailRepository implements MailRepository {
   @override
   Future<void> removeServer(int serverId) =>
       rust_servers.removeServer(serverId: serverId);
+
+  @override
+  Future<String> appVersion() => rust_update.appVersion();
+
+  @override
+  Future<UpdateCheck> checkUpdate(String updatesDir) => rust_update.checkUpdate(
+    updatesDir: updatesDir,
+    apiUrl: _updateApi.isEmpty ? null : _updateApi,
+  );
+
+  @override
+  Stream<UpdateProgress> downloadUpdate(String updatesDir) =>
+      rust_update.downloadUpdate(updatesDir: updatesDir);
+
+  @override
+  Future<void> cancelUpdateDownload() => rust_update.cancelUpdateDownload();
+
+  @override
+  Future<void> cleanupUpdates(String updatesDir) =>
+      rust_update.cleanupUpdates(updatesDir: updatesDir);
 }

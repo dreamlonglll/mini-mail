@@ -2,12 +2,14 @@
 // 每个账户一行（名称、邮箱、同步状态），点进去是文件夹；右上角写信、设置；菜单里改发件人名称与签名、看账户信息、删除账户。
 //
 // 经服务器的账户授权失效（设备令牌失效、证书变化）或本机没有服务器的令牌时，列表顶部给出「重新配对」提示条。
+// 查到新版本时也在顶部提示（忽略的版本不提示）。
 // 经服务器的账户的 IMAP / SMTP 只是服务器报的展示值，账户信息里只读显示。
 
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
 import '../data/repository.dart';
+import '../services/app_updater.dart';
 import '../state/app_state.dart';
 import 'account_profile_page.dart';
 import 'add_account_page.dart';
@@ -16,6 +18,7 @@ import 'folders_page.dart';
 import 'motion.dart';
 import 'servers/server_pages.dart';
 import 'settings_page.dart';
+import 'update_page.dart';
 
 class AccountsPage extends StatelessWidget {
   const AccountsPage({super.key});
@@ -43,6 +46,11 @@ class AccountsPage extends StatelessWidget {
     ];
     final grouped = serverIds.isNotEmpty;
     final repairIds = {for (final s in state.serversNeedingRepair) s.id};
+    // 只关心「提示哪个版本、下载好了没有」：下载进度每变 1% 不用重建整个账户列表
+    final (updateVersion, updateReady) = context
+        .select<AppUpdater, (String?, bool)>(
+          (u) => (u.announced?.latestVersion, u.phase == DownloadPhase.ready),
+        );
     return Scaffold(
       appBar: AppBar(
         title: const Text('Mini Mail'),
@@ -83,6 +91,13 @@ class AccountsPage extends StatelessWidget {
                     ? _RepairBanner(server)
                     : null,
               ),
+            Reveal(
+              key: const ValueKey('update'),
+              appearOnMount: true,
+              child: updateVersion == null
+                  ? null
+                  : _UpdateBanner(version: updateVersion, ready: updateReady),
+            ),
             if (state.loadError != null)
               ListTile(
                 leading: const Icon(Icons.error_outline),
@@ -236,6 +251,54 @@ class _RepairBanner extends StatelessWidget {
               ),
             ],
           ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 有新版本的提示条
+class _UpdateBanner extends StatelessWidget {
+  const _UpdateBanner({required this.version, required this.ready});
+
+  final String version;
+
+  /// 安装包已经下载好
+  final bool ready;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Card(
+      color: scheme.secondaryContainer,
+      margin: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 4, 8, 4),
+        child: Row(
+          children: [
+            Icon(
+              Icons.system_update_outlined,
+              color: scheme.onSecondaryContainer,
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                ready ? '新版本 $version 已下载好' : '发现新版本 $version',
+                style: TextStyle(color: scheme.onSecondaryContainer),
+              ),
+            ),
+            if (!ready)
+              TextButton(
+                onPressed: context.read<AppUpdater>().ignore,
+                child: const Text('忽略'),
+              ),
+            TextButton(
+              onPressed: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(builder: (_) => const UpdatePage()),
+              ),
+              child: Text(ready ? '去安装' : '查看'),
+            ),
+          ],
         ),
       ),
     );

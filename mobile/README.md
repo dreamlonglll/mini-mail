@@ -8,13 +8,13 @@ Flutter 3.50 + flutter_rust_bridge 2.13.0。邮件内核（同步引擎、本地
 | 路径 | 内容 |
 |---|---|
 | `lib/` | 界面（`ui/`，邮件服务器的配对与管理在 `ui/servers/`）、状态（`state/`，provider）、`MailRepository`（`data/`，界面与 Rust 绑定之间的一层）、`DeviceServices`（`platform/`，WebView、系统浏览器、打开附件、设备型号、剪贴板等原生能力，测试换成假实现） |
-| `lib/services/` | 后台收信（WorkManager）、两个 isolate 的协调、新邮件通知（flutter_local_notifications）、本机设置（shared_preferences：收信、撤销发送）、界面一侧的收信协调、发件箱（`outbox.dart`，撤销发送） |
+| `lib/services/` | 后台收信（WorkManager）、两个 isolate 的协调、新邮件通知（flutter_local_notifications）、本机设置（shared_preferences：收信、撤销发送）、界面一侧的收信协调、发件箱（`outbox.dart`，撤销发送）、检查更新（`app_updater.dart`） |
 | `lib/ui/compose/` | 写信页、收件人补全、打开写信页的入口（新邮件 / 回复 / 转发 / 草稿）、发件箱的底部提示条 |
 | `lib/src/rust/` | flutter_rust_bridge 生成的绑定（不要手改） |
 | `lib/main_smoke.dart` | 冒烟入口：打开内核、读账户、预设匹配、TLS 握手（验证 Android 上的 rustls / 网络权限，不登录任何邮箱） |
 | `rust/` | 桥接 crate `mini_mail_mobile`（独立 Cargo 工程，path 依赖 `../../crates/mail-core`；`Cargo.lock` 与根目录的锁文件保持同版本，不要随手 `cargo update`） |
-| `rust/src/api/` | 暴露给 Dart 的函数与类型；`service.rs` 是门面实现（调用顺序照搬桌面端），同在 `rust/src/` 下的 `servers.rs`（邮件服务器）、`compose.rs`（写信：预填、草稿、准备发送与发出）、`background.rs`（同步一轮、新邮件通知内容）同样不依赖 flutter_rust_bridge，可单独测试；`relay_tests.rs` 是回环假服务器上的测试 |
-| `android/app/src/main/kotlin/com/minimail/app/` | `WebViewMetricsPlugin`：正文 WebView 禁用了 JavaScript，由原生侧读内容高度（阅读页整页展开正文）；`ComposeFilesPlugin`：写信时用系统文件选择器选附件、复制到缓存目录；`MainActivity` 提供设备型号（配对时登记的设备名） |
+| `rust/src/api/` | 暴露给 Dart 的函数与类型；`service.rs` 是门面实现（调用顺序照搬桌面端），同在 `rust/src/` 下的 `servers.rs`（邮件服务器）、`compose.rs`（写信：预填、草稿、准备发送与发出）、`background.rs`（同步一轮、新邮件通知内容）、`update.rs`（检查更新、下载安装包）同样不依赖 flutter_rust_bridge，可单独测试；`relay_tests.rs` 是回环假服务器上的测试 |
+| `android/app/src/main/kotlin/com/minimail/app/` | `WebViewMetricsPlugin`：正文 WebView 禁用了 JavaScript，由原生侧读内容高度（阅读页整页展开正文）；`ComposeFilesPlugin`：写信时用系统文件选择器选附件、复制到缓存目录；`UpdateInstallerPlugin`：把下载好的新版安装包交给系统安装器；`MainActivity` 提供设备型号（配对时登记的设备名） |
 | `android/app/src/main/res/mipmap-*/` | 启动器图标，与 PC 端同一张图：`ic_launcher.png` 是透明底原图（Android 7.x），`ic_launcher_foreground.png` 是 8.0+ 自适应图标的前景（缩放进 66dp 安全区，背景是白色，见 `mipmap-anydpi-v26/ic_launcher.xml`）。两者都由仓库根目录的 `node scripts/generate-icons.mjs` 从 `resources/icon.png` 生成，CI 会逐字节校验，不要手改 |
 | `rust_builder/` | cargokit（取自 mini-todo）：gradle 构建时按 ABI 编译 `rust/`；`run_build_tool.cmd` 已修成会把 Rust 编译失败的退出码带出来 |
 | `test/` | widget / 逻辑测试（假 Repository，不需要 Rust 动态库） |
@@ -94,6 +94,21 @@ Rust 的 Android 目标、`flutter_rust_bridge_codegen 2.13.0`（与 pubspec 里
   防止两个进程各开一个同步引擎（本地库是 SQLite WAL、凭据文件读写时加锁，mail-core 本身不阻止多开）；
 - 通知：一个账户一封时标题是发件人、正文是主题，点开打开邮件；多封合并为「收到 N 封新邮件」，点开打开收件箱；
   Android 13+ 有账户时请求一次通知权限，之后在设置页「去开启」。
+
+## 检查更新与安装
+
+- 与桌面端共用 mail-core `update`：查 GitHub Release、按正在运行的 ABI 选 APK、下载、SHA256 校验（期望值只取自 GitHub，
+  拿不到就不给安装）、取消。版本号取自根 `Cargo.toml`；装着预览版时才提示预览版；
+- 时机：每次启动静默查一次，App 一直没退出时回到前台且距上次超过一天再查（没查成的隔一小时）。失败不打扰用户；
+  有新版时账户页顶部提示，可以「忽略」这个版本。手动检查在「设置 → 关于 → 检查更新」；
+- 安装包放在 `cacheDir/updates/<tag>/`，校验通过才落位，启动时清理不高于当前版本的。App 退到后台久了会被系统冻结，
+  下载可能中断，重新下载即可（不续传）；
+- 安装：`UpdateInstallerPlugin` 只接受 `cacheDir/updates` 下的 `.apk`，经只开放这个目录的 `UpdateFileProvider` 交给系统安装器
+  （`REQUEST_INSTALL_PACKAGES`）。没允许过「安装未知应用」时由系统安装器提示并带去设置；签名不同的包系统会拒绝，
+  所以 debug 签名的测试包不能用它升级到正式版；
+- 邮件附件里的安装包仍然一律拒绝打开，与这里无关；
+- 测试：构建时加 `--dart-define=MINI_MAIL_UPDATE_API=http://127.0.0.1:<端口>/releases` 可以把检查指到本机的假服务器
+  （模拟器上配合 `adb reverse`），`scripts/build_release.py` 不传，正式包里总是官方地址。
 
 ## 发版打包与 release 签名
 

@@ -7,6 +7,8 @@
 //
 // 发信（见 services/outbox.dart）：写信页交来的邮件在发件箱里等撤销时间再发出，底部提示条由 ui/compose/outbox_snackbars.dart
 // 经根 ScaffoldMessenger 显示（跟着当前页面）；App 退到后台时等着的立即发出。
+//
+// 检查更新（见 services/app_updater.dart）：启动时静默查一次，有新版时账户页给出提示条。
 
 import 'dart:async';
 
@@ -16,6 +18,7 @@ import 'package:provider/provider.dart';
 import 'data/repository.dart';
 import 'platform/device_services.dart';
 import 'platform/plugin_services.dart';
+import 'services/app_updater.dart';
 import 'services/background_sync.dart';
 import 'services/isolate_bridge.dart';
 import 'services/new_mail_notifier.dart';
@@ -82,6 +85,11 @@ class _MiniMailAppState extends State<MiniMailApp> {
     repo: widget.repository,
     settingsStore: widget.settingsStore,
   );
+  late final AppUpdater _updater = AppUpdater(
+    repo: widget.repository,
+    services: widget.services,
+    settingsStore: widget.settingsStore,
+  );
   final _navigatorKey = GlobalKey<NavigatorState>();
   final _messengerKey = GlobalKey<ScaffoldMessengerState>();
   late final OutboxSnackBars _outboxSnackBars;
@@ -97,13 +105,17 @@ class _MiniMailAppState extends State<MiniMailApp> {
     super.initState();
     unawaited(_sync.start());
     unawaited(_outbox.start());
+    unawaited(_updater.start());
     _outboxSnackBars = OutboxSnackBars(
       outbox: _outbox,
       messengerKey: _messengerKey,
       navigatorKey: _navigatorKey,
     );
     _lifecycle = AppLifecycleListener(
-      onShow: () => _sync.setForeground(true),
+      onShow: () {
+        _sync.setForeground(true);
+        _updater.onForeground();
+      },
       onHide: () {
         _sync.setForeground(false);
         // 离开 App 就没法再撤销了：等着的邮件立即发出
@@ -195,6 +207,7 @@ class _MiniMailAppState extends State<MiniMailApp> {
     _lifecycle.dispose();
     _outboxSnackBars.dispose();
     _outbox.dispose();
+    _updater.dispose();
     _sync.dispose();
     _state.dispose();
     super.dispose();
@@ -206,6 +219,7 @@ class _MiniMailAppState extends State<MiniMailApp> {
       ChangeNotifierProvider<AppState>.value(value: _state),
       ChangeNotifierProvider<SyncCoordinator>.value(value: _sync),
       ChangeNotifierProvider<Outbox>.value(value: _outbox),
+      ChangeNotifierProvider<AppUpdater>.value(value: _updater),
       Provider<DeviceServices>.value(value: widget.services),
     ],
     child: MaterialApp(

@@ -134,6 +134,35 @@ MailEvent makeEvent(
   hasMore: hasMore,
 );
 
+UpdateCheck makeUpdate(
+  String version, {
+  bool newer = true,
+  int? size = 24 * 1024 * 1024,
+  bool downloaded = false,
+}) => UpdateCheck(
+  currentVersion: '0.5.2',
+  latestVersion: version,
+  newer: newer,
+  publishedAt: '2026/12/24',
+  notes: '这一版修复问题。\n## 问题修复\n- 修复崩溃',
+  size: size,
+  downloaded: downloaded,
+);
+
+UpdateProgress makeProgress(
+  UpdateStageKind kind, {
+  int received = 0,
+  int total = 0,
+  String? path,
+  String? error,
+}) => UpdateProgress(
+  kind: kind,
+  received: received,
+  total: total,
+  path: path,
+  error: error,
+);
+
 class FakeRepository implements MailRepository {
   FakeRepository({
     List<AccountInfo>? accounts,
@@ -177,6 +206,16 @@ class FakeRepository implements MailRepository {
 
   /// 发出去的邮件
   final List<ComposeDraft> sentMail = [];
+
+  /// 检查更新的结果：异常时抛出；默认已是最新版
+  UpdateCheck update = makeUpdate('0.5.2', newer: false);
+  Object? updateError;
+
+  /// 检查更新、下载相关的调用
+  final List<String> updateCalls = [];
+
+  /// 当前这次下载的进度流，由测试往里放事件
+  StreamController<UpdateProgress>? updateDownload;
 
   /// 往来联系人（写信补全）
   List<AddressInfo> contacts = [];
@@ -956,5 +995,33 @@ class FakeRepository implements MailRepository {
     servers.removeWhere((s) => s.id == serverId);
     accounts.removeWhere((a) => a.serverId == serverId);
     remoteAccounts.remove(serverId);
+  }
+
+  @override
+  Future<String> appVersion() async => '0.5.2';
+
+  @override
+  Future<UpdateCheck> checkUpdate(String updatesDir) async {
+    updateCalls.add('check');
+    final error = updateError;
+    if (error != null) throw error;
+    return update;
+  }
+
+  @override
+  Stream<UpdateProgress> downloadUpdate(String updatesDir) {
+    updateCalls.add('download($updatesDir)');
+    return (updateDownload = StreamController<UpdateProgress>()).stream;
+  }
+
+  @override
+  Future<void> cancelUpdateDownload() async {
+    updateCalls.add('cancel');
+    updateDownload?.add(makeProgress(UpdateStageKind.cancelled));
+  }
+
+  @override
+  Future<void> cleanupUpdates(String updatesDir) async {
+    updateCalls.add('cleanup($updatesDir)');
   }
 }

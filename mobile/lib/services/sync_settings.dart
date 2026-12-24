@@ -1,4 +1,5 @@
-// 本机设置：后台收信的开关与间隔（15 分钟 / 30 分钟 / 1 小时）、「是否请求过通知权限」、撤销发送的等待时间。
+// 本机设置：后台收信的开关与间隔（15 分钟 / 30 分钟 / 1 小时）、「是否请求过通知权限」、撤销发送的等待时间、
+// 忽略提醒的新版本。
 // 设备本地的界面偏好，存 shared_preferences，不进邮件库。后台收信的 isolate 也读它。
 
 import 'package:flutter/foundation.dart';
@@ -61,6 +62,11 @@ abstract class SettingsStore {
   Future<int> loadUndoSendSeconds();
 
   Future<void> saveUndoSendSeconds(int seconds);
+
+  /// 用户选了「忽略此版本」的版本号；没有时为 null
+  Future<String?> loadIgnoredUpdate();
+
+  Future<void> saveIgnoredUpdate(String version);
 }
 
 /// shared_preferences 实现
@@ -71,6 +77,7 @@ class PrefsSettingsStore implements SettingsStore {
   static const String _intervalKey = 'mini_mail.background_sync.interval';
   static const String _askedKey = 'mini_mail.notifications.asked';
   static const String _undoSendKey = 'mini_mail.compose.undo_send_secs';
+  static const String _ignoredUpdateKey = 'mini_mail.update.ignored_version';
 
   final SharedPreferencesAsync _prefs = SharedPreferencesAsync();
 
@@ -111,6 +118,13 @@ class PrefsSettingsStore implements SettingsStore {
   @override
   Future<void> saveUndoSendSeconds(int seconds) =>
       _prefs.setInt(_undoSendKey, seconds);
+
+  @override
+  Future<String?> loadIgnoredUpdate() => _prefs.getString(_ignoredUpdateKey);
+
+  @override
+  Future<void> saveIgnoredUpdate(String version) =>
+      _prefs.setString(_ignoredUpdateKey, version);
 }
 
 /// 内存实现（widget 测试、没有插件时）
@@ -120,6 +134,7 @@ class MemorySettingsStore implements SettingsStore {
   BackgroundSyncSettings settings;
   bool asked = false;
   int undoSendSeconds = kDefaultUndoSendSeconds;
+  String? ignoredUpdate;
 
   @override
   Future<BackgroundSyncSettings> loadBackgroundSync() async => settings;
@@ -143,5 +158,13 @@ class MemorySettingsStore implements SettingsStore {
   @override
   Future<void> saveUndoSendSeconds(int seconds) async {
     undoSendSeconds = seconds;
+  }
+
+  @override
+  Future<String?> loadIgnoredUpdate() async => ignoredUpdate;
+
+  @override
+  Future<void> saveIgnoredUpdate(String version) async {
+    ignoredUpdate = version;
   }
 }

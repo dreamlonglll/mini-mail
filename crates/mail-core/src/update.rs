@@ -26,6 +26,8 @@ use tokio::sync::oneshot;
 use crate::proxy::{detect_http_proxy, establish_connect_tunnel};
 use crate::tls::tls_connector;
 
+/// 当前版本号（根 `Cargo.toml` 的工作区版本，桌面端、手机端、mail-server 共用）。
+pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// GitHub 仓库路径（`<owner>/<repo>`）。
 pub const GITHUB_REPO: &str = "dreamlonglll/mini-mail";
 /// 项目仓库首页链接。
@@ -307,6 +309,9 @@ pub enum UpdateTarget {
     MacosX64,
     LinuxDebX64,
     LinuxTarX64,
+    AndroidArm64,
+    AndroidArmV7,
+    AndroidX64,
 }
 
 /// 根据 release tag 与平台目标生成与 `.github/workflows/release.yml` 精确对齐的安装包文件名。
@@ -321,6 +326,10 @@ pub fn expected_asset_name(tag: &str, target: UpdateTarget) -> String {
             format!("Mini-Mail_{deb_version}_amd64.deb")
         }
         UpdateTarget::LinuxTarX64 => format!("Mini-Mail_{version}_amd64.tar.gz"),
+        // 与 mobile/scripts/build_release.py 的 `apk_name` 对齐
+        UpdateTarget::AndroidArm64 => format!("Mini-Mail_{version}_android-arm64-v8a.apk"),
+        UpdateTarget::AndroidArmV7 => format!("Mini-Mail_{version}_android-armeabi-v7a.apk"),
+        UpdateTarget::AndroidX64 => format!("Mini-Mail_{version}_android-x86_64.apk"),
     }
 }
 
@@ -331,6 +340,9 @@ pub fn select_asset(release: &ReleaseInfo, target: UpdateTarget) -> Option<Relea
 }
 
 /// 探测当前运行平台对应的发布目标。
+///
+/// Android 按正在运行的动态库的 ABI 选包，不按手机支持的 ABI：分包的 versionCode 带 ABI 号，64 位手机上装了
+/// armeabi-v7a 包的，继续用同一个 ABI 升级才不会被系统当成降级。
 pub fn current_target() -> Option<UpdateTarget> {
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     {
@@ -349,11 +361,26 @@ pub fn current_target() -> Option<UpdateTarget> {
         let exe = std::env::current_exe().ok();
         Some(classify_linux_target(exe.as_deref()))
     }
+    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+    {
+        Some(UpdateTarget::AndroidArm64)
+    }
+    #[cfg(all(target_os = "android", target_arch = "arm"))]
+    {
+        Some(UpdateTarget::AndroidArmV7)
+    }
+    #[cfg(all(target_os = "android", target_arch = "x86_64"))]
+    {
+        Some(UpdateTarget::AndroidX64)
+    }
     #[cfg(not(any(
         all(target_os = "windows", target_arch = "x86_64"),
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "macos", target_arch = "x86_64"),
         all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "android", target_arch = "aarch64"),
+        all(target_os = "android", target_arch = "arm"),
+        all(target_os = "android", target_arch = "x86_64"),
     )))]
     {
         None
@@ -597,10 +624,14 @@ pub enum DownloadProgress {
 
 // ─── 高层异步接口（Release 查询 & 流式下载校验） ────────────────────
 
+/// GitHub Releases API 地址，`per_page` 是一次取几个版本。
+pub fn releases_api_url(per_page: u32) -> String {
+    format!("https://api.github.com/repos/{GITHUB_REPO}/releases?per_page={per_page}")
+}
+
 /// 拉取 GitHub Releases 列表（异步）。
 pub async fn fetch_releases() -> Result<Vec<ReleaseInfo>, String> {
-    let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=30");
-    fetch_releases_from(&url).await
+    fetch_releases_from(&releases_api_url(30)).await
 }
 
 /// 从指定 Releases API URL 拉取并解析公开的桌面端 release 列表（便于本地回环测试）。
@@ -653,6 +684,19 @@ pub fn fetch_latest_release_blocking(include_prerelease: bool) -> Result<Release
         .build()
         .map_err(|err| format!("无法初始化后台网络运行时：{err}"))?;
     rt.block_on(fetch_latest_release(include_prerelease))
+}
+
+/// 同步阻塞封装：从指定的 Releases API 地址取最新版（手机端用；回环测试也用它）。
+pub fn fetch_latest_release_from_blocking(
+    api_url: &str,
+    include_prerelease: bool,
+) -> Result<ReleaseInfo, String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| format!("无法初始化后台网络运行时：{err}"))?;
+    let releases = rt.block_on(fetch_releases_from(api_url))?;
+    pick_latest(releases, include_prerelease).ok_or_else(|| "当前频道暂无可用版本".into())
 }
 
 /// 同步阻塞版启动静默自检。
@@ -1495,6 +1539,18 @@ mod tests {
         assert_eq!(
             expected_asset_name("v0.2.0-beta.2", UpdateTarget::LinuxTarX64),
             "Mini-Mail_0.2.0-beta.2_amd64.tar.gz"
+        );
+        assert_eq!(
+            expected_asset_name("v0.6.0", UpdateTarget::AndroidArm64),
+            "Mini-Mail_0.6.0_android-arm64-v8a.apk"
+        );
+        assert_eq!(
+            expected_asset_name("v0.6.0", UpdateTarget::AndroidArmV7),
+            "Mini-Mail_0.6.0_android-armeabi-v7a.apk"
+        );
+        assert_eq!(
+            expected_asset_name("v0.6.0", UpdateTarget::AndroidX64),
+            "Mini-Mail_0.6.0_android-x86_64.apk"
         );
 
         let rel = sample_release(

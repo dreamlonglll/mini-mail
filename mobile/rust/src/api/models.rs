@@ -600,3 +600,52 @@ pub struct MailEvent {
     pub added: u32,
     pub has_more: bool,
 }
+
+/// 检查更新的结果（`update::check_update`）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateCheck {
+    /// 正在运行的版本，如 `0.5.2`
+    pub current_version: String,
+    /// GitHub 上的最新版，如 `0.6.0`
+    pub latest_version: String,
+    /// 最新版比正在运行的新
+    pub newer: bool,
+    /// 发布日期，如 `2026/12/24`
+    pub published_at: String,
+    /// 更新说明：`## ` 开头是小标题，`- ` 开头是列表项，其余是段落；不含「下载」一节
+    pub notes: String,
+    /// 适合这台手机的安装包大小；为空表示这个版本没有适合的安装包
+    pub size: Option<i64>,
+    /// 安装包已经下载过（安装前仍会再校验一次）
+    pub downloaded: bool,
+}
+
+/// 下载安装包的阶段。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateStageKind {
+    /// 正在取官方校验值
+    Preparing,
+    /// 正在下载：`received`、`total`
+    Downloading,
+    /// 正在校验
+    Verifying,
+    /// 校验通过，可以安装：`path`
+    Ready,
+    /// 已取消
+    Cancelled,
+    /// 失败：`error`
+    Failed,
+}
+
+/// 下载安装包的进度。各阶段用到的字段见 [`UpdateStageKind`]，没用到的为 0 / 空。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateProgress {
+    pub kind: UpdateStageKind,
+    /// 已下载的字节数
+    pub received: i64,
+    /// 安装包的字节数
+    pub total: i64,
+    /// 校验通过的安装包（绝对路径）
+    pub path: Option<String>,
+    pub error: Option<String>,
+}

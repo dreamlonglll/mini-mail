@@ -1,4 +1,4 @@
-// 设置：邮件服务器管理入口、后台收信（开关与间隔）、新邮件通知权限、撤销发送的等待时间。
+// 设置：邮件服务器管理入口、后台收信（开关与间隔）、新邮件通知权限、撤销发送的等待时间、检查更新。
 //
 // 后台收信由系统的 WorkManager 安排，间隔是「大约」：省电模式、待机分组和部分国产系统的后台限制都会推迟或不执行。
 // 设置存在本机（shared_preferences），不进邮件库；改了立即重新登记后台任务。
@@ -6,12 +6,14 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
+import '../services/app_updater.dart';
 import '../services/outbox.dart';
 import '../services/sync_coordinator.dart';
 import '../services/sync_settings.dart';
 import '../state/app_state.dart';
 import 'motion.dart';
 import 'servers/server_pages.dart';
+import 'update_page.dart';
 
 class SettingsPage extends StatefulWidget {
   const SettingsPage({super.key});
@@ -50,6 +52,8 @@ class _SettingsPageState extends State<SettingsPage> {
     final settings = sync.settings;
     final notifications = _notificationsEnabled;
     final outbox = context.watch<Outbox>();
+    final updater = context.watch<AppUpdater>();
+    final update = updater.available;
     return Scaffold(
       appBar: AppBar(title: const Text('设置')),
       body: ListView(
@@ -155,6 +159,21 @@ class _SettingsPageState extends State<SettingsPage> {
                 ),
               ],
             ),
+          ),
+          const Divider(),
+          _Header('关于'),
+          ListTile(
+            leading: const Icon(Icons.system_update_outlined),
+            title: const Text('检查更新'),
+            subtitle: Text(
+              update == null
+                  ? '当前版本 ${updater.version}'
+                  : '发现新版本 ${update.latestVersion}（当前 ${updater.version}）',
+            ),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => Navigator.of(
+              context,
+            ).push(MaterialPageRoute<void>(builder: (_) => const UpdatePage())),
           ),
         ],
       ),

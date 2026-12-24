@@ -43,6 +43,8 @@ mod servers;
 mod service;
 #[path = "../src/state.rs"]
 mod state;
+#[path = "../src/update.rs"]
+mod update;
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;

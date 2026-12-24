@@ -1,5 +1,6 @@
 // [DeviceServices] 的真实实现：WebView 显示正文、url_launcher 打开链接、share_plus 把附件交给其它应用、
-// path_provider 取缓存目录、MainActivity 的方法通道取设备型号、系统剪贴板、ComposeFilesPlugin 选附件。
+// path_provider 取缓存目录、MainActivity 的方法通道取设备型号、系统剪贴板、ComposeFilesPlugin 选附件、
+// UpdateInstallerPlugin 安装新版。
 //
 // 附件用 share_plus（系统分享面板，ACTION_SEND）而不是 open_filex（ACTION_VIEW「打开方式」）：
 // - open_filex 把 compileSdk 写死成 34，本机 Android SDK 只装了 30 / 31 / 35 / 36（SDK 在 Program Files 下，装新平台要管理员权限），
@@ -119,6 +120,27 @@ class PluginDeviceServices implements DeviceServices {
       await _files.invokeMethod<bool>('delete', {'path': path});
     } on PlatformException catch (e) {
       debugPrint('删除附件副本失败：$e');
+    }
+  }
+
+  /// MainActivity 注册的 UpdateInstallerPlugin：只接受缓存目录下 `updates` 里的安装包
+  static const MethodChannel _update = MethodChannel('com.minimail.app/update');
+
+  @override
+  Future<String> updatesDir() async {
+    final dir = await getTemporaryDirectory();
+    return '${dir.path}${Platform.pathSeparator}updates';
+  }
+
+  @override
+  Future<String?> installUpdate(String path) async {
+    try {
+      await _update.invokeMethod<void>('install', {'path': path});
+      return null;
+    } on PlatformException catch (e) {
+      return '打不开安装程序：${e.message ?? e.code}';
+    } on MissingPluginException {
+      return '这台设备不支持在应用内安装';
     }
   }
 }

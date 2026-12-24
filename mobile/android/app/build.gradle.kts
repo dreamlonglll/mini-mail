@@ -81,4 +81,6 @@ flutter {
 dependencies {
     // 与 flutter_local_notifications 22.x 文档里的版本一致（mini-todo 同版本）
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
+    // FileProvider（UpdateInstallerPlugin）。与 url_launcher_android 用的版本一致
+    implementation("androidx.core:core:1.17.0")
 }

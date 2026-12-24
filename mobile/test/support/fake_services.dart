@@ -81,4 +81,19 @@ class FakeDeviceServices implements DeviceServices {
   Future<void> deletePickedFile(String path) async {
     deletedFiles.add(path);
   }
+
+  /// installUpdate 收到的安装包路径
+  final List<String> installedUpdates = [];
+
+  /// 打不开安装程序时的提示（null = 打开成功）
+  String? installError;
+
+  @override
+  Future<String> updatesDir() async => '/cache/updates';
+
+  @override
+  Future<String?> installUpdate(String path) async {
+    installedUpdates.add(path);
+    return installError;
+  }
 }

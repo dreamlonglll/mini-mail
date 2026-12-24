@@ -5,6 +5,9 @@
     <!-- 新邮件通知（flutter_local_notifications）：Android 13+ 发通知要用户授权（插件清单里也有，这里写明），
          第一次打开「后台收信」或启动时已有账户时请求一次。后台收信用 WorkManager（插件自带所需的清单项） -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <!-- 应用内更新：把下载并校验过的新版安装包交给系统安装器（UpdateInstallerPlugin）。每次安装都由用户在系统界面里确认，
+         第一次还要在系统设置里允许 Mini Mail 安装应用 -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
     <!-- 显式关闭系统 Auto Backup / adb backup：私有目录里有本地邮件库与凭据（vault.bin + vault.key），不能被导出 -->
     <application
         android:label="Mini Mail"
@@ -33,6 +36,16 @@
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
         </activity>
+        <!-- 只开放下载好的新版安装包（cacheDir/updates），不导出，按次授权给系统安装器 -->
+        <provider
+            android:name=".UpdateFileProvider"
+            android:authorities="${applicationId}.updates"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/update_file_paths" />
+        </provider>
         <!-- Don't delete the meta-data below.
              This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->
         <meta-data

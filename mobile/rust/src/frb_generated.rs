@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -638557051;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -268609881;
 
 // Section: executor
 
@@ -159,6 +159,72 @@ fn wire__crate__api__servers__add_remote_accounts_impl(
         },
     )
 }
+fn wire__crate__api__update__app_version_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "app_version",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, ()>((move || {
+                    let output_ok = Ok::<_, ()>(crate::api::update::app_version())?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__update__cancel_update_download_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "cancel_update_download",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, ()>((move || {
+                    let output_ok = Ok::<_, ()>({
+                        crate::api::update::cancel_update_download();
+                    })?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
 fn wire__crate__api__diagnostics__check_tls_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -187,6 +253,73 @@ fn wire__crate__api__diagnostics__check_tls_impl(
             move |context| {
                 transform_result_sse::<_, String>((move || {
                     let output_ok = crate::api::diagnostics::check_tls(api_host, api_port)?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__update__check_update_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "check_update",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_updates_dir = <String>::sse_decode(&mut deserializer);
+            let api_api_url = <Option<String>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok = crate::api::update::check_update(api_updates_dir, api_api_url)?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__update__cleanup_updates_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "cleanup_updates",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_updates_dir = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok = crate::api::update::cleanup_updates(api_updates_dir)?;
                     std::result::Result::Ok(output_ok)
                 })())
             }
@@ -288,6 +421,45 @@ fn wire__crate__api__accounts__detect_provider_impl(
             move |context| {
                 transform_result_sse::<_, ()>((move || {
                     let output_ok = Ok::<_, ()>(crate::api::accounts::detect_provider(api_email))?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__update__download_update_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "download_update",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_updates_dir = <String>::sse_decode(&mut deserializer);
+            let api_sink = <StreamSink<
+                crate::api::models::UpdateProgress,
+                flutter_rust_bridge::for_generated::SseCodec,
+            >>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, ()>((move || {
+                    let output_ok = Ok::<_, ()>({
+                        crate::api::update::download_update(api_updates_dir, api_sink);
+                    })?;
                     std::result::Result::Ok(output_ok)
                 })())
             }
@@ -1710,6 +1882,16 @@ impl SseDecode
     }
 }
 
+impl SseDecode
+    for StreamSink<crate::api::models::UpdateProgress, flutter_rust_bridge::for_generated::SseCodec>
+{
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <String>::sse_decode(deserializer);
+        return StreamSink::deserialize(inner);
+    }
+}
+
 impl SseDecode for String {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -2914,6 +3096,62 @@ impl SseDecode for () {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {}
 }
 
+impl SseDecode for crate::api::models::UpdateCheck {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_currentVersion = <String>::sse_decode(deserializer);
+        let mut var_latestVersion = <String>::sse_decode(deserializer);
+        let mut var_newer = <bool>::sse_decode(deserializer);
+        let mut var_publishedAt = <String>::sse_decode(deserializer);
+        let mut var_notes = <String>::sse_decode(deserializer);
+        let mut var_size = <Option<i64>>::sse_decode(deserializer);
+        let mut var_downloaded = <bool>::sse_decode(deserializer);
+        return crate::api::models::UpdateCheck {
+            current_version: var_currentVersion,
+            latest_version: var_latestVersion,
+            newer: var_newer,
+            published_at: var_publishedAt,
+            notes: var_notes,
+            size: var_size,
+            downloaded: var_downloaded,
+        };
+    }
+}
+
+impl SseDecode for crate::api::models::UpdateProgress {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_kind = <crate::api::models::UpdateStageKind>::sse_decode(deserializer);
+        let mut var_received = <i64>::sse_decode(deserializer);
+        let mut var_total = <i64>::sse_decode(deserializer);
+        let mut var_path = <Option<String>>::sse_decode(deserializer);
+        let mut var_error = <Option<String>>::sse_decode(deserializer);
+        return crate::api::models::UpdateProgress {
+            kind: var_kind,
+            received: var_received,
+            total: var_total,
+            path: var_path,
+            error: var_error,
+        };
+    }
+}
+
+impl SseDecode for crate::api::models::UpdateStageKind {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <i32>::sse_decode(deserializer);
+        return match inner {
+            0 => crate::api::models::UpdateStageKind::Preparing,
+            1 => crate::api::models::UpdateStageKind::Downloading,
+            2 => crate::api::models::UpdateStageKind::Verifying,
+            3 => crate::api::models::UpdateStageKind::Ready,
+            4 => crate::api::models::UpdateStageKind::Cancelled,
+            5 => crate::api::models::UpdateStageKind::Failed,
+            _ => unreachable!("Invalid variant for UpdateStageKind: {}", inner),
+        };
+    }
+}
+
 fn pde_ffi_dispatcher_primary_impl(
     func_id: i32,
     port: flutter_rust_bridge::for_generated::MessagePort,
@@ -2926,55 +3164,62 @@ fn pde_ffi_dispatcher_primary_impl(
         1 => wire__crate__api__accounts__add_direct_account_impl(port, ptr, rust_vec_len, data_len),
         2 => wire__crate__api__accounts__add_manual_account_impl(port, ptr, rust_vec_len, data_len),
         3 => wire__crate__api__servers__add_remote_accounts_impl(port, ptr, rust_vec_len, data_len),
-        4 => wire__crate__api__diagnostics__check_tls_impl(port, ptr, rust_vec_len, data_len),
-        5 => wire__crate__api__compose__delete_draft_impl(port, ptr, rust_vec_len, data_len),
-        6 => wire__crate__api__mailbox__delete_message_impl(port, ptr, rust_vec_len, data_len),
-        7 => wire__crate__api__accounts__detect_provider_impl(port, ptr, rust_vec_len, data_len),
-        8 => {
+        4 => wire__crate__api__update__app_version_impl(port, ptr, rust_vec_len, data_len),
+        5 => {
+            wire__crate__api__update__cancel_update_download_impl(port, ptr, rust_vec_len, data_len)
+        }
+        6 => wire__crate__api__diagnostics__check_tls_impl(port, ptr, rust_vec_len, data_len),
+        7 => wire__crate__api__update__check_update_impl(port, ptr, rust_vec_len, data_len),
+        8 => wire__crate__api__update__cleanup_updates_impl(port, ptr, rust_vec_len, data_len),
+        9 => wire__crate__api__compose__delete_draft_impl(port, ptr, rust_vec_len, data_len),
+        10 => wire__crate__api__mailbox__delete_message_impl(port, ptr, rust_vec_len, data_len),
+        11 => wire__crate__api__accounts__detect_provider_impl(port, ptr, rust_vec_len, data_len),
+        12 => wire__crate__api__update__download_update_impl(port, ptr, rust_vec_len, data_len),
+        13 => {
             wire__crate__api__attachments__export_attachment_impl(port, ptr, rust_vec_len, data_len)
         }
-        9 => wire__crate__api__mailbox__fetch_body_impl(port, ptr, rust_vec_len, data_len),
-        10 => wire__crate__api__compose__forward_draft_impl(port, ptr, rust_vec_len, data_len),
-        11 => wire__crate__api__mailbox__get_body_impl(port, ptr, rust_vec_len, data_len),
-        12 => wire__crate__api__reader__get_html_body_impl(port, ptr, rust_vec_len, data_len),
-        13 => wire__crate__api__mailbox__get_message_impl(port, ptr, rust_vec_len, data_len),
-        14 => wire__crate__api__servers__get_server_impl(port, ptr, rust_vec_len, data_len),
-        15 => wire__crate__api__app__init_impl(port, ptr, rust_vec_len, data_len),
-        16 => wire__crate__api__app__init_app_impl(port, ptr, rust_vec_len, data_len),
-        17 => wire__crate__api__reader__inspect_link_impl(port, ptr, rust_vec_len, data_len),
-        18 => wire__crate__api__compose__known_contacts_impl(port, ptr, rust_vec_len, data_len),
-        19 => wire__crate__api__accounts__list_accounts_impl(port, ptr, rust_vec_len, data_len),
-        20 => wire__crate__api__mailbox__list_folders_impl(port, ptr, rust_vec_len, data_len),
-        21 => wire__crate__api__mailbox__list_messages_impl(port, ptr, rust_vec_len, data_len),
-        22 => {
+        14 => wire__crate__api__mailbox__fetch_body_impl(port, ptr, rust_vec_len, data_len),
+        15 => wire__crate__api__compose__forward_draft_impl(port, ptr, rust_vec_len, data_len),
+        16 => wire__crate__api__mailbox__get_body_impl(port, ptr, rust_vec_len, data_len),
+        17 => wire__crate__api__reader__get_html_body_impl(port, ptr, rust_vec_len, data_len),
+        18 => wire__crate__api__mailbox__get_message_impl(port, ptr, rust_vec_len, data_len),
+        19 => wire__crate__api__servers__get_server_impl(port, ptr, rust_vec_len, data_len),
+        20 => wire__crate__api__app__init_impl(port, ptr, rust_vec_len, data_len),
+        21 => wire__crate__api__app__init_app_impl(port, ptr, rust_vec_len, data_len),
+        22 => wire__crate__api__reader__inspect_link_impl(port, ptr, rust_vec_len, data_len),
+        23 => wire__crate__api__compose__known_contacts_impl(port, ptr, rust_vec_len, data_len),
+        24 => wire__crate__api__accounts__list_accounts_impl(port, ptr, rust_vec_len, data_len),
+        25 => wire__crate__api__mailbox__list_folders_impl(port, ptr, rust_vec_len, data_len),
+        26 => wire__crate__api__mailbox__list_messages_impl(port, ptr, rust_vec_len, data_len),
+        27 => {
             wire__crate__api__servers__list_remote_accounts_impl(port, ptr, rust_vec_len, data_len)
         }
-        23 => wire__crate__api__servers__list_servers_impl(port, ptr, rust_vec_len, data_len),
-        24 => wire__crate__api__compose__load_draft_impl(port, ptr, rust_vec_len, data_len),
-        25 => wire__crate__api__mailbox__load_older_impl(port, ptr, rust_vec_len, data_len),
-        26 => wire__crate__api__app__mail_events_impl(port, ptr, rust_vec_len, data_len),
-        27 => wire__crate__api__mailbox__move_message_impl(port, ptr, rust_vec_len, data_len),
-        28 => wire__crate__api__compose__new_draft_impl(port, ptr, rust_vec_len, data_len),
-        29 => wire__crate__api__mailbox__new_mail_notices_impl(port, ptr, rust_vec_len, data_len),
-        30 => wire__crate__api__mailbox__open_message_impl(port, ptr, rust_vec_len, data_len),
-        31 => wire__crate__api__servers__pair_server_impl(port, ptr, rust_vec_len, data_len),
-        32 => wire__crate__api__servers__parse_pair_link_impl(port, ptr, rust_vec_len, data_len),
-        33 => wire__crate__api__compose__prepare_send_impl(port, ptr, rust_vec_len, data_len),
-        34 => wire__crate__api__accounts__remove_account_impl(port, ptr, rust_vec_len, data_len),
-        35 => wire__crate__api__servers__remove_server_impl(port, ptr, rust_vec_len, data_len),
-        36 => wire__crate__api__servers__rename_server_impl(port, ptr, rust_vec_len, data_len),
-        37 => wire__crate__api__servers__repair_server_impl(port, ptr, rust_vec_len, data_len),
-        38 => wire__crate__api__compose__reply_draft_impl(port, ptr, rust_vec_len, data_len),
-        39 => wire__crate__api__app__run_background_sync_impl(port, ptr, rust_vec_len, data_len),
-        40 => wire__crate__api__compose__save_draft_impl(port, ptr, rust_vec_len, data_len),
-        41 => wire__crate__api__compose__send_draft_impl(port, ptr, rust_vec_len, data_len),
-        42 => wire__crate__api__mailbox__set_flagged_impl(port, ptr, rust_vec_len, data_len),
-        43 => wire__crate__api__mailbox__set_seen_impl(port, ptr, rust_vec_len, data_len),
-        44 => wire__crate__api__reader__set_sender_trusted_impl(port, ptr, rust_vec_len, data_len),
-        45 => wire__crate__api__mailbox__sync_folder_impl(port, ptr, rust_vec_len, data_len),
-        46 => wire__crate__api__mailbox__sync_now_impl(port, ptr, rust_vec_len, data_len),
-        47 => wire__crate__api__mailbox__sync_round_impl(port, ptr, rust_vec_len, data_len),
-        48 => wire__crate__api__accounts__update_account_profile_impl(
+        28 => wire__crate__api__servers__list_servers_impl(port, ptr, rust_vec_len, data_len),
+        29 => wire__crate__api__compose__load_draft_impl(port, ptr, rust_vec_len, data_len),
+        30 => wire__crate__api__mailbox__load_older_impl(port, ptr, rust_vec_len, data_len),
+        31 => wire__crate__api__app__mail_events_impl(port, ptr, rust_vec_len, data_len),
+        32 => wire__crate__api__mailbox__move_message_impl(port, ptr, rust_vec_len, data_len),
+        33 => wire__crate__api__compose__new_draft_impl(port, ptr, rust_vec_len, data_len),
+        34 => wire__crate__api__mailbox__new_mail_notices_impl(port, ptr, rust_vec_len, data_len),
+        35 => wire__crate__api__mailbox__open_message_impl(port, ptr, rust_vec_len, data_len),
+        36 => wire__crate__api__servers__pair_server_impl(port, ptr, rust_vec_len, data_len),
+        37 => wire__crate__api__servers__parse_pair_link_impl(port, ptr, rust_vec_len, data_len),
+        38 => wire__crate__api__compose__prepare_send_impl(port, ptr, rust_vec_len, data_len),
+        39 => wire__crate__api__accounts__remove_account_impl(port, ptr, rust_vec_len, data_len),
+        40 => wire__crate__api__servers__remove_server_impl(port, ptr, rust_vec_len, data_len),
+        41 => wire__crate__api__servers__rename_server_impl(port, ptr, rust_vec_len, data_len),
+        42 => wire__crate__api__servers__repair_server_impl(port, ptr, rust_vec_len, data_len),
+        43 => wire__crate__api__compose__reply_draft_impl(port, ptr, rust_vec_len, data_len),
+        44 => wire__crate__api__app__run_background_sync_impl(port, ptr, rust_vec_len, data_len),
+        45 => wire__crate__api__compose__save_draft_impl(port, ptr, rust_vec_len, data_len),
+        46 => wire__crate__api__compose__send_draft_impl(port, ptr, rust_vec_len, data_len),
+        47 => wire__crate__api__mailbox__set_flagged_impl(port, ptr, rust_vec_len, data_len),
+        48 => wire__crate__api__mailbox__set_seen_impl(port, ptr, rust_vec_len, data_len),
+        49 => wire__crate__api__reader__set_sender_trusted_impl(port, ptr, rust_vec_len, data_len),
+        50 => wire__crate__api__mailbox__sync_folder_impl(port, ptr, rust_vec_len, data_len),
+        51 => wire__crate__api__mailbox__sync_now_impl(port, ptr, rust_vec_len, data_len),
+        52 => wire__crate__api__mailbox__sync_round_impl(port, ptr, rust_vec_len, data_len),
+        53 => wire__crate__api__accounts__update_account_profile_impl(
             port,
             ptr,
             rust_vec_len,
@@ -4031,6 +4276,81 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::models::SyncStateKind>
         self
     }
 }
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::models::UpdateCheck {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.current_version.into_into_dart().into_dart(),
+            self.latest_version.into_into_dart().into_dart(),
+            self.newer.into_into_dart().into_dart(),
+            self.published_at.into_into_dart().into_dart(),
+            self.notes.into_into_dart().into_dart(),
+            self.size.into_into_dart().into_dart(),
+            self.downloaded.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::models::UpdateCheck
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::models::UpdateCheck>
+    for crate::api::models::UpdateCheck
+{
+    fn into_into_dart(self) -> crate::api::models::UpdateCheck {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::models::UpdateProgress {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.kind.into_into_dart().into_dart(),
+            self.received.into_into_dart().into_dart(),
+            self.total.into_into_dart().into_dart(),
+            self.path.into_into_dart().into_dart(),
+            self.error.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::models::UpdateProgress
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::models::UpdateProgress>
+    for crate::api::models::UpdateProgress
+{
+    fn into_into_dart(self) -> crate::api::models::UpdateProgress {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::models::UpdateStageKind {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        match self {
+            Self::Preparing => 0.into_dart(),
+            Self::Downloading => 1.into_dart(),
+            Self::Verifying => 2.into_dart(),
+            Self::Ready => 3.into_dart(),
+            Self::Cancelled => 4.into_dart(),
+            Self::Failed => 5.into_dart(),
+            _ => unreachable!(),
+        }
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::models::UpdateStageKind
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::models::UpdateStageKind>
+    for crate::api::models::UpdateStageKind
+{
+    fn into_into_dart(self) -> crate::api::models::UpdateStageKind {
+        self
+    }
+}
 
 impl SseEncode for flutter_rust_bridge::for_generated::anyhow::Error {
     // Codec=Sse (Serialization based), see doc to use other codecs
@@ -4041,6 +4361,15 @@ impl SseEncode for flutter_rust_bridge::for_generated::anyhow::Error {
 
 impl SseEncode
     for StreamSink<crate::api::models::MailEvent, flutter_rust_bridge::for_generated::SseCodec>
+{
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        unimplemented!("")
+    }
+}
+
+impl SseEncode
+    for StreamSink<crate::api::models::UpdateProgress, flutter_rust_bridge::for_generated::SseCodec>
 {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -4954,6 +5283,50 @@ impl SseEncode for u8 {
 impl SseEncode for () {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {}
+}
+
+impl SseEncode for crate::api::models::UpdateCheck {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.current_version, serializer);
+        <String>::sse_encode(self.latest_version, serializer);
+        <bool>::sse_encode(self.newer, serializer);
+        <String>::sse_encode(self.published_at, serializer);
+        <String>::sse_encode(self.notes, serializer);
+        <Option<i64>>::sse_encode(self.size, serializer);
+        <bool>::sse_encode(self.downloaded, serializer);
+    }
+}
+
+impl SseEncode for crate::api::models::UpdateProgress {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <crate::api::models::UpdateStageKind>::sse_encode(self.kind, serializer);
+        <i64>::sse_encode(self.received, serializer);
+        <i64>::sse_encode(self.total, serializer);
+        <Option<String>>::sse_encode(self.path, serializer);
+        <Option<String>>::sse_encode(self.error, serializer);
+    }
+}
+
+impl SseEncode for crate::api::models::UpdateStageKind {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(
+            match self {
+                crate::api::models::UpdateStageKind::Preparing => 0,
+                crate::api::models::UpdateStageKind::Downloading => 1,
+                crate::api::models::UpdateStageKind::Verifying => 2,
+                crate::api::models::UpdateStageKind::Ready => 3,
+                crate::api::models::UpdateStageKind::Cancelled => 4,
+                crate::api::models::UpdateStageKind::Failed => 5,
+                _ => {
+                    unimplemented!("");
+                }
+            },
+            serializer,
+        );
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
