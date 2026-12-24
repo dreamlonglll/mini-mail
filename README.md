@@ -18,11 +18,11 @@
 </p>
 
 <p align="center">
-  <a href="docs/media/mini-mail-intro.mp4"><img src="docs/media/mini-mail-intro.webp" width="860" alt="Mini-Mail 介绍视频（无声预览）：打开主窗口只用 37 MB 内存，原生渲染 HTML 邮件，拦截远程图片，深色模式，全文搜索，Markdown 写信与发信撤回，会议邀请与日历，验证码一键复制，自建邮件服务器，安卓手机版"></a>
+  <a href="docs/media/mini-mail-intro.mp4?raw=true"><img src="docs/media/mini-mail-intro.webp" width="860" alt="Mini-Mail 介绍视频（无声预览）：打开主窗口只用 37 MB 内存，原生渲染 HTML 邮件，拦截远程图片，深色模式，全文搜索，Markdown 写信与发信撤回，会议邀请与日历，验证码一键复制，自建邮件服务器，安卓手机版"></a>
 </p>
 
 <p align="center">
-  <a href="docs/media/mini-mail-intro.mp4">▶ 有声版介绍视频（64 秒，MP4，约 7 MB）</a>
+  <a href="docs/media/mini-mail-intro.mp4?raw=true">下载有声版介绍视频（64 秒，MP4，约 7 MB）</a>
 </p>
 
 - **原生界面，不套浏览器**：桌面端不用 Electron，也不嵌 WebView。界面用即时模式的 [CPUI](https://cpui.io) 绘制，HTML 正文由 [Blitz](https://github.com/DioxusLabs/blitz)（Stylo + Taffy + Parley）排版，再用 `vello_cpu` 光栅化，全部在 CPU 上完成，不依赖 GPU。
