@@ -4,13 +4,16 @@
 //! 放开取：远程资源会暴露“已读”和 IP，默认一律拦截，只记个数，界面据此提示
 //! “显示远程图片”。
 //!
-//! 字体不管从哪来一律不要，见 [`is_font`]。
+//! 字体不管从哪来一律不要，见 [`is_font`]；样式表和 SVG 先检查上限，超了也不要。
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request};
+
+use crate::stylesheet::CssBudget;
+use crate::svg;
 
 /// 远程资源的下载器，由调用方提供（例如跑在后台线程池里的 HTTP 客户端）。
 ///
@@ -88,71 +91,107 @@ fn is_font(bytes: &[u8]) -> bool {
     MAGIC.iter().any(|magic| bytes.starts_with(*magic))
 }
 
-/// 把取到的内容交给 Blitz；是字体就按取不到处理，正文退回系统字体。
-fn deliver(handler: Box<dyn NetHandler>, url: String, bytes: Bytes) {
-    if is_font(&bytes) {
-        handler.error(url, "不使用邮件自带的字体".to_owned());
-    } else {
-        handler.bytes(url, bytes);
-    }
+/// 对一次请求的答复。
+struct Reply {
+    handler: Box<dyn NetHandler>,
+    url: String,
+    /// 请求的是样式表时为正文的样式表总量，否则为 `None`。
+    stylesheet: Option<Arc<CssBudget>>,
 }
 
-/// 在 8 MB 栈（与主线程一致）的线程里交付，等它处理完。
-///
-/// 下载完成的回调跑在后台线程上，默认只有 2 MB 栈，而 usvg 解析 SVG 是递归的：
-/// 实测嵌套约 600 层就溢出，它自己却允许 1024 层，一张远程 SVG 就能让进程退出。
-fn deliver_from_worker(handler: Box<dyn NetHandler>, url: String, bytes: Bytes) {
-    let spawned = std::thread::Builder::new()
-        .name("mail-html-resource".to_owned())
-        .stack_size(8 * 1024 * 1024)
-        .spawn(move || deliver(handler, url, bytes));
-    match spawned {
-        // 解析时 panic 只损失这一个资源。
-        Ok(thread) => drop(thread.join()),
-        Err(error) => log::warn!("无法创建资源解析线程：{error}"),
+impl Reply {
+    fn error(self, reason: String) {
+        self.handler.error(self.url, reason);
+    }
+
+    /// 检查取到的内容，再交给 Blitz；不能用的按取不到处理。
+    fn bytes(self, bytes: Bytes) {
+        let checked = match &self.stylesheet {
+            _ if is_font(&bytes) => Err(anyhow::anyhow!("不使用邮件自带的字体")),
+            Some(budget) => {
+                // Stylo 按 `@charset` 等决定编码。统一转成带 BOM 的 UTF-8（BOM 优先于其他声明），
+                // 保证它解析的就是这里检查过的内容。
+                let css = String::from_utf8_lossy(&bytes);
+                budget
+                    .admit(&css)
+                    .map(|()| Bytes::from(format!("\u{feff}{css}")))
+            }
+            None => svg::check_image(&bytes).map(|()| bytes),
+        };
+        match checked {
+            Ok(bytes) => self.handler.bytes(self.url, bytes),
+            Err(reason) => {
+                log::warn!("没有采用邮件引用的资源：{reason}");
+                self.error(reason.to_string());
+            }
+        }
+    }
+
+    /// 在 8 MB 栈（与主线程一致）的线程里交付，等它处理完。
+    ///
+    /// 下载完成的回调跑在后台线程上，默认只有 2 MB 栈，而 usvg 解析 SVG 是递归的：
+    /// 实测嵌套约 600 层就溢出，它自己却允许 1024 层，一张远程 SVG 就能让进程退出。
+    fn bytes_from_worker(self, bytes: Bytes) {
+        let spawned = std::thread::Builder::new()
+            .name("mail-html-resource".to_owned())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || self.bytes(bytes));
+        match spawned {
+            // 解析时 panic 只损失这一个资源。
+            Ok(thread) => drop(thread.join()),
+            Err(error) => log::warn!("无法创建资源解析线程：{error}"),
+        }
     }
 }
 
 /// 把 [`Resources`] 接到 Blitz 上。
 pub(crate) struct MailNetProvider {
     pub(crate) resources: Arc<Resources>,
+    pub(crate) css: Arc<CssBudget>,
 }
 
 impl NetProvider for MailNetProvider {
     fn fetch(&self, _doc_id: usize, request: Request, handler: Box<dyn NetHandler>) {
         let url = request.url.to_string();
+        // Blitz 只在请求样式表时这样声明。
+        let wants_css = request
+            .headers
+            .get("accept")
+            .is_some_and(|accept| accept.as_bytes().starts_with(b"text/css"));
+        let reply = Reply {
+            handler,
+            url: url.clone(),
+            stylesheet: wants_css.then(|| Arc::clone(&self.css)),
+        };
         match request.url.scheme() {
             "cid" => {
                 // `cid:` 后面是百分号编码的 Content-ID（RFC 2392）。
                 let raw = &url["cid:".len()..];
                 let cid = percent_decode(raw);
                 match self.resources.inline.get(&normalize_cid(&cid)) {
-                    Some(bytes) => deliver(handler, url, bytes.clone()),
-                    None => handler.error(url, format!("没有 Content-ID 为 {cid} 的内嵌资源")),
+                    Some(bytes) => reply.bytes(bytes.clone()),
+                    None => reply.error(format!("没有 Content-ID 为 {cid} 的内嵌资源")),
                 }
             }
             "data" => match decode_data_url(&url) {
-                Some(bytes) => deliver(handler, url, Bytes::from(bytes)),
-                None => handler.error(url, "data: URL 无法解码".to_owned()),
+                Some(bytes) => reply.bytes(Bytes::from(bytes)),
+                None => reply.error("data: URL 无法解码".to_owned()),
             },
             "http" | "https" => match &self.resources.remote {
-                Some(fetcher) => {
-                    let resolved = url.clone();
-                    fetcher.fetch(
-                        &url,
-                        Box::new(move |result| match result {
-                            Ok(bytes) => deliver_from_worker(handler, resolved, Bytes::from(bytes)),
-                            Err(error) => handler.error(resolved, error),
-                        }),
-                    );
-                }
+                Some(fetcher) => fetcher.fetch(
+                    &url,
+                    Box::new(move |result| match result {
+                        Ok(bytes) => reply.bytes_from_worker(Bytes::from(bytes)),
+                        Err(error) => reply.error(error),
+                    }),
+                ),
                 None => {
                     self.resources.blocked.fetch_add(1, Ordering::Relaxed);
-                    handler.error(url, "远程资源已拦截".to_owned());
+                    reply.error("远程资源已拦截".to_owned());
                 }
             },
             // file:、about: 等：邮件正文无权访问本机文件。
-            other => handler.error(url, format!("不支持的协议 {other}:")),
+            other => reply.error(format!("不支持的协议 {other}:")),
         }
     }
 }
@@ -238,6 +277,7 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let provider = MailNetProvider {
             resources: Arc::new(resources),
+            css: Arc::default(),
         };
         provider.fetch(
             0,
@@ -313,12 +353,63 @@ mod tests {
         let fetcher = Arc::new(FixedFetcher(PNG.to_vec()));
         MailNetProvider {
             resources: Arc::new(Resources::new().allow_remote(fetcher)),
+            css: Arc::default(),
         }
         .fetch(
             0,
             Request::get(Url::parse("https://img.example/deep.svg").unwrap()),
             Box::new(StackHungry),
         );
+    }
+
+    /// 按 Blitz 请求样式表的方式取。
+    fn stylesheet_request(url: &str) -> Request {
+        let mut request = Request::get(Url::parse(url).unwrap());
+        request
+            .headers
+            .insert("accept", "text/css,*/*;q=0.1".parse().unwrap());
+        request
+    }
+
+    #[test]
+    fn harmful_stylesheets_are_refused_wherever_they_come_from() {
+        let chain: String = (0..5000)
+            .map(|i| format!("--v{i}:var(--v{});", i + 1))
+            .collect();
+        let bad = format!("p{{{chain}}}").into_bytes();
+        // 声明成别的编码，解析时也得按检查过的来。
+        let good = "@charset \"gbk\";p{font-family:\"微软雅黑\"}";
+        for (url, css) in [
+            ("cid:x@mail", &bad[..]),
+            ("https://a.example/x.css", &bad),
+            ("cid:x@mail", good.as_bytes()),
+            ("https://a.example/x.css", good.as_bytes()),
+        ] {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            MailNetProvider {
+                resources: Arc::new(
+                    Resources::new()
+                        .with_inline("x@mail", css.to_vec())
+                        .allow_remote(Arc::new(FixedFetcher(css.to_vec()))),
+                ),
+                css: Arc::default(),
+            }
+            .fetch(
+                0,
+                stylesheet_request(url),
+                Box::new(Recorder(Arc::clone(&seen))),
+            );
+            let got = seen.lock().unwrap().pop().unwrap();
+            if css == bad {
+                assert!(got.is_err(), "{url}");
+            } else {
+                assert_eq!(
+                    got.unwrap(),
+                    format!("\u{feff}{good}").into_bytes(),
+                    "{url}"
+                );
+            }
+        }
     }
 
     #[test]

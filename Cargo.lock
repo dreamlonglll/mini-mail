@@ -2483,10 +2483,13 @@ dependencies = [
  "blitz-html",
  "blitz-paint",
  "blitz-traits",
+ "cssparser",
  "data-url",
  "log",
  "peniko",
  "png",
+ "roxmltree",
+ "simplecss",
 ]
 
 [[package]]

@@ -16,6 +16,8 @@ use peniko::{Color, Fill};
 use crate::dark::{self, Appearance, BodyScheme, Palette};
 use crate::nesting;
 use crate::resources::{MailNetProvider, Resources};
+use crate::stylesheet::CssBudget;
+use crate::svg;
 
 /// 叠在 Blitz 默认 UA 样式表之后的邮件默认样式。作者样式（邮件自己的 CSS）仍然优先。
 const MAIL_CSS: &str = r#"
@@ -107,8 +109,8 @@ impl HtmlView {
     ///
     /// `appearance` 为深色时按邮件内容决定配色，见 [`BodyScheme`]。
     ///
-    /// 嵌套太深时返回错误：继续排版会栈溢出，整个进程直接退出。上限按 8 MB 栈定，
-    /// 要在栈更小的线程里排版，就别拿外来的 HTML 直接调。
+    /// 嵌套太深、样式表或内嵌 SVG 超过上限时返回错误：继续排版会栈溢出（整个进程直接退出），
+    /// 或者长时间卡住。上限按 8 MB 栈定，要在栈更小的线程里排版，就别拿外来的 HTML 直接调。
     pub fn new(
         html: &str,
         resources: Arc<Resources>,
@@ -119,8 +121,10 @@ impl HtmlView {
         nesting::check_source(html)?;
         let width = width.max(1.0);
         let scale = scale.max(0.1);
+        let css = Arc::new(CssBudget::default());
         let net = Arc::new(MailNetProvider {
             resources: Arc::clone(&resources),
+            css: Arc::clone(&css),
         });
         let config = DocumentConfig {
             viewport: Some(viewport(width, scale, ColorScheme::Light)),
@@ -137,6 +141,8 @@ impl HtmlView {
         let html = html.trim_start_matches('\u{feff}');
         let mut doc = HtmlDocument::from_html(&format!("<!---->{html}"), config);
         nesting::check_tree(&doc)?;
+        css.check_document(&doc)?;
+        svg::check_document(&doc)?;
 
         let mut scheme = BodyScheme::Original;
         let mut color_scheme = ColorScheme::Light;
@@ -1091,6 +1097,93 @@ mod tests {
                 let mut view = try_view(&html, Appearance::Light).unwrap();
                 assert!(view.content_height() > 20.0);
                 view.render(0.0, 300.0);
+            }
+        });
+    }
+
+    /// `n` 个首尾相接的图案，外面一个矩形用第一个。
+    fn pattern_chain(n: usize) -> String {
+        let patterns: String = (0..n)
+            .map(|i| {
+                format!(
+                    "<pattern id='p{i}' width='9' height='9' patternUnits='userSpaceOnUse'>\
+                     <rect width='9' height='9' fill='url(#p{})'/></pattern>",
+                    i + 1
+                )
+            })
+            .collect();
+        format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>{patterns}\
+             <pattern id='p{n}' width='9' height='9' patternUnits='userSpaceOnUse'>\
+             <rect width='9' height='9' fill='red'/></pattern>\
+             <rect width='40' height='40' fill='url(#p0)'/></svg>"
+        )
+    }
+
+    fn svg_image(svg: &str) -> String {
+        let hex: String = svg.bytes().map(|b| format!("%{b:02x}")).collect();
+        format!("<img src=\"data:image/svg+xml,{hex}\" width=40 height=40>")
+    }
+
+    #[test]
+    fn harmful_styles_and_images_do_not_overflow_or_hang() {
+        // 测试线程只有 2 MB 栈，能跑完就说明没有往下递归。
+        let chain: String = (0..5000)
+            .map(|i| format!("--v{i}:var(--v{});", i + 1))
+            .collect();
+        let attrs: String = (0..5000)
+            .map(|i| format!("data-v{i}='attr(data-v{} type(*))' ", i + 1))
+            .collect();
+        for html in [
+            format!("<style>p{{{chain}color:var(--v0)}}</style><p>x</p>"),
+            format!("<p style='{chain}color:var(--v0)'>x</p>"),
+            format!(
+                "<style>b~i{{color:red}}</style><div>{}</div>",
+                "<i></i>".repeat(20_000)
+            ),
+            pattern_chain(5000),
+            format!("<p {attrs}style='height:attr(data-v0 type(*))'>x</p>"),
+        ] {
+            assert!(try_view(&html, Appearance::Light).is_err());
+        }
+        // 外链的样式表、图片有问题时只丢掉它自己，正文照常显示。
+        let css: String = format!("p{{{chain}height:300px}}")
+            .bytes()
+            .map(|b| format!("%{b:02x}"))
+            .collect();
+        for html in [
+            format!("<link rel=stylesheet href=\"data:text/css,{css}\"><p>正文</p>"),
+            format!("{}<p>正文</p>", svg_image(&pattern_chain(5000))),
+        ] {
+            let mut view = try_view(&html, Appearance::Light).unwrap();
+            assert_eq!(view.find_matches("正文").len(), 1);
+            assert!(view.content_height() < 200.0);
+            view.render(0.0, 100.0);
+        }
+    }
+
+    #[test]
+    fn styles_and_images_within_the_limits_still_work() {
+        with_main_thread_stack(|| {
+            // 变量链和引用链都接近上限。
+            let chain: String = (0..990)
+                .map(|i| format!("--v{i}:var(--v{});", i + 1))
+                .collect();
+            let vars = format!(
+                "<style>div{{{chain}--v990:300px}} .a ~ .b{{height:var(--v0)}}</style>\
+                 <div><p class=a></p><p class=b></p></div>"
+            );
+            assert!(try_view(&vars, Appearance::Light).unwrap().content_height() > 300.0);
+
+            for html in [pattern_chain(90), svg_image(&pattern_chain(90))] {
+                let mut view = try_view(&html, Appearance::Light).unwrap();
+                let pixels = view.render(0.0, 80.0);
+                let (rgba, _) = pixels.rgba.as_chunks::<4>();
+                let red = rgba
+                    .iter()
+                    .filter(|p| p[0] > 200 && p[1] < 60 && p[2] < 60)
+                    .count();
+                assert!(red > 1000, "应当画出红色方块，实际 {red} 个像素");
             }
         });
     }

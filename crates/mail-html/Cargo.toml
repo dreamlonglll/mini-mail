@@ -19,6 +19,9 @@ anyrender_vello_cpu = "0.20"
 # 以下几个都已在 Blitz 的依赖树里，版本对齐，不多拉 crate
 peniko = "0.6"
 data-url = "0.3"
+cssparser = "0.38"
+roxmltree = "0.21"
+simplecss = "0.2"
 
 [dev-dependencies]
 png = "0.18"
