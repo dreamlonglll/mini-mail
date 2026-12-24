@@ -17,6 +17,14 @@
   <a href="#从源码构建">从源码构建</a>
 </p>
 
+<p align="center">
+  <a href="docs/media/mini-mail-intro.mp4"><img src="docs/media/mini-mail-intro.webp" width="860" alt="Mini-Mail 介绍视频（无声预览）：打开主窗口只用 37 MB 内存，原生渲染 HTML 邮件，拦截远程图片，深色模式，全文搜索，Markdown 写信与发信撤回，会议邀请与日历，验证码一键复制，自建邮件服务器，安卓手机版"></a>
+</p>
+
+<p align="center">
+  <a href="docs/media/mini-mail-intro.mp4">▶ 有声版介绍视频（64 秒，MP4，约 7 MB）</a>
+</p>
+
 - **原生界面，不套浏览器**：桌面端不用 Electron，也不嵌 WebView。界面用即时模式的 [CPUI](https://cpui.io) 绘制，HTML 正文由 [Blitz](https://github.com/DioxusLabs/blitz)（Stylo + Taffy + Parley）排版，再用 `vello_cpu` 光栅化，全部在 CPU 上完成，不依赖 GPU。
 - **占用低**：主窗口打开时内存约 37 MB，阅读 HTML 邮件时约 53–61 MB，静置时 CPU 占用为 0[^bench]。Windows 安装包约 10 MB。
 - **常驻托盘**：关掉窗口后仍在后台收信，新邮件用系统通知提醒，邮件里的验证码可以一键复制。
@@ -29,6 +37,29 @@
 | 桌面端 | Windows x64、macOS（Apple Silicon / Intel）、Linux x64 | 收发邮件、搜索、日历与会议，功能最全 |
 | 安卓手机版 | Android 7.0 及以上 | 收发邮件、新邮件通知，与桌面端共用同一套邮件内核 |
 | 邮件服务器 `mail-server`（可选） | Linux x86_64 / aarch64 | 部署在自己的机器上 7×24 收信，桌面端和手机经 HTTPS 连接它 |
+
+## 界面
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/media/reading.webp" alt="浅色主题：三栏主窗口，阅读一封带图片的 HTML 邮件，远程图片已拦截"></td>
+    <td width="50%"><img src="docs/media/reading-dark.webp" alt="深色主题：普通 HTML 邮件的正文自动转换为深色"></td>
+  </tr>
+  <tr>
+    <td align="center">阅读 HTML 邮件，远程图片默认拦截</td>
+    <td align="center">深色模式，正文一起变深</td>
+  </tr>
+  <tr>
+    <td><img src="docs/media/compose.webp" alt="写信窗口：左侧编辑 Markdown，右侧实时预览排版"></td>
+    <td><img src="docs/media/calendar.webp" alt="日历周视图，右侧抽屉显示会议详情"></td>
+  </tr>
+  <tr>
+    <td align="center">用 Markdown 写信，右侧实时预览</td>
+    <td align="center">日历周视图与日程详情</td>
+  </tr>
+</table>
+
+视频和截图里的邮件、联系人都是演示数据。
 
 ## 桌面端功能
 
@@ -106,6 +137,11 @@
 ## 安卓手机版
 
 界面用 Flutter 编写，同步引擎、本地库、凭据加密、IMAP / SMTP 与 MIME 解析和桌面端共用 `mail-core`。
+
+<p>
+  <img src="docs/media/phone-list.webp" width="240" alt="安卓手机版：按日期分组的收件箱">&nbsp;&nbsp;
+  <img src="docs/media/phone-read.webp" width="240" alt="安卓手机版：阅读 HTML 邮件，远程图片已拦截">
+</p>
 
 - 直连账户与自建邮件服务器上的账户都支持，可以混用；直连的收件箱用 IDLE 实时收信。
 - 邮件列表按日期分组；右滑标为已读 / 未读，左滑删除，4 秒内可以撤销。
@@ -325,6 +361,7 @@ deploy/          mail-server 的部署说明、systemd 服务单元与 Dockerfil
 scripts/         图标生成、Windows 与 mail-server 打包脚本；e2e/ 是端到端测试环境脚本
 docs/            plan.md：开发计划、关键决定与已知问题
                  mail-server-design.md / mail-server-testing.md：邮件服务器与手机端的设计和测试
+                 media/：本页用到的介绍视频和截图
 ```
 
 依赖方向：`mini-mail`、`mail-server`、`mobile/rust` → `mail-core`，`mail-html` 只给 `mini-mail` 用。`mail-core` 和 `mail-html` 互不依赖，也都不依赖任何界面库。
