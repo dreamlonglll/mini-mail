@@ -17,12 +17,10 @@
   <a href="#从源码构建">从源码构建</a>
 </p>
 
-<p align="center">
-  <a href="docs/media/mini-mail-intro.mp4?raw=true"><img src="docs/media/mini-mail-intro.webp" width="860" alt="Mini-Mail 介绍视频（无声预览）：打开主窗口只用 37 MB 内存，原生渲染 HTML 邮件，拦截远程图片，深色模式，全文搜索，Markdown 写信与发信撤回，会议邀请与日历，验证码一键复制，自建邮件服务器，安卓手机版"></a>
-</p>
+https://github.com/user-attachments/assets/f71217d4-5700-4b4b-a9ba-c76afbc1e6b8
 
 <p align="center">
-  <a href="docs/media/mini-mail-intro.mp4?raw=true">下载有声版介绍视频（64 秒，MP4，约 7 MB）</a>
+  介绍视频，64 秒，有配乐。播放器默认静音，点喇叭图标可以打开声音。
 </p>
 
 - **原生界面，不套浏览器**：桌面端不用 Electron，也不嵌 WebView。界面用即时模式的 [CPUI](https://cpui.io) 绘制，HTML 正文由 [Blitz](https://github.com/DioxusLabs/blitz)（Stylo + Taffy + Parley）排版，再用 `vello_cpu` 光栅化，全部在 CPU 上完成，不依赖 GPU。
@@ -361,7 +359,7 @@ deploy/          mail-server 的部署说明、systemd 服务单元与 Dockerfil
 scripts/         图标生成、Windows 与 mail-server 打包脚本；e2e/ 是端到端测试环境脚本
 docs/            plan.md：开发计划、关键决定与已知问题
                  mail-server-design.md / mail-server-testing.md：邮件服务器与手机端的设计和测试
-                 media/：本页用到的介绍视频和截图
+                 media/：介绍视频的原文件和本页用到的截图
 ```
 
 依赖方向：`mini-mail`、`mail-server`、`mobile/rust` → `mail-core`，`mail-html` 只给 `mini-mail` 用。`mail-core` 和 `mail-html` 互不依赖，也都不依赖任何界面库。
