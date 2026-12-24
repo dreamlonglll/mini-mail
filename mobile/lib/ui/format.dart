@@ -15,6 +15,21 @@ String listTime(int unixSeconds, {DateTime? now}) {
   return '${t.year}-${_two(t.month)}-${_two(t.day)}';
 }
 
+/// 邮件列表按日期分组的小标题：今天、昨天、本周（周一起），再往前按月「M月」，不是今年的「yyyy年M月」
+String dateGroup(int unixSeconds, {DateTime? now}) {
+  final t = DateTime.fromMillisecondsSinceEpoch(unixSeconds * 1000);
+  final n = now ?? DateTime.now();
+  // 按日历日比较。用 UTC 构造日期，夏令时切换那天也正好差 24 小时
+  final day = DateTime.utc(t.year, t.month, t.day);
+  final today = DateTime.utc(n.year, n.month, n.day);
+  final days = today.difference(day).inDays;
+  // 发件人的时钟偏快时会有「明天」的邮件，归到今天
+  if (days <= 0) return '今天';
+  if (days == 1) return '昨天';
+  if (days < today.weekday) return '本周';
+  return t.year == n.year ? '${t.month}月' : '${t.year}年${t.month}月';
+}
+
 /// 阅读页的完整时间「yyyy-MM-dd HH:mm」
 String fullTime(int unixSeconds) {
   final t = DateTime.fromMillisecondsSinceEpoch(unixSeconds * 1000);

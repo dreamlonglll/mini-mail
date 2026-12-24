@@ -108,7 +108,7 @@ void main() {
     await pumpApp(tester, repo);
     await _openMail(tester);
 
-    await tester.tap(find.byTooltip('回复'));
+    await tester.tap(find.text('回复'));
     await tester.pumpAndSettle();
     expect(repo.calls, contains('replyDraft(100, all=false)'));
     expect(find.text('回复'), findsOneWidget, reason: '写信页标题');
@@ -127,7 +127,7 @@ void main() {
     await tester.enterText(_body, '收到，谢谢。\n\n李雷');
     await _send(tester);
     expect(repo.calls, contains('prepareSend(zhang@example.com, Re: 周会纪要)'));
-    expect(find.text('回复'), findsOneWidget, reason: '回到阅读页（正文末尾的回复按钮）');
+    expect(find.text('回复'), findsOneWidget, reason: '回到阅读页（底部的回复按钮）');
     expect(find.text('邮件即将发出'), findsOneWidget);
     final saved = repo.drafts[900]!;
     expect(saved.replyToMessageId, 100);
@@ -157,9 +157,7 @@ void main() {
     final repo = _repo(signature: '李雷');
     await pumpApp(tester, repo);
     await _openMail(tester);
-    await tester.tap(find.byTooltip('更多'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(PopupMenuItem<String>, '全部回复'));
+    await tester.tap(find.text('全部回复'));
     await tester.pumpAndSettle();
     expect(repo.calls, contains('replyDraft(100, all=true)'));
     expect(find.text('全部回复'), findsOneWidget);
@@ -176,7 +174,7 @@ void main() {
     final repo = _repo(html: true);
     await pumpApp(tester, repo);
     await _openMail(tester);
-    await tester.tap(find.byTooltip('回复'));
+    await tester.tap(find.text('回复'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('改为纯文本引用'));
     await tester.pumpAndSettle();
@@ -192,9 +190,7 @@ void main() {
     final repo = _repo()..forwardSkipped = 1;
     await pumpApp(tester, repo);
     await _openMail(tester);
-    await tester.tap(find.byTooltip('更多'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(PopupMenuItem<String>, '转发'));
+    await tester.tap(find.text('转发'));
     await tester.pumpAndSettle();
     expect(find.text('转发'), findsOneWidget);
     expect(_text(tester, '主题'), 'Fwd: 周会纪要');

@@ -268,7 +268,7 @@ void main() {
     final gate = repo.writeGate = Completer();
     await tester.tap(_delete);
     await tester.pump();
-    await tester.tap(find.byTooltip('回复'));
+    await tester.tap(find.text('回复'));
     await tester.pumpAndSettle();
     gate.complete();
     await tester.pumpAndSettle();

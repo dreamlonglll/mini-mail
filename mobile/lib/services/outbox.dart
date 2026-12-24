@@ -102,6 +102,9 @@ class Outbox extends ChangeNotifier {
     await settingsStore.saveUndoSendSeconds(seconds);
   }
 
+  /// 有邮件正在等撤销
+  bool get waiting => _active.any((i) => i.stage == OutboxStage.waiting);
+
   /// 这封草稿正在等撤销或正在发送（此时不能再打开它编辑）
   bool isBusy(int draftId) => _active.any((item) => item.draftId == draftId);
 

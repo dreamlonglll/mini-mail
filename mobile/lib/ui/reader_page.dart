@@ -11,7 +11,9 @@
 // 附件：点击后二次确认（危险类型醒目警告，安装包直接拒绝），确认后由 Rust 把附件写到缓存目录（文件名已消毒），
 // 再经系统分享面板交给用户选择的应用打开。
 //
-// 回复：标题栏的「回复」，菜单里的「全部回复」「转发」，正文末尾也有一排同样的按钮（看完就能接着回）。
+// 发件人一行默认只显示名字、地址和时间，点一下展开收件人、抄送等完整信息。
+//
+// 回复、全部回复、转发固定在屏幕底部：读到哪里都够得着；放在正文后面的话，正文量出高度时会把它们一下顶下去。
 
 import 'dart:async';
 
@@ -22,9 +24,13 @@ import '../data/repository.dart';
 import '../platform/device_services.dart';
 import '../state/app_state.dart';
 import 'compose/open_compose.dart';
+import 'folders_page.dart';
 import 'format.dart';
+import 'message_list_page.dart';
 import 'motion.dart';
 import 'open_confirm.dart';
+import 'theme.dart';
+import 'widgets.dart';
 
 class ReaderPage extends StatefulWidget {
   const ReaderPage({super.key, required this.messageId});
@@ -53,6 +59,12 @@ class _ReaderPageState extends State<ReaderPage> {
 
   /// 用户选了「显示纯文本」
   bool _preferPlain = false;
+
+  /// 展开了收件人、抄送等完整信息
+  bool _showDetails = false;
+
+  /// 正在写到缓存目录、交给别的应用的附件（按附件序号）
+  int? _openingAttachment;
 
   /// 正在处理一次链接点击（检查 + 确认框）：期间到来的其它导航忽略
   bool _handlingLink = false;
@@ -332,8 +344,10 @@ class _ReaderPageState extends State<ReaderPage> {
       return;
     }
     final services = _services;
+    if (_openingAttachment != null) return;
     final confirmed = await confirmOpenAttachment(context, attachment);
     if (!confirmed || !mounted) return;
+    setState(() => _openingAttachment = attachment.index);
     await _run(() async {
       final dir = await services.attachmentCacheDir();
       final exported = await _repo.exportAttachment(
@@ -344,6 +358,7 @@ class _ReaderPageState extends State<ReaderPage> {
       final error = await services.openFile(exported.path);
       if (error != null && mounted) _snack(error);
     }, '打开附件失败');
+    if (mounted) setState(() => _openingAttachment = null);
   }
 
   // ---- 标记、删除、移动 ----
@@ -366,24 +381,8 @@ class _ReaderPageState extends State<ReaderPage> {
   Future<void> _delete() => _exclusive(() async {
     final permanent = _detail!.deleteIsPermanent;
     if (permanent) {
-      final ok = await showDialog<bool>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: const Text('彻底删除'),
-          content: const Text('这封邮件将被彻底删除，无法恢复。'),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('删除'),
-            ),
-          ],
-        ),
-      );
-      if (ok != true || !mounted) return;
+      final ok = await confirmPermanentDelete(context);
+      if (!ok || !mounted) return;
     }
     final messenger = ScaffoldMessenger.of(context);
     final deleted = await _apply(() async {
@@ -411,13 +410,33 @@ class _ReaderPageState extends State<ReaderPage> {
         .toList();
     final dest = await showModalBottomSheet<FolderInfo>(
       context: context,
+      showDragHandle: true,
       builder: (ctx) => SafeArea(
-        child: ListView(
-          shrinkWrap: true,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            const ListTile(title: Text('移动到')),
-            for (final f in targets)
-              ListTile(title: Text(f.name), onTap: () => Navigator.pop(ctx, f)),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
+              child: Text('移动到', style: Theme.of(ctx).textTheme.titleLarge),
+            ),
+            Flexible(
+              child: ListView(
+                shrinkWrap: true,
+                children: [
+                  for (final f in targets)
+                    ListTile(
+                      contentPadding: EdgeInsetsDirectional.only(
+                        start: 24.0 + 16.0 * f.depth,
+                        end: 24,
+                      ),
+                      leading: Icon(folderIcon(f.role)),
+                      title: Text(f.name),
+                      onTap: () => Navigator.pop(ctx, f),
+                    ),
+                ],
+              ),
+            ),
           ],
         ),
       ),
@@ -444,16 +463,12 @@ class _ReaderPageState extends State<ReaderPage> {
             ? null
             : [
                 IconButton(
-                  tooltip: '回复',
-                  icon: const Icon(Icons.reply),
-                  onPressed: () => openReply(context, widget.messageId),
-                ),
-                IconButton(
                   tooltip: detail.item.flagged ? '取消星标' : '加星标',
                   icon: IconSwap(
                     child: Icon(
                       detail.item.flagged ? Icons.star : Icons.star_border,
                       key: ValueKey(detail.item.flagged),
+                      color: detail.item.flagged ? kStarColor : null,
                     ),
                   ),
                   onPressed: _busy ? null : _toggleFlag,
@@ -468,10 +483,6 @@ class _ReaderPageState extends State<ReaderPage> {
                   enabled: !_busy,
                   onSelected: (value) {
                     switch (value) {
-                      case 'replyAll':
-                        openReply(context, widget.messageId, all: true);
-                      case 'forward':
-                        openForward(context, widget.messageId);
                       case 'unread':
                         _markUnread();
                       case 'move':
@@ -481,9 +492,6 @@ class _ReaderPageState extends State<ReaderPage> {
                     }
                   },
                   itemBuilder: (_) => [
-                    const PopupMenuItem(value: 'replyAll', child: Text('全部回复')),
-                    const PopupMenuItem(value: 'forward', child: Text('转发')),
-                    const PopupMenuDivider(),
                     const PopupMenuItem(value: 'unread', child: Text('标为未读')),
                     const PopupMenuItem(value: 'move', child: Text('移动到…')),
                     if (_hasHtml(_body))
@@ -496,10 +504,17 @@ class _ReaderPageState extends State<ReaderPage> {
               ],
       ),
       body: _loading
-          ? const Center(child: CircularProgressIndicator())
+          ? const DelayedSpinner()
           : _error != null
-          ? Center(child: Text(_error!))
+          ? Center(
+              child: EmptyState(
+                icon: Icons.error_outline,
+                title: '打不开这封邮件',
+                detail: _error,
+              ),
+            )
           : _content(context, detail!),
+      bottomNavigationBar: detail == null ? null : _replyBar(context),
     );
   }
 
@@ -512,79 +527,201 @@ class _ReaderPageState extends State<ReaderPage> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                SelectableText(
-                  subjectOrPlaceholder(item.subject),
-                  style: theme.textTheme.titleLarge,
-                ),
-                const SizedBox(height: 12),
-                Text(item.from == null ? '（未知发件人）' : fullAddress(item.from!)),
-                if (detail.to.isNotEmpty)
-                  Text(
-                    '收件人：${detail.to.map(fullAddress).join('，')}',
-                    style: theme.textTheme.bodySmall,
-                  ),
-                if (detail.cc.isNotEmpty)
-                  Text(
-                    '抄送：${detail.cc.map(fullAddress).join('，')}',
-                    style: theme.textTheme.bodySmall,
-                  ),
-                Text(fullTime(item.date), style: theme.textTheme.bodySmall),
-                if (detail.senderAuthFailed) ...[
-                  const SizedBox(height: 8),
-                  Text(
-                    '注意：发件人身份验证未通过，可能是冒充的邮件，请谨慎核实链接与附件。',
-                    style: TextStyle(color: theme.colorScheme.error),
-                  ),
-                ],
-              ],
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+            child: SelectableText(
+              subjectOrPlaceholder(item.subject),
+              style: theme.textTheme.titleLarge,
             ),
           ),
-          const Divider(height: 32),
+          const SizedBox(height: 4),
+          _sender(context, detail),
+          if (detail.senderAuthFailed) _authWarning(context),
+          const SizedBox(height: 12),
           _bodyView(context),
           _attachments(context),
-          const SizedBox(height: 24),
-          _replyActions(context),
           const SizedBox(height: 24),
         ],
       ),
     );
   }
 
-  /// 正文末尾的回复、全部回复、转发
-  Widget _replyActions(BuildContext context) {
-    final style = OutlinedButton.styleFrom(
-      padding: const EdgeInsets.symmetric(horizontal: 8),
+  /// 发件人：头像、名字、地址、时间，点一下展开收件人等完整信息。
+  /// 地址一直显示，不收进展开的部分：名字可以随便写，核对是不是冒充的要看地址
+  Widget _sender(BuildContext context, MessageDetail detail) {
+    final theme = Theme.of(context);
+    final item = detail.item;
+    final from = item.from;
+    final muted = theme.textTheme.bodySmall?.copyWith(
+      color: theme.colorScheme.onSurfaceVariant,
     );
+    final name = shortName(from);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Semantics(
+          button: true,
+          expanded: _showDetails,
+          child: InkWell(
+            onTap: () => setState(() => _showDetails = !_showDetails),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 12, 8),
+              child: Row(
+                children: [
+                  InitialAvatar(name: name, seed: from?.email ?? ''),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.titleMedium,
+                        ),
+                        if (from != null)
+                          Text(
+                            from.email,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: muted,
+                          ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Text(listTime(item.date), style: muted),
+                  const SizedBox(width: 4),
+                  AnimatedRotation(
+                    turns: _showDetails ? 0.5 : 0,
+                    duration: Motion.reduced(context)
+                        ? Duration.zero
+                        : Motion.enter,
+                    curve: Motion.move,
+                    child: Icon(
+                      Icons.expand_more,
+                      size: 20,
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        Reveal(child: _showDetails ? _details(context, detail) : null),
+      ],
+    );
+  }
+
+  /// 展开的完整信息，文字可以选中复制
+  Widget _details(BuildContext context, MessageDetail detail) {
+    final theme = Theme.of(context);
+    final style = theme.textTheme.bodySmall;
+    final from = detail.item.from;
+    Widget line(String label, String value) => Padding(
+      padding: const EdgeInsets.symmetric(vertical: 3),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 52,
+            child: Text(
+              label,
+              style: style?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+            ),
+          ),
+          Expanded(child: SelectableText(value, style: style)),
+        ],
+      ),
+    );
+    String list(List<AddressInfo> people) => people.map(fullAddress).join('\n');
+    return Container(
+      margin: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.surfaceContainer,
+        borderRadius: BorderRadius.circular(kFieldRadius),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (from != null) line('发件人', fullAddress(from)),
+          if (detail.to.isNotEmpty) line('收件人', list(detail.to)),
+          if (detail.cc.isNotEmpty) line('抄送', list(detail.cc)),
+          line('时间', fullTime(detail.item.date)),
+        ],
+      ),
+    );
+  }
+
+  Widget _authWarning(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Card(
+      margin: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+      color: scheme.errorContainer,
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(Icons.gpp_maybe_outlined, color: scheme.onErrorContainer),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                '注意：发件人身份验证未通过，可能是冒充的邮件，请谨慎核实链接与附件。',
+                style: TextStyle(color: scheme.onErrorContainer),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 固定在底部的回复、全部回复、转发
+  Widget _replyBar(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
     Widget action(IconData icon, String label, VoidCallback onPressed) =>
         Expanded(
-          child: OutlinedButton.icon(
-            style: style,
+          child: TextButton.icon(
+            style: TextButton.styleFrom(
+              foregroundColor: scheme.onSurface,
+              iconColor: scheme.primary,
+              minimumSize: const Size(0, 48),
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+            ),
             onPressed: onPressed,
-            icon: Icon(icon, size: 18),
+            icon: Icon(icon, size: 20),
             label: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
           ),
         );
-    return _padded(
-      Row(
-        children: [
-          action(Icons.reply, '回复', () => openReply(context, widget.messageId)),
-          const SizedBox(width: 8),
-          action(
-            Icons.reply_all,
-            '全部回复',
-            () => openReply(context, widget.messageId, all: true),
+    return Material(
+      color: scheme.surfaceContainer,
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+          child: Row(
+            children: [
+              action(
+                Icons.reply,
+                '回复',
+                () => openReply(context, widget.messageId),
+              ),
+              action(
+                Icons.reply_all,
+                '全部回复',
+                () => openReply(context, widget.messageId, all: true),
+              ),
+              action(
+                Icons.forward,
+                '转发',
+                () => openForward(context, widget.messageId),
+              ),
+            ],
           ),
-          const SizedBox(width: 8),
-          action(
-            Icons.forward,
-            '转发',
-            () => openForward(context, widget.messageId),
-          ),
-        ],
+        ),
       ),
     );
   }
@@ -657,13 +794,22 @@ class _ReaderPageState extends State<ReaderPage> {
       }
       return const Padding(
         padding: EdgeInsets.all(16),
-        child: Center(child: CircularProgressIndicator()),
+        child: DelayedSpinner(),
       );
     }
+    final notice = _remoteNotice(context, html);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        ..._remoteNotice(context, html),
+        // 选了「显示远程图片」后提示收起，正文跟着上移，不是一下跳上去
+        Reveal(
+          child: notice.isEmpty
+              ? null
+              : Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: notice,
+                ),
+        ),
         if (html.inlineOmitted > 0)
           _padded(
             Padding(
@@ -824,32 +970,49 @@ class _ReaderPageState extends State<ReaderPage> {
       Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Divider(height: 32),
-          Text('附件', style: theme.textTheme.titleSmall),
+          const SizedBox(height: 20),
+          Text('附件（${list.length}）', style: theme.textTheme.titleSmall),
           for (final att in list)
-            ListTile(
-              dense: true,
-              contentPadding: EdgeInsets.zero,
-              leading: Icon(
-                att.dangerous || att.openBlocked
-                    ? Icons.warning_amber_rounded
-                    : Icons.attach_file,
-                color: att.dangerous || att.openBlocked
-                    ? theme.colorScheme.error
-                    : null,
+            Card.outlined(
+              margin: const EdgeInsets.only(top: 8),
+              clipBehavior: Clip.antiAlias,
+              child: ListTile(
+                leading: Icon(
+                  att.dangerous || att.openBlocked
+                      ? Icons.warning_amber_rounded
+                      : attachmentIcon(att.mimeType),
+                  color: att.dangerous || att.openBlocked
+                      ? theme.colorScheme.error
+                      : theme.colorScheme.primary,
+                ),
+                title: Text(
+                  att.safeName,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                // 大附件写到缓存要一会儿：点了之后看得到正在处理。占位固定，出现时文件名不重新折行
+                trailing: SizedBox.square(
+                  dimension: 20,
+                  child: IconSwap(
+                    child: _openingAttachment == att.index
+                        ? const CircularProgressIndicator(
+                            key: ValueKey('opening'),
+                            strokeWidth: 2,
+                          )
+                        : const SizedBox.shrink(key: ValueKey('idle')),
+                  ),
+                ),
+                subtitle: Text(
+                  [
+                    sizeText(att.size),
+                    if (att.openBlocked)
+                      '安装包，不能直接打开'
+                    else if (att.dangerous)
+                      '高风险类型',
+                  ].join(' · '),
+                ),
+                onTap: () => _openAttachment(att),
               ),
-              title: Text(att.safeName),
-              subtitle: Text(
-                [
-                  att.mimeType,
-                  sizeText(att.size),
-                  if (att.openBlocked)
-                    '安装包，不能直接打开'
-                  else if (att.dangerous)
-                    '高风险类型',
-                ].join(' · '),
-              ),
-              onTap: () => _openAttachment(att),
             ),
         ],
       ),

@@ -240,16 +240,9 @@ class _AddAccountPageState extends State<AddAccountPage> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            if (widget.firstRun) ...[
-              Text(
-                '欢迎使用 Mini Mail',
-                style: Theme.of(context).textTheme.titleLarge,
-              ),
-              const SizedBox(height: 4),
-              const Text('先添加一个邮箱账户。'),
-              const SizedBox(height: 16),
-            ],
+            if (widget.firstRun) const _Welcome(),
             SegmentedButton<_Source>(
+              expandedInsets: EdgeInsets.zero,
               segments: const [
                 ButtonSegment(
                   value: _Source.direct,
@@ -302,7 +295,6 @@ class _AddAccountPageState extends State<AddAccountPage> {
         decoration: const InputDecoration(
           labelText: '邮箱地址',
           hintText: 'name@qq.com',
-          border: OutlineInputBorder(),
         ),
         onChanged: _onEmailChanged,
       ),
@@ -311,6 +303,7 @@ class _AddAccountPageState extends State<AddAccountPage> {
       Reveal(
         child: provider != null && !_manualChosen
             ? Card(
+                margin: const EdgeInsets.only(bottom: 12),
                 child: Padding(
                   padding: const EdgeInsets.fromLTRB(12, 12, 12, 4),
                   child: Column(
@@ -346,11 +339,13 @@ class _AddAccountPageState extends State<AddAccountPage> {
             ? Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: _manualFields(context),
+                children: [
+                  ..._manualFields(context),
+                  const SizedBox(height: 12),
+                ],
               )
             : null,
       ),
-      const SizedBox(height: 12),
       TextField(
         controller: _secret,
         enabled: !_busy,
@@ -359,7 +354,6 @@ class _AddAccountPageState extends State<AddAccountPage> {
         enableSuggestions: false,
         decoration: InputDecoration(
           labelText: secretLabel,
-          border: const OutlineInputBorder(),
           suffixIcon: IconButton(
             tooltip: _obscure ? '显示' : '隐藏',
             icon: Icon(_obscure ? Icons.visibility : Icons.visibility_off),
@@ -371,10 +365,7 @@ class _AddAccountPageState extends State<AddAccountPage> {
       TextField(
         controller: _displayName,
         enabled: !_busy,
-        decoration: const InputDecoration(
-          labelText: '发件人名称（可选）',
-          border: OutlineInputBorder(),
-        ),
+        decoration: const InputDecoration(labelText: '发件人名称（可选）'),
       ),
       const SizedBox(height: 16),
       Reveal(
@@ -456,7 +447,6 @@ class _AddAccountPageState extends State<AddAccountPage> {
         decoration: const InputDecoration(
           labelText: '登录用户名（可选）',
           hintText: '通常与邮箱地址相同',
-          border: OutlineInputBorder(),
         ),
         onChanged: (_) => _invalidateProbe(),
       ),
@@ -564,6 +554,55 @@ class _AddAccountPageState extends State<AddAccountPage> {
   }
 }
 
+/// 首次进入时表单上方的欢迎：图标、标题、说明依次出现（一辈子看一次）。下面的表单不参与，一打开就能填
+class _Welcome extends StatelessWidget {
+  const _Welcome();
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return Padding(
+      padding: const EdgeInsets.only(top: 8, bottom: 24),
+      child: WelcomeEntrance(
+        children: [
+          Center(
+            child: Container(
+              width: 72,
+              height: 72,
+              margin: const EdgeInsets.only(bottom: 16),
+              decoration: BoxDecoration(
+                color: scheme.primary,
+                borderRadius: BorderRadius.circular(20),
+              ),
+              child: Icon(
+                Icons.mail_outline_rounded,
+                size: 40,
+                color: scheme.onPrimary,
+              ),
+            ),
+          ),
+          Text(
+            '欢迎使用 Mini Mail',
+            textAlign: TextAlign.center,
+            style: theme.textTheme.headlineSmall,
+          ),
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Text(
+              '先添加一个邮箱账户。',
+              textAlign: TextAlign.center,
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: scheme.onSurfaceVariant,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 /// 一台服务器的主机、端口与加密方式
 class _ServerFields extends StatelessWidget {
   const _ServerFields({
@@ -606,7 +645,6 @@ class _ServerFields extends StatelessWidget {
                 labelText: '$label 服务器',
                 hintText: hostHint,
                 helperText: description,
-                border: const OutlineInputBorder(),
               ),
               onChanged: (_) => onEdited(),
             ),
@@ -618,10 +656,7 @@ class _ServerFields extends StatelessWidget {
               controller: port,
               enabled: enabled,
               keyboardType: TextInputType.number,
-              decoration: InputDecoration(
-                labelText: '$label 端口',
-                border: const OutlineInputBorder(),
-              ),
+              decoration: InputDecoration(labelText: '$label 端口'),
               onChanged: (_) => onEdited(),
             ),
           ),

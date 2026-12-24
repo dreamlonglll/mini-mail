@@ -30,6 +30,7 @@ import '../../state/compose_models.dart';
 import '../format.dart';
 import '../motion.dart';
 import '../servers/server_pages.dart';
+import '../widgets.dart';
 import 'recipient_field.dart';
 
 /// 停止输入多久后自动保存草稿（与桌面端一致）
@@ -696,8 +697,14 @@ class _ComposePageState extends State<ComposePage> {
                     : const Icon(Icons.attach_file, key: ValueKey('attach')),
               ),
             ),
-            IconButton(
+            // 这一页最主要的操作：填色按钮，和旁边的附件、更多区分开
+            IconButton.filled(
               tooltip: '发送',
+              // 标题栏会给里面的按钮统一换上自己的图标颜色，这里要写明
+              style: IconButton.styleFrom(
+                backgroundColor: theme.colorScheme.primary,
+                foregroundColor: theme.colorScheme.onPrimary,
+              ),
               onPressed: busy ? null : _send,
               icon: IconSwap(
                 child: _preparing
@@ -769,7 +776,10 @@ class _ComposePageState extends State<ComposePage> {
               controller: _subject,
               focusNode: _subjectFocus,
               textInputAction: TextInputAction.next,
-              decoration: const InputDecoration(labelText: '主题'),
+              decoration: const InputDecoration(
+                labelText: '主题',
+                border: kComposeFieldBorder,
+              ),
             ),
             for (final attachment in _attachments)
               Reveal(
@@ -789,12 +799,13 @@ class _ComposePageState extends State<ComposePage> {
             TextField(
               controller: _body,
               focusNode: _bodyFocus,
-              minLines: 8,
+              minLines: 12,
               maxLines: null,
               keyboardType: TextInputType.multiline,
+              // 正文不加框，直接写在页面上
               decoration: const InputDecoration(
                 hintText: '正文',
-                border: OutlineInputBorder(),
+                border: InputBorder.none,
               ),
             ),
             // 固定占位：第一次保存后状态淡入，不挤动下面的引用
@@ -845,7 +856,10 @@ class _ComposePageState extends State<ComposePage> {
     return DropdownButtonFormField<int>(
       initialValue: current?.id,
       isExpanded: true,
-      decoration: const InputDecoration(labelText: '发件人'),
+      decoration: const InputDecoration(
+        labelText: '发件人',
+        border: kComposeFieldBorder,
+      ),
       hint: const Text('请选择发件账户'),
       items: [
         for (final a in accounts)
@@ -932,7 +946,10 @@ class _AttachmentRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) => ListTile(
     contentPadding: EdgeInsets.zero,
-    leading: const Icon(Icons.attach_file),
+    leading: Icon(
+      attachmentIcon(attachment.mimeType),
+      color: Theme.of(context).colorScheme.primary,
+    ),
     title: Text(
       attachment.filename,
       maxLines: 1,

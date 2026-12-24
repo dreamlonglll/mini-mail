@@ -7,6 +7,7 @@ import 'package:provider/provider.dart';
 import '../../data/repository.dart';
 import '../../state/app_state.dart';
 import '../add_account_page.dart';
+import '../widgets.dart';
 import 'pair_form.dart';
 import 'remote_account_picker.dart';
 
@@ -23,7 +24,7 @@ Widget serverHealthIcon(BuildContext context, ServerHealthKind health) {
   };
 }
 
-bool _healthBad(ServerHealthKind health) =>
+bool serverHealthBad(ServerHealthKind health) =>
     health == ServerHealthKind.needsRepair || health == ServerHealthKind.error;
 
 class ServerListPage extends StatefulWidget {
@@ -51,31 +52,23 @@ class _ServerListPageState extends State<ServerListPage> {
   Widget build(BuildContext context) {
     final state = context.watch<AppState>();
     final servers = state.servers;
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('邮件服务器'),
-        actions: [
-          IconButton(
-            tooltip: '连接邮件服务器',
-            icon: const Icon(Icons.add_link),
-            onPressed: _pair,
-          ),
-        ],
-      ),
+    return GroupedPage(
+      title: const Text('邮件服务器'),
+      actions: [
+        IconButton(
+          tooltip: '连接邮件服务器',
+          icon: const Icon(Icons.add_link),
+          onPressed: _pair,
+        ),
+      ],
       body: servers.isEmpty
           ? ListView(
-              padding: const EdgeInsets.all(24),
               children: [
-                const Text('还没有配对的邮件服务器。'),
-                const SizedBox(height: 8),
-                Text(
-                  '经自己部署的 mail-server 收发，适合网络受限时收 Gmail 等邮箱。',
-                  style: Theme.of(context).textTheme.bodySmall,
-                ),
-                const SizedBox(height: 16),
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: FilledButton.icon(
+                EmptyState(
+                  icon: Icons.dns_outlined,
+                  title: '还没有配对的邮件服务器。',
+                  detail: '经自己部署的 mail-server 收发，适合网络受限时收 Gmail 等邮箱。',
+                  action: FilledButton.icon(
                     onPressed: _pair,
                     icon: const Icon(Icons.add_link),
                     label: const Text('连接邮件服务器'),
@@ -85,23 +78,27 @@ class _ServerListPageState extends State<ServerListPage> {
             )
           : ListView(
               children: [
-                for (final s in servers)
-                  ListTile(
-                    leading: serverHealthIcon(context, s.health),
-                    title: Text(s.name),
-                    subtitle: Text(
-                      '${s.baseUrl}\n${s.healthLabel} · ${s.accountCount} 个账户',
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    isThreeLine: true,
-                    trailing: const Icon(Icons.chevron_right),
-                    onTap: () => Navigator.of(context).push(
-                      MaterialPageRoute<void>(
-                        builder: (_) => ServerDetailPage(serverId: s.id),
+                TileGroup(
+                  children: [
+                    for (final s in servers)
+                      ListTile(
+                        leading: serverHealthIcon(context, s.health),
+                        title: Text(s.name),
+                        subtitle: Text(
+                          '${s.baseUrl}\n${s.healthLabel} · ${s.accountCount} 个账户',
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        isThreeLine: true,
+                        trailing: const Icon(Icons.chevron_right),
+                        onTap: () => Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) => ServerDetailPage(serverId: s.id),
+                          ),
+                        ),
                       ),
-                    ),
-                  ),
+                  ],
+                ),
               ],
             ),
     );
@@ -126,60 +123,64 @@ class ServerDetailPage extends StatelessWidget {
         ),
       );
     }
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
+    final scheme = Theme.of(context).colorScheme;
     final accounts = state.accounts.where((a) => a.serverId == serverId);
-    final bad = _healthBad(server.health);
+    final bad = serverHealthBad(server.health);
     final needsRepair = server.health == ServerHealthKind.needsRepair;
-    return Scaffold(
-      appBar: AppBar(title: Text(server.name)),
+    return GroupedPage(
+      title: Text(server.name),
       body: ListView(
         children: [
-          ListTile(
-            title: const Text('名称'),
-            subtitle: Text(server.name),
-            trailing: IconButton(
-              tooltip: '重命名',
-              icon: const Icon(Icons.edit_outlined),
-              onPressed: () => _rename(context, server),
-            ),
+          TileGroup(
+            children: [
+              ListTile(
+                leading: serverHealthIcon(context, server.health),
+                title: Text(server.healthLabel),
+                subtitle: server.healthDetail == null
+                    ? null
+                    : Text(
+                        server.healthDetail!,
+                        style: bad ? TextStyle(color: scheme.error) : null,
+                      ),
+              ),
+            ],
           ),
-          ListTile(
-            title: const Text('服务器地址'),
-            subtitle: SelectableText(server.baseUrl),
+          TileGroup(
+            children: [
+              ListTile(
+                title: const Text('名称'),
+                subtitle: Text(server.name),
+                trailing: IconButton(
+                  tooltip: '重命名',
+                  icon: const Icon(Icons.edit_outlined),
+                  onPressed: () => _rename(context, server),
+                ),
+              ),
+              ListTile(
+                title: const Text('服务器地址'),
+                subtitle: SelectableText(server.baseUrl),
+              ),
+              ListTile(
+                title: const Text('证书'),
+                subtitle: SelectableText(server.tlsPin ?? '公共 CA 证书（未固定指纹）'),
+              ),
+            ],
           ),
-          ListTile(
-            title: const Text('证书'),
-            subtitle: SelectableText(server.tlsPin ?? '公共 CA 证书（未固定指纹）'),
+          TileGroup(
+            title: '经这台服务器收发的账户（${server.accountCount}）',
+            children: [
+              if (server.accountCount == 0)
+                const ListTile(title: Text('还没有添加账户')),
+              for (final a in accounts)
+                ListTile(
+                  leading: InitialAvatar(name: a.label, seed: a.email),
+                  title: Text(a.email),
+                  subtitle: Text(statusText(a.status, relay: true)),
+                ),
+            ],
           ),
-          ListTile(
-            leading: serverHealthIcon(context, server.health),
-            title: Text(server.healthLabel),
-            subtitle: server.healthDetail == null
-                ? null
-                : Text(
-                    server.healthDetail!,
-                    style: bad ? TextStyle(color: scheme.error) : null,
-                  ),
-          ),
-          const Divider(),
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-            child: Text(
-              '经这台服务器收发的账户（${server.accountCount}）',
-              style: theme.textTheme.titleSmall,
-            ),
-          ),
-          if (server.accountCount == 0) const ListTile(title: Text('还没有添加账户')),
-          for (final a in accounts)
-            ListTile(
-              leading: const Icon(Icons.alternate_email),
-              title: Text(a.email),
-              subtitle: Text(statusText(a.status, relay: true)),
-            ),
-          const Divider(),
-          Padding(
-            padding: const EdgeInsets.all(16),
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [

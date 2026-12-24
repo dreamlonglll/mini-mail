@@ -7,6 +7,10 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../data/repository.dart';
 import '../../state/compose_models.dart';
+import '../widgets.dart';
+
+/// 写信页的发件人、收件人、主题是一行一行的表头，用下划线，不用主题默认的方框
+const InputBorder kComposeFieldBorder = UnderlineInputBorder();
 
 class RecipientField extends StatelessWidget {
   const RecipientField({
@@ -48,6 +52,7 @@ class RecipientField extends StatelessWidget {
         labelText: label,
         hintText: hintText,
         suffixIcon: suffixIcon,
+        border: kComposeFieldBorder,
       ),
     ),
     optionsViewBuilder: (context, onSelected, options) =>
@@ -99,9 +104,10 @@ class _SuggestionTile extends StatelessWidget {
     final hasName = name != null && name.isNotEmpty;
     return ListTile(
       dense: true,
-      leading: CircleAvatar(
+      leading: InitialAvatar(
+        name: hasName ? name : contact.email,
+        seed: contact.email,
         radius: 16,
-        child: Text((hasName ? name : contact.email).characters.first),
       ),
       title: Text(
         hasName ? name : contact.email,

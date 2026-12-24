@@ -3,12 +3,16 @@
 //
 // 与桌面端列表一致：进入文件夹时同步一次该文件夹（`syncFolder`）；下拉刷新是立即同步整个账户（`syncNow`）；
 // 本地翻完后「加载更早的邮件」调 `loadOlder`，完成时引擎发 `OlderLoaded`（带 `hasMore`）。
+//
+// 划掉、还在等撤销的邮件（services/pending_deletes.dart）不出现在 [items] 里：收起时立即去掉；
+// 撤销、删完或删除失败时从本地库重读，以库里的为准。
 
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
 import '../data/repository.dart';
+import '../services/pending_deletes.dart';
 
 class MessageListController extends ChangeNotifier {
   MessageListController({
@@ -18,8 +22,11 @@ class MessageListController extends ChangeNotifier {
     required Stream<MailEvent> events,
     this.pageSize = 50,
     this.refreshTimeout = const Duration(seconds: 15),
+    this.pendingDeletes,
   }) {
     _subscription = events.listen(_onEvent);
+    _hidden = pendingDeletes?.hidden ?? const {};
+    pendingDeletes?.addListener(_onPendingDeletes);
   }
 
   final MailRepository repo;
@@ -30,11 +37,15 @@ class MessageListController extends ChangeNotifier {
   /// 下拉刷新最多转多久（等不到同步结果也收起转圈，列表照样会随事件更新）
   final Duration refreshTimeout;
 
+  final PendingDeletes? pendingDeletes;
+  late Set<int> _hidden;
+
   late final StreamSubscription<MailEvent> _subscription;
   List<MessageItem> _items = const [];
   bool _hasMoreLocal = false;
   bool _serverHasMore = true;
   bool _loading = false;
+  bool _loaded = false;
   bool _loadingOlder = false;
   String? _error;
   bool _disposed = false;
@@ -42,6 +53,9 @@ class MessageListController extends ChangeNotifier {
 
   List<MessageItem> get items => _items;
   bool get loading => _loading;
+
+  /// 本地第一页已经读出来过（在这之前列表是空的，不代表没有邮件）
+  bool get loaded => _loaded;
   bool get loadingOlder => _loadingOlder;
   String? get error => _error;
 
@@ -96,7 +110,7 @@ class MessageListController extends ChangeNotifier {
     try {
       final page = await repo.listMessages(folderId, offset: 0, limit: count);
       if (_disposed) return;
-      _items = List.unmodifiable(page.items);
+      _items = _visible(page.items);
       _hasMoreLocal = page.hasMoreLocal;
       _error = null;
     } catch (e) {
@@ -104,8 +118,25 @@ class MessageListController extends ChangeNotifier {
       _error = errorText(e);
     } finally {
       _loading = false;
+      _loaded = true;
     }
     if (!_disposed) notifyListeners();
+  }
+
+  List<MessageItem> _visible(List<MessageItem> items) => List.unmodifiable([
+    for (final m in items)
+      if (!_hidden.contains(m.id)) m,
+  ]);
+
+  void _onPendingDeletes() {
+    final before = _hidden;
+    final count = _items.length;
+    _hidden = pendingDeletes!.hidden;
+    _items = _visible(_items);
+    if (_items.length != count) notifyListeners();
+    if (before.difference(_hidden).isNotEmpty) {
+      _reload(count < pageSize ? pageSize : count + 1);
+    }
   }
 
   void _onEvent(MailEvent event) {
@@ -150,6 +181,7 @@ class MessageListController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    pendingDeletes?.removeListener(_onPendingDeletes);
     _subscription.cancel();
     _refreshWaiter?.complete();
     super.dispose();

@@ -8,6 +8,8 @@
 // 发信（见 services/outbox.dart）：写信页交来的邮件在发件箱里等撤销时间再发出，底部提示条由 ui/compose/outbox_snackbars.dart
 // 经根 ScaffoldMessenger 显示（跟着当前页面）；App 退到后台时等着的立即发出。
 //
+// 列表里划掉的邮件（见 services/pending_deletes.dart）等几秒撤销时间再删，App 退到后台时立即执行。
+//
 // 检查更新（见 services/app_updater.dart）：启动时静默查一次，有新版时账户页给出提示条。
 
 import 'dart:async';
@@ -24,6 +26,7 @@ import 'services/isolate_bridge.dart';
 import 'services/new_mail_notifier.dart';
 import 'services/notification_platform.dart';
 import 'services/outbox.dart';
+import 'services/pending_deletes.dart';
 import 'services/sync_coordinator.dart';
 import 'services/sync_settings.dart';
 import 'state/app_state.dart';
@@ -33,13 +36,8 @@ import 'ui/compose/outbox_snackbars.dart';
 import 'ui/message_list_page.dart';
 import 'ui/motion.dart';
 import 'ui/reader_page.dart';
-
-const Color _seed = Color(0xFF2F6FED);
-
-ThemeData buildTheme(Brightness brightness) => ThemeData(
-  useMaterial3: true,
-  colorScheme: ColorScheme.fromSeed(seedColor: _seed, brightness: brightness),
-);
+import 'ui/theme.dart';
+import 'ui/widgets.dart';
 
 class MiniMailApp extends StatefulWidget {
   MiniMailApp({
@@ -90,6 +88,7 @@ class _MiniMailAppState extends State<MiniMailApp> {
     services: widget.services,
     settingsStore: widget.settingsStore,
   );
+  late final PendingDeletes _deletes = PendingDeletes(widget.repository);
   final _navigatorKey = GlobalKey<NavigatorState>();
   final _messengerKey = GlobalKey<ScaffoldMessengerState>();
   late final OutboxSnackBars _outboxSnackBars;
@@ -120,6 +119,7 @@ class _MiniMailAppState extends State<MiniMailApp> {
         _sync.setForeground(false);
         // 离开 App 就没法再撤销了：等着的邮件立即发出
         _outbox.flush();
+        _deletes.flush();
       },
     );
     if (widget.attachIsolateBridge) {
@@ -207,6 +207,7 @@ class _MiniMailAppState extends State<MiniMailApp> {
     _lifecycle.dispose();
     _outboxSnackBars.dispose();
     _outbox.dispose();
+    _deletes.dispose();
     _updater.dispose();
     _sync.dispose();
     _state.dispose();
@@ -219,6 +220,7 @@ class _MiniMailAppState extends State<MiniMailApp> {
       ChangeNotifierProvider<AppState>.value(value: _state),
       ChangeNotifierProvider<SyncCoordinator>.value(value: _sync),
       ChangeNotifierProvider<Outbox>.value(value: _outbox),
+      ChangeNotifierProvider<PendingDeletes>.value(value: _deletes),
       ChangeNotifierProvider<AppUpdater>.value(value: _updater),
       Provider<DeviceServices>.value(value: widget.services),
     ],
@@ -250,7 +252,7 @@ class _Home extends StatelessWidget {
     if (!state.loaded) {
       page = const Scaffold(
         key: ValueKey('home-loading'),
-        body: Center(child: CircularProgressIndicator()),
+        body: DelayedSpinner(),
       );
     } else if (state.accounts.isEmpty && state.loadError == null) {
       page = const AddAccountPage(

@@ -154,10 +154,7 @@ void main() {
 
     expect(find.text('邮件服务器「家里的服务器」需要重新配对'), findsOneWidget);
     // 内核的文案已写明是哪台服务器、怎么处理，原样显示，不再加「需要重新配对：」前缀
-    expect(
-      find.text('me@gmail.com\n邮件服务器「家里的服务器」的设备令牌已失效（可能已被吊销），请重新配对。'),
-      findsOneWidget,
-    );
+    expect(find.text('邮件服务器「家里的服务器」的设备令牌已失效（可能已被吊销），请重新配对。'), findsOneWidget);
 
     await tester.tap(find.widgetWithText(TextButton, '重新配对'));
     await tester.pumpAndSettle();
@@ -199,14 +196,37 @@ void main() {
     );
     await pumpApp(tester, repo);
 
-    expect(find.text('me@gmail.com\n$relayError'), findsOneWidget);
+    expect(find.text(relayError), findsOneWidget);
     expect(find.textContaining('连接出错：连不上'), findsNothing);
-    expect(
-      find.text('lilei@qq.com\n连接出错：无法连接 imap.qq.com:993'),
-      findsOneWidget,
-    );
+    expect(find.text('连接出错：无法连接 imap.qq.com:993'), findsOneWidget);
     // 连不上不是令牌问题，不提示重新配对
     expect(find.text('邮件服务器「家里的服务器」需要重新配对'), findsNothing);
+  });
+
+  testWidgets('服务器连不上：名下几个账户原因相同时只在组里写一次；恢复后收起', (tester) async {
+    const relayError = '连不上邮件服务器「家里的服务器」：服务器可能已停止，或网络不通。稍后会自动重试。';
+    const failed = AccountStatus(kind: SyncStateKind.error, detail: relayError);
+    final repo = _repoWithServer(relayStatus: failed);
+    repo.accounts.add(
+      makeAccount(3, 'work@outlook.com', serverId: 1, status: failed),
+    );
+    await pumpApp(tester, repo);
+    expect(find.text(relayError), findsOneWidget);
+    expect(find.text('连不上服务器'), findsNWidgets(2));
+
+    // 只有一个恢复：原因不再相同，写回还没连上的那个账户下面
+    repo.emit(
+      makeEvent(
+        MailEventKind.accountState,
+        accountId: 3,
+        status: const AccountStatus(kind: SyncStateKind.listening),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('连不上服务器'), findsNothing);
+    expect(find.text(relayError), findsOneWidget);
+    expect(find.text('实时接收中'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 1));
   });
 
   testWidgets('手机宽度下，账户的错误文案折行显示完整，不截成一行', (tester) async {
@@ -224,15 +244,14 @@ void main() {
       ),
     );
 
-    final failed = find.text('me@gmail.com\n$relayError');
+    final failed = find.text(relayError);
     expect(
       tester.renderObject<RenderParagraph>(failed).didExceedMaxLines,
       isFalse,
       reason: '「稍后会自动重试」也要看得到',
     );
-    // 正常状态仍是两行：邮箱 + 状态
-    final normal = tester.widget<Text>(find.textContaining('lilei@qq.com\n'));
-    expect(normal.maxLines, 2);
+    // 正常状态只占一行
+    expect(tester.widget<Text>(find.text('空闲')).maxLines, 1);
   });
 
   testWidgets('经服务器的账户：账户信息里的收发信服务器只读', (tester) async {

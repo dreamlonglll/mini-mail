@@ -5,6 +5,8 @@
 //
 // 事件：订阅一次 [MailRepository.events]，账户状态在这里合并进账户列表，其余事件原样转发到 [events]
 // （广播流），由各页面按自己关心的账户 / 文件夹 / 邮件过滤。经服务器的账户状态变了，服务器列表（状态汇总）也重读一次。
+//
+// 每个账户的收件箱（账户页直接进收件箱、显示未读数）也缓存在这里，这个账户的文件夹或邮件有变化时重读。
 
 import 'dart:async';
 
@@ -25,6 +27,9 @@ class AppState extends ChangeNotifier {
   final StreamController<MailEvent> _events = StreamController.broadcast();
   bool _disposed = false;
   Timer? _serversReload;
+  Map<int, FolderInfo> _inboxes = const {};
+  final Set<int> _staleInboxes = {};
+  Timer? _inboxReload;
 
   /// 账户列表（与本地库同序）
   List<AccountInfo> get accounts => _accounts;
@@ -46,6 +51,9 @@ class AppState extends ChangeNotifier {
     }
     return null;
   }
+
+  /// 账户的收件箱；还没同步出文件夹时为 null
+  FolderInfo? inboxOf(int accountId) => _inboxes[accountId];
 
   MailServerInfo? serverById(int id) {
     for (final s in _servers) {
@@ -85,7 +93,10 @@ class AppState extends ChangeNotifier {
     try {
       final list = await repo.listAccounts();
       final servers = await repo.listServers();
+      // 和账户一起读好再通知：未读数晚一步到的话，账户卡片会先矮后高
+      final inboxes = await _readInboxes([for (final a in list) a.id]);
       if (_disposed) return;
+      _inboxes = inboxes;
       _accounts = List.unmodifiable(list);
       _servers = List.unmodifiable(servers);
       _loadError = null;
@@ -94,6 +105,37 @@ class AppState extends ChangeNotifier {
       _loadError = errorText(e);
     }
     _loaded = true;
+    notifyListeners();
+  }
+
+  /// 读出这些账户的收件箱；某个账户读不到就没有它
+  Future<Map<int, FolderInfo>> _readInboxes(List<int> accountIds) async {
+    final result = <int, FolderInfo>{};
+    await Future.wait([
+      for (final id in accountIds)
+        () async {
+          try {
+            for (final folder in await repo.listFolders(id)) {
+              if (folder.role != FolderRoleKind.inbox) continue;
+              result[id] = folder;
+              break;
+            }
+          } catch (e) {
+            debugPrint('读取账户 $id 的收件箱失败：$e');
+          }
+        }(),
+    ]);
+    return result;
+  }
+
+  Future<void> _reloadStaleInboxes() async {
+    final ids = _staleInboxes.toList();
+    _staleInboxes.clear();
+    final fresh = await _readInboxes(ids);
+    if (_disposed) return;
+    final next = {..._inboxes}..addAll(fresh);
+    if (mapEquals(next, _inboxes)) return;
+    _inboxes = next;
     notifyListeners();
   }
 
@@ -224,6 +266,17 @@ class AppState extends ChangeNotifier {
         }
       }
     }
+    if (event.accountId != null &&
+        (event.kind == MailEventKind.foldersUpdated ||
+            event.kind == MailEventKind.messagesUpdated)) {
+      // 同步时一连串事件合并成一次重读
+      _staleInboxes.add(event.accountId!);
+      _inboxReload?.cancel();
+      _inboxReload = Timer(
+        const Duration(milliseconds: 200),
+        _reloadStaleInboxes,
+      );
+    }
     _events.add(event);
   }
 
@@ -245,6 +298,7 @@ class AppState extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _serversReload?.cancel();
+    _inboxReload?.cancel();
     _subscription?.cancel();
     _events.close();
     super.dispose();

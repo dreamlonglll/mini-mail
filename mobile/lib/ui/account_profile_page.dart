@@ -151,7 +151,6 @@ class _AccountProfilePageState extends State<AccountProfilePage> {
                       labelText: '邮件签名',
                       hintText: '新建、回复或转发邮件时自动附带的纯文本签名',
                       alignLabelWithHint: true,
-                      border: OutlineInputBorder(),
                     ),
                   ),
                   const SizedBox(height: 8),

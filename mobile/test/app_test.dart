@@ -48,7 +48,8 @@ void main() {
       contains('addDirectAccount(me@qq.com, skipProbe=false)'),
     );
     expect(find.text('Mini Mail'), findsOneWidget);
-    expect(find.text('me@qq.com\n空闲'), findsOneWidget, reason: '账户列表里的一行');
+    expect(find.text('me@qq.com'), findsOneWidget, reason: '账户列表里的一行');
+    expect(find.text('空闲'), findsOneWidget);
     expect(find.text('已添加 me@qq.com，正在同步…'), findsOneWidget);
   });
 

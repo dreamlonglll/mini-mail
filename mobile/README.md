@@ -9,6 +9,7 @@ Flutter 3.50 + flutter_rust_bridge 2.13.0。邮件内核（同步引擎、本地
 |---|---|
 | `lib/` | 界面（`ui/`，邮件服务器的配对与管理在 `ui/servers/`）、状态（`state/`，provider）、`MailRepository`（`data/`，界面与 Rust 绑定之间的一层）、`DeviceServices`（`platform/`，WebView、系统浏览器、打开附件、设备型号、剪贴板等原生能力，测试换成假实现） |
 | `lib/services/` | 后台收信（WorkManager）、两个 isolate 的协调、新邮件通知（flutter_local_notifications）、本机设置（shared_preferences：收信、撤销发送）、界面一侧的收信协调、发件箱（`outbox.dart`，撤销发送）、检查更新（`app_updater.dart`） |
+| `lib/ui/theme.dart`、`widgets.dart`、`motion.dart`、`swipe_actions.dart` | 外观与动效的统一出处：配色、圆角、字重；分组卡片、头像、未读数、空状态；过渡动画的时长、曲线与部件；列表行的左右滑动。新页面从这里取，不各写一套 |
 | `lib/ui/compose/` | 写信页、收件人补全、打开写信页的入口（新邮件 / 回复 / 转发 / 草稿）、发件箱的底部提示条 |
 | `lib/src/rust/` | flutter_rust_bridge 生成的绑定（不要手改） |
 | `lib/main_smoke.dart` | 冒烟入口：打开内核、读账户、预设匹配、TLS 握手（验证 Android 上的 rustls / 网络权限，不登录任何邮箱） |
@@ -64,9 +65,16 @@ Rust 的 Android 目标、`flutter_rust_bridge_codegen 2.13.0`（与 pubspec 里
   http(s)，WebView 从不直连图床；阅读页分两步取（先正文、再带图片的版本）；
 - 扫码配对还没做（`lib/ui/servers/pair_form.dart` 里的 TODO），目前粘贴配对链接或分别填写。
 
+## 邮件列表的滑动操作
+
+- 右滑标为已读 / 未读，左滑删除；草稿不能滑动（在写信页里「丢弃草稿」）；
+- 左滑删除先从列表收起，4 秒内可以在底部提示条撤销，之后才调用 `delete_message`（`lib/services/pending_deletes.dart`，
+  App 级，离开列表页仍可撤销）；又划掉一封、App 退到后台时，等着的那封立即删除；等待期间进程被杀掉则不会删；
+- 已经在「已删除」里的邮件再删是彻底删除：先弹确认，确认后立即执行，没有撤销。阅读页的删除不变，仍是立即执行。
+
 ## 写信
 
-- 入口：账户页、文件夹页、邮件列表的「写邮件」；阅读页的「回复」与菜单里的「全部回复」「转发」（正文末尾也有一排）；
+- 入口：账户页、文件夹页、邮件列表右下角的「写邮件」；阅读页底部固定的「回复」「全部回复」「转发」；
   点草稿箱里的草稿接着写；正文里的 `mailto:` 链接。打开前先在 Rust 侧准备好草稿（`compose.rs`），页面里没有加载状态；
 - 回复 / 全部回复 / 转发与桌面端共用 mail-core 的 `reply` 模块：有 Reply-To 时回复它，全部回复去掉自己、合并抄送，
   主题加 `Re:` / `Fwd:`，带 In-Reply-To / References，发出后原邮件标为已回复；原邮件有 HTML 时保留原排版引用

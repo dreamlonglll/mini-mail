@@ -2,7 +2,7 @@
 //
 // 只给「偶尔发生、内容会突然出现或把下面的内容顶开」的地方加过渡：展开的表单段落、测试连接与配对的结果、
 // 异步读到后插进来的内容、首页切换。邮件列表、文件夹列表这类一天看几十次的页面不加入场动画，
-// 打开、返回页面沿用框架自带的页面切换。
+// 打开、返回页面沿用框架自带的页面切换。跟手的滑动（邮件列表的左右滑）用弹簧，不用这里的时长，见 swipe_actions.dart。
 //
 // 系统里关了动画（Android「移除动画」）时不播放过渡，直接到最终状态。这和系统以及 Flutter 自带组件一致：
 // Flutter 在这种设置下会把默认动画时长乘 0.05，想「只保留淡入淡出」也只剩一帧，不如干脆直接到位。
@@ -18,6 +18,10 @@ abstract final class Motion {
 
   /// 图标切换这类即时反馈
   static const Duration feedback = Durations.short3;
+
+  /// 首次进入时欢迎内容依次出现：每一段的时长，以及比前一段晚多久。只用在一辈子看一次的地方
+  static const Duration welcome = Durations.medium4;
+  static const Duration stagger = Durations.short1;
 
   /// 出现与消失都用强减速曲线：一开始就动，慢慢停稳
   static const Curve curve = Easing.emphasizedDecelerate;
@@ -221,4 +225,78 @@ class IconSwap extends StatelessWidget {
       child: child,
     );
   }
+}
+
+/// 首次进入 App 时的欢迎内容：各段依次淡入并上移到位。播放期间照常可以点、可以输入。
+/// 系统关了动画时直接显示
+class WelcomeEntrance extends StatefulWidget {
+  const WelcomeEntrance({super.key, required this.children});
+
+  final List<Widget> children;
+
+  @override
+  State<WelcomeEntrance> createState() => _WelcomeEntranceState();
+}
+
+class _WelcomeEntranceState extends State<WelcomeEntrance>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller = AnimationController(
+    vsync: this,
+    duration: Motion.welcome + Motion.stagger * (widget.children.length - 1),
+  );
+  late final List<Animation<double>> _segments = [
+    for (var i = 0; i < widget.children.length; i++) _segment(i),
+  ];
+  bool _started = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_started) return;
+    _started = true;
+    if (Motion.reduced(context)) {
+      _controller.value = 1;
+    } else {
+      _controller.forward();
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  Animation<double> _segment(int index) {
+    final total = _controller.duration!.inMilliseconds;
+    final begin = Motion.stagger.inMilliseconds * index;
+    return _controller.drive(
+      CurveTween(
+        curve: Interval(
+          begin / total,
+          (begin + Motion.welcome.inMilliseconds) / total,
+          curve: Motion.curve,
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      for (final (index, child) in widget.children.indexed)
+        FadeTransition(
+          opacity: _segments[index],
+          child: AnimatedBuilder(
+            animation: _controller,
+            builder: (context, child) => Transform.translate(
+              offset: Offset(0, 16 * (1 - _segments[index].value)),
+              child: child,
+            ),
+            child: child,
+          ),
+        ),
+    ],
+  );
 }

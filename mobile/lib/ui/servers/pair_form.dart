@@ -221,7 +221,6 @@ class _PairFormState extends State<PairForm> {
       decoration: const InputDecoration(
         labelText: '配对链接',
         hintText: 'minimail://pair?url=…&code=…',
-        border: OutlineInputBorder(),
       ),
       onChanged: (_) => _clearFailure(),
     ),
@@ -257,7 +256,6 @@ class _PairFormState extends State<PairForm> {
       decoration: const InputDecoration(
         labelText: '服务器地址',
         hintText: 'https://mail.example.com:8443',
-        border: OutlineInputBorder(),
       ),
       onChanged: (_) => _clearFailure(),
     ),
@@ -267,10 +265,7 @@ class _PairFormState extends State<PairForm> {
       enabled: !_busy,
       autocorrect: false,
       enableSuggestions: false,
-      decoration: const InputDecoration(
-        labelText: '配对码',
-        border: OutlineInputBorder(),
-      ),
+      decoration: const InputDecoration(labelText: '配对码'),
       onChanged: (_) => _clearFailure(),
     ),
     const SizedBox(height: 12),
@@ -282,7 +277,6 @@ class _PairFormState extends State<PairForm> {
       decoration: const InputDecoration(
         labelText: '证书指纹（可选）',
         helperText: 'sha256:…，服务器用自签名证书时填写',
-        border: OutlineInputBorder(),
       ),
       onChanged: (_) => _clearFailure(),
     ),
