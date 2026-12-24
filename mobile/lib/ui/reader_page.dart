@@ -801,13 +801,23 @@ class _ReaderPageState extends State<ReaderPage> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // 选了「显示远程图片」后提示收起，正文跟着上移，不是一下跳上去
+        // 选了「显示远程图片」后提示收起，正文跟着上移，不是一下跳上去。
+        // 经服务器收发的账户不是收起，而是大卡片换成一行加载状态，高度差很多，也要过渡
         Reveal(
           child: notice.isEmpty
               ? null
-              : Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: notice,
+              : FadeSwitch(
+                  animateSize: true,
+                  child: Column(
+                    key: ValueKey((
+                      html.remoteAllowed,
+                      html.senderTrusted,
+                      html.proxyPending,
+                      _proxyError != null,
+                    )),
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: notice,
+                  ),
                 ),
         ),
         if (html.inlineOmitted > 0)
@@ -840,6 +850,10 @@ class _ReaderPageState extends State<ReaderPage> {
     final sender = html.senderEmail;
     if (count == 0) return const [];
     if (!html.remoteAllowed) {
+      // 浅蓝底上用品牌蓝的字对比度不够（约 3.5:1），按钮和说明文字用同一个深色
+      final buttonStyle = TextButton.styleFrom(
+        foregroundColor: scheme.onSecondaryContainer,
+      );
       return [
         _padded(
           Card(
@@ -872,12 +886,14 @@ class _ReaderPageState extends State<ReaderPage> {
                     spacing: 8,
                     children: [
                       TextButton.icon(
+                        style: buttonStyle,
                         icon: const Icon(Icons.image_outlined),
                         label: const Text('显示远程图片'),
                         onPressed: _showRemoteOnce,
                       ),
                       if (sender != null && !html.senderTrusted)
                         TextButton.icon(
+                          style: buttonStyle,
                           icon: const Icon(Icons.verified_user_outlined),
                           label: const Text('始终信任该发件人'),
                           onPressed: () => _trustSender(sender),
@@ -937,9 +953,13 @@ class _ReaderPageState extends State<ReaderPage> {
       );
     } else if (html.proxyPending) {
       text = '正在经邮件服务器加载远程图片…';
+      // 和其他状态的图标占一样大的地方，状态变化时这一行不变高、正文不跟着动
       leading = const SizedBox.square(
-        dimension: 16,
-        child: CircularProgressIndicator(strokeWidth: 2),
+        dimension: 18,
+        child: Padding(
+          padding: EdgeInsets.all(1),
+          child: CircularProgressIndicator(strokeWidth: 2),
+        ),
       );
     } else if (html.remoteFailed > 0) {
       text = '有 ${html.remoteFailed} 个远程图片没能经邮件服务器加载出来';

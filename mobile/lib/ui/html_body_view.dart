@@ -69,6 +69,8 @@ class _MailHtmlViewState extends State<MailHtmlView> {
       ..setBackgroundColor(Colors.white)
       ..enableZoom(false)
       ..setVerticalScrollBarEnabled(false)
+      // 横向的也关：还没量到高度时，它会在加载瞬间闪一两帧灰条
+      ..setHorizontalScrollBarEnabled(false)
       ..setNavigationDelegate(
         NavigationDelegate(
           onNavigationRequest: _onNavigationRequest,

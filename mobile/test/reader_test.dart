@@ -144,6 +144,47 @@ void main() {
     expect(find.text('有 1 个远程图片没能经邮件服务器加载出来'), findsOneWidget);
   });
 
+  testWidgets('经服务器的账户：放行后提示卡片换成一行加载状态，正文平滑上移，不是一下跳上去', (tester) async {
+    final repo = _repoWithHtml(relay: true);
+    // 有图片没加载出来：状态行一直留着，不会接着收起
+    repo.proxiedBodies[100] = const HtmlBody(
+      html: '<p>本周新闻</p>',
+      linkPrefix: _linkPrefix,
+      links: [],
+      remoteImages: 3,
+      remoteAllowed: true,
+      senderTrusted: false,
+      senderTrustedUnverified: false,
+      inlineOmitted: 0,
+      remoteViaServer: true,
+      proxyPending: false,
+      remoteLoaded: 0,
+      remoteFailed: 3,
+    );
+    await pumpApp(tester, repo);
+    await _openNews(tester);
+    double bodyTop() => tester.getTopLeft(find.textContaining('HTML 正文')).dy;
+    final before = bodyTop();
+
+    await tester.tap(find.text('显示远程图片'));
+    final tops = <double>[];
+    for (var i = 0; i < 30; i++) {
+      await tester.pump(const Duration(milliseconds: 16));
+      tops.add(bodyTop());
+    }
+    await tester.pumpAndSettle();
+    final after = bodyTop();
+    expect(before - after, greaterThan(40), reason: '卡片比一行状态高得多');
+    expect(
+      tops.where((y) => y < before - 1 && y > after + 1).length,
+      greaterThan(3),
+      reason: '中间要有过渡的帧',
+    );
+    for (var i = 1; i < tops.length; i++) {
+      expect(tops[i], lessThanOrEqualTo(tops[i - 1] + 0.01), reason: '只上移，不回跳');
+    }
+  });
+
   testWidgets('始终信任该发件人：写入信任列表并显示本封，可以取消信任', (tester) async {
     final repo = _repoWithHtml();
     await pumpApp(tester, repo);

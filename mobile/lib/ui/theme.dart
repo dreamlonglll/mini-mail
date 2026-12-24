@@ -18,8 +18,9 @@ const double kPageGutter = 12;
 ThemeData buildTheme(Brightness brightness) {
   final dark = brightness == Brightness.dark;
   var scheme = ColorScheme.fromSeed(seedColor: _seed, brightness: brightness);
-  // 默认算法把主色压得偏灰。浅色下直接用品牌蓝（白字对比度 4.6:1）；深色下保留算法给的浅蓝，深底上更易读
-  if (!dark) scheme = scheme.copyWith(primary: _seed);
+  // 默认算法把主色压得偏灰。浅色下直接用品牌蓝（白字对比度 4.6:1）；深色下保留算法给的浅蓝，深底上更易读。
+  // 浅色的页面底色用纯白，不用算法给的淡蓝白：HTML 正文是白底，底色不一样就像页面中间贴了一条白带
+  if (!dark) scheme = scheme.copyWith(primary: _seed, surface: Colors.white);
   final base = ThemeData(colorScheme: scheme);
   final text = _textTheme(base.textTheme);
   return base.copyWith(

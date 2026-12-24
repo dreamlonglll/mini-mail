@@ -137,6 +137,34 @@ void main() {
     expect(find.text('标为已读'), findsNothing);
   });
 
+  testWidgets('拖过触发线变色的每一帧，图标在底色上都看得清', (tester) async {
+    await _openInbox(tester, _repo());
+    double contrast() {
+      final icon = find.byIcon(Icons.delete_outline);
+      final box = find.ancestor(of: icon, matching: find.byType(ColoredBox));
+      final fg = tester.widget<Icon>(icon).color!.computeLuminance();
+      final bg = tester.widget<ColoredBox>(box.first).color.computeLuminance();
+      final (hi, lo) = fg > bg ? (fg, bg) : (bg, fg);
+      return (hi + 0.05) / (lo + 0.05);
+    }
+
+    final gesture = await tester.startGesture(
+      tester.getCenter(find.text('周会纪要')),
+    );
+    await gesture.moveBy(const Offset(-30, 0));
+    await gesture.moveBy(const Offset(-60, 0));
+    await tester.pump();
+    final seen = [contrast()];
+    await gesture.moveBy(const Offset(-120, 0));
+    for (var i = 0; i < 12; i++) {
+      await tester.pump(const Duration(milliseconds: 16));
+      seen.add(contrast());
+    }
+    expect(seen, everyElement(greaterThan(3)), reason: '$seen');
+    await gesture.up();
+    await tester.pumpAndSettle();
+  });
+
   testWidgets('没拖过触发线、拖过又拖回来、往回甩：都不触发', (tester) async {
     final repo = _repo();
     await _openInbox(tester, repo);

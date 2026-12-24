@@ -14,6 +14,13 @@ import 'package:flutter/foundation.dart';
 
 import '../data/repository.dart';
 
+/// 一次 [AppState.reloadAccounts] 进行期间收到的变化。读到的列表可能是变化之前的，读完要把这些补上，
+/// 否则账户会一直停在旧状态（例如服务器早就连上了，账户还写着连不上）
+class _MissedChanges {
+  final Map<int, AccountStatus> statuses = {};
+  final Set<int> inboxes = {};
+}
+
 class AppState extends ChangeNotifier {
   AppState(this.repo);
 
@@ -30,6 +37,9 @@ class AppState extends ChangeNotifier {
   Map<int, FolderInfo> _inboxes = const {};
   final Set<int> _staleInboxes = {};
   Timer? _inboxReload;
+
+  /// 正在进行的 [reloadAccounts] 各自记下期间的变化
+  final List<_MissedChanges> _reloads = [];
 
   /// 账户列表（与本地库同序）
   List<AccountInfo> get accounts => _accounts;
@@ -90,6 +100,8 @@ class AppState extends ChangeNotifier {
 
   /// 重读账户与服务器列表
   Future<void> reloadAccounts() async {
+    final missed = _MissedChanges();
+    _reloads.add(missed);
     try {
       final list = await repo.listAccounts();
       final servers = await repo.listServers();
@@ -97,15 +109,25 @@ class AppState extends ChangeNotifier {
       final inboxes = await _readInboxes([for (final a in list) a.id]);
       if (_disposed) return;
       _inboxes = inboxes;
-      _accounts = List.unmodifiable(list);
+      _accounts = List.unmodifiable([
+        for (final a in list)
+          if (missed.statuses[a.id] case final status?)
+            _withStatus(a, status)
+          else
+            a,
+      ]);
       _servers = List.unmodifiable(servers);
       _loadError = null;
     } catch (e) {
       if (_disposed) return;
       _loadError = errorText(e);
+    } finally {
+      _reloads.remove(missed);
     }
     _loaded = true;
     notifyListeners();
+    if (missed.statuses.keys.any(_isRelay)) _scheduleServersReload();
+    if (missed.inboxes.isNotEmpty) _scheduleInboxReload(missed.inboxes);
   }
 
   /// 读出这些账户的收件箱；某个账户读不到就没有它
@@ -245,37 +267,49 @@ class AppState extends ChangeNotifier {
     await reloadAccounts();
   }
 
+  bool _isRelay(int accountId) =>
+      accountById(accountId)?.source == AccountSourceKind.relay;
+
+  /// 服务器的状态汇总跟着账户状态变：合并短时间内的多次变化
+  void _scheduleServersReload() {
+    _serversReload?.cancel();
+    _serversReload = Timer(const Duration(milliseconds: 500), reloadServers);
+  }
+
+  /// 同步时一连串事件合并成一次重读
+  void _scheduleInboxReload(Iterable<int> accountIds) {
+    _staleInboxes.addAll(accountIds);
+    _inboxReload?.cancel();
+    _inboxReload = Timer(
+      const Duration(milliseconds: 200),
+      _reloadStaleInboxes,
+    );
+  }
+
   void _onEvent(MailEvent event) {
     if (_disposed) return;
     if (event.kind == MailEventKind.accountState &&
         event.accountId != null &&
         event.status != null) {
+      for (final reload in _reloads) {
+        reload.statuses[event.accountId!] = event.status!;
+      }
       final index = _accounts.indexWhere((a) => a.id == event.accountId);
       if (index >= 0) {
         final next = [..._accounts];
         next[index] = _withStatus(_accounts[index], event.status!);
         _accounts = List.unmodifiable(next);
         notifyListeners();
-        if (next[index].source == AccountSourceKind.relay) {
-          // 服务器的状态汇总跟着变：合并短时间内的多次变化
-          _serversReload?.cancel();
-          _serversReload = Timer(
-            const Duration(milliseconds: 500),
-            reloadServers,
-          );
-        }
+        if (_isRelay(event.accountId!)) _scheduleServersReload();
       }
     }
     if (event.accountId != null &&
         (event.kind == MailEventKind.foldersUpdated ||
             event.kind == MailEventKind.messagesUpdated)) {
-      // 同步时一连串事件合并成一次重读
-      _staleInboxes.add(event.accountId!);
-      _inboxReload?.cancel();
-      _inboxReload = Timer(
-        const Duration(milliseconds: 200),
-        _reloadStaleInboxes,
-      );
+      for (final reload in _reloads) {
+        reload.inboxes.add(event.accountId!);
+      }
+      _scheduleInboxReload([event.accountId!]);
     }
     _events.add(event);
   }

@@ -329,18 +329,18 @@ class _Backdrop extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final duration = Motion.reduced(context) ? Duration.zero : Motion.feedback;
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    // 过触发线时颜色立即切换，和震动同时发生；渐变的话中途图标和底色会撞色，有几帧看不清。只有大小带动画
     final color = armed ? action.foreground : scheme.onSurfaceVariant;
     return ExcludeSemantics(
-      child: AnimatedContainer(
-        duration: duration,
+      child: Container(
         color: armed ? action.background : scheme.surfaceContainerHighest,
         padding: const EdgeInsets.symmetric(horizontal: 24),
         alignment: atStart ? Alignment.centerLeft : Alignment.centerRight,
         child: AnimatedScale(
           scale: armed ? 1 : 0.9,
-          duration: duration,
+          duration: Motion.reduced(context) ? Duration.zero : Motion.feedback,
           curve: Motion.curve,
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -349,8 +349,7 @@ class _Backdrop extends StatelessWidget {
               const SizedBox(height: 4),
               Text(
                 action.label,
-                style: Theme.of(context).textTheme.labelSmall
-                    ?.copyWith(color: color),
+                style: theme.textTheme.labelSmall?.copyWith(color: color),
               ),
             ],
           ),
