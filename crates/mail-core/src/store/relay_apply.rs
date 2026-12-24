@@ -20,9 +20,9 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Store, alloc_local_placeholder_uid_tx, backfill_pending_flag_ops_tx,
-    folder_has_mark_all_seen_pending_tx, pending_targets_in_folder_tx, recount_folder_tx,
-    role_to_str, str_to_role, upsert_message_tx,
+    Store, alloc_local_placeholder_uid_tx, backfill_pending_flag_ops_tx, drop_outdated_messages_tx,
+    drop_outdated_uid_row_tx, folder_has_mark_all_seen_pending_tx, pending_targets_in_folder_tx,
+    recount_folder_tx, role_to_str, str_to_role, upsert_message_tx,
 };
 use crate::model::{
     AccountId, Address, Flags, FolderId, FolderRole, MailServerId, MessageId, MessageSummary,
@@ -256,7 +256,7 @@ impl Store {
                     };
                     match upsert_snapshot_tx(&tx, account_id, folder, guard, snap, policy)? {
                         Upserted::Skipped => {}
-                        Upserted::Updated(_) => {
+                        Upserted::Updated(_) | Upserted::Dropped => {
                             touched.insert(folder.id, (account_id, folder.uidvalidity.is_some()));
                         }
                         Upserted::Inserted(id) => {
@@ -368,20 +368,8 @@ impl Store {
             && let Some(uv) = uidvalidity
             && prev_uv != Some(uv)
         {
-            if prev_uv.is_some() {
-                out.invalidated = true;
-                tx.execute(
-                    "DELETE FROM messages WHERE folder_id = ?1 AND uidvalidity IS NOT NULL",
-                    [folder_id],
-                )?;
-            } else {
-                // 未同步 → 已同步：之前零星写入（搜索命中等）、UIDVALIDITY 不同的旧行作废。
-                tx.execute(
-                    "DELETE FROM messages
-                      WHERE folder_id = ?1 AND uidvalidity IS NOT NULL AND uidvalidity != ?2",
-                    params![folder_id, uv],
-                )?;
-            }
+            drop_outdated_messages_tx(&tx, folder_id, prev_uv, uv)?;
+            out.invalidated = prev_uv.is_some();
             tx.execute(
                 "UPDATE folders SET uidvalidity = ?1 WHERE id = ?2",
                 params![uv, folder_id],
@@ -406,6 +394,7 @@ impl Store {
             match upsert_snapshot_tx(&tx, account_id, &folder, &guard, snap, InsertPolicy::Always)?
             {
                 Upserted::Skipped => {}
+                Upserted::Dropped => out.removed += 1,
                 Upserted::Updated(id) => out.ids.push(id),
                 Upserted::Inserted(id) => {
                     out.ids.push(id);
@@ -420,7 +409,7 @@ impl Store {
 
         if let RelayPageKind::Latest { has_more } = kind {
             let page_min = page_uids.iter().copied().min();
-            out.removed = prune_missing_rows_tx(&tx, folder_id, &page_uids, page_min, has_more)?;
+            out.removed += prune_missing_rows_tx(&tx, folder_id, &page_uids, page_min, has_more)?;
         }
         if out.changed() && folder.uidvalidity.is_some() {
             recount_folder_tx(&tx, folder_id)?;
@@ -505,15 +494,19 @@ impl Store {
         if origin_exists.is_none() {
             return Ok(Vec::new());
         }
-        let real: Option<MessageId> = tx
+        let real: Option<(MessageId, Option<u32>)> = tx
             .query_row(
-                "SELECT id FROM messages WHERE folder_id = ?1 AND uid = ?2 AND id != ?3",
+                "SELECT id, uidvalidity FROM messages WHERE folder_id = ?1 AND uid = ?2 AND id != ?3",
                 params![origin_folder, origin_uid, message_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
         match real {
-            Some(real_id) => {
+            // 服务器重置过编号，这个 UID 已经是另一封邮件：标记不能挪给它，原邮件会以新编号下发。
+            Some((_, real_uv)) if real_uv != origin_uidvalidity => {
+                delete_message_row_tx(&tx, message_id)?;
+            }
+            Some((real_id, _)) => {
                 tx.execute(
                     &format!(
                         "UPDATE pending_ops
@@ -869,6 +862,8 @@ enum InsertPolicy {
 
 enum Upserted {
     Skipped,
+    /// 没有写入，但删掉了占着这个 UID、编号已经作废的旧邮件。
+    Dropped,
     Updated(MessageId),
     Inserted(MessageId),
 }
@@ -882,6 +877,8 @@ fn upsert_snapshot_tx(
     policy: InsertPolicy,
 ) -> Result<Upserted> {
     let mut summary = snap.to_summary(0, account_id, folder.id);
+    // 先清掉编号作废的旧邮件，免得把它的标记当成这一封的本地修改。
+    let dropped = drop_outdated_uid_row_tx(tx, folder.id, snap.uid, snap.uidvalidity)?;
     if let Some((id, local)) = row_flags_tx(tx, folder.id, snap.uid)? {
         guard.keep_local_flags(&mut summary.flags, local, id, snap.uid);
         let (id, _) = upsert_message_tx(tx, &summary, Some(snap.uidvalidity))?;
@@ -905,7 +902,11 @@ fn upsert_snapshot_tx(
         }
     };
     if !allowed {
-        return Ok(Upserted::Skipped);
+        return Ok(if dropped {
+            Upserted::Dropped
+        } else {
+            Upserted::Skipped
+        });
     }
     let (id, is_new) = upsert_message_tx(tx, &summary, Some(snap.uidvalidity))?;
     Ok(if is_new {
@@ -1595,6 +1596,84 @@ mod tests {
                 .unwrap()
                 .uidvalidity,
             Some(4)
+        );
+    }
+
+    /// 未同步文件夹里留着重置编号之前的邮件：新邮件恰好用同一个 UID 时，不能接着用旧的标记和正文。
+    #[test]
+    fn reset_uids_in_unsynced_folder_do_not_mix_two_mails() {
+        let mut fx = synced_fixture();
+        let sent = fx.folder("[Gmail]/Sent Mail");
+        let stale = msg_snap("[Gmail]/Sent Mail", 4, 700, "old@x", false);
+        let id = fx
+            .store
+            .upsert_message(&stale.to_summary(0, fx.account, sent.id), Some(4))
+            .unwrap();
+        let body = crate::model::MessageBody {
+            text: Some("旧信正文".into()),
+            ..Default::default()
+        };
+        fx.store.save_body(id, &body).unwrap();
+        // 旧信上还有没回写的已读标记。
+        assert!(fx.store.queue_set_seen(id, true).unwrap());
+
+        let applied = fx
+            .store
+            .apply_relay_page(
+                sent.id,
+                RelayPageKind::Search,
+                None,
+                &[msg_snap("[Gmail]/Sent Mail", 5, 700, "new@x", false)],
+                false,
+            )
+            .unwrap();
+        assert!(applied.changed());
+        for m in fx.store.list_messages(sent.id, "").unwrap() {
+            assert_eq!(m.message_id.as_deref(), Some("new@x"));
+            assert!(!m.flags.seen, "旧信的已读标记不能带过来");
+            assert!(!fx.store.has_body(m.id).unwrap(), "旧信的正文不能带过来");
+        }
+        assert!(fx.store.message(id).unwrap().is_none());
+    }
+
+    #[test]
+    fn restore_after_uid_reset_leaves_the_new_mail_alone() {
+        let mut fx = synced_fixture();
+        let inbox = fx.folder("INBOX");
+        let m11 = fx
+            .store
+            .message_by_location(fx.account, "INBOX", 11)
+            .unwrap()
+            .unwrap();
+        fx.store.queue_delete_message(m11.id).unwrap();
+        // 还没回写，又在「已删除」里给它点了星标。
+        assert!(fx.store.queue_toggle_flagged(m11.id).unwrap().unwrap().1);
+        let pending = fx.store.list_pending_ops(fx.account).unwrap();
+        assert_eq!(pending.len(), 2);
+        fx.store
+            .complete_pending_op(pending[0].id, pending[0].version)
+            .unwrap();
+        // 这时服务器重置了收件箱的编号，UID 11 成了另一封信。
+        fx.apply(
+            &incremental(
+                vec![MessageChange::Upsert(msg_snap(
+                    "INBOX", 4, 11, "n11@x", false,
+                ))],
+                1,
+            ),
+            NOTIFY,
+        );
+        fx.store
+            .restore_relay_relocation(m11.id, inbox.id, 11, Some(3))
+            .unwrap();
+        assert!(fx.store.message(m11.id).unwrap().is_none());
+        let msgs = fx.store.list_messages(inbox.id, "").unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].message_id.as_deref(), Some("n11@x"));
+        assert!(!msgs[0].flags.flagged);
+        assert!(
+            fx.store.list_pending_ops(fx.account).unwrap().is_empty(),
+            "星标不能挪到另一封信上"
         );
     }
 

@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use mail_core::imap::{decode_mutf7, encode_mutf7};
-use mail_core::model::{Account, AccountSource, AuthMethod, FolderRole, Security, ServerConfig};
+use mail_core::model::{
+    Account, AccountSource, AuthMethod, FolderRole, MessageBody, Security, ServerConfig,
+};
 use mail_core::store::Store;
 use mail_core::sync::{AccountSyncState, SyncConfig, SyncEngine, SyncEvent};
 use mail_core::vault::{Credential, Vault};
@@ -1000,6 +1002,75 @@ fn optimistic_local_delete_then_sync_trash_has_no_uid_collision() {
     };
     assert_eq!(uids, vec![1, 2, 3], "三封信都应拿到真实远端 UID 1, 2, 3");
     assert!(store.list_messages(inbox.id, "").unwrap().is_empty());
+}
+
+/// 「已删除」从没同步过，服务器重置了它的编号，下一封被删的邮件又分到用过的 UID：
+/// 两封信不能混成一封（新标题配旧正文）。
+#[test]
+fn delete_after_trash_uid_reset_keeps_each_mail_with_its_own_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = MockState::new();
+    let port = spawn_mock_server(Arc::clone(&state));
+    let acc = setup_account(dir.path(), port);
+    {
+        let mut g = state.lock().unwrap();
+        let inbox = g.mailboxes.get_mut("INBOX").unwrap();
+        inbox.mails = (1..=2)
+            .map(|uid| MockMail {
+                uid,
+                flags: vec![],
+                raw: make_plain_mail(
+                    &format!("mail-{uid}@mock.local"),
+                    "a@example.com",
+                    &format!("第{uid}封"),
+                    &format!("正文{uid}"),
+                ),
+            })
+            .collect();
+        inbox.next_uid = 3;
+    }
+    let engine = SyncEngine::start_with_config(test_config(dir.path()), Arc::new(|| {})).unwrap();
+    assert!(wait_for_listening(&engine, Duration::from_secs(6)).0);
+
+    let mut store = Store::open(dir.path().join("mail.db")).unwrap();
+    let folders = store.folders_of(acc.id).unwrap();
+    let folder_of = |role| folders.iter().find(|f| f.role == role).unwrap().id;
+    let (inbox, trash) = (folder_of(FolderRole::Inbox), folder_of(FolderRole::Trash));
+    let mut delete = |uid: u32| {
+        let msg = store
+            .list_messages(inbox, "")
+            .unwrap()
+            .into_iter()
+            .find(|m| m.uid == uid)
+            .unwrap();
+        let body = MessageBody {
+            text: Some(format!("正文{uid}")),
+            ..MessageBody::default()
+        };
+        store.save_body(msg.id, &body).unwrap();
+        assert!(store.queue_delete_message(msg.id).unwrap());
+        engine.flush_pending_ops(acc.id);
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while !store.list_pending_ops(acc.id).unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "删除没有回写");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let list = store.list_messages(trash, "").unwrap();
+        assert_eq!(list.len(), 1, "第 {uid} 封删除后");
+        assert_eq!(list[0].uid, 1);
+        assert_eq!(list[0].subject, format!("第{uid}封"));
+        let text = store.body(list[0].id).unwrap().unwrap().text;
+        assert_eq!(text, Some(format!("正文{uid}")));
+    };
+    delete(1);
+    {
+        let mut g = state.lock().unwrap();
+        let mb = g.mailboxes.get_mut("Deleted Messages").unwrap();
+        mb.uidvalidity += 1000;
+        mb.mails.clear();
+        mb.next_uid = 1;
+    }
+    delete(2);
 }
 
 #[test]

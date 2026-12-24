@@ -1354,14 +1354,8 @@ impl Store {
         let mut invalidated = false;
         let folder_id = match existing {
             Some((id, old_uv)) => {
-                if let (Some(old), Some(new)) = (old_uv, uidvalidity)
-                    && old != new
-                {
-                    tx.execute(
-                        "DELETE FROM messages WHERE folder_id = ?1 AND uidvalidity IS NOT NULL",
-                        [id],
-                    )?;
-                    invalidated = true;
+                if let Some(new) = uidvalidity {
+                    invalidated = drop_outdated_messages_tx(&tx, id, old_uv, new)?;
                 }
                 tx.execute(
                     "UPDATE folders
@@ -1512,7 +1506,8 @@ impl Store {
         Ok(found.is_some())
     }
 
-    /// 更新指定文件夹的 `UIDVALIDITY` / `UIDNEXT`；若 `UIDVALIDITY` 发生变化则清空旧缓存邮件并返回 `true`。
+    /// 更新指定文件夹的 `UIDVALIDITY` / `UIDNEXT`；`UIDVALIDITY` 发生变化，或者还没同步过的文件夹里
+    /// 有编号作废的邮件时，清掉这些旧缓存并返回 `true`。
     pub fn update_folder_sync_state(
         &mut self,
         folder_id: FolderId,
@@ -1528,16 +1523,10 @@ impl Store {
             )
             .optional()?
             .flatten();
-        let mut invalidated = false;
-        if let (Some(old), Some(new)) = (old_uv, uidvalidity)
-            && old != new
-        {
-            tx.execute(
-                "DELETE FROM messages WHERE folder_id = ?1 AND uidvalidity IS NOT NULL",
-                [folder_id],
-            )?;
-            invalidated = true;
-        }
+        let invalidated = match uidvalidity {
+            Some(new) => drop_outdated_messages_tx(&tx, folder_id, old_uv, new)?,
+            None => false,
+        };
         tx.execute(
             "UPDATE folders
                 SET uidvalidity = COALESCE(?1, uidvalidity),
@@ -3491,6 +3480,8 @@ impl Store {
                     recount_folder_tx(&tx, trash_fid)?;
                 } else if let Some(json) = snapshot_json.as_deref()
                     && let Ok(snap) = serde_json::from_str::<DeletedMessageSnapshot>(json)
+                    // 服务器重置过编号、这个 UID 已经是另一封邮件时不恢复：原邮件会随同步以新编号回来。
+                    && !uid_taken_by_newer_tx(&tx, &snap)?
                 {
                     let (restored_id, _) = upsert_message_tx(&tx, &snap.summary, snap.uidvalidity)?;
                     if let Some(body) = snap.body {
@@ -4618,6 +4609,65 @@ fn backfill_pending_flag_ops_tx(
     Ok(())
 }
 
+/// 文件夹的 `UIDVALIDITY` 从 `old` 变成 `new` 时，清掉编号作废的真实邮件（占位行保留），
+/// 返回是否要按首次同步重新拉取。
+///
+/// `old` 为 `None`（从没同步过）时也可能有要清的：移动、删除、搜索会先写入零星几封带编号的邮件。
+fn drop_outdated_messages_tx(
+    tx: &Transaction<'_>,
+    folder_id: FolderId,
+    old: Option<u32>,
+    new: u32,
+) -> rusqlite::Result<bool> {
+    let changed = old.is_some_and(|old| old != new);
+    let removed = if changed {
+        tx.execute(
+            "DELETE FROM messages WHERE folder_id = ?1 AND uidvalidity IS NOT NULL",
+            [folder_id],
+        )?
+    } else {
+        tx.execute(
+            "DELETE FROM messages
+              WHERE folder_id = ?1 AND uidvalidity IS NOT NULL AND uidvalidity != ?2",
+            params![folder_id, new],
+        )?
+    };
+    Ok(changed || removed > 0)
+}
+
+/// 删掉占着 `(folder_id, uid)`、但 `UIDVALIDITY` 与服务器当前值不同的旧记录，返回是否删了。
+///
+/// 服务器重置编号后，同一个 UID 指的是另一封邮件。写入之前不先删掉，新邮件就会接在旧记录上，
+/// 显示成「新标题配旧正文」。
+fn drop_outdated_uid_row_tx(
+    tx: &Transaction<'_>,
+    folder_id: FolderId,
+    uid: u32,
+    uidvalidity: u32,
+) -> rusqlite::Result<bool> {
+    let removed = tx.execute(
+        "DELETE FROM messages
+          WHERE folder_id = ?1 AND uid = ?2 AND uidvalidity IS NOT NULL AND uidvalidity != ?3",
+        params![folder_id, uid, uidvalidity],
+    )?;
+    Ok(removed > 0)
+}
+
+/// 被删邮件原来的 `(文件夹, UID)` 上，现在是不是另一套 `UIDVALIDITY` 下的邮件。
+fn uid_taken_by_newer_tx(
+    tx: &Transaction<'_>,
+    snap: &DeletedMessageSnapshot,
+) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS (
+            SELECT 1 FROM messages
+             WHERE folder_id = ?1 AND uid = ?2 AND uidvalidity IS NOT NULL AND uidvalidity IS NOT ?3
+         )",
+        params![snap.summary.folder_id, snap.summary.uid, snap.uidvalidity],
+        |r| r.get(0),
+    )
+}
+
 fn bind_remote_uid_tx(
     tx: &Transaction<'_>,
     message_id: MessageId,
@@ -4625,6 +4675,7 @@ fn bind_remote_uid_tx(
     dest_uid: u32,
     dest_uidvalidity: u32,
 ) -> rusqlite::Result<()> {
+    drop_outdated_uid_row_tx(tx, dest_folder_id, dest_uid, dest_uidvalidity)?;
     let existing_real: Option<MessageId> = tx
         .query_row(
             "SELECT id FROM messages WHERE folder_id = ?1 AND uid = ?2 AND id != ?3",
@@ -4723,6 +4774,7 @@ fn upsert_message_tx(
     // （乐观移动、删除移入垃圾箱、乐观已发送）。若目标 `(folder_id, uid)` 尚不存在，就地把占位行升级为真实 UID，
     // 保留主键 id 以及已缓存的正文与附件；若目标行已存在，则清理冗余占位行避免重复。
     if let Some(uv) = uidvalidity {
+        drop_outdated_uid_row_tx(tx, msg.folder_id, msg.uid, uv)?;
         let placeholder_id: Option<MessageId> =
             if let Some(mid) = msg.message_id.as_deref().filter(|s| !s.is_empty()) {
                 tx.query_row(
@@ -5663,6 +5715,145 @@ mod tests {
         assert!(invalidated);
         assert!(store.list_messages(fid, "").unwrap().is_empty());
         assert_eq!(store.folder(fid).unwrap().unwrap().total, 0);
+    }
+
+    /// 收件箱（UIDVALIDITY 7）加一个从没同步过的「已删除」，返回 `(账户, 收件箱, 已删除)`。
+    fn inbox_and_unsynced_trash(store: &mut Store) -> (AccountId, FolderId, FolderId) {
+        let acc = store.add_account(&sample_account("reset@ex.com")).unwrap();
+        let folders = store.folders_of(acc.id).unwrap();
+        let of = |role| folders.iter().find(|f| f.role == role).unwrap().id;
+        let (inbox, trash) = (of(FolderRole::Inbox), of(FolderRole::Trash));
+        store
+            .update_folder_sync_state(inbox, Some(7), None)
+            .unwrap();
+        (acc.id, inbox, trash)
+    }
+
+    /// 收件箱里放一封带正文的邮件，删进「已删除」，按服务器返回的新编号回填。
+    fn delete_and_bind(
+        store: &mut Store,
+        (account, inbox, trash): (AccountId, FolderId, FolderId),
+        name: &str,
+        inbox_uid: u32,
+        (uid, uidvalidity): (u32, u32),
+    ) -> MessageId {
+        let mut msg = sample_message(account, inbox, inbox_uid);
+        msg.subject = format!("{name}标题");
+        msg.message_id = Some(format!("{name}@ex.com"));
+        let id = store.upsert_message(&msg, Some(7)).unwrap();
+        let body = MessageBody {
+            text: Some(format!("{name}正文")),
+            ..MessageBody::default()
+        };
+        store.save_body(id, &body).unwrap();
+        assert!(store.queue_delete_message(id).unwrap());
+        let op = store.list_pending_ops(account).unwrap().pop().unwrap();
+        assert!(
+            store
+                .bind_remote_uid_and_complete_op(
+                    op.id,
+                    op.version,
+                    Some(id),
+                    trash,
+                    uid,
+                    uidvalidity
+                )
+                .unwrap()
+        );
+        id
+    }
+
+    /// 文件夹里每封邮件的 `(UID, 标题, 正文)`，按 UID 排序。
+    fn contents(store: &Store, folder: FolderId) -> Vec<(u32, String, Option<String>)> {
+        let mut out: Vec<_> = store
+            .list_messages(folder, "")
+            .unwrap()
+            .into_iter()
+            .map(|m| {
+                let text = store.body(m.id).unwrap().and_then(|b| b.text);
+                (m.uid, m.subject, text)
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn bind_does_not_mistake_a_mail_from_before_uid_reset() {
+        let mut store = Store::open_in_memory().unwrap();
+        let ids = inbox_and_unsynced_trash(&mut store);
+        delete_and_bind(&mut store, ids, "旧信", 1, (3, 100));
+        // 服务器重置了「已删除」的编号，下一封又分到 UID 3。
+        delete_and_bind(&mut store, ids, "新信", 2, (3, 200));
+        let expected = [(3, "新信标题".to_owned(), Some("新信正文".to_owned()))];
+        assert_eq!(contents(&store, ids.2), expected);
+
+        // 首次同步这个文件夹：同一封邮件保留已下载的正文。
+        store
+            .update_folder_sync_state(ids.2, Some(200), None)
+            .unwrap();
+        assert_eq!(contents(&store, ids.2), expected);
+    }
+
+    #[test]
+    fn first_sync_drops_mails_from_before_uid_reset() {
+        let mut store = Store::open_in_memory().unwrap();
+        let ids = inbox_and_unsynced_trash(&mut store);
+        delete_and_bind(&mut store, ids, "旧信", 1, (3, 100));
+        delete_and_bind(&mut store, ids, "新信", 2, (1, 200));
+        assert!(
+            store
+                .update_folder_sync_state(ids.2, Some(200), None)
+                .unwrap(),
+            "清掉了旧邮件，要通知界面刷新"
+        );
+        assert_eq!(
+            contents(&store, ids.2),
+            [(1, "新信标题".to_owned(), Some("新信正文".to_owned()))]
+        );
+        assert!(
+            !store
+                .update_folder_sync_state(ids.2, Some(200), None)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn upsert_after_uid_reset_does_not_keep_the_old_body() {
+        let mut store = Store::open_in_memory().unwrap();
+        let ids = inbox_and_unsynced_trash(&mut store);
+        delete_and_bind(&mut store, ids, "旧信", 1, (3, 100));
+        let mut msg = sample_message(ids.0, ids.2, 3);
+        msg.subject = "新信标题".into();
+        msg.message_id = Some("new@ex.com".into());
+        store.upsert_message(&msg, Some(200)).unwrap();
+        assert_eq!(
+            contents(&store, ids.2),
+            [(3, "新信标题".to_owned(), None)],
+            "正文要重新下载"
+        );
+    }
+
+    #[test]
+    fn rolled_back_delete_does_not_overwrite_a_mail_from_after_uid_reset() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (account, _, trash) = inbox_and_unsynced_trash(&mut store);
+        let old = sample_message(account, trash, 3);
+        let id = store.upsert_message(&old, Some(100)).unwrap();
+        // 在「已删除」里彻底删除，还没回写，服务器就重置了编号。
+        assert!(store.queue_delete_message(id).unwrap());
+        store
+            .update_folder_sync_state(trash, Some(200), None)
+            .unwrap();
+        let mut msg = sample_message(account, trash, 3);
+        msg.subject = "新信标题".into();
+        msg.message_id = Some("new@ex.com".into());
+        store.upsert_message(&msg, Some(200)).unwrap();
+
+        let op = store.list_pending_ops(account).unwrap().pop().unwrap();
+        store.rollback_pending_op(op.id, op.version).unwrap();
+        assert_eq!(contents(&store, trash), [(3, "新信标题".to_owned(), None)]);
+        assert!(store.list_pending_ops(account).unwrap().is_empty());
     }
 
     #[test]
